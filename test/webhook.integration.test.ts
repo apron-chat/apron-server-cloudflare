@@ -345,13 +345,34 @@ describe('webhook calls', () => {
 
 	it('does not call while the bot has a connection open', async () => {
 		const owner = await signedIn(unique('present'));
-		const { peer: bot, botId } = await botOf(owner);
+		const { peer: bot, botId, token } = await botOf(owner);
 		const { hits } = await registered(bot, botId, `https://bot.example/present/${crypto.randomUUID()}`);
 		try {
 			await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId}`, mentions: [botId] } });
 			await until(bot, (frame) => frame.method === 'message' && frame.params.body?.text === `@${botId}`);
 			await new Promise((resolve) => setTimeout(resolve, 200));
 			expect(hits.filter((hit) => isCall(hit))).toEqual([]);
+			// Away, then back while a mention comes, then away again: the call after the one
+			// it missed leaves `since` out (§4.9.4), and the next carries it again.
+			const mention = (id: string) => request(owner, id, 'message', { room_id: 'general', body: { text: `@${botId} ${id}`, mentions: [botId] } });
+			bot.close();
+			await disconnected(botId);
+			await mention('away-1');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			const back = await connect(null);
+			await back.next();
+			await request(back, 'auth', 'auth', { scheme: 'token', token });
+			await mention('while-back');
+			await until(back, (frame) => frame.method === 'message' && frame.params.body?.text === `@${botId} while-back`);
+			back.close();
+			await disconnected(botId);
+			await mention('away-2');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
+			await mention('away-3');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(3));
+			const [, second, third] = hits.filter(isCall).map((hit) => hit.json.params);
+			expect(second).not.toHaveProperty('since');
+			expect(third.since).toBe(second.last_log_id);
 		} finally { owner.close(); bot.close(); }
 	});
 
@@ -364,8 +385,9 @@ describe('webhook calls', () => {
 		const frames = (target: string) => [
 			JSON.stringify({ id: `answer-${target}`, method: 'message', params: { room_id: 'general', reply_to: { message_id: target }, body: { text: 'Sunny, 21°C' } } }),
 			JSON.stringify({ id: `react-${target}`, method: 'reactions', params: { room_id: 'general', message_id: target, emojis: ['👀'] } }),
-		].join('\n');
-		const { hits } = await registered(bot, botId, url, {}, (hit) => new Response(frames(hit.json.params.messages[0].message_id), { status: 200 }));
+		].join('\r\n\n');
+		// Frames count whatever the Content-Type, and empty lines (CRLF, a trailing newline) are skipped (§1, §4.9.4).
+		const { hits } = await registered(bot, botId, url, {}, (hit) => new Response(`\n${frames(hit.json.params.messages[0].message_id)}\r\n\r\n`, { status: 200, headers: { 'Content-Type': 'text/plain' } }));
 		bot.close();
 		await disconnected(botId);
 		try {
@@ -378,6 +400,7 @@ describe('webhook calls', () => {
 			const posted = await until(owner, (frame) => frame.method === 'message' && frame.params.from?.user_id === botId && frame.params.body?.text === 'Sunny, 21°C');
 			expect(posted.frame.params.reply_to).toEqual({ message_id: messageId });
 			await until(owner, (frame) => frame.method === 'reactions' && frame.params.message_id === messageId);
+			expect((await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0])).error).toBeUndefined();
 			// The same frames again (a retried call) post nothing twice: the ids deduplicate them (§1.2).
 			const count = async () => runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ n: number }>(
 				"SELECT COUNT(*) AS n FROM message_state WHERE author_id = ?", botId).one().n);
@@ -470,6 +493,14 @@ describe('webhook calls', () => {
 			expect(Object.keys(params).sort()).toEqual(['attempt', 'latest_log_id', 'server', 'token', 'token_expires', 'you']);
 			expect(BigInt(params.latest_log_id)).toBeGreaterThan(0n);
 			expect(posted.result.message_id).toBeDefined();
+			// A room change calls it too: the knock's latest_log_id is the membership that did.
+			const room = (await request(owner, 'knock-room', 'room_set', { private: true })).result.room_id as string;
+			expect((await request(owner, 'knock-add', 'room_join', { room_id: room, user_id: botId })).error).toBeUndefined();
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
+			const change = hits.filter(isCall)[1].json.params;
+			expect(Object.keys(change).sort()).toEqual(['attempt', 'latest_log_id', 'server', 'since', 'token', 'token_expires', 'you']);
+			expect(change.since).toBe(params.latest_log_id);
+			expect(BigInt(change.latest_log_id)).toBeGreaterThan(BigInt(params.latest_log_id));
 		} finally { owner.close(); }
 
 		// A full webhook hears of the rooms it is added to.

@@ -254,7 +254,8 @@ within it:
   scopes), at most 5 each; guests cannot. The scopes are `mentions` and
   `replies` (the default), `private`, and `joined`, which is kept only for an
   `admin` or `mod` (not an owner's bot) and listed in
-  `server.push.webpush.wake` (and, for clients of protocol version 10, in
+  `server.push.webpush.wake` (and, as this server's own compatibility
+  choice for clients that still read version 10's name, in
   `server.push.wake`) only on their connections; a sign-in or role change
   that changes that sends a new `server` frame. A `wake` with none of these
   scopes, `[]` included, is refused (`invalid_params`). Registrations are each user's own, and lapse after 7

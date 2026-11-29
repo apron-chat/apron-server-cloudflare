@@ -1992,6 +1992,8 @@ function scopeNames(mask: number): string[] {
 interface WebhookItem {
 	message?: MessageSnapshot;
 	reasons?: number;
+	/** A room change's logged membership, the record that called the webhook (a knock's `latest_log_id`). */
+	logId?: string;
 	joined?: unknown[];
 	left?: unknown[];
 	users?: unknown[];
@@ -2006,7 +2008,18 @@ interface WebhookQueue {
 	items: WebhookItem[];
 	running: boolean;
 	since?: string;
+	/**
+	 * Records that matched were not sent since the last call (the bot was
+	 * connected, a limit, a pause or a failed verification, a call that
+	 * failed to be made): the next call leaves `since` out (§4.9.4).
+	 */
+	gap: boolean;
 	skipped: number;
+}
+
+/** Whether decimal log ID `a` is after `b` (log IDs are decimal strings, §2.1). */
+function laterLogId(a: string, b: string | undefined): boolean {
+	return b === undefined || a.length > b.length || (a.length === b.length && a > b);
 }
 
 /**
@@ -3624,9 +3637,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * configuration and the wake scopes it supports. `webpush` carries the
 	 * VAPID key browsers subscribe with, and `joined` only for a connection
 	 * whose user may wake for it (wakesJoined), since a server advertises
-	 * only the scopes it implements. For clients of protocol version 10 it
-	 * also carries the key as `key`, and the top-level `wake` the web push
-	 * scopes (§4.9: servers MAY; apron-web and StupidSocial still read them).
+	 * only the scopes it implements. As this server's own compatibility
+	 * choice (the protocol no longer names them; v11 clients ignore them),
+	 * it also carries the key as `key`, and the top-level `wake` the web
+	 * push scopes, version 10's names, which StupidSocial still reads.
 	 * `webhook`, where WEBHOOK_SIGNING_KEY is set, carries the `whpk_` keys
 	 * that sign its calls, its scopes (`joined` for every bot, which alone
 	 * may register one) and its formats; never `records`, which this server
@@ -7733,7 +7747,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!webhooks || !this.webhookSigning || !message.message_id || !message.log_id) return;
 		let live: WebhookRecord[];
 		try {
-			live = webhooks.all().filter((hook) => webhookCallable(hook) && hook.userId !== message.from.user_id);
+			live = webhooks.all().filter((hook) => hook.userId !== message.from.user_id);
 		} catch (error) {
 			console.warn(JSON.stringify({ event: "webhook_lookup_failed", reason: errorToProtocol(error).message }));
 			return;
@@ -7747,7 +7761,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (hook.wake & WAKE_SCOPES.private && isPrivateRoomId(message.room_id)) why |= WAKE_SCOPES.private;
 			if (hook.wake & WAKE_SCOPES.joined) why |= WAKE_SCOPES.joined;
 			if (hook.wake & WAKE_SCOPES.replies && replying && replyAuthor() === hook.userId) why |= WAKE_SCOPES.replies;
-			if (!why || this.connectionsOf(hook.userId).length) continue;
+			if (!why) continue;
+			// Matched but not sent (§4.9.4): the next call leaves `since` out. Membership is
+			// not checked for that, so a `private` or `joined` match may leave it out needlessly.
+			if (!webhookCallable(hook) || this.connectionsOf(hook.userId).length) {
+				this.webhookQueue(hook.endpointId).gap = true;
+				continue;
+			}
 			this.queueWebhook(hook, { message, reasons: why });
 		}
 	}
@@ -7770,8 +7790,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 		} catch {
 			return;
 		}
+		// The logged membership the change made, the record that calls the webhook.
+		const membership = Array.isArray(params.memberships) && isObject(params.memberships[0]) ? params.memberships[0].log_id : undefined;
 		for (const hook of hooks) {
-			this.queueWebhook(hook, { ...(joined ? { joined } : {}), ...(left ? { left } : {}), ...(Array.isArray(params.users) ? { users: params.users } : {}) });
+			this.queueWebhook(hook, {
+				...(joined ? { joined } : {}), ...(left ? { left } : {}), ...(Array.isArray(params.users) ? { users: params.users } : {}),
+				...(typeof membership === "string" ? { logId: membership } : {}),
+			});
 		}
 	}
 
@@ -7782,16 +7807,23 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * past that a record is left out and counted in the next call's `skipped`.
 	 */
 	private queueWebhook(hook: WebhookRecord, item: WebhookItem): void {
-		let queue = this.webhookQueues.get(hook.endpointId);
-		if (!queue) this.webhookQueues.set(hook.endpointId, queue = { items: [], running: false, skipped: 0 });
+		const queue = this.webhookQueue(hook.endpointId);
 		if (queue.items.length >= WEBHOOK_LIMITS.messagesPerCall) {
 			queue.skipped += 1;
+			queue.gap = true;
 			return;
 		}
 		queue.items.push(item);
 		if (queue.running) return;
 		queue.running = true;
 		this.ctx.waitUntil(this.drainWebhook(hook.userId, hook.endpointId, queue));
+	}
+
+	/** A webhook's calls in memory, made on first use (a restart starts with no `since`). */
+	private webhookQueue(endpointId: string): WebhookQueue {
+		let queue = this.webhookQueues.get(endpointId);
+		if (!queue) this.webhookQueues.set(endpointId, queue = { items: [], running: false, gap: false, skipped: 0 });
+		return queue;
 	}
 
 	/** Makes a webhook's calls until nothing waits; never throws. */
@@ -7802,15 +7834,20 @@ export class ApronDemoServer extends DurableObject<Env> {
 				const hook = this.store.webhooks?.all().find((entry) => entry.userId === userId && entry.endpointId === endpointId);
 				if (!hook || !webhookCallable(hook)) {
 					queue.items.length = 0;
+					queue.gap = true;
 					break;
 				}
-				// Connected since: the bot got these as broadcasts.
-				if (this.connectionsOf(userId).length) continue;
+				// Connected since: the bot got these as broadcasts, and the next call has no `since`.
+				if (this.connectionsOf(userId).length) {
+					queue.gap = true;
+					continue;
+				}
 				await this.callWebhook(hook, items, queue);
 			}
 		} catch (error) {
-			// What waits is dropped with the failed call: the bot catches up from `since`.
+			// What waits is dropped with the failed call: the next has no `since`, so the bot catches up.
 			queue.items.length = 0;
+			queue.gap = true;
 			console.warn(JSON.stringify({ event: "webhook_call_failed", reason: errorToProtocol(error).message }));
 		} finally {
 			queue.running = false;
@@ -7869,7 +7906,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const joined: unknown[] = [];
 		const left: unknown[] = [];
 		const listed: unknown[] = [];
+		// The newest record that called the webhook, room changes' memberships included (a knock's `latest_log_id`).
+		let newest: string | undefined;
 		for (const item of items) {
+			if (item.logId !== undefined && laterLogId(item.logId, newest)) newest = item.logId;
 			if (item.joined) joined.push(...item.joined);
 			if (item.left) left.push(...item.left);
 			if (item.users) listed.push(...item.users);
@@ -7884,23 +7924,27 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (!why) continue;
 			messages.push(message);
 			wake[message.message_id] = scopeNames(why);
+			if (laterLogId(message.log_id, newest)) newest = message.log_id;
 		}
 		if (!messages.length && !joined.length && !left.length) return;
 		if (!webhooks.chargeCall(hook.userId, now)) {
 			queue.skipped += 1;
+			queue.gap = true;
 			console.warn(JSON.stringify({ event: "webhook_allowance_reached", user_id: hook.userId }));
 			return;
 		}
 		const you = webhookYou(identity);
 		const expires = now + WEBHOOK_TOKEN_TTL_MS;
 		const token = await signWebhookToken(keys[0], { userId: identity.userId, createdMs: identity.createdMs ?? 0, expiresMs: expires });
-		const since = queue.since;
+		// Left out after records that matched were not sent (§4.9.4).
+		const since = queue.gap ? undefined : queue.since;
+		queue.gap = false;
 		const skipped = queue.skipped;
 		queue.skipped = 0;
 		const latest = messages.at(-1)?.log_id;
 		let fields: Record<string, unknown>;
 		if (hook.format === "knock") {
-			fields = { ...(latest !== undefined ? { latest_log_id: latest } : {}), token, token_expires: String(expires), ...(skipped ? { skipped } : {}) };
+			fields = { ...(newest !== undefined ? { latest_log_id: newest } : {}), token, token_expires: String(expires), ...(skipped ? { skipped } : {}) };
 		} else {
 			const users = new Map<string, PublicUser | null>([[identity.userId, you]]);
 			const out = messages.map((message) => {
@@ -7932,8 +7976,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 				...(userList.length ? { users: sortedUsers(userList) } : {}),
 			};
 		}
-		// The next call says where this one ended, delivered or not, so a bot that missed it catches up.
-		if (latest !== undefined) queue.since = latest;
+		// The next call says where this one ended, delivered or not, so a bot that missed it catches up:
+		// a full call's `last_log_id`, a knock's `latest_log_id` (§4.9.4).
+		const marker = hook.format === "knock" ? newest : latest;
+		if (marker !== undefined) queue.since = marker;
 		const msgId = newWebhookId("msg_");
 		let error: string | undefined;
 		for (let attempt = 1; ; attempt++) {
