@@ -3024,6 +3024,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private webhookSigning: WebhookSigningKey[] | undefined;
 	/** Each webhook's calls waiting and its place (`since`), by endpoint ID, in memory (queueWebhook); a restart starts over. */
 	private readonly webhookQueues = new Map<string, WebhookQueue>();
+	/** The newest verification of each webhook's url, by endpoint_id: a newer one replaces one still being retried (§4.9.4). */
+	private readonly webhookVerifications = new Map<string, symbol>();
 	/** The in-memory connections that run a webhook response's frames (runWebhookFrames). */
 	private readonly webhookSockets = new WeakSet<object>();
 	/** The waits before each retry of a webhook call or verification (WEBHOOK_LIMITS.retryDelaysMs); tests shorten them. */
@@ -7701,6 +7703,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const webhooks = this.store.webhooks;
 		const keys = this.webhookSigning;
 		if (!webhooks || !keys) return;
+		// This verification replaces any older one of the url that is still being retried (§4.9.4).
+		const generation = Symbol(hook.endpointId);
+		this.webhookVerifications.set(hook.endpointId, generation);
+		const replaced = () => this.webhookVerifications.get(hook.endpointId) !== generation;
 		let error = "verification failed";
 		try {
 			const identity = this.store.accounts.get(hook.userId);
@@ -7727,12 +7733,15 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (delay === undefined) break;
 				await this.webhookWait(delay);
 				// Registered again or removed meanwhile: that registration's own verification decides.
-				if (!webhooks.all().some((entry) => entry.endpointId === hook.endpointId && entry.state === "verifying")) return;
+				if (replaced() || !webhooks.all().some((entry) => entry.endpointId === hook.endpointId && entry.state === "verifying")) return;
 			}
+			if (replaced()) return;
 			// Not called while it fails its verification (no failed calls counted: webhookCallable).
 			webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: 0, error: `${new Date(nowMs()).toISOString()} ${error}`, now: nowMs() });
 		} catch (failure) {
 			console.warn(JSON.stringify({ event: "webhook_verification_failed", reason: errorToProtocol(failure).message }));
+		} finally {
+			if (!replaced()) this.webhookVerifications.delete(hook.endpointId);
 		}
 	}
 

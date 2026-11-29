@@ -304,6 +304,25 @@ describe('webhook registration', () => {
 			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('on'));
 		} finally { owner.close(); bot.close(); }
 	});
+	it('lets a newer verification replace an older one still being retried', async () => {
+		const owner = await signedIn(unique('supersede'));
+		const { peer: bot, botId } = await botOf(owner);
+		await runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).webhookRetryDelaysMs = [300, 300]; });
+		try {
+			const url = `https://bot.example/supersede/${crypto.randomUUID()}`;
+			const hits = endpoint({ answer: () => null });
+			const challenges = () => hits.filter((hit) => hit.headers.get('webhook-challenge') !== null);
+			await request(bot, 'first', 'push_register', { kind: 'webhook', url });
+			await vi.waitFor(() => expect(challenges()).toHaveLength(1));
+			await request(bot, 'second', 'push_register', { kind: 'webhook', url });
+			// The second runs its three tries and decides; the first stops at its next one.
+			// (Both running would be five: the first's three, then the second's two before the
+			// first's last made it `failing`.)
+			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('failing'), { timeout: 5_000 });
+			await new Promise((resolve) => setTimeout(resolve, 900));
+			expect(challenges()).toHaveLength(4);
+		} finally { owner.close(); bot.close(); }
+	});
 });
 
 describe('webhook calls', () => {
