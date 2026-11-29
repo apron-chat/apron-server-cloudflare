@@ -1954,7 +1954,16 @@ function pushEndpointError(value: string, hosts: RuntimeConfig["pushHosts"]): st
  * since PUSH_HOSTS names push services. Endpoint verification (verifyWebhook)
  * then shows that the URL answers for the account.
  */
-function webhookEndpointError(value: string): string | null {
+function webhookEndpointError(value: string, devUrls: readonly string[] = []): string | null {
+	// Local development (WEBHOOK_DEV_URLS): a loopback prefix the deployment lists.
+	if (devUrls.length && utf8Bytes(value) <= MAX_PUSH_URL_BYTES) {
+		try {
+			const href = new URL(value).href;
+			if (devUrls.some((prefix) => href.startsWith(prefix))) return null;
+		} catch {
+			// Not a URL: the checks below say so.
+		}
+	}
 	const problem = pushEndpointError(value, "*");
 	return problem === "url must name a public push service" ? "url must name a public host" : problem;
 }
@@ -7659,7 +7668,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const format = optionalString(params, "format") ?? "full";
 		if (!WEBHOOK_FORMATS.includes(format as WebhookFormat)) throw { name: "invalid_params", message: `format must be one of ${WEBHOOK_FORMATS.join(", ")}` } satisfies ProtocolError;
 		if (utf8Bytes(sent) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
-		const problem = webhookEndpointError(sent);
+		const problem = webhookEndpointError(sent, this.config.webhookDevUrls);
 		if (problem) throw { name: "invalid_params", message: problem } satisfies ProtocolError;
 		const url = new URL(sent).href;
 		if (utf8Bytes(url) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;

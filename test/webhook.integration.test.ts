@@ -209,6 +209,28 @@ describe('webhook registration', () => {
 		} finally { owner.close(); bot.close(); }
 	});
 
+	it('takes a loopback url only under a WEBHOOK_DEV_URLS prefix, for local development', async () => {
+		const owner = await signedIn(unique('hookdev'));
+		const { peer: bot, botId } = await botOf(owner);
+		const setDevUrls = (urls: string[]) => runInDurableObject(stub(), (instance) => {
+			(instance as unknown as { config: { webhookDevUrls: readonly string[] } }).config.webhookDevUrls = urls;
+		});
+		try {
+			endpoint();
+			// Off by default: a loopback url is refused like any internal one.
+			expect((await request(bot, 'dev-off', 'push_register', { kind: 'webhook', url: 'http://localhost:8787/apron' })).error.code).toBe(-32602);
+			await setDevUrls(['http://localhost:8787/']);
+			// Another port, or another loopback host, is still refused.
+			expect((await request(bot, 'dev-port', 'push_register', { kind: 'webhook', url: 'http://localhost:8788/apron' })).error.code).toBe(-32602);
+			const { hits } = await registered(bot, botId, 'http://localhost:8787/apron');
+			expect(hits.some((hit) => hit.url === 'http://localhost:8787/apron' && hit.headers.get('webhook-challenge') !== null)).toBe(true);
+		} finally {
+			await setDevUrls([]);
+			bot.close();
+			owner.close();
+		}
+	});
+
 	it('verifies the url after the result with a signed challenge, keeping the endpoint_id when registered again', async () => {
 		const owner = await signedIn(unique('verifier'));
 		const { peer: bot, botId } = await botOf(owner);

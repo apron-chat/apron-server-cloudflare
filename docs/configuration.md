@@ -719,6 +719,17 @@ Calls are outbound requests from the Durable Object, which no Worker or
 Durable Object allowance counts; the object stays awake while one waits for
 its answer or its retry, at most about two and a half minutes a call.
 
+**Local development.** A webhook `url` must be a public `https` URL with no
+port, so a bot running next to `wrangler dev` cannot register
+`http://localhost:8787/…`. `WEBHOOK_DEV_URLS` lists URL prefixes, comma- or
+space-separated, that a `url` may start with instead: each `http` or `https`
+on `localhost`, `127.0.0.1` or `[::1]`, any port, with a path ending in `/`,
+such as `http://localhost:8787/`. Anything else fails the configuration
+check, so it cannot open a deployment to other hosts. It is unset by
+default; leave it out of `wrangler.production.toml`. For example:
+`npx wrangler dev --port 8080 --var WEBHOOK_DEV_URLS:http://localhost:8787/`
+with `WEBHOOK_SIGNING_KEY` in `.dev.vars`.
+
 ## User status (presence)
 
 With push on, the server advertises capability `status` (protocol §4.5):
@@ -1288,6 +1299,7 @@ implementation and recalibrating its resource model.
 | `MEDIA_NOSNIFF` | `true` once the media host sends `X-Content-Type-Options: nosniff` (the `apron_media_nosniff` edge rule): attachments may then be Markdown text, listed as `text/markdown` in `ext.media.upload`. Unset or `false`, text is refused, as nothing would stop a page loading an uploaded text as a script. Not needed where `MEDIA_ORIGIN` is `PUBLIC_ORIGIN`: the Worker serves its uploads with `nosniff` itself |
 | `PUBLIC_ORIGIN` | This Worker's exact public origin, which `write_url`s and live text `url`s point at; with `UPLOAD_SIGNING_KEY`, configures live text |
 | `WEBHOOK_SIGNING_KEY` | Secret: up to three `whsk_` Ed25519 keys, the current one first, that sign webhook calls and their tokens; turns push kind `webhook` on (see [Webhooks](#webhooks)). Set with `npx wrangler secret put WEBHOOK_SIGNING_KEY --config wrangler.production.toml` |
+| `WEBHOOK_DEV_URLS` | Local development only, unset by default: loopback URL prefixes (`http` or `https` on `localhost`, `127.0.0.1` or `[::1]`, any port, path ending in `/`) that a webhook `url` may start with in place of a public `https` URL (see [Webhooks](#webhooks)). Any other prefix fails the configuration check |
 | `UPLOAD_SIGNING_KEY` | Secret of at least 32 characters that signs `write_url`s, of uploads and of live text; set with `npx wrangler secret put UPLOAD_SIGNING_KEY --config wrangler.production.toml` |
 | `VAPID_PUBLIC_KEY` | Uncompressed P-256 public key, unpadded base64url (`node scripts/vapid-keys.mjs`); with `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT`, turns push on and is advertised as `server.push.webpush.key` |
 | `VAPID_PRIVATE_KEY` | Secret: the matching 32-byte private key, unpadded base64url; set with `npx wrangler secret put VAPID_PRIVATE_KEY --config wrangler.production.toml` |

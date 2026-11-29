@@ -140,6 +140,15 @@ export interface RuntimeConfig {
 	 */
 	webhook?: { signingKeys: readonly string[] };
 	/**
+	 * Local development only (`WEBHOOK_DEV_URLS`): URL prefixes on a loopback
+	 * host (`localhost`, `127.0.0.1`, `[::1]`), `http` or `https` with any
+	 * port, that a webhook `url` may start with in place of a public `https`
+	 * URL, so a bot running next to `wrangler dev` can be called. Empty by
+	 * default; a prefix on any other host fails the configuration check, so
+	 * it never opens a deployment to its own network.
+	 */
+	webhookDevUrls: readonly string[];
+	/**
 	 * The hosts whose media a client-built `og` may keep (`OG_MEDIA_HOSTS`,
 	 * plus `OG_MEDIA_HOSTS_EXTRA`):
 	 * exact hosts, or `*.host` for its subdomains; `"*"` allows any host, and
@@ -313,6 +322,7 @@ type EnvLike = {
 	PUSH_HOSTS_EXTRA?: string;
 	PUSH_DELAY_SECONDS?: string;
 	WEBHOOK_SIGNING_KEY?: string;
+	WEBHOOK_DEV_URLS?: string;
 	OG_MEDIA_HOSTS?: string;
 	OG_MEDIA_HOSTS_EXTRA?: string;
 	BACKUP_EVERY?: string;
@@ -698,6 +708,7 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	const pushHosts = withExtraHosts(loadPushHosts(env.PUSH_HOSTS), env.PUSH_HOSTS_EXTRA, "PUSH_HOSTS_EXTRA");
 	const pushDelaySeconds = loadPushDelay(env.PUSH_DELAY_SECONDS);
 	const webhook = loadWebhook(env.WEBHOOK_SIGNING_KEY);
+	const webhookDevUrls = loadWebhookDevUrls(env.WEBHOOK_DEV_URLS);
 	const ogMediaHosts = withExtraHosts(loadOgMediaHosts(env.OG_MEDIA_HOSTS), env.OG_MEDIA_HOSTS_EXTRA, "OG_MEDIA_HOSTS_EXTRA");
 	const rpName = String(env.RP_NAME ?? "Apron Demo");
 	if (!rpName.trim() || [...rpName].length > limits.maxNameCodePoints || new TextEncoder().encode(rpName).byteLength > limits.maxNameBytes) {
@@ -736,6 +747,7 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 		pushHosts,
 		pushDelaySeconds,
 		...(webhook ? { webhook } : {}),
+		webhookDevUrls,
 		ogMediaHosts,
 		billCap: cap,
 		attackPause,
@@ -1024,6 +1036,30 @@ function loadWebhook(raw: string | undefined): RuntimeConfig["webhook"] {
 	} catch (error) {
 		throw new ConfigError((error as Error).message);
 	}
+}
+
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+
+/**
+ * `WEBHOOK_DEV_URLS`: comma- or space-separated URL prefixes, each `http` or
+ * `https` on a loopback host with a path that ends in `/`, for local
+ * development; unset or empty, none.
+ */
+function loadWebhookDevUrls(raw: string | undefined): readonly string[] {
+	const prefixes = (raw ?? "").split(/[\s,]+/).filter(Boolean);
+	return prefixes.map((prefix) => {
+		let url: URL;
+		try {
+			url = new URL(prefix);
+		} catch {
+			throw new ConfigError("WEBHOOK_DEV_URLS must list http or https URL prefixes on localhost, 127.0.0.1 or [::1]");
+		}
+		if ((url.protocol !== "http:" && url.protocol !== "https:") || !LOOPBACK_HOSTS.includes(url.hostname.toLowerCase()) ||
+			url.username || url.password || url.search || url.hash || !url.pathname.endsWith("/")) {
+			throw new ConfigError("WEBHOOK_DEV_URLS must list http or https URL prefixes on localhost, 127.0.0.1 or [::1], each ending in /");
+		}
+		return url.href;
+	});
 }
 
 /** `PUSH_DELAY_SECONDS`: whole seconds from 0 to MAX_STATUS_DELAY_SECONDS; unset or empty, the plan's `push.delaySeconds`. */

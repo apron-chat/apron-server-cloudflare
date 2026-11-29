@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ConfigError, loadConfig } from "../src/config";
 import {
 	base64Decode, base64Encode, checkVerificationResponse, importWebhookSigningKey, newWebhookId, parseWebhookSigningKeys, retryDelay, signWebhook,
 	signWebhookToken, verificationResponse, verifyWebhookSignature, verifyWebhookToken, WEBHOOK_TOKEN_PREFIX,
@@ -99,5 +100,21 @@ describe("call tokens", () => {
 		// A user_id with other characters round-trips.
 		const odd = { ...grant, userId: "bot_ünïcode-π" };
 		expect(await verifyWebhookToken([key], await signWebhookToken(key, odd), now)).toEqual(odd);
+	});
+});
+
+describe("WEBHOOK_DEV_URLS", () => {
+	const base = { NODE_ENV: "test" };
+
+	it("is empty by default, and lists loopback prefixes only", () => {
+		expect(loadConfig(base).webhookDevUrls).toEqual([]);
+		expect(loadConfig({ ...base, WEBHOOK_DEV_URLS: "" }).webhookDevUrls).toEqual([]);
+		expect(loadConfig({ ...base, WEBHOOK_DEV_URLS: "http://localhost:8787/, https://127.0.0.1:9000/hooks/ http://[::1]:1/" }).webhookDevUrls)
+			.toEqual(["http://localhost:8787/", "https://127.0.0.1:9000/hooks/", "http://[::1]:1/"]);
+		// No path is the root path.
+		expect(loadConfig({ ...base, WEBHOOK_DEV_URLS: "http://LOCALHOST:8787" }).webhookDevUrls).toEqual(["http://localhost:8787/"]);
+		for (const bad of ["https://bot.example/", "http://10.0.0.1/", "http://localhost.example/", "ftp://localhost/", "http://localhost:8787/apron", "http://u:p@localhost/", "http://localhost/?q", "not a url"]) {
+			expect(() => loadConfig({ ...base, WEBHOOK_DEV_URLS: bad }), bad).toThrow(ConfigError);
+		}
 	});
 });
