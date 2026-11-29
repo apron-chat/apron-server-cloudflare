@@ -1992,8 +1992,12 @@ function scopeNames(mask: number): string[] {
 interface WebhookItem {
 	message?: MessageSnapshot;
 	reasons?: number;
-	/** A room change's logged membership, the record that called the webhook (a knock's `latest_log_id`). */
-	logId?: string;
+	/**
+	 * A room change's logged membership, the record that called the webhook
+	 * (§4.9.4): a full call carries it in `memberships`, and its `log_id` is
+	 * within the call's bounds, or is a knock's `latest_log_id`.
+	 */
+	membership?: Record<string, unknown> & { log_id: string };
 	joined?: unknown[];
 	left?: unknown[];
 	users?: unknown[];
@@ -7773,9 +7777,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * A change to a bot's rooms that its connections would get as
-	 * `room_update` (sendToUser), for a bot with none open: `joined` and
-	 * `left` always call its webhooks (§4.9.4). No SQL.
+	 * A change to a bot's rooms that its connections get as `room_update`
+	 * (sendToUser): the membership record that changed its own membership
+	 * always calls its webhooks (§4.9.4), with the record's room in `joined`
+	 * or `left`, while it has no connection open. One open, or a webhook not
+	 * called, gets no call, and its next call leaves `since` out, as for a
+	 * message. No SQL.
 	 */
 	private webhookRoomChange(userId: string, value: unknown): void {
 		const webhooks = this.store.webhooks;
@@ -7786,16 +7793,22 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!joined && !left) return;
 		let hooks: WebhookRecord[];
 		try {
-			hooks = webhooks.all().filter((hook) => hook.userId === userId && webhookCallable(hook));
+			hooks = webhooks.all().filter((hook) => hook.userId === userId);
 		} catch {
 			return;
 		}
 		// The logged membership the change made, the record that calls the webhook.
-		const membership = Array.isArray(params.memberships) && isObject(params.memberships[0]) ? params.memberships[0].log_id : undefined;
+		const record = Array.isArray(params.memberships) ? params.memberships[0] : undefined;
+		const membership = isObject(record) && typeof record.log_id === "string" ? record as Record<string, unknown> & { log_id: string } : undefined;
+		const connected = this.connectionsOf(userId).length > 0;
 		for (const hook of hooks) {
+			if (connected || !webhookCallable(hook)) {
+				if (membership) this.webhookQueue(hook.endpointId).gap = true;
+				continue;
+			}
 			this.queueWebhook(hook, {
 				...(joined ? { joined } : {}), ...(left ? { left } : {}), ...(Array.isArray(params.users) ? { users: params.users } : {}),
-				...(typeof membership === "string" ? { logId: membership } : {}),
+				...(membership ? { membership } : {}),
 			});
 		}
 	}
@@ -7903,13 +7916,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 		};
 		const wake: Record<string, string[]> = {};
 		const messages: MessageSnapshot[] = [];
+		// The bot's own memberships that called it, each once, by log_id.
+		const memberships = new Map<string, Record<string, unknown> & { log_id: string }>();
 		const joined: unknown[] = [];
 		const left: unknown[] = [];
 		const listed: unknown[] = [];
 		// The newest record that called the webhook, room changes' memberships included (a knock's `latest_log_id`).
 		let newest: string | undefined;
 		for (const item of items) {
-			if (item.logId !== undefined && laterLogId(item.logId, newest)) newest = item.logId;
+			if (item.membership) {
+				memberships.set(item.membership.log_id, item.membership);
+				if (laterLogId(item.membership.log_id, newest)) newest = item.membership.log_id;
+			}
 			if (item.joined) joined.push(...item.joined);
 			if (item.left) left.push(...item.left);
 			if (item.users) listed.push(...item.users);
@@ -7941,7 +7959,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		queue.gap = false;
 		const skipped = queue.skipped;
 		queue.skipped = 0;
-		const latest = messages.at(-1)?.log_id;
+		// A full call's records in log_id order, and its bounds over all of them (§4.9.4).
+		const byLogId = (a: { log_id: string }, b: { log_id: string }) => laterLogId(a.log_id, b.log_id) ? 1 : laterLogId(b.log_id, a.log_id) ? -1 : 0;
+		const ownMemberships = [...memberships.values()].sort(byLogId);
+		const bounds = [messages[0]?.log_id, messages.at(-1)?.log_id, ownMemberships[0]?.log_id, ownMemberships.at(-1)?.log_id].filter((id): id is string => id !== undefined);
+		const first = bounds.reduce<string | undefined>((low, id) => low === undefined || laterLogId(low, id) ? id : low, undefined);
+		const latest = bounds.reduce<string | undefined>((high, id) => laterLogId(id, high) ? id : high, undefined);
 		let fields: Record<string, unknown>;
 		if (hook.format === "knock") {
 			fields = { ...(newest !== undefined ? { latest_log_id: newest } : {}), token, token_expires: String(expires), ...(skipped ? { skipped } : {}) };
@@ -7967,9 +7990,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const userList = [...users.values()].filter((user): user is PublicUser => !!user && user.user_id !== identity.userId);
 			for (const user of listed) if (isObject(user) && typeof user.user_id === "string" && user.user_id !== identity.userId && !users.has(user.user_id)) userList.push(user as PublicUser);
 			fields = {
-				...(messages.length ? { first_log_id: messages[0].log_id, last_log_id: latest } : {}),
+				...(first !== undefined ? { first_log_id: first, last_log_id: latest } : {}),
 				token, token_expires: String(expires), wake, ...(skipped ? { skipped } : {}),
 				...(out.length ? { messages: out } : {}),
+				...(ownMemberships.length ? { memberships: ownMemberships } : {}),
 				...(roomList.length ? { rooms: roomList } : {}),
 				...(joined.length ? { joined } : {}),
 				...(left.length ? { left } : {}),
@@ -11438,8 +11462,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private sendToUser(userId: string, value: unknown): void {
 		const peers = this.connectionsOf(userId);
 		for (const peer of peers) this.deliverTo(peer, value);
-		// A bot with no connection hears of its rooms' changes through its webhook (§4.9.4).
-		if (!peers.length) this.webhookRoomChange(userId, value);
+		// A bot with no connection hears of its rooms' changes through its webhook (§4.9.4);
+		// one with a connection open gets them there, and its next call has no `since`.
+		this.webhookRoomChange(userId, value);
 	}
 
 	/**

@@ -527,6 +527,60 @@ describe('webhook calls', () => {
 	});
 });
 
+describe('membership calls', () => {
+	it('carries the bot\'s own join and leave in a full call\'s memberships, within its bounds, and moves since', async () => {
+		const ownerId = unique('member');
+		const owner = await signedIn(ownerId);
+		const { peer: bot, botId, token } = await botOf(owner);
+		const { hits } = await registered(bot, botId, `https://bot.example/member/${crypto.randomUUID()}`);
+		bot.close();
+		await disconnected(botId);
+		try {
+			const roomId = (await request(owner, 'room', 'room_set', { private: true })).result.room_id as string;
+			expect((await request(owner, 'add', 'room_join', { room_id: roomId, user_id: botId })).error).toBeUndefined();
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			const join = hits.filter(isCall)[0].json.params;
+			expect(join).not.toHaveProperty('since');
+			expect(join.joined).toEqual([expect.objectContaining({ room_id: roomId })]);
+			expect(join.memberships).toEqual([{ log_id: expect.any(String), room_id: roomId, members: [expect.objectContaining({ user: expect.objectContaining({ user_id: botId }), joined: true })] }]);
+			expect(join.first_log_id).toBe(join.memberships[0].log_id);
+			expect(join.last_log_id).toBe(join.memberships[0].log_id);
+			expect(join).not.toHaveProperty('messages');
+			// The same record as history's memberships.
+			const page = (await request(owner, 'history', 'history', { room_id: roomId })).result;
+			expect(page.memberships).toContainEqual(join.memberships[0]);
+
+			expect((await request(owner, 'remove', 'room_leave', { room_id: roomId, user_id: botId })).error).toBeUndefined();
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
+			const leave = hits.filter(isCall)[1].json.params;
+			expect(leave.since).toBe(join.last_log_id);
+			expect(leave.left).toEqual([{ room_id: roomId }]);
+			expect(leave.memberships).toEqual([{ log_id: expect.any(String), room_id: roomId, members: [expect.objectContaining({ user: expect.objectContaining({ user_id: botId }), joined: false })] }]);
+			expect(BigInt(leave.memberships[0].log_id)).toBeGreaterThan(BigInt(join.last_log_id));
+			expect([leave.first_log_id, leave.last_log_id]).toEqual([leave.memberships[0].log_id, leave.memberships[0].log_id]);
+
+			await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId}`, mentions: [botId] } });
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(3));
+			const mention = hits.filter(isCall)[2].json.params;
+			expect(mention.since).toBe(leave.last_log_id);
+			expect(mention).not.toHaveProperty('memberships');
+
+			// A join while the bot is connected reaches it there: the next call leaves `since` out.
+			const back = await again(token);
+			const other = (await request(owner, 'room-2', 'room_set', { private: true })).result.room_id as string;
+			expect((await request(owner, 'add-2', 'room_join', { room_id: other, user_id: botId })).error).toBeUndefined();
+			await until(back, (frame) => frame.method === 'room_update' && frame.params.joined?.[0]?.room_id === other);
+			back.close();
+			await disconnected(botId);
+			await request(owner, 'mention-2', 'message', { room_id: 'general', body: { text: `@${botId} again`, mentions: [botId] } });
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(4));
+			const after = hits.filter(isCall)[3].json.params;
+			expect(after).not.toHaveProperty('since');
+			expect(after).not.toHaveProperty('memberships');
+		} finally { owner.close(); }
+	});
+});
+
 describe('call tokens', () => {
 	it('signs the bot in until token_expires, to post, react, type and read history in its rooms only, replacing no token', async () => {
 		const owner = await signedIn(unique('tokened'));
