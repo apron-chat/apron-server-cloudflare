@@ -711,7 +711,7 @@ configuration check.
 
 Limits (fixed in `src/webhook.ts`, `WEBHOOK_LIMITS`; [limits](limits.md#webhooks)):
 2 webhooks a bot, 32 on the server, 1,000 calls a bot and 5,000 on the server
-each UTC day, 20 messages a call, 10 request frames run from an answer
+each UTC day, 20 messages and 256 KiB a call, 10 request frames run from an answer
 (of its first 64 KiB), 30 seconds to answer, and retries after 5 and 30
 seconds.
 

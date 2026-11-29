@@ -7954,20 +7954,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (laterLogId(message.log_id, newest)) newest = message.log_id;
 		}
 		if (!messages.length && !joined.length && !left.length) return;
-		if (!webhooks.chargeCall(hook.userId, now)) {
-			queue.skipped += 1;
-			queue.gap = true;
-			console.warn(JSON.stringify({ event: "webhook_allowance_reached", user_id: hook.userId }));
-			return;
-		}
 		const you = webhookYou(identity);
 		const expires = now + WEBHOOK_TOKEN_TTL_MS;
 		const token = await signWebhookToken(keys[0], { userId: identity.userId, createdMs: identity.createdMs ?? 0, expiresMs: expires });
-		// Left out after records that matched were not sent (§4.9.4).
+		// Left out after records that matched were not sent (§4.9.4); taken from the queue once the call is charged.
 		const since = queue.gap ? undefined : queue.since;
-		queue.gap = false;
 		const skipped = queue.skipped;
-		queue.skipped = 0;
 		// A full call's records in log_id order, and its bounds over all of them (§4.9.4).
 		const byLogId = (a: { log_id: string }, b: { log_id: string }) => laterLogId(a.log_id, b.log_id) ? 1 : laterLogId(b.log_id, a.log_id) ? -1 : 0;
 		const ownMemberships = [...memberships.values()].sort(byLogId);
@@ -7979,8 +7971,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			fields = { ...(newest !== undefined ? { latest_log_id: newest } : {}), token, token_expires: String(expires), ...(skipped ? { skipped } : {}) };
 		} else {
 			const users = new Map<string, PublicUser | null>([[identity.userId, you]]);
+			const bare: Array<Record<string, unknown>> = [];
 			const out = messages.map((message) => {
 				const shown = this.webhookMessage(message, users);
+				bare.push({ ...shown });
 				// The message it replies to, as a full snapshot where it is retained (§3.5.4): one lookup.
 				const replyTo = message.reply_to?.message_id;
 				if (replyTo !== undefined) {
@@ -8008,7 +8002,32 @@ export class ApronDemoServer extends DurableObject<Env> {
 				...(left.length ? { left } : {}),
 				...(userList.length ? { users: sortedUsers(userList) } : {}),
 			};
+			// Within WEBHOOK_LIMITS.callBytes (recipes/bot.md): first each `reply_to` bare, then
+			// without the `rooms` and `users` that only help read the call, then the later
+			// records put back for the next call, which the bot reads as any other.
+			const callBytes = () => utf8Bytes(JSON.stringify({ method: "webhook", params: { server: hook.server, you, attempt: WEBHOOK_LIMITS.retryDelaysMs.length + 1, ...(since !== undefined ? { since } : {}), ...fields } }));
+			if (callBytes() > WEBHOOK_LIMITS.callBytes && out.length) fields.messages = bare;
+			if (callBytes() > WEBHOOK_LIMITS.callBytes) {
+				delete fields.rooms;
+				delete fields.users;
+			}
+			if (callBytes() > WEBHOOK_LIMITS.callBytes && messages.length > 1) {
+				// Keep the first half of the messages (and the room changes before them) in this call.
+				const cut = items.indexOf(items.find((item) => item.message === messages[Math.ceil(messages.length / 2)])!);
+				if (cut > 0) {
+					queue.items.unshift(...items.slice(cut));
+					return this.callWebhook(hook, items.slice(0, cut), queue);
+				}
+			}
 		}
+		if (!webhooks.chargeCall(hook.userId, now)) {
+			queue.skipped += 1;
+			queue.gap = true;
+			console.warn(JSON.stringify({ event: "webhook_allowance_reached", user_id: hook.userId }));
+			return;
+		}
+		queue.gap = false;
+		queue.skipped = 0;
 		// The next call says where this one ended, delivered or not, so a bot that missed it catches up:
 		// a full call's `last_log_id`, a knock's `latest_log_id` (§4.9.4).
 		const marker = hook.format === "knock" ? newest : latest;

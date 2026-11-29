@@ -50,6 +50,13 @@ export const WEBHOOK_LIMITS = {
 	callsPerDay: 5_000,
 	/** Messages one call carries at most; a burst past it while a call is in flight is skipped. */
 	messagesPerCall: 20,
+	/**
+	 * Largest call body, in bytes, as for a frame (§1: receivers MAY drop a
+	 * larger notification). A larger call first sends `reply_to` bare, then
+	 * leaves out `rooms` and `users`, then splits its records over several
+	 * calls (recipes/bot.md).
+	 */
+	callBytes: 256 * 1024,
 	/** Request frames a response body may hold that the server runs; the rest are ignored. */
 	framesPerResponse: 10,
 	/** Largest response body read, in bytes; the frames past it are ignored. */

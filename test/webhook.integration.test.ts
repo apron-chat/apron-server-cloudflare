@@ -365,6 +365,59 @@ describe('webhook calls', () => {
 		} finally { owner.close(); }
 	});
 
+	it('keeps each call within 256 KiB: reply_to bare first, then the records split over several calls', async () => {
+		const owner = await signedIn(unique('bigcalls'));
+		const { peer: bot, botId } = await botOf(owner);
+		// A slow answer to the first call of each round, so the mentions after it wait and come together.
+		let hold = true;
+		const { hits } = await registered(bot, botId, `https://bot.example/big/${crypto.randomUUID()}`, {}, async () => {
+			if (hold) {
+				hold = false;
+				await new Promise((resolve) => setTimeout(resolve, 2_500));
+			}
+			return new Response(null, { status: 202 });
+		});
+		const big = 'x'.repeat(15_000);
+		const target = (await request(bot, 'big-target', 'message', { room_id: 'general', body: { text: `long answer ${big}` } })).result.message_id as string;
+		bot.close();
+		await disconnected(botId);
+		// Several posters, to stay under each one's posting limit.
+		const posters = [owner, await signedIn(unique('bigposter')), await signedIn(unique('bigposter')), await signedIn(unique('bigposter'))];
+		let turn = 0;
+		const mention = async (id: string, extra: Record<string, unknown> = {}) => {
+			const reply = await request(posters[turn++ % posters.length], id, 'message', { room_id: 'general', body: { text: `@${botId} ${id} ${big}`, mentions: [botId] }, ...extra });
+			expect(reply.error, id).toBeUndefined();
+			return reply;
+		};
+		try {
+			// A call in flight holds the next ones back, so they come together.
+			await mention('hold-1');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			const replies: string[] = [];
+			for (let index = 0; index < 9; index++) replies.push((await mention(`reply-${index}`, { reply_to: { message_id: target } })).result.message_id);
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2), { timeout: 10_000 });
+			const second = hits.filter(isCall)[1];
+			// With each reply_to as a full snapshot it would be over 256 KiB: sent bare instead.
+			expect(new TextEncoder().encode(second.body).length).toBeLessThanOrEqual(256 * 1024);
+			expect(second.json.params.messages.map((message: { message_id: string }) => message.message_id)).toEqual(replies);
+			expect(second.json.params.messages.every((message: { reply_to: unknown }) => JSON.stringify(message.reply_to) === JSON.stringify({ message_id: target }))).toBe(true);
+
+			hold = true;
+			await mention('hold-2');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(3), { timeout: 10_000 });
+			const burst: string[] = [];
+			for (let index = 0; index < 19; index++) burst.push((await mention(`burst-${index}`)).result.message_id);
+			// 19 messages of 15 KB do not fit one call: they come in several, in order, each once.
+			await vi.waitFor(() => expect(hits.filter(isCall).slice(3).flatMap((hit) => hit.json.params.messages.map((message: { message_id: string }) => message.message_id))).toEqual(burst), { timeout: 10_000 });
+			const calls = hits.filter(isCall).slice(2);
+			expect(calls.length).toBeGreaterThan(2);
+			for (const call of calls) expect(new TextEncoder().encode(call.body).length).toBeLessThanOrEqual(256 * 1024);
+			// Each says where the one before it ended.
+			for (let index = 1; index < calls.length; index++) expect(calls[index].json.params.since).toBe(calls[index - 1].json.params.last_log_id);
+			for (const call of calls.slice(1)) expect(Object.keys(call.json.params.wake)).toEqual(call.json.params.messages.map((message: { message_id: string }) => message.message_id));
+		} finally { for (const poster of posters) poster.close(); }
+	}, 30_000);
+
 	it('does not call while the bot has a connection open', async () => {
 		const owner = await signedIn(unique('present'));
 		const { peer: bot, botId, token } = await botOf(owner);
