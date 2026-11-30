@@ -292,7 +292,7 @@ interface ConnectionAttachment {
 	 * `webhookRooms`. Past it the connection is closed at its next frame.
 	 */
 	webhookUntil?: number;
-	/** With `webhookUntil`: the token's tags of the rooms of its call's messages (webhookRoomTag), which it may act in too. */
+	/** With `webhookUntil`: the token's tags of the rooms its call listed in `rooms` (webhookRoomTag), which it may act in too. */
 	webhookRooms?: string[];
 	authDeadline: number;
 	pendingFrames: number;
@@ -832,12 +832,15 @@ const DEFAULT_WEBHOOK_TRIGGERS = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WA
 const WEBHOOK_MODES: readonly WebhookMode[] = ["full", "thin"];
 /**
  * What a connection signed in with a webhook call's token may send
- * (§4.9.4 `token`; recipes/bot.md): post, react, show typing and read
- * history, in the account's rooms and the rooms of the call's messages
- * (webhookTokenRefusal); and `ping`, and `auth`, refused as on any
- * connection already signed in.
+ * (§4.9.4 `token`; recipes/bot.md step 13): what §4.9.4 lists and no more.
+ * Post, react, show typing, read history and leave, in the account's rooms
+ * and the rooms the call lists in `rooms` (WEBHOOK_TOKEN_ROOM_METHODS,
+ * webhookTokenRefusal); list its rooms and read or set its profile (`me`);
+ * and `ping`, and `auth`, refused as on any connection already signed in.
  */
-const WEBHOOK_TOKEN_METHODS: ReadonlySet<string> = new Set(["message", "reactions", "activity", "history", "ping", "auth"]);
+const WEBHOOK_TOKEN_METHODS: ReadonlySet<string> = new Set(["message", "reactions", "activity", "history", "room_leave", "room_list", "me", "ping", "auth"]);
+/** Those of WEBHOOK_TOKEN_METHODS that act in a room, which must be one the bot is in or the call listed. */
+const WEBHOOK_TOKEN_ROOM_METHODS: ReadonlySet<string> = new Set(["message", "reactions", "activity", "history", "room_leave"]);
 /** Bot tokens start with this, so `auth` tells them from passkey session tokens without a storage read. */
 const BOT_TOKEN_PREFIX = "apron_bot_";
 /** Key prefix for bot tokens in key-value storage, by the token's SHA-256 like sessions. */
@@ -8278,21 +8281,25 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/**
 	 * Why a frame from a connection signed in with a webhook call's token is
 	 * refused, if it is (§4.9.4; recipes/bot.md): a method beyond
-	 * WEBHOOK_TOKEN_METHODS, or a room that is neither one the bot has joined
-	 * nor one of the call's messages' (the token's room tags), such as a
-	 * public room it was mentioned in. A frame past the token's expiry
-	 * closes the connection instead (dispatch). Whether the bot may then do
-	 * it there is the method's own check, as on any connection.
+	 * WEBHOOK_TOKEN_METHODS, or for one of WEBHOOK_TOKEN_ROOM_METHODS a room
+	 * that is neither one the bot has joined nor one the call listed (the
+	 * token's room tags), such as a public room it was mentioned in. Only a
+	 * connection signed in so is refused this way, so the message reads
+	 * `<method>: <reason>`, for a program to split at the first `: `. A
+	 * frame past the token's expiry closes the connection instead
+	 * (dispatch). Whether the bot may then do it there is the method's own
+	 * check, as on any connection.
 	 */
 	private async webhookTokenRefusal(attachment: ConnectionAttachment, request: RequestFrame): Promise<ProtocolError | undefined> {
-		if (!WEBHOOK_TOKEN_METHODS.has(request.method)) {
-			return { name: "denied", message: "A webhook token may only post, react, show typing and read history" };
-		}
+		// The method as sent, where it is short and plain enough to repeat.
+		const subject = /^[A-Za-z0-9_:.-]{1,64}$/.test(request.method) ? request.method : "method";
+		if (!WEBHOOK_TOKEN_METHODS.has(request.method)) return { name: "denied", message: `${subject}: not allowed with a webhook token` };
+		if (!WEBHOOK_TOKEN_ROOM_METHODS.has(request.method)) return undefined;
 		const roomId = request.params.room_id;
 		const scoped = request.method === "message" || request.method === "activity" ? roomId ?? ROOM_ID : roomId;
 		if (scoped === undefined || (typeof scoped === "string" && (attachment.rooms ?? []).includes(scoped))) return undefined;
 		if (typeof scoped === "string" && scoped.length <= 64 && await webhookTokenNamesRoom(this.webhookSigning ?? [], attachment.webhookRooms ?? [], scoped)) return undefined;
-		return { name: "denied", message: "A webhook token acts only in the bot's rooms and those of its call's messages" };
+		return { name: "denied", message: `${subject}: a webhook token acts only in the bot's rooms and the rooms its call listed` };
 	}
 
 	/**
@@ -8302,13 +8309,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * that is still the one it was made for (its creation time) and still
 	 * holds a webhook that its owner has not paused. The connection may then
 	 * send only WEBHOOK_TOKEN_METHODS, in the bot's rooms and those the
-	 * token names (its call's messages'), until the token expires. It keeps no
+	 * token names (the rooms its call listed), until the token expires. It keeps no
 	 * credential and gets no token: the bot's own token stays as it was.
 	 */
 	private async handleWebhookToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		return this.withSessionLock(async () => {
 			if (attachment.tier === "registered") throw { name: "denied", message: "Identity switching requires reconnect" } satisfies ProtocolError;
-			const invalid = { name: "denied", message: "This webhook token is not valid or has expired" } satisfies ProtocolError;
+			const invalid = { name: "denied", message: "auth: this webhook token is not valid or has expired" } satisfies ProtocolError;
 			const keys = this.webhookSigning;
 			if (!keys || token.length > WEBHOOK_TOKEN_MAX_CHARS) throw invalid;
 			const grant = await verifyWebhookToken(keys, token, nowMs());

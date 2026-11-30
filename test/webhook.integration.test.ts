@@ -904,9 +904,16 @@ describe('call tokens', () => {
 				expect(auth.result).not.toHaveProperty('token');
 				expect((await request(peer, 'history', 'history', { room_id: 'general', limit: 5 })).error).toBeUndefined();
 				expect((await request(peer, 'post', 'message', { room_id: 'general', body: { text: 'via call token' } })).error).toBeUndefined();
-				expect((await request(peer, 'set', 'room_set', { room_id: 'general', title: 'x' })).error.code).toBe(-32001);
-				expect((await request(peer, 'register', 'push_register', { kind: 'webhook', url: 'https://bot.example/other' })).error.code).toBe(-32001);
-				expect((await request(peer, 'elsewhere', 'message', { room_id: 'private_nowhere', body: { text: 'x' } })).error.code).toBe(-32001);
+				// It lists the bot's rooms and reads its profile (§4.9.4: it SHOULD allow room_list and me).
+				expect((await request(peer, 'rooms', 'room_list', { filter: 'joined' })).result.joined).toEqual(expect.arrayContaining([expect.objectContaining({ room_id: 'general' })]));
+				expect((await request(peer, 'me', 'me', {})).result.you).toMatchObject({ user_id: botId });
+				// What only a webhook token is refused reads `<method>: <reason>`, for a program to split.
+				expect((await request(peer, 'set', 'room_set', { room_id: 'general', title: 'x' })).error).toMatchObject({ code: -32001, message: 'room_set: not allowed with a webhook token' });
+				expect((await request(peer, 'register', 'push_register', { kind: 'webhook', url: 'https://bot.example/other' })).error).toMatchObject({ code: -32001, message: 'push_register: not allowed with a webhook token' });
+				const elsewhere = await request(peer, 'elsewhere', 'message', { room_id: 'private_nowhere', body: { text: 'x' } });
+				expect(elsewhere.error).toMatchObject({ code: -32001, message: "message: a webhook token acts only in the bot's rooms and the rooms its call listed" });
+				// It leaves only a room it may act in.
+				expect((await request(peer, 'leave-elsewhere', 'room_leave', { room_id: 'private_nowhere' })).error).toMatchObject({ code: -32001, message: "room_leave: a webhook token acts only in the bot's rooms and the rooms its call listed" });
 			} finally { peer.close(); }
 			// The long-lived token still signs in, with its full powers.
 			const again = await connect(null);
@@ -918,7 +925,7 @@ describe('call tokens', () => {
 			const forged = await connect(null);
 			try {
 				await forged.next();
-				expect((await request(forged, 'auth', 'auth', { scheme: 'token', token: `${token.slice(0, -2)}AA` })).error.code).toBe(-32001);
+				expect((await request(forged, 'auth', 'auth', { scheme: 'token', token: `${token.slice(0, -2)}AA` })).error).toMatchObject({ code: -32001, message: 'auth: this webhook token is not valid or has expired' });
 			} finally { forged.close(); }
 		} finally { owner.close(); }
 	});
@@ -966,7 +973,10 @@ describe('call token rooms', () => {
 				expect((await request(peer, 'back-react', 'reactions', { room_id: thread, message_id: asked, emojis: ['👀', '✅'] })).error).toBeUndefined();
 				expect((await request(peer, 'back-general', 'message', { room_id: 'general', body: { text: 'in its own room' } })).error).toBeUndefined();
 				const stray = await request(peer, 'back-stray', 'message', { room_id: elsewhere, body: { text: 'stray' } });
-				expect(stray.error).toMatchObject({ code: -32001, message: "A webhook token acts only in the bot's rooms and those of its call's messages" });
+				expect(stray.error).toMatchObject({ code: -32001, message: "message: a webhook token acts only in the bot's rooms and the rooms its call listed" });
+				// It leaves a room its call listed: the method's own checks then apply, as on any connection.
+				const leave = await request(peer, 'back-leave', 'room_leave', { room_id: thread });
+				expect(leave.error?.message ?? '').not.toMatch(/webhook token/);
 				expect((await request(peer, 'back-stray-history', 'history', { room_id: elsewhere })).error.code).toBe(-32001);
 			} finally { peer.close(); }
 		} finally { owner.close(); }
