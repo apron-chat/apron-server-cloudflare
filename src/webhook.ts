@@ -9,7 +9,8 @@
  * is `v2a,` and the base64 HMAC-SHA256 of the challenge under
  * HMAC-SHA256(public key bytes + "." + endpoint_id, "wev-v1"). The short-lived
  * `apron_webhook_` bearer token a call carries is signed with an HMAC key
- * derived from the same secret keys, so it needs no storage.
+ * derived from the same secret keys, so it needs no storage; it names the
+ * rooms of the call's messages by short tags under the same key.
  *
  * References: https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md
  * and its spec/extensions/endpoint-verification.md.
@@ -236,37 +237,83 @@ export function newWebhookId(prefix: "wh_" | "msg_"): string {
 	return prefix + base64UrlEncode(crypto.getRandomValues(new Uint8Array(12)));
 }
 
-/** What a call's token grants: the account, the creation time of its identity (so a recreated account is another), and the expiry. */
+/**
+ * Rooms a call's token may act in besides the account's own: those of the
+ * messages the call carried, at most one a message (WEBHOOK_LIMITS.messagesPerCall).
+ */
+export const MAX_WEBHOOK_TOKEN_ROOMS = WEBHOOK_LIMITS.messagesPerCall;
+/** Bytes of each room's tag in a token: 48 bits of an HMAC only the server can compute. */
+const ROOM_TAG_BYTES = 6;
+/** The longest token: an account ID, two times, MAX_WEBHOOK_TOKEN_ROOMS room tags and the signature, with room to spare. */
+export const WEBHOOK_TOKEN_MAX_CHARS = 512;
+
+/**
+ * What a call's token grants: the account, the creation time of its
+ * identity (so a recreated account is another), the expiry, and the rooms
+ * of the call's messages, as tags (webhookRoomTag).
+ */
 export interface WebhookTokenGrant {
 	userId: string;
 	createdMs: number;
 	expiresMs: number;
+	/** Each a ROOM_TAG_BYTES tag in base64url (8 characters), at most MAX_WEBHOOK_TOKEN_ROOMS. */
+	roomTags: string[];
 }
 
-/** `<user_id base64url>.<identity created, ms>.<expiry, ms>`: the signed part of a token. */
+/**
+ * A room's tag in a call's token: the first ROOM_TAG_BYTES of the HMAC
+ * under the key's token key of `room:` and the room ID (no token payload
+ * has a `:`), in base64url. A token names a room in 8 characters, however
+ * long its ID, and the bot cannot make a tag for another room.
+ */
+export async function webhookRoomTag(key: WebhookSigningKey, roomId: string): Promise<string> {
+	const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key.tokenKey, encoder.encode(`room:${roomId}`)));
+	return base64UrlEncode(mac.subarray(0, ROOM_TAG_BYTES));
+}
+
+/** Whether a token's room tags name `roomId` under one of the keys (the one that signed it among them). */
+export async function webhookTokenNamesRoom(keys: readonly WebhookSigningKey[], roomTags: readonly string[], roomId: string): Promise<boolean> {
+	if (!roomTags.length) return false;
+	for (const key of keys) if (roomTags.includes(await webhookRoomTag(key, roomId))) return true;
+	return false;
+}
+
+/** `<user_id base64url>.<identity created, ms>.<expiry, ms>.<room tags, base64url>`: the signed part of a token. */
 function tokenPayload(grant: WebhookTokenGrant): string {
-	return `${base64UrlEncode(encoder.encode(grant.userId))}.${Math.max(0, Math.floor(grant.createdMs))}.${Math.floor(grant.expiresMs)}`;
+	const tags = grant.roomTags.map((tag) => base64UrlDecode(tag)!);
+	const joined = new Uint8Array(tags.length * ROOM_TAG_BYTES);
+	tags.forEach((tag, index) => joined.set(tag, index * ROOM_TAG_BYTES));
+	return `${base64UrlEncode(encoder.encode(grant.userId))}.${Math.max(0, Math.floor(grant.createdMs))}.${Math.floor(grant.expiresMs)}.${base64UrlEncode(joined)}`;
 }
 
-/** A call's short-lived bearer token (§4.9.4 `token`), signed with the current key's token HMAC key. */
-export async function signWebhookToken(key: WebhookSigningKey, grant: WebhookTokenGrant): Promise<string> {
-	const payload = tokenPayload(grant);
+/**
+ * A call's short-lived bearer token (§4.9.4 `token`), signed with the
+ * current key's token HMAC key, naming the rooms of the call's messages
+ * (`roomIds`, each once, at most MAX_WEBHOOK_TOKEN_ROOMS).
+ */
+export async function signWebhookToken(key: WebhookSigningKey, grant: { userId: string; createdMs: number; expiresMs: number; roomIds?: readonly string[] }): Promise<string> {
+	const roomIds = [...new Set(grant.roomIds ?? [])];
+	if (roomIds.length > MAX_WEBHOOK_TOKEN_ROOMS) throw new Error(`a call's token names at most ${MAX_WEBHOOK_TOKEN_ROOMS} rooms`);
+	const roomTags = [...new Set(await Promise.all(roomIds.map((roomId) => webhookRoomTag(key, roomId))))];
+	const payload = tokenPayload({ userId: grant.userId, createdMs: grant.createdMs, expiresMs: grant.expiresMs, roomTags });
 	const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key.tokenKey, encoder.encode(payload)));
 	return `${WEBHOOK_TOKEN_PREFIX}${payload}.${base64UrlEncode(signature)}`;
 }
 
 /** The grant a token carries if one of the keys signed it and it has not expired, else null. */
 export async function verifyWebhookToken(keys: readonly WebhookSigningKey[], token: string, now = Date.now()): Promise<WebhookTokenGrant | null> {
-	if (!token.startsWith(WEBHOOK_TOKEN_PREFIX) || token.length > 256) return null;
+	if (!token.startsWith(WEBHOOK_TOKEN_PREFIX) || token.length > WEBHOOK_TOKEN_MAX_CHARS) return null;
 	const parts = token.slice(WEBHOOK_TOKEN_PREFIX.length).split(".");
-	if (parts.length !== 4) return null;
-	const [userText, createdText, expiresText, signatureText] = parts;
+	if (parts.length !== 5) return null;
+	const [userText, createdText, expiresText, roomsText, signatureText] = parts;
 	if (!/^\d{1,16}$/.test(createdText) || !/^\d{1,16}$/.test(expiresText)) return null;
 	const userBytes = base64UrlDecode(userText);
+	const roomBytes = base64UrlDecode(roomsText);
 	const signature = base64UrlDecode(signatureText);
 	// Only the canonical encodings, so one grant has one token.
 	if (!userBytes || !userBytes.length || base64UrlEncode(userBytes) !== userText || signature?.byteLength !== 32 || base64UrlEncode(signature) !== signatureText) return null;
-	const signed = encoder.encode(parts.slice(0, 3).join("."));
+	if (!roomBytes || base64UrlEncode(roomBytes) !== roomsText || roomBytes.byteLength % ROOM_TAG_BYTES !== 0 || roomBytes.byteLength > MAX_WEBHOOK_TOKEN_ROOMS * ROOM_TAG_BYTES) return null;
+	const signed = encoder.encode(parts.slice(0, 4).join("."));
 	let valid = false;
 	for (const key of keys) if (await crypto.subtle.verify("HMAC", key.tokenKey, signature, signed)) valid = true;
 	const expiresMs = Number(expiresText);
@@ -277,7 +324,9 @@ export async function verifyWebhookToken(keys: readonly WebhookSigningKey[], tok
 	} catch {
 		return null;
 	}
-	return { userId, createdMs: Number(createdText), expiresMs };
+	const roomTags: string[] = [];
+	for (let offset = 0; offset < roomBytes.byteLength; offset += ROOM_TAG_BYTES) roomTags.push(base64UrlEncode(roomBytes.subarray(offset, offset + ROOM_TAG_BYTES)));
+	return { userId, createdMs: Number(createdText), expiresMs, roomTags };
 }
 
 /** What one webhook POST came back with. */

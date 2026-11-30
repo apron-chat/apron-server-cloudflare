@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ConfigError, loadConfig } from "../src/config";
 import {
 	base64Decode, base64Encode, checkVerificationResponse, importWebhookSigningKey, newWebhookId, parseWebhookSigningKeys, retryDelay, signWebhook,
-	signWebhookToken, verificationResponse, verifyWebhookSignature, verifyWebhookToken, WEBHOOK_TOKEN_PREFIX,
+	signWebhookToken, verificationResponse, verifyWebhookSignature, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX,
 } from "../src/webhook";
 
 // The asymmetric (`v2a`) test vectors of the Standard Webhooks spec and of its
@@ -82,7 +82,7 @@ describe("call tokens", () => {
 		const key = await importWebhookSigningKey(SECRET);
 		const other = await importWebhookSigningKey(OTHER);
 		const now = 1_800_000_000_000;
-		const grant = { userId: "bot_ada", createdMs: 1_700_000_000_123, expiresMs: now + 900_000 };
+		const grant = { userId: "bot_ada", createdMs: 1_700_000_000_123, expiresMs: now + 900_000, roomTags: [] };
 		const token = await signWebhookToken(key, grant);
 		expect(token.startsWith(WEBHOOK_TOKEN_PREFIX)).toBe(true);
 		expect(token.length).toBeLessThanOrEqual(256);
@@ -92,14 +92,44 @@ describe("call tokens", () => {
 		expect(await verifyWebhookToken([other], token, now)).toBeNull();
 		expect(await verifyWebhookToken([key], token, grant.expiresMs)).toBeNull();
 		const parts = token.slice(WEBHOOK_TOKEN_PREFIX.length).split(".");
+		expect(parts).toHaveLength(5);
 		const forged = [btoa("bot_eve").replace(/=+$/, ""), ...parts.slice(1)].join(".");
 		expect(await verifyWebhookToken([key], WEBHOOK_TOKEN_PREFIX + forged, now)).toBeNull();
-		const later = [parts[0], parts[1], String(grant.expiresMs + 1), parts[3]].join(".");
+		const later = [parts[0], parts[1], String(grant.expiresMs + 1), ...parts.slice(3)].join(".");
 		expect(await verifyWebhookToken([key], WEBHOOK_TOKEN_PREFIX + later, now)).toBeNull();
 		expect(await verifyWebhookToken([key], `apron_bot_${parts.join(".")}`, now)).toBeNull();
 		// A user_id with other characters round-trips.
 		const odd = { ...grant, userId: "bot_ünïcode-π" };
 		expect(await verifyWebhookToken([key], await signWebhookToken(key, odd), now)).toEqual(odd);
+	});
+
+	it("names the rooms of the call's messages, each in a short tag only the server makes, and no other room", async () => {
+		const key = await importWebhookSigningKey(SECRET);
+		const other = await importWebhookSigningKey(OTHER);
+		const now = 1_800_000_000_000;
+		const base = { userId: `bot_${"a".repeat(60)}`, createdMs: 1_700_000_000_123, expiresMs: now + 900_000 };
+		// As many rooms as a call has messages, each with an ID of the longest kind: still a short token.
+		const roomIds = Array.from({ length: 20 }, (_, index) => `${String(index).padStart(2, "0")}${"r".repeat(62)}`);
+		const token = await signWebhookToken(key, { ...base, roomIds: [...roomIds, roomIds[0]] });
+		expect(token.length).toBeLessThanOrEqual(WEBHOOK_TOKEN_MAX_CHARS);
+		const grant = (await verifyWebhookToken([key], token, now))!;
+		expect(grant.roomTags).toHaveLength(20);
+		expect(grant.roomTags).toEqual(await Promise.all(roomIds.map((roomId) => webhookRoomTag(key, roomId))));
+		for (const roomId of roomIds) expect(await webhookTokenNamesRoom([key], grant.roomTags, roomId)).toBe(true);
+		expect(await webhookTokenNamesRoom([key], grant.roomTags, "general")).toBe(false);
+		// Another key's tags are other tags.
+		expect(await webhookTokenNamesRoom([other], grant.roomTags, roomIds[0])).toBe(false);
+		expect(await webhookTokenNamesRoom([other, key], grant.roomTags, roomIds[0])).toBe(true);
+		// The tags are signed: one changed, added or dropped is a token that does not verify.
+		const parts = token.slice(WEBHOOK_TOKEN_PREFIX.length).split(".");
+		const generalTag = await webhookRoomTag(key, "general");
+		for (const rooms of [`${generalTag}${parts[3].slice(8)}`, `${parts[3]}${generalTag}`, parts[3].slice(8), ""]) {
+			expect(await verifyWebhookToken([key], WEBHOOK_TOKEN_PREFIX + [...parts.slice(0, 3), rooms, parts[4]].join("."), now)).toBeNull();
+		}
+		// Past MAX_WEBHOOK_TOKEN_ROOMS rooms, no token.
+		await expect(signWebhookToken(key, { ...base, roomIds: [...roomIds, "one_more"] })).rejects.toThrow();
+		// Rooms not a whole number of tags are not a token.
+		expect(await verifyWebhookToken([key], WEBHOOK_TOKEN_PREFIX + [...parts.slice(0, 3), "AAAA", parts[4]].join("."), now)).toBeNull();
 	});
 });
 

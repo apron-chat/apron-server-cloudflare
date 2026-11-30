@@ -301,7 +301,8 @@ within it:
   with no wait, coalescing or mute. Each call carries the messages, their
   rooms and users with `roles`, the replied-to message, and a 15-minute
   token that signs in as the bot to post, react, show typing and read
-  history in its rooms. The bot may answer with up to 40 frames, requests
+  history in its rooms and in the rooms of the call's messages (a public
+  room it was mentioned in but has not joined, say). The bot may answer with up to 40 frames, requests
   or notifications, which run as it with only that token's powers and
   within its ordinary rate limits. The
   state is `verifying`, `on`, `paused` (by its owner) or `failing`, with

@@ -792,6 +792,56 @@ describe('call tokens', () => {
 	});
 });
 
+describe('call token rooms', () => {
+	it('acts in the rooms of the call\'s messages, such as a thread the bot never joined, by answer frame and by connect-back, and in no other', async () => {
+		const owner = await signedIn(unique('threader'));
+		const { peer: bot, botId } = await botOf(owner);
+		// Threads of `general` the bot has not joined: posting there needs no join (§3.5.1).
+		const thread = (await request(owner, 'thread', 'room_set', { parent_room_id: 'general', title: 'Asked here' })).result.room_id as string;
+		const elsewhere = (await request(owner, 'elsewhere-room', 'room_set', { parent_room_id: 'general', title: 'Not in the call' })).result.room_id as string;
+		// The bot answers in the room of the message, then tries a room the call did not carry.
+		const { hits } = await registered(bot, botId, `https://bot.example/thread/${crypto.randomUUID()}`, {}, (hit) => {
+			const [message] = hit.json.params.messages as Array<{ message_id: string; room_id: string }>;
+			return new Response([
+				JSON.stringify({ id: `seen-${message.message_id}`, method: 'reactions', params: { room_id: message.room_id, message_id: message.message_id, emojis: ['👀'] } }),
+				JSON.stringify({ id: `answer-${message.message_id}`, method: 'message', params: { room_id: message.room_id, reply_to: { message_id: message.message_id }, body: { text: 'answered in the thread' } } }),
+				JSON.stringify({ id: `stray-${message.message_id}`, method: 'message', params: { room_id: elsewhere, body: { text: 'stray' } } }),
+			].join('\n'), { status: 200 });
+		});
+		expect(await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.accounts.get(botId)!.rooms)).not.toContain(thread);
+		bot.close();
+		await disconnected(botId);
+		try {
+			const asked = (await request(owner, 'ask', 'message', { room_id: thread, body: { text: `@${botId} help?`, mentions: [botId] } })).result.message_id as string;
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			const answer = await until(owner, (frame) => frame.method === 'message' && frame.params.from?.user_id === botId);
+			expect(answer.frame.params).toMatchObject({ room_id: thread, reply_to: { message_id: asked }, body: { text: 'answered in the thread' } });
+			await vi.waitFor(async () => expect(await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ n: number }>(
+				"SELECT COUNT(*) AS n FROM reaction_state WHERE message_id = ? AND user_id = ?", asked, botId).one().n)).toBe(1));
+			// The room the call did not carry is refused, and kept in `error`.
+			await vi.waitFor(async () => expect((await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0])).error)
+				.toMatch(/frame 3 failed: A webhook token acts only in the bot's rooms and those of its call's messages/));
+			expect(await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ n: number }>(
+				"SELECT COUNT(*) AS n FROM message_state WHERE room_id = ?", elsewhere).one().n)).toBe(0);
+
+			// Signed in with the call's token: the same rooms, and still the bot's own.
+			const token = hits.filter(isCall)[0].json.params.token as string;
+			const peer = await connect(null);
+			try {
+				await peer.next();
+				expect((await request(peer, 'auth', 'auth', { scheme: 'token', token })).result.you.user_id).toBe(botId);
+				expect((await request(peer, 'back-post', 'message', { room_id: thread, reply_to: { message_id: asked }, body: { text: 'more, via the token' } })).error).toBeUndefined();
+				expect((await request(peer, 'back-history', 'history', { room_id: thread, limit: 5 })).error).toBeUndefined();
+				expect((await request(peer, 'back-react', 'reactions', { room_id: thread, message_id: asked, emojis: ['👀', '✅'] })).error).toBeUndefined();
+				expect((await request(peer, 'back-general', 'message', { room_id: 'general', body: { text: 'in its own room' } })).error).toBeUndefined();
+				const stray = await request(peer, 'back-stray', 'message', { room_id: elsewhere, body: { text: 'stray' } });
+				expect(stray.error).toMatchObject({ code: -32001, message: "A webhook token acts only in the bot's rooms and those of its call's messages" });
+				expect((await request(peer, 'back-stray-history', 'history', { room_id: elsewhere })).error.code).toBe(-32001);
+			} finally { peer.close(); }
+		} finally { owner.close(); }
+	});
+});
+
 describe('owner controls', () => {
 	it('lets the bot\'s owner see, pause, resume and remove its webhook', async () => {
 		const owner = await signedIn(unique('controller'));

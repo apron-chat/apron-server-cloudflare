@@ -36,7 +36,8 @@ import { looksLikeUploadToken, signUploadToken, verifyUploadToken } from "./uplo
 import { AUTH_SECRET_BYTES, base64UrlDecode, base64UrlEncode, sendWebPush, validP256PublicKey, type VapidKeys } from "./webpush";
 import {
 	describeOutcome, importWebhookSigningKey, newChallenge, newWebhookId, postWebhook, retryableOutcome, retryDelay, checkVerificationResponse,
-	signWebhookToken, verifyWebhookToken, WEBHOOK_LIMITS, WEBHOOK_TOKEN_PREFIX, WEBHOOK_TOKEN_TTL_MS, type WebhookOutcome, type WebhookSigningKey,
+	signWebhookToken, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, WEBHOOK_LIMITS, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX, WEBHOOK_TOKEN_TTL_MS,
+	type WebhookOutcome, type WebhookSigningKey,
 } from "./webhook";
 import { extractClientIp, hashIpKey, hashIpv6PrefixKey, stripForwardingHeaders } from "./ip";
 import {
@@ -286,10 +287,12 @@ interface ConnectionAttachment {
 	openedAt?: number;
 	/**
 	 * Signed in with a webhook call's short-lived token (§4.9.4): until when
-	 * it may send, and only WEBHOOK_TOKEN_METHODS in its rooms. Past it the
-	 * connection is closed at its next frame.
+	 * it may send, and only WEBHOOK_TOKEN_METHODS in its rooms and
+	 * `webhookRooms`. Past it the connection is closed at its next frame.
 	 */
 	webhookUntil?: number;
+	/** With `webhookUntil`: the token's tags of the rooms of its call's messages (webhookRoomTag), which it may act in too. */
+	webhookRooms?: string[];
 	authDeadline: number;
 	pendingFrames: number;
 	pendingBytes: number;
@@ -829,8 +832,9 @@ const WEBHOOK_FORMATS: readonly WebhookFormat[] = ["full", "knock"];
 /**
  * What a connection signed in with a webhook call's token may send
  * (§4.9.4 `token`; recipes/bot.md): post, react, show typing and read
- * history, in the account's rooms (webhookTokenRefusal); and `ping`, and
- * `auth`, refused as on any connection already signed in.
+ * history, in the account's rooms and the rooms of the call's messages
+ * (webhookTokenRefusal); and `ping`, and `auth`, refused as on any
+ * connection already signed in.
  */
 const WEBHOOK_TOKEN_METHODS: ReadonlySet<string> = new Set(["message", "reactions", "activity", "history", "ping", "auth"]);
 /** Bot tokens start with this, so `auth` tells them from passkey session tokens without a storage read. */
@@ -1396,6 +1400,9 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 			...(typeof attachment.credential === "string" && CREDENTIAL_KEY_PATTERN.test(attachment.credential) ? { credential: attachment.credential } : {}),
 			...(challenge ? { challenge } : {}),
 			...(Number.isSafeInteger(attachment.webhookUntil) ? { webhookUntil: attachment.webhookUntil } : {}),
+			...(Array.isArray(attachment.webhookRooms) ? {
+				webhookRooms: attachment.webhookRooms.filter((tag): tag is string => typeof tag === "string" && /^[A-Za-z0-9_-]{8}$/.test(tag)).slice(0, WEBHOOK_LIMITS.messagesPerCall),
+			} : {}),
 			...(Array.isArray(attachment.rooms) ? {
 				rooms: attachment.rooms.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 64).slice(0, MAX_ATTACHED_ROOMS),
 			} : {}),
@@ -1591,7 +1598,7 @@ function connectionDeadlines(attachment: ConnectionAttachment): Array<[Connectio
  * connection now is, its rooms and credential, and the read cursors it
  * wrote for the user before.
  */
-const SIGN_IN_FIELDS = ["tier", "userId", "name", "avatar", "roles", "ext", "rooms", "listedJoined", "credential", "reads", "readsAt", "webhookUntil"] as const satisfies ReadonlyArray<keyof ConnectionAttachment>;
+const SIGN_IN_FIELDS = ["tier", "userId", "name", "avatar", "roles", "ext", "rooms", "listedJoined", "credential", "reads", "readsAt", "webhookUntil", "webhookRooms"] as const satisfies ReadonlyArray<keyof ConnectionAttachment>;
 
 /**
  * Writes the fields `owned` of a copy of a connection's attachment read
@@ -4101,7 +4108,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				this.closePolicy(socket, attachment, 1008, "Webhook token expired; sign in again");
 				return;
 			}
-			const refusal = this.webhookTokenRefusal(attachment, request);
+			const refusal = await this.webhookTokenRefusal(attachment, request);
 			if (refusal) throw refusal;
 		}
 		// A frame from a connection not idle is its user attended (see attended),
@@ -7959,7 +7966,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!messages.length && !joined.length && !left.length) return;
 		const you = webhookYou(identity);
 		const expires = now + WEBHOOK_TOKEN_TTL_MS;
-		const token = await signWebhookToken(keys[0], { userId: identity.userId, createdMs: identity.createdMs ?? 0, expiresMs: expires });
+		// The token acts in the bot's rooms and in those of the messages that called it, such as a
+		// public room it has not joined where it was mentioned (§3.5.1: posting needs no join).
+		const callRooms = [...new Set(messages.map((message) => message.room_id))];
+		const token = await signWebhookToken(keys[0], { userId: identity.userId, createdMs: identity.createdMs ?? 0, expiresMs: expires, roomIds: callRooms });
 		// Left out after records that matched were not sent (§4.9.4); taken from the queue once the call is charged.
 		const since = queue.gap ? undefined : queue.since;
 		const skipped = queue.skipped;
@@ -8044,7 +8054,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (outcome.status >= 200 && outcome.status < 300) {
 				// A success after calls given up is `on` again; `error` keeps the last failure (§4.9.4).
 				const current = hook.failures || hook.state !== "on" ? webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", failures: 0, now: nowMs() }) : hook;
-				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires);
+				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, callRooms);
 				return;
 			}
 			if (outcome.status === 410) {
@@ -8068,17 +8078,19 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Runs the frames a call's 2xx answer holds (§4.9.4), requests or
 	 * notifications (such as `activity` typing), one a line,
 	 * in order, at most WEBHOOK_LIMITS.framesPerResponse, as the bot with
-	 * the call token's limits (WEBHOOK_TOKEN_METHODS in its rooms, until the
-	 * token expires): on a connection in memory only (WebhookSocket), through
+	 * the call token's limits (WEBHOOK_TOKEN_METHODS in its rooms and
+	 * `callRooms`, those of the call's messages, until the token expires): on a connection in memory only (WebhookSocket), through
 	 * the same path as a socket's frames, so each is charged, limited and
 	 * deduplicated as any request (§1.2), and gets no result. The first one
 	 * that the token does not allow or that failed (a notification's
 	 * included, caught in `fail`), or frames past the limit, are kept in the
 	 * registration's `error`, whatever its state.
 	 */
-	private async runWebhookFrames(hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; rooms: string[]; avatar?: string; ext?: Record<string, unknown> }, text: string, until: number): Promise<void> {
+	private async runWebhookFrames(hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; rooms: string[]; avatar?: string; ext?: Record<string, unknown> }, text: string, until: number, callRooms: readonly string[] = []): Promise<void> {
 		const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 		if (!lines.length) return;
+		const key = this.webhookSigning?.[0];
+		const roomTags = key ? await Promise.all(callRooms.map((roomId) => webhookRoomTag(key, roomId))) : [];
 		const frames = lines.slice(0, WEBHOOK_LIMITS.framesPerResponse);
 		const socket = new WebhookSocket();
 		this.webhookSockets.add(socket);
@@ -8089,6 +8101,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			v: 1, connId: randomId("w"), ipKey, tier: "registered", userId: identity.userId, name: identity.name, roles: identity.roles,
 			rooms: this.liveRoomsOf(identity.userId) ?? identity.rooms, endpoint: hook.server, openedAt: now, authDeadline: 0,
 			pendingFrames: 0, pendingBytes: 0, policyViolations: [], historyInFlight: 0, frameTimes: [], webhookUntil: until,
+			...(roomTags.length ? { webhookRooms: roomTags } : {}),
 		};
 		setAvatar(attachment, identity.avatar);
 		setExt(attachment, identity.ext);
@@ -8118,19 +8131,21 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/**
 	 * Why a frame from a connection signed in with a webhook call's token is
 	 * refused, if it is (§4.9.4; recipes/bot.md): a method beyond
-	 * WEBHOOK_TOKEN_METHODS, or a room the bot has not joined. A frame past
-	 * the token's expiry closes the connection instead (dispatch).
+	 * WEBHOOK_TOKEN_METHODS, or a room that is neither one the bot has joined
+	 * nor one of the call's messages' (the token's room tags), such as a
+	 * public room it was mentioned in. A frame past the token's expiry
+	 * closes the connection instead (dispatch). Whether the bot may then do
+	 * it there is the method's own check, as on any connection.
 	 */
-	private webhookTokenRefusal(attachment: ConnectionAttachment, request: RequestFrame): ProtocolError | undefined {
+	private async webhookTokenRefusal(attachment: ConnectionAttachment, request: RequestFrame): Promise<ProtocolError | undefined> {
 		if (!WEBHOOK_TOKEN_METHODS.has(request.method)) {
 			return { name: "denied", message: "A webhook token may only post, react, show typing and read history" };
 		}
 		const roomId = request.params.room_id;
 		const scoped = request.method === "message" || request.method === "activity" ? roomId ?? ROOM_ID : roomId;
-		if (scoped !== undefined && (typeof scoped !== "string" || !(attachment.rooms ?? []).includes(scoped))) {
-			return { name: "denied", message: "A webhook token acts only in the bot's rooms" };
-		}
-		return undefined;
+		if (scoped === undefined || (typeof scoped === "string" && (attachment.rooms ?? []).includes(scoped))) return undefined;
+		if (typeof scoped === "string" && scoped.length <= 64 && await webhookTokenNamesRoom(this.webhookSigning ?? [], attachment.webhookRooms ?? [], scoped)) return undefined;
+		return { name: "denied", message: "A webhook token acts only in the bot's rooms and those of its call's messages" };
 	}
 
 	/**
@@ -8139,7 +8154,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * server signed (verifyWebhookToken) that has not expired, for an account
 	 * that is still the one it was made for (its creation time) and still
 	 * holds a webhook that its owner has not paused. The connection may then
-	 * send only WEBHOOK_TOKEN_METHODS, until the token expires. It keeps no
+	 * send only WEBHOOK_TOKEN_METHODS, in the bot's rooms and those the
+	 * token names (its call's messages'), until the token expires. It keeps no
 	 * credential and gets no token: the bot's own token stays as it was.
 	 */
 	private async handleWebhookToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
@@ -8147,17 +8163,19 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (attachment.tier === "registered") throw { name: "denied", message: "Identity switching requires reconnect" } satisfies ProtocolError;
 			const invalid = { name: "denied", message: "This webhook token is not valid or has expired" } satisfies ProtocolError;
 			const keys = this.webhookSigning;
-			if (!keys || token.length > MAX_SESSION_TOKEN_CHARS) throw invalid;
+			if (!keys || token.length > WEBHOOK_TOKEN_MAX_CHARS) throw invalid;
 			const grant = await verifyWebhookToken(keys, token, nowMs());
 			if (!grant) throw invalid;
 			const identity = this.store.accounts.get(grant.userId);
 			if (!identity || (identity.createdMs ?? 0) !== grant.createdMs || !webhookAccount(identity.userId, "registered", identity.roles)) throw invalid;
 			if (!this.store.webhooks?.of(identity.userId).some((hook) => hook.state !== "paused")) throw invalid;
 			attachment.webhookUntil = grant.expiresMs;
+			if (grant.roomTags.length) attachment.webhookRooms = grant.roomTags;
 			try {
 				await this.signInKeyless(socket, attachment, request, identity);
 			} catch (error) {
 				delete attachment.webhookUntil;
+				delete attachment.webhookRooms;
 				throw error;
 			}
 		});
