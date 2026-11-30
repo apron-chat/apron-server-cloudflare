@@ -406,7 +406,7 @@ export async function postWebhook(input: {
 		return outcome;
 	} catch (error) {
 		const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-		return { status: 0, challengeResponse: null, error: timedOut ? "no answer within 30 seconds" : "could not connect" };
+		return { status: 0, challengeResponse: null, error: timedOut ? "no answer within 30 seconds" : "could not connect to the URL" };
 	}
 }
 
@@ -423,9 +423,14 @@ export function retryDelay(outcome: WebhookOutcome, index: number): number | und
 	return outcome.retryAfterMs > WEBHOOK_LIMITS.maxRetryAfterMs ? undefined : Math.max(base, outcome.retryAfterMs);
 }
 
-/** An outcome said in a few words, for a registration's `error`. */
-export function describeOutcome(outcome: WebhookOutcome, what: "call" | "verification"): string {
-	if (outcome.status === 0) return `${what} failed: ${outcome.error ?? "no answer"}`;
-	if (outcome.status >= 300 && outcome.status < 400) return `${what} failed: redirect ${outcome.status} (redirects are not followed)`;
-	return `${what} failed: HTTP ${outcome.status}`;
+/**
+ * An outcome said in a few words, for a registration's `reason`: what
+ * failed, `delivery` (a call) or `verification`, then `: ` and why, so a
+ * program can split it at the first `: ` (protocol §4.9.1), such as
+ * `delivery: HTTP 503 from the URL` or `verification: no answer within 30 seconds`.
+ */
+export function describeOutcome(outcome: WebhookOutcome, what: "delivery" | "verification"): string {
+	if (outcome.status === 0) return `${what}: ${outcome.error ?? "no answer"}`;
+	if (outcome.status >= 300 && outcome.status < 400) return `${what}: HTTP ${outcome.status} from the URL, a redirect, which is not followed`;
+	return `${what}: HTTP ${outcome.status} from the URL`;
 }

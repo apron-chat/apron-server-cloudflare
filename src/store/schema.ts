@@ -79,6 +79,16 @@ export const SEEN_COLUMN_PROBE = "SELECT seen_ms FROM identities LIMIT 0";
 export const JOINED_WAKE_CONDITION = `(wake & ${WAKE_SCOPES.joined}) != 0`;
 
 /**
+ * Why a Web Push registration's latest push failed (protocol §4.9.1), `''`
+ * while it is `on`: a column of `push_subscriptions`. Additive, without a
+ * new schema version: in SCHEMA_DDL for a new object, and added by the
+ * first query of an older one that names it (PushModule.ensureFailureColumn),
+ * which the probe, reading no row, tells is missing.
+ */
+export const PUSH_FAILURE_COLUMN_DDL = "ALTER TABLE push_subscriptions ADD COLUMN failure TEXT NOT NULL DEFAULT ''";
+export const PUSH_FAILURE_COLUMN_PROBE = "SELECT failure FROM push_subscriptions LIMIT 0";
+
+/**
  * Webhook registrations (protocol §4.9.4, push kind `webhook`; webhooks.ts),
  * keyed by user and endpoint, with each one's `endpoint_id`, the server
  * address its calls name, its scopes, format, state and last error. At most
@@ -279,6 +289,7 @@ export const SCHEMA_DDL = `
     wake INTEGER NOT NULL DEFAULT 3,
     created_ms INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL,
+    failure TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (user_id, url)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS push_subscriptions_updated_idx ON push_subscriptions (updated_ms);

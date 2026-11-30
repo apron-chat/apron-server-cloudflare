@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { ConfigError, loadConfig } from "../src/config";
+import { storedReason } from "../src/store/webhooks";
 import {
-	base64Decode, base64Encode, checkVerificationResponse, importWebhookSigningKey, newWebhookId, parseWebhookSigningKeys, retryDelay, signWebhook,
+	base64Decode, base64Encode, checkVerificationResponse, describeOutcome, importWebhookSigningKey, newWebhookId, parseWebhookSigningKeys, retryDelay, signWebhook,
 	signWebhookToken, verificationResponse, verifyWebhookSignature, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX,
 } from "../src/webhook";
 
@@ -146,5 +147,27 @@ describe("WEBHOOK_DEV_URLS", () => {
 		for (const bad of ["https://bot.example/", "http://10.0.0.1/", "http://localhost.example/", "ftp://localhost/", "http://localhost:8787/apron", "http://u:p@localhost/", "http://localhost/?q", "not a url"]) {
 			expect(() => loadConfig({ ...base, WEBHOOK_DEV_URLS: bad }), bad).toThrow(ConfigError);
 		}
+	});
+});
+
+describe("a registration's reason (protocol §4.9.1)", () => {
+	it("says what failed, then `: ` and why, so a program can split it at the first `: `", () => {
+		expect(describeOutcome({ status: 503, challengeResponse: null }, "delivery")).toBe("delivery: HTTP 503 from the URL");
+		expect(describeOutcome({ status: 0, challengeResponse: null, error: "no answer within 30 seconds" }, "verification")).toBe("verification: no answer within 30 seconds");
+		expect(describeOutcome({ status: 0, challengeResponse: null, error: "could not connect to the URL" }, "delivery")).toBe("delivery: could not connect to the URL");
+		expect(describeOutcome({ status: 301, challengeResponse: null }, "delivery")).toBe("delivery: HTTP 301 from the URL, a redirect, which is not followed");
+		for (const reason of ["delivery: HTTP 503 from the URL", "verification: no answer within 30 seconds"]) {
+			const [subject, why] = [reason.slice(0, reason.indexOf(": ")), reason.slice(reason.indexOf(": ") + 2)];
+			expect(["delivery", "verification"]).toContain(subject);
+			expect(why).not.toMatch(/^\d{4}-/);
+		}
+	});
+
+	it("reads rows earlier code wrote: no time, the new subjects, and no frame failures", () => {
+		expect(storedReason("2026-11-30T12:00:00.000Z call failed: HTTP 503")).toBe("delivery: HTTP 503");
+		expect(storedReason("2026-11-30T12:00:00.000Z verification failed: no answer within 30 seconds")).toBe("verification: no answer within 30 seconds");
+		expect(storedReason("2026-11-30T12:00:00.000Z frame 2 failed: A webhook token may only post")).toBe("");
+		expect(storedReason("2026-11-30T12:00:00.000Z only the first 40 frames of an answer run")).toBe("");
+		expect(storedReason("delivery: HTTP 404 from the URL")).toBe("delivery: HTTP 404 from the URL");
 	});
 });

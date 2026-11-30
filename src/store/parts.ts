@@ -10,7 +10,7 @@
 import type { AccountUsageSnapshot } from "../account-usage";
 import type { BudgetSnapshot, CostEstimate } from "../budget-ledger";
 import type { StoredCredential, StoredIdentity } from "../domain";
-import type { WebhookFormat, WebhookRecord, WebhookState } from "./webhooks";
+import type { WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
 import type { ChunkIndex } from "../history/cold/chunks";
 import type { QueuedRewrite } from "../history/records";
 import type { ChainStatePort } from "../history/state";
@@ -20,7 +20,7 @@ import type { StatusChoice } from "../presence";
 import type { StoreConfig } from "./config";
 import type {
   Broadcast, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, OverrunNotice, PendingHistory, PendingUpload,
-  PushCandidate, PushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
+  PushCandidate, PushClaim, PushRegistrationState, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
   StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored, UploadFinish, UploadWrite,
 } from "./types";
 
@@ -806,9 +806,10 @@ export interface Push {
    * loses the least recently registered of the others. Clients register on
    * every connection, so an unchanged registration (keys, `push_id`, scopes)
    * registered again within a day writes nothing; one not registered for
-   * `pushExpiryDays` is skipped by wakes and deleted by cleanup.
+   * `pushExpiryDays` is skipped by wakes and deleted by cleanup. Returns its
+   * state (protocol §4.9.1), which registering again keeps.
    */
-  register(input: { userId: string; url: string; p256dh: string; auth: string; pushId?: string; wake?: number; now?: number }): void;
+  register(input: { userId: string; url: string; p256dh: string; auth: string; pushId?: string; wake?: number; now?: number }): PushRegistrationState;
   /** `push_unregister` (protocol §4.9): removes the user's own registration of `url`, if any. */
   remove(input: { userId: string; url: string; now?: number }): void;
   /**
@@ -882,6 +883,12 @@ export interface Push {
    * pushes and to expiry.
    */
   forgetSubscriptions(gone: ReadonlyArray<{ userId: string; url: string; p256dh: string }>, now?: number): void;
+  /**
+   * Keeps how pushes went (protocol §4.9.1): each of `failed` is `failing`
+   * with its reason, and each of `recovered`, failing until its push
+   * succeeded, `on` again; each only while it still has the keys pushed to.
+   */
+  noteDeliveries(input: { failed?: ReadonlyArray<{ userId: string; url: string; p256dh: string; reason: string }>; recovered?: ReadonlyArray<{ userId: string; url: string; p256dh: string }> }, now?: number): void;
   /**
    * A message as it is now, for a push held until its user went idle
    * (protocol §4.9): null when unknown or expired. One metered lookup.
@@ -1013,13 +1020,13 @@ export interface Webhooks {
   /** A user's registrations, from memory. */
   of(userId: string, now?: number): WebhookRecord[];
   /** `push_register` kind `webhook` (WebhooksModule.register). */
-  register(input: { userId: string; url: string; server: string; wake: number; format: WebhookFormat; endpointId: string; now?: number }): { hook: WebhookRecord; verify: boolean };
+  register(input: { userId: string; url: string; server: string; triggers: number; mode: WebhookMode; endpointId: string; now?: number }): { hook: WebhookRecord; verify: boolean };
   /** `push_unregister`: whether a registration of `url` went. */
   remove(input: { userId: string; url: string; now?: number }): boolean;
   /** Removes a registration by its endpoint ID (a 410, or its bot's owner). */
   forget(input: { userId: string; endpointId: string; now?: number }): boolean;
-  /** Sets a registration's state, `error` (null clears it) and failures, while it is still the one with `endpointId`. */
-  update(input: { userId: string; endpointId: string; state?: WebhookState; error?: string | null; failures?: number; now?: number }): WebhookRecord | undefined;
+  /** Sets a registration's state, `reason` (null clears it) and failures, while it is still the one with `endpointId`. */
+  update(input: { userId: string; endpointId: string; state?: WebhookState; reason?: string | null; failures?: number; now?: number }): WebhookRecord | undefined;
   /** Charges one call to the day's allowances: whether it may go. */
   chargeCall(userId: string, now?: number): boolean;
   /** A message as it is now (not deleted), for a call's `reply_to`: one metered lookup. */

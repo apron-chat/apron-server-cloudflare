@@ -17,9 +17,10 @@ import type { Sql, StoreCore } from "./core";
 import { MAX_PUSH_URL_BYTES } from "../domain";
 import { WEBHOOKS_DDL } from "./schema";
 
-/** The states a webhook is in (protocol §4.9.4); `paused` while its bot's owner paused it. */
+/** The states a webhook is in (protocol §4.9.1, §4.9.4); `paused` while its bot's owner paused it. */
 export type WebhookState = "verifying" | "on" | "failing" | "paused";
-export type WebhookFormat = "full" | "knock";
+/** A webhook's mode (protocol §4.9.4): `full` calls carry the records, `thin` ones only the rooms that have new ones. */
+export type WebhookMode = "full" | "thin";
 
 /** One webhook registration (protocol §4.9.4). */
 export interface WebhookRecord {
@@ -30,12 +31,16 @@ export interface WebhookRecord {
   endpointId: string;
   /** The server's address the registering connection reached (§1), as each call's `server`. */
   server: string;
-  /** Its WAKE_SCOPES bitmask, never 0. */
-  wake: number;
-  format: WebhookFormat;
+  /** Its triggers (protocol §4.9.2), a WAKE_SCOPES bitmask, never 0. */
+  triggers: number;
+  mode: WebhookMode;
   state: WebhookState;
-  /** When it last failed and why, if it has. */
-  error?: string;
+  /**
+   * Why its latest verification or delivery failed, as `<subject>: <reason>`
+   * (`verification` or `delivery`, protocol §4.9.1), if one has since it was
+   * last `on`.
+   */
+  reason?: string;
   /** Calls given up in a row since the last that succeeded. */
   failures: number;
   createdMs: number;
@@ -56,24 +61,39 @@ interface RawWebhookRow {
   updated_ms: number;
 }
 
+/** The columns: `wake` holds the triggers, `format` the mode, and `error` the reason, as earlier code named them. */
 const COLUMNS = "user_id, url, endpoint_id, server, wake, format, state, error, failures, created_ms, updated_ms";
-/** Longest `error` kept, in bytes. */
-const MAX_ERROR_BYTES = 200;
+/** Longest `reason` kept, in bytes. */
+const MAX_REASON_BYTES = 200;
 /** Limiter scope of the day's call counters: `global`, and `user:<user_id>` for each bot. */
 export const WEBHOOK_CALL_SCOPE = "webhook";
 
+/**
+ * A stored reason as `<subject>: <reason>`. Rows written by earlier code
+ * start with an ISO time and say `call failed:` or `verification failed:`;
+ * their frame failures, which a reason no longer records, read as none.
+ */
+export function storedReason(text: string): string {
+  const bare = text.replace(/^\d{4}-\d{2}-\d{2}T\S+ /, "");
+  const legacy = /^(call|verification) failed: (.*)$/s.exec(bare);
+  if (legacy) return `${legacy[1] === "call" ? "delivery" : "verification"}: ${legacy[2]}`;
+  return /^(frame \d+ failed|frames not run|only the first \d+ frames)/.test(bare) ? "" : bare;
+}
+
 function record(row: RawWebhookRow): WebhookRecord {
   const state = (["verifying", "on", "failing", "paused"] as const).find((value) => value === row.state) ?? "failing";
+  const reason = row.error ? storedReason(row.error) : "";
   return {
-    userId: row.user_id, url: row.url, endpointId: row.endpoint_id, server: row.server, wake: integerColumn(row.wake),
-    format: row.format === "knock" ? "knock" : "full", state, ...(row.error ? { error: row.error } : {}),
+    userId: row.user_id, url: row.url, endpointId: row.endpoint_id, server: row.server, triggers: integerColumn(row.wake),
+    // `knock`, the mode's name before protocol v11's final revision, is `thin`.
+    mode: row.format === "thin" || row.format === "knock" ? "thin" : "full", state, ...(reason ? { reason } : {}),
     failures: integerColumn(row.failures), createdMs: integerColumn(row.created_ms), updatedMs: integerColumn(row.updated_ms),
   };
 }
 
-function shortError(text: string): string {
+function shortReason(text: string): string {
   let cut = text;
-  while (utf8Bytes(cut) > MAX_ERROR_BYTES) cut = [...cut].slice(0, -1).join("");
+  while (utf8Bytes(cut) > MAX_REASON_BYTES) cut = [...cut].slice(0, -1).join("");
   return cut;
 }
 
@@ -143,18 +163,19 @@ export class WebhooksModule {
    * `push_register` kind `webhook`: keeps the user's registration of `url`.
    * Only for accounts webhookAccount allows (`denied` otherwise), read from
    * the identity row. Registering a held `url` again keeps its `endpoint_id`
-   * and changes its scopes, format and server; one `verifying` or `failing`
-   * is verified again (as `verifying`, its last `error` kept), one its owner
-   * paused stays paused (protocol §4.9.4). A new one starts
-   * `verifying`, with a fresh `endpoint_id`, within WEBHOOK_LIMITS.perUser
-   * for the user and perServer for the server (`denied` past either).
-   * `verify` says whether the caller sends an endpoint verification now.
+   * and its state (protocol §4.9.1), and changes its triggers, mode and
+   * server; one `verifying` or `failing` is verified again, staying as it is
+   * (its `reason` kept) until the verification decides; one its owner
+   * paused stays paused. A new one starts `verifying`, with a fresh
+   * `endpoint_id`, within WEBHOOK_LIMITS.perUser for the user and perServer
+   * for the server (`denied` past either). `verify` says whether the caller
+   * sends an endpoint verification now.
    */
-  register(input: { userId: string; url: string; server: string; wake: number; format: WebhookFormat; endpointId: string; now?: number }): { hook: WebhookRecord; verify: boolean } {
+  register(input: { userId: string; url: string; server: string; triggers: number; mode: WebhookMode; endpointId: string; now?: number }): { hook: WebhookRecord; verify: boolean } {
     this.core.ensureReady();
     if (utf8Bytes(input.url) > MAX_PUSH_URL_BYTES) throw new StoreError("too_large", "url is too long");
-    if (!Number.isInteger(input.wake) || input.wake <= 0 || (input.wake & ~(WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined)) !== 0) {
-      throw new StoreError("invalid_params", "wake must select a scope this server supports for webhooks");
+    if (!Number.isInteger(input.triggers) || input.triggers <= 0 || (input.triggers & ~(WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined)) !== 0) {
+      throw new StoreError("invalid_params", "triggers must select a trigger this server supports for webhooks");
     }
     const now = input.now ?? this.core.clock.now();
     const all = this.all(now);
@@ -174,22 +195,20 @@ export class WebhooksModule {
         sql.ensureGrowthCapacity(2 * MAX_PUSH_URL_BYTES);
         sql.exec(
           `INSERT INTO webhooks (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, 'verifying', '', 0, ?, ?)`,
-          input.userId, input.url, input.endpointId, input.server, input.wake, input.format, effective, effective,
+          input.userId, input.url, input.endpointId, input.server, input.triggers, input.mode, effective, effective,
         );
-        return { row: { ...record({ user_id: input.userId, url: input.url, endpoint_id: input.endpointId, server: input.server, wake: input.wake, format: input.format, state: "verifying", error: "", failures: 0, created_ms: effective, updated_ms: effective }) }, verify: true };
+        return { row: { ...record({ user_id: input.userId, url: input.url, endpoint_id: input.endpointId, server: input.server, wake: input.triggers, format: input.mode, state: "verifying", error: "", failures: 0, created_ms: effective, updated_ms: effective }) }, verify: true };
       }
       const held = record(existing);
-      const state: WebhookState = held.state === "failing" ? "verifying" : held.state;
-      const changed = held.wake !== input.wake || held.format !== input.format || held.server !== input.server || state !== held.state;
+      const changed = held.triggers !== input.triggers || held.mode !== input.mode || held.server !== input.server || existing.format !== input.mode;
       if (changed) {
         sql.exec(
-          "UPDATE webhooks SET wake = ?, format = ?, server = ?, state = ?, failures = CASE WHEN ? THEN 0 ELSE failures END, updated_ms = ? WHERE user_id = ? AND url = ?",
-          input.wake, input.format, input.server, state, state !== held.state ? 1 : 0, effective, input.userId, input.url,
+          "UPDATE webhooks SET wake = ?, format = ?, server = ?, updated_ms = ? WHERE user_id = ? AND url = ?",
+          input.triggers, input.mode, input.server, effective, input.userId, input.url,
         );
       }
-      const row: WebhookRecord = { ...held, wake: input.wake, format: input.format, server: input.server, state, ...(changed ? { updatedMs: effective } : {}) };
-      if (state !== held.state) row.failures = 0;
-      return { row, verify: state === "verifying" };
+      const row: WebhookRecord = { ...held, triggers: input.triggers, mode: input.mode, server: input.server, ...(changed ? { updatedMs: effective } : {}) };
+      return { row, verify: held.state === "verifying" || held.state === "failing" };
     }));
     this.invalidate();
     return { hook: result.row, verify: result.verify };
@@ -219,27 +238,29 @@ export class WebhooksModule {
   }
 
   /**
-   * Sets a registration's state and `error` (absent clears it), and its
-   * count of failures, only while it is still the same registration (its
-   * `endpoint_id`), so a call that ends after a re-registration or removal
-   * changes nothing. One primary-key write; none when nothing changes.
+   * Sets a registration's state and `reason` (null clears it, undefined
+   * keeps it), and its count of failures, only while it is still the same
+   * registration (its `endpoint_id`), so a call that ends after a
+   * re-registration or removal changes nothing. One primary-key write; none
+   * when nothing changes.
    */
-  update(input: { userId: string; endpointId: string; state?: WebhookState; error?: string | null; failures?: number; now?: number }): WebhookRecord | undefined {
+  update(input: { userId: string; endpointId: string; state?: WebhookState; reason?: string | null; failures?: number; now?: number }): WebhookRecord | undefined {
     const now = input.now ?? this.core.clock.now();
     const hook = this.all(now).find((entry) => entry.userId === input.userId && entry.endpointId === input.endpointId);
     if (!hook) return undefined;
     const state = input.state ?? hook.state;
-    const error = input.error === undefined ? hook.error ?? "" : input.error === null ? "" : shortError(input.error);
+    const reason = input.reason === undefined ? hook.reason ?? "" : input.reason === null ? "" : shortReason(input.reason);
     const failures = input.failures ?? hook.failures;
-    if (state === hook.state && error === (hook.error ?? "") && failures === hook.failures) return hook;
+    if (state === hook.state && reason === (hook.reason ?? "") && failures === hook.failures) return hook;
     this.core.reserved("updateWebhook", { reads: 8, writes: 8 }, false, now, (sql) => {
       sql.exec(
         "UPDATE webhooks SET state = ?, error = ?, failures = ?, updated_ms = ? WHERE user_id = ? AND url = ? AND endpoint_id = ?",
-        state, error, failures, this.core.effectiveNow(now), hook.userId, hook.url, hook.endpointId,
+        state, reason, failures, this.core.effectiveNow(now), hook.userId, hook.url, hook.endpointId,
       );
     });
     this.invalidate();
-    return { ...hook, state, failures, ...(error ? { error } : {}) };
+    const { reason: _previous, ...rest } = hook;
+    return { ...rest, state, failures, ...(reason ? { reason } : {}) };
   }
 
   /**

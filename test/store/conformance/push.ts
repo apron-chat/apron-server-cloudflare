@@ -128,6 +128,27 @@ export function describePush(name: string, base: PushPolicy, withFixture: WithPu
 			});
 		});
 
+		it("returns each registration's state: failing with why from a push that failed, kept when registered again, on again once a push succeeds", async () => {
+			await withFixture(policy(), (fixture) => {
+				fixture.user("ada");
+				const url = "https://push.example.net/state";
+				expect(fixture.push.register({ userId: "ada", url, ...KEYS, now: fixture.now() })).toEqual({ state: "on" });
+				// Another subscription's keys are not this one's: its failure changes nothing.
+				fixture.push.noteDeliveries({ failed: [{ userId: "ada", url, p256dh: "other", reason: "delivery: HTTP 500 from the push service" }] }, fixture.now());
+				expect(fixture.push.register({ userId: "ada", url, ...KEYS, now: fixture.now() })).toEqual({ state: "on" });
+				fixture.push.noteDeliveries({ failed: [{ userId: "ada", url, p256dh: KEYS.p256dh, reason: "delivery: HTTP 429 from the push service" }] }, fixture.now());
+				const failing = { state: "failing", reason: "delivery: HTTP 429 from the push service" };
+				expect(fixture.push.register({ userId: "ada", url, ...KEYS, now: fixture.now() })).toEqual(failing);
+				// A claim carries it, so a push that succeeds can make it on again.
+				expect(claimed(fixture, "ada", mentions).subscriptions.map((row) => row.failure)).toEqual(["delivery: HTTP 429 from the push service"]);
+				// Registering again, new keys included, keeps the state (protocol §4.9.1).
+				fixture.advance(1_000);
+				expect(fixture.push.register({ userId: "ada", url, p256dh: "q".repeat(87), auth: KEYS.auth, now: fixture.now() })).toEqual(failing);
+				fixture.push.noteDeliveries({ recovered: [{ userId: "ada", url, p256dh: "q".repeat(87) }] }, fixture.now());
+				expect(fixture.push.register({ userId: "ada", url, p256dh: "q".repeat(87), auth: KEYS.auth, now: fixture.now() })).toEqual({ state: "on" });
+			});
+		});
+
 		it("wakes a user for a room once within coalesceSeconds, but an alert is not held back", async () => {
 			await withFixture(policy({ coalesceSeconds: 60 }), (fixture) => {
 				fixture.user("ada");

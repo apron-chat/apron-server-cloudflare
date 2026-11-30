@@ -266,6 +266,7 @@ export function sqlitePush(sqlite: SqliteStore): Push {
     clearUnread: (userId, now) => sqlite.pushes.clearPushUnread(userId, now),
     clearSubscriptions: (userId, now) => sqlite.pushes.clearPushSubscriptions(userId, now),
     forgetSubscriptions: (gone, now) => sqlite.pushes.forgetPushSubscriptions(gone, now),
+    noteDeliveries: (input, now) => sqlite.pushes.notePushDeliveries(input, now),
     message: (messageId, now) => sqlite.pushes.pushedMessage(messageId, now),
     sentToday: (now) => sqlite.pushes.pushesToday(now),
   };

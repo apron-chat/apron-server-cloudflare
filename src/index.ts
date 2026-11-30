@@ -92,7 +92,7 @@ import {
 	type StoredServerMetadata,
 	type UploadFinish,
 	type UploadWrite,
-	type WebhookFormat,
+	type WebhookMode,
 	type WebhookRecord,
 	webhookAccount,
 	STORAGE_UNAVAILABLE,
@@ -823,12 +823,12 @@ function isGuestId(userId: string): boolean {
 const ALERT_IP_KEY = "alert";
 /** Admins one alert mentions and pushes to: as many as one message may wake, which bounds the claim's reservation. */
 const MAX_ALERT_ADMINS = PUSH_POLICY?.wakesPerMessage ?? 10;
-/** The wake scopes this server supports for push kind `webhook` (§4.9.2): not `records`. */
-const WEBHOOK_WAKE_SCOPES = ["mentions", "replies", "private", "joined"] as const;
-/** Without `wake`, a webhook wakes for these (§4.9.2: `mentions`, `replies`, and `private` for a webhook). */
-const DEFAULT_WEBHOOK_WAKE = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private;
-/** The formats this server offers for webhook calls (§4.9.4). */
-const WEBHOOK_FORMATS: readonly WebhookFormat[] = ["full", "knock"];
+/** The triggers this server supports for push kind `webhook` (§4.9.2): not `records`. */
+const WEBHOOK_TRIGGERS = ["mentions", "replies", "private", "joined"] as const;
+/** Without `triggers`, a webhook's (§4.9.2: `mentions`, `replies`, and `private` for a webhook). */
+const DEFAULT_WEBHOOK_TRIGGERS = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private;
+/** The modes this server offers for webhook calls (§4.9.4). */
+const WEBHOOK_MODES: readonly WebhookMode[] = ["full", "thin"];
 /**
  * What a connection signed in with a webhook call's token may send
  * (§4.9.4 `token`; recipes/bot.md): post, react, show typing and read
@@ -1976,13 +1976,15 @@ function webhookEndpointError(value: string, devUrls: readonly string[] = []): s
 }
 
 /**
- * A webhook registration as `push_register` answers it (§4.9.4): its
- * `endpoint_id` and `state` (`verifying`, `on`, `paused` while its bot's
- * owner paused it, or `failing`), with `error`, the last failed
- * verification, call or answer frame, with any state.
+ * A webhook registration as `push_register` answers it (§4.9.1, §4.9.4):
+ * its `endpoint_id` and `state` (`verifying`, `on`, `paused` while its
+ * bot's owner paused it, or `failing`), with `reason`, why its latest
+ * verification or delivery failed, only while `verifying` or `failing`
+ * (this server pauses a webhook only for its owner, never for failures).
  */
 function webhookResult(hook: WebhookRecord): Record<string, unknown> {
-	return { endpoint_id: hook.endpointId, state: hook.state, ...(hook.error ? { error: hook.error } : {}) };
+	const troubled = hook.state === "verifying" || hook.state === "failing";
+	return { endpoint_id: hook.endpointId, state: hook.state, ...(troubled && hook.reason ? { reason: hook.reason } : {}) };
 }
 
 /** The account a webhook call or verification is for, as `you` (§4.9.4): its user object with `roles`. */
@@ -2059,25 +2061,29 @@ class WebhookSocket {
 	close(): void { this.readyState = 3; }
 }
 
-/** Entries a `push_register` `wake` may list, known or not. */
-const MAX_WAKE_ENTRIES = 16;
+/** Entries a `push_register` `triggers` may list, known or not. */
+const MAX_TRIGGER_ENTRIES = 16;
 
 /**
- * A `push_register` `wake` (§4.9) as a WAKE_SCOPES bitmask, undefined when
- * absent. Unknown scopes are ignored, as the protocol asks; an array that is
- * too long, or entries that are not short strings, are `invalid_params`.
+ * A `push_register`'s triggers (§4.9.2) as a WAKE_SCOPES bitmask, with the
+ * name of the field they came in, undefined when absent: `triggers`, or
+ * else version 10's `wake`, which apron-web and StupidSocial still send.
+ * Unknown triggers are ignored, as the protocol asks; an array that is too
+ * long, or entries that are not short strings, are refused.
  */
-function wakeParam(value: unknown): number | undefined {
-	if (value === undefined) return undefined;
+function triggersParam(params: Record<string, unknown>): { mask: number; field: string } | undefined {
+	const field = params.triggers !== undefined ? "triggers" : params.wake !== undefined ? "wake" : undefined;
+	if (field === undefined) return undefined;
+	const value = params[field];
 	if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
-		throw { name: "invalid_params", message: "wake must be an array of scope names" } satisfies ProtocolError;
+		throw { name: "invalid_params", message: `${field} must be an array of trigger names` } satisfies ProtocolError;
 	}
 	// Past the server's count limit, denied; an entry past its size, too_large (§1.1).
-	if (value.length > MAX_WAKE_ENTRIES) throw { name: "denied", message: `wake lists at most ${MAX_WAKE_ENTRIES} scope names` } satisfies ProtocolError;
-	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: "a wake scope name is at most 64 characters" } satisfies ProtocolError;
+	if (value.length > MAX_TRIGGER_ENTRIES) throw { name: "denied", message: `${field} lists at most ${MAX_TRIGGER_ENTRIES} trigger names` } satisfies ProtocolError;
+	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: `a trigger name in ${field} is at most 64 characters` } satisfies ProtocolError;
 	let mask = 0;
 	for (const entry of value as string[]) if (Object.hasOwn(WAKE_SCOPES, entry)) mask |= WAKE_SCOPES[entry as keyof typeof WAKE_SCOPES];
-	return mask;
+	return { mask, field };
 }
 
 /** Longest `body.text` a push carries, in code points; longer text is cut, ending in `…`. */
@@ -3033,6 +3039,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private readonly webhookQueues = new Map<string, WebhookQueue>();
 	/** The newest verification of each webhook's url, by endpoint_id: a newer one replaces one still being retried (§4.9.4). */
 	private readonly webhookVerifications = new Map<string, symbol>();
+	/** What ends the wait of each call waiting for a retry, by endpoint_id (webhookWait, retryWebhookNow). */
+	private readonly webhookRetryWaits = new Map<string, Set<() => void>>();
 	/** The in-memory connections that run a webhook response's frames (runWebhookFrames). */
 	private readonly webhookSockets = new WeakSet<object>();
 	/** The waits before each retry of a webhook call or verification (WEBHOOK_LIMITS.retryDelaysMs); tests shorten them. */
@@ -3656,27 +3664,27 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * `server.push` (§4.9): each kind this server offers, with its public
-	 * configuration and the wake scopes it supports. `webpush` carries the
-	 * VAPID key browsers subscribe with, and `joined` only for a connection
-	 * whose user may wake for it (wakesJoined), since a server advertises
-	 * only the scopes it implements. As this server's own compatibility
-	 * choice (the protocol no longer names them; v11 clients ignore them),
-	 * it also carries the key as `key`, and the top-level `wake` the web
-	 * push scopes, version 10's names, which StupidSocial still reads.
-	 * `webhook`, where WEBHOOK_SIGNING_KEY is set, carries the `whpk_` keys
-	 * that sign its calls, its scopes (`joined` for every bot, which alone
-	 * may register one) and its formats; never `records`, which this server
-	 * does not implement.
+	 * configuration and the triggers it supports (§4.9.2). `webpush` carries
+	 * the VAPID key browsers subscribe with, and `joined` only for a
+	 * connection whose user may push for it (wakesJoined), since a server
+	 * advertises only the triggers it implements. As this server's own
+	 * compatibility choice (the protocol no longer names them; v11 clients
+	 * ignore them), it also carries the key as `key`, and the top-level
+	 * `wake` the web push triggers, version 10's names, which apron-web and
+	 * StupidSocial still read. `webhook`, where WEBHOOK_SIGNING_KEY is set,
+	 * carries the `whpk_` keys that sign its calls, its triggers (`joined`
+	 * for every bot, which alone may register one) and its modes; never
+	 * `records`, which this server does not implement.
 	 */
 	private pushConfiguration(wakeJoined: boolean): Record<string, unknown> {
 		const push: Record<string, unknown> = {};
 		if (this.config.push) {
-			const wake = Object.keys(WAKE_SCOPES).filter((scope) => wakeJoined || scope !== "joined");
-			push.webpush = { vapid_key: this.config.push.publicKey, wake, key: this.config.push.publicKey };
-			push.wake = wake;
+			const triggers = Object.keys(WAKE_SCOPES).filter((trigger) => wakeJoined || trigger !== "joined");
+			push.webpush = { vapid_key: this.config.push.publicKey, triggers, key: this.config.push.publicKey };
+			push.wake = triggers;
 		}
 		if (this.webhookSigning) {
-			push.webhook = { signature_keys: this.webhookSigning.map((key) => key.publicText), wake: [...WEBHOOK_WAKE_SCOPES], format: [...WEBHOOK_FORMATS] };
+			push.webhook = { signature_keys: this.webhookSigning.map((key) => key.publicText), triggers: [...WEBHOOK_TRIGGERS], modes: [...WEBHOOK_MODES] };
 		}
 		return push;
 	}
@@ -7555,22 +7563,26 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `push_register` (§4.9.1): kind `webhook` goes to handleWebhookRegister
 	 * where webhooks are on; this handles kind `webpush` (§4.9.3), and any
 	 * other kind is `invalid_params`. For `webpush`: `{kind: "webpush", url,
-	 * keys: {p256dh, auth}, push_id?}`, the browser's `PushSubscription.toJSON()`
-	 * with `kind` added (`expirationTime` is ignored). `push_id`, 1 to 64
-	 * letters, digits, `_` or `-`, goes unchanged into every push to this
-	 * registration. `wake` lists the scopes it wakes for (§4.9): at most
-	 * MAX_WAKE_ENTRIES strings of at most 64 characters; scopes this server
-	 * does not implement are ignored, and so is `joined` for a user without
-	 * one of JOINED_WAKE_ROLES (the store drops it); a `wake` left with no
-	 * scope, `[]` included, is `invalid_params` (§4.9.2, v11), and without it
-	 * the registration wakes for `mentions` and `replies`. At most
-	 * `registersPerUserMinute` a user, across their
-	 * connections; past that, `retry_after`. Registered users only; a
-	 * guest's identity lasts one connection, so there is no one to wake. The
-	 * endpoint must be a public `https` URL (pushEndpointError), `p256dh` an
-	 * uncompressed P-256 point and `auth` 16 bytes, both base64url. A user
-	 * registering a `url` again replaces their own registration of it
-	 * (Store.registerPushSubscription).
+	 * subscription_keys: {p256dh, auth}, push_id?, triggers?}`, the
+	 * browser's `PushSubscription.toJSON()` endpoint and `keys`, with `kind`
+	 * added (`expirationTime` is ignored); version 10's `keys` and `wake`
+	 * are taken in their place when the new names are absent, as apron-web
+	 * and StupidSocial still send them. `push_id`, 1 to 64 letters, digits,
+	 * `_` or `-`, goes unchanged into every push to this registration.
+	 * `triggers` lists what it pushes for (§4.9.2): at most
+	 * MAX_TRIGGER_ENTRIES strings of at most 64 characters; triggers this
+	 * server does not implement are ignored, and so is `joined` for a user
+	 * without one of JOINED_WAKE_ROLES (the store drops it); a list left
+	 * with no trigger, `[]` included, is `invalid_params`, and without one
+	 * the registration pushes for `mentions` and `replies`. At most
+	 * `registersPerUserMinute` a user, across their connections; past that,
+	 * `retry_after`. Registered users only; a guest's identity lasts one
+	 * connection, so there is no one to push to. The endpoint must be a
+	 * public `https` URL (pushEndpointError), `p256dh` an uncompressed P-256
+	 * point and `auth` 16 bytes, both base64url. A user registering a `url`
+	 * again replaces their own registration of it, keeping its state
+	 * (Store.registerPushSubscription). The result is its `state`, `on` or
+	 * `failing` with a `reason` (§4.9.1: see deliverPushes).
 	 */
 	private async handlePushRegister(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
 		if (!identityOf(attachment)) throw { name: "denied", message: "Authenticate first" } satisfies ProtocolError;
@@ -7590,11 +7602,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const params = request.params;
 		const sent = requiredString(params, "url");
-		const wake = wakeParam(params.wake);
-		// A wake that selects no scope this server supports for the kind is refused (§4.9.2):
-		// `joined` counts only for a user who may wake for it, as the store checks again.
-		if (wake !== undefined && (wake & ~(this.wakesJoined(attachment) ? 0 : WAKE_SCOPES.joined)) === 0) {
-			throw { name: "invalid_params", message: "wake selects no scope this server supports for webpush" } satisfies ProtocolError;
+		const triggers = triggersParam(params);
+		const wake = triggers?.mask;
+		// Triggers that select none this server supports for the kind are refused (§4.9.2):
+		// `joined` counts only for a user who may push for it, as the store checks again.
+		if (triggers && (triggers.mask & ~(this.wakesJoined(attachment) ? 0 : WAKE_SCOPES.joined)) === 0) {
+			throw { name: "invalid_params", message: `${triggers.field} selects no trigger this server supports for webpush` } satisfies ProtocolError;
 		}
 		const pushId = optionalString(params, "push_id");
 		if (pushId !== undefined && !PUSH_ID_PATTERN.test(pushId)) throw { name: "invalid_params", message: "push_id must be 1 to 64 letters, digits, _ or -" } satisfies ProtocolError;
@@ -7605,21 +7618,24 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Stored as the URL parser spells it, so one endpoint has one key.
 		const url = new URL(sent).href;
 		if (utf8Bytes(url) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
-		const keys = objectParam(params, "keys")!;
+		// `subscription_keys` (§4.9.3), or version 10's `keys` without it.
+		const keysField = params.subscription_keys === undefined && params.keys !== undefined ? "keys" : "subscription_keys";
+		const keys = objectParam(params, keysField);
+		if (!keys) throw { name: "invalid_params", message: "subscription_keys is required" } satisfies ProtocolError;
 		const key = (name: string): Uint8Array | null => typeof keys[name] === "string" && keys[name].length <= 256 ? base64UrlDecode(keys[name]) : null;
 		const p256dh = key("p256dh");
 		if (!p256dh || !await validP256PublicKey(p256dh)) {
-			throw { name: "invalid_params", message: "keys.p256dh must be an uncompressed P-256 public key in base64url" } satisfies ProtocolError;
+			throw { name: "invalid_params", message: `${keysField}.p256dh must be an uncompressed P-256 public key in base64url` } satisfies ProtocolError;
 		}
 		const auth = key("auth");
-		if (auth?.byteLength !== AUTH_SECRET_BYTES) throw { name: "invalid_params", message: `keys.auth must be ${AUTH_SECRET_BYTES} bytes in base64url` } satisfies ProtocolError;
+		if (auth?.byteLength !== AUTH_SECRET_BYTES) throw { name: "invalid_params", message: `${keysField}.auth must be ${AUTH_SECRET_BYTES} bytes in base64url` } satisfies ProtocolError;
 		// The key check awaited: register for the connection as it is now (a /rename may have moved it).
 		const current = connectionAttachment(socket);
 		if (!current || current.closing || current.tier !== "registered" || !current.userId) return;
-		push.register({ userId: current.userId, url, p256dh: base64UrlEncode(p256dh), auth: base64UrlEncode(auth), ...(pushId !== undefined ? { pushId } : {}), ...(wake !== undefined ? { wake } : {}), now: nowMs() });
+		const state = push.register({ userId: current.userId, url, p256dh: base64UrlEncode(p256dh), auth: base64UrlEncode(auth), ...(pushId !== undefined ? { pushId } : {}), ...(wake !== undefined ? { wake } : {}), now: nowMs() });
 		// One registration a user and url (§4.9.1): a webhook of the same url gives way (no SQL when there is none).
 		this.store.webhooks?.remove({ userId: current.userId, url, now: nowMs() });
-		this.reply(socket, request, {});
+		this.reply(socket, request, state);
 	}
 
 	/**
@@ -7654,16 +7670,19 @@ export class ApronDemoServer extends DurableObject<Env> {
 	// message that calls no webhook reads no row for it.
 
 	/**
-	 * `push_register` kind `webhook`: `{kind: "webhook", url, wake?, format?}`
+	 * `push_register` kind `webhook`: `{kind: "webhook", url, triggers?, mode?}`
 	 * from a bot (webhookAccount: an owner's bot, or a registered user with
 	 * the role `bot`); anyone else's is `denied`. The url is any public https
-	 * host (webhookEndpointError); `wake` defaults to `mentions`, `replies`
-	 * and `private`, and one that selects none of WEBHOOK_WAKE_SCOPES is
-	 * `invalid_params`; `format` is `full` (the default) or `knock`. The
-	 * result is `{endpoint_id, state, error?}`; a `url` registered again keeps
-	 * its `endpoint_id`. A new registration, or one still `verifying` or
-	 * `failing`, is verified after the result (verifyWebhook), which carries
-	 * what the answer needs; one paused by its bot's owner stays `paused`.
+	 * host (webhookEndpointError); `triggers` (or version 10's `wake`)
+	 * defaults to `mentions`, `replies` and `private`, and a list with none
+	 * of WEBHOOK_TRIGGERS is `invalid_params`; `mode` is `full` (the
+	 * default) or `thin`. The result is `{endpoint_id, state, reason?}`
+	 * (webhookResult); a `url` registered again keeps its `endpoint_id` and
+	 * its state. A new registration, or one still `verifying` or `failing`,
+	 * is verified after the result (verifyWebhook), which carries what the
+	 * answer needs; one `failing` stays so until the verification passes,
+	 * and one paused by its bot's owner stays `paused`. A call waiting to be
+	 * retried is retried at once (retryWebhookNow): the bot is back.
 	 */
 	private async handleWebhookRegister(webhooks: Webhooks, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
 		if (!webhookAccount(attachment.userId!, attachment.tier, attachment.roles ?? [])) {
@@ -7671,28 +7690,59 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const params = request.params;
 		const sent = requiredString(params, "url");
-		const requested = wakeParam(params.wake);
-		const wake = requested ?? DEFAULT_WEBHOOK_WAKE;
-		if (wake === 0) throw { name: "invalid_params", message: "wake selects no scope this server supports for webhooks" } satisfies ProtocolError;
-		const format = optionalString(params, "format") ?? "full";
-		if (!WEBHOOK_FORMATS.includes(format as WebhookFormat)) throw { name: "invalid_params", message: `format must be one of ${WEBHOOK_FORMATS.join(", ")}` } satisfies ProtocolError;
+		const requested = triggersParam(params);
+		const triggers = requested?.mask ?? DEFAULT_WEBHOOK_TRIGGERS;
+		if (triggers === 0) throw { name: "invalid_params", message: `${requested!.field} selects no trigger this server supports for webhooks` } satisfies ProtocolError;
+		const mode = optionalString(params, "mode") ?? "full";
+		if (!WEBHOOK_MODES.includes(mode as WebhookMode)) throw { name: "invalid_params", message: `mode must be one of ${WEBHOOK_MODES.join(", ")}` } satisfies ProtocolError;
 		if (utf8Bytes(sent) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
 		const problem = webhookEndpointError(sent, this.config.webhookDevUrls);
 		if (problem) throw { name: "invalid_params", message: problem } satisfies ProtocolError;
 		const url = new URL(sent).href;
 		if (utf8Bytes(url) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
 		const server = attachment.endpoint ?? `wss://${this.config.serverHost}/`;
-		const { hook, verify } = webhooks.register({ userId: attachment.userId!, url, server, wake, format: format as WebhookFormat, endpointId: newWebhookId("wh_"), now: nowMs() });
+		const { hook, verify } = webhooks.register({ userId: attachment.userId!, url, server, triggers, mode: mode as WebhookMode, endpointId: newWebhookId("wh_"), now: nowMs() });
 		// One registration a user and url (§4.9.1): a web push one of the same url gives way.
 		this.store.push?.remove({ userId: attachment.userId!, url, now: nowMs() });
 		this.reply(socket, request, webhookResult(hook));
 		// After the result, which carries the endpoint_id the answer needs (§4.9.4).
 		if (verify) this.ctx.waitUntil(this.verifyWebhook(hook));
+		this.retryWebhookNow(hook.endpointId);
 	}
 
-	/** Waits `ms` within a webhook's delivery (kept alive by waitUntil), as Retry-After or the retry schedule asks. */
-	private webhookWait(ms: number): Promise<void> {
-		return new Promise((resolve) => setTimeout(resolve, ms));
+	/**
+	 * Waits `ms` within a webhook's delivery (kept alive by waitUntil), as
+	 * Retry-After or the retry schedule asks; a call's wait (`endpointId`)
+	 * ends early when retryWebhookNow says the bot is back.
+	 */
+	private webhookWait(ms: number, endpointId?: string): Promise<void> {
+		return new Promise((resolve) => {
+			let waiting: Set<() => void> | undefined;
+			const done = () => {
+				clearTimeout(timer);
+				waiting?.delete(done);
+				resolve();
+			};
+			const timer = setTimeout(done, ms);
+			if (endpointId === undefined) return;
+			waiting = this.webhookRetryWaits.get(endpointId);
+			if (!waiting) this.webhookRetryWaits.set(endpointId, waiting = new Set());
+			waiting.add(done);
+		});
+	}
+
+	/**
+	 * Ends the wait of each call to a webhook that waits for a retry, so it
+	 * is retried at once (recipes/bot.md, step 11): the bot registered again,
+	 * or its url passed a verification, so a bot that restarts gets its calls
+	 * without waiting for the next retry. A call whose webhook is no longer
+	 * called (webhookCallable) still stops at its check after the wait.
+	 */
+	private retryWebhookNow(endpointId: string): void {
+		const waiting = this.webhookRetryWaits.get(endpointId);
+		if (!waiting) return;
+		this.webhookRetryWaits.delete(endpointId);
+		for (const wake of waiting) wake();
 	}
 
 	/**
@@ -7702,9 +7752,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `endpoint_id` to answer with, and a fresh `webhook-challenge`; it passes on a
 	 * 2xx whose `webhook-challenge-response` answers it for one of the
 	 * signing keys and the `endpoint_id`. One that times out, cannot connect,
-	 * or gets 429 or 5xx is tried again on the retry schedule; a 410 removes
-	 * the registration. The registration is then `on`, or `failing` with why,
-	 * until it is registered again. Never throws.
+	 * gets 429 or 5xx, or answers wrongly is tried again on the retry
+	 * schedule, each failure kept as the registration's `reason`
+	 * (`verification: ...`); a 410 removes the registration. It is then `on`,
+	 * and a call waiting for a retry is retried at once (retryWebhookNow),
+	 * or `failing` with why, until it is registered again. A registration
+	 * registered again while `failing` stays `failing` until this passes
+	 * (§4.9.1). It stops when a newer verification replaces it, or the
+	 * registration is removed, paused or `on` meanwhile. Never throws.
 	 */
 	private async verifyWebhook(hook: WebhookRecord): Promise<void> {
 		const webhooks = this.store.webhooks;
@@ -7714,7 +7769,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const generation = Symbol(hook.endpointId);
 		this.webhookVerifications.set(hook.endpointId, generation);
 		const replaced = () => this.webhookVerifications.get(hook.endpointId) !== generation;
-		let error = "verification failed";
+		// Still this verification's to decide: the registration is there, and verifying or failing.
+		const pending = () => !replaced() && webhooks.all().some((entry) => entry.endpointId === hook.endpointId && (entry.state === "verifying" || entry.state === "failing"));
+		let reason = "verification: no answer";
 		try {
 			const identity = this.store.accounts.get(hook.userId);
 			if (!identity) return;
@@ -7723,10 +7780,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 				const challenge = newChallenge();
 				const outcome = await postWebhook({ url: hook.url, endpointId: hook.endpointId, msgId: newWebhookId("msg_"), body, keys, nowMs: nowMs(), challenge });
 				recordMetric(this.runtimeEnv.METRICS, "webhook", ["verify", String(outcome.status)], 1);
+				if (!pending()) return;
 				const answered = outcome.status >= 200 && outcome.status < 300;
 				if (answered && await checkVerificationResponse(keys, hook.endpointId, challenge, outcome.challengeResponse)) {
-					// `error` keeps the last failure, whatever the state (§4.9.4).
-					webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", failures: 0, now: nowMs() });
+					// Passed: `on`, with no reason (§4.9.1), and called again.
+					webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, now: nowMs() });
+					this.retryWebhookNow(hook.endpointId);
 					return;
 				}
 				if (outcome.status === 410) {
@@ -7735,16 +7794,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 				}
 				// A wrong answer is tried again too: the first challenge can come before the
 				// account has kept the endpoint_id from the result.
-				error = answered ? "verification failed: webhook-challenge-response does not answer the challenge for this endpoint_id" : describeOutcome(outcome, "verification");
+				reason = answered ? "verification: webhook-challenge-response does not answer the challenge for this endpoint_id" : describeOutcome(outcome, "verification");
 				const delay = answered || retryableOutcome(outcome) ? this.webhookRetryDelay(outcome, retry) : undefined;
 				if (delay === undefined) break;
+				// Why it failed, while it is retried: registering again shows it (§4.9.1).
+				webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, reason, now: nowMs() });
 				await this.webhookWait(delay);
 				// Registered again or removed meanwhile: that registration's own verification decides.
-				if (replaced() || !webhooks.all().some((entry) => entry.endpointId === hook.endpointId && entry.state === "verifying")) return;
+				if (!pending()) return;
 			}
-			if (replaced()) return;
 			// Not called while it fails its verification (no failed calls counted: webhookCallable).
-			webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: 0, error: `${new Date(nowMs()).toISOString()} ${error}`, now: nowMs() });
+			webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: 0, reason, now: nowMs() });
 		} catch (failure) {
 			console.warn(JSON.stringify({ event: "webhook_verification_failed", reason: errorToProtocol(failure).message }));
 		} finally {
@@ -7787,10 +7847,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const replying = message.reply_to?.message_id !== undefined;
 		for (const hook of live) {
 			let why = 0;
-			if (hook.wake & WAKE_SCOPES.mentions && mentions.has(hook.userId)) why |= WAKE_SCOPES.mentions;
-			if (hook.wake & WAKE_SCOPES.private && isPrivateRoomId(message.room_id)) why |= WAKE_SCOPES.private;
-			if (hook.wake & WAKE_SCOPES.joined) why |= WAKE_SCOPES.joined;
-			if (hook.wake & WAKE_SCOPES.replies && replying && replyAuthor() === hook.userId) why |= WAKE_SCOPES.replies;
+			if (hook.triggers & WAKE_SCOPES.mentions && mentions.has(hook.userId)) why |= WAKE_SCOPES.mentions;
+			if (hook.triggers & WAKE_SCOPES.private && isPrivateRoomId(message.room_id)) why |= WAKE_SCOPES.private;
+			if (hook.triggers & WAKE_SCOPES.joined) why |= WAKE_SCOPES.joined;
+			if (hook.triggers & WAKE_SCOPES.replies && replying && replyAuthor() === hook.userId) why |= WAKE_SCOPES.replies;
 			if (!why) continue;
 			// Matched but not sent (§4.9.4): the next call leaves `since` out. Membership is
 			// not checked for that, so a `private` or `joined` match may leave it out needlessly.
@@ -7980,7 +8040,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const first = bounds.reduce<string | undefined>((low, id) => low === undefined || laterLogId(low, id) ? id : low, undefined);
 		const latest = bounds.reduce<string | undefined>((high, id) => laterLogId(id, high) ? id : high, undefined);
 		let fields: Record<string, unknown>;
-		if (hook.format === "knock") {
+		if (hook.mode === "thin") {
 			fields = { ...(newest !== undefined ? { latest_log_id: newest } : {}), token, token_expires: String(expires), ...(skipped ? { skipped } : {}) };
 		} else {
 			const users = new Map<string, PublicUser | null>([[identity.userId, you]]);
@@ -8043,17 +8103,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 		queue.skipped = 0;
 		// The next call says where this one ended, delivered or not, so a bot that missed it catches up:
 		// a full call's `last_log_id`, a knock's `latest_log_id` (§4.9.4).
-		const marker = hook.format === "knock" ? newest : latest;
+		const marker = hook.mode === "thin" ? newest : latest;
 		if (marker !== undefined) queue.since = marker;
 		const msgId = newWebhookId("msg_");
-		let error: string | undefined;
+		let reason: string | undefined;
 		for (let attempt = 1; ; attempt++) {
 			const body = JSON.stringify({ method: "webhook", params: { server: hook.server, you, attempt, ...(since !== undefined ? { since } : {}), ...fields } });
 			const outcome = await postWebhook({ url: hook.url, endpointId: hook.endpointId, msgId, body, keys, nowMs: nowMs(), readBody: true });
 			recordMetric(this.runtimeEnv.METRICS, "webhook", ["call", String(outcome.status)], 1);
 			if (outcome.status >= 200 && outcome.status < 300) {
-				// A success after calls given up is `on` again; `error` keeps the last failure (§4.9.4).
-				const current = hook.failures || hook.state !== "on" ? webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", failures: 0, now: nowMs() }) : hook;
+				// A success after calls given up is `on` again, with no reason (§4.9.1).
+				const current = hook.failures || hook.state !== "on" || hook.reason ? webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, now: nowMs() }) : hook;
 				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, callRooms);
 				return;
 			}
@@ -8061,17 +8121,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 				webhooks.forget({ userId: hook.userId, endpointId: hook.endpointId, now: nowMs() });
 				return;
 			}
-			error = describeOutcome(outcome, "call");
+			reason = describeOutcome(outcome, "delivery");
 			const delay = retryableOutcome(outcome) ? this.webhookRetryDelay(outcome, attempt - 1) : undefined;
 			if (delay === undefined) break;
-			await this.webhookWait(delay);
+			// Waits for the retry, ended early when the bot is back (retryWebhookNow).
+			await this.webhookWait(delay, hook.endpointId);
 			const still = webhooks.all().find((entry) => entry.endpointId === hook.endpointId);
 			if (!still || !webhookCallable(still)) return;
 		}
-		// Given up: `failing` (§4.9.4), still called until WEBHOOK_LIMITS.failingAfter in a row (webhookCallable).
-		webhooks.update({
-			userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: hook.failures + 1, error: `${new Date(nowMs()).toISOString()} ${error}`, now: nowMs(),
-		});
+		// Given up: `failing` (§4.9.1), with why, still called until WEBHOOK_LIMITS.failingAfter in a row (webhookCallable).
+		webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: hook.failures + 1, reason, now: nowMs() });
 	}
 
 	/**
@@ -8124,8 +8183,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Read cursors the frames moved are written as a closing connection's are.
 		const latest = connectionAttachment(connection);
 		if (latest?.reads) this.flushReads(latest, nowMs());
+		// Logged only: a registration's `reason` says why a verification or delivery failed, not a frame (§4.9.1).
 		if (error === undefined && lines.length > frames.length) error = `only the first ${frames.length} frames of an answer run`;
-		if (error !== undefined) this.store.webhooks?.update({ userId: hook.userId, endpointId: hook.endpointId, error: `${new Date(nowMs()).toISOString()} ${error}`, now: nowMs() });
+		if (error !== undefined) console.warn(JSON.stringify({ event: "webhook_frames_failed", user_id: hook.userId, reason: error }));
 	}
 
 	/**
@@ -8204,7 +8264,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		for (const hook of hooks) {
 			if (action === "pause" && hook.state !== "paused") webhooks.update({ userId: botId, endpointId: hook.endpointId, state: "paused", now });
 			if (action === "resume" && hook.state === "paused") {
-				const resumed = webhooks.update({ userId: botId, endpointId: hook.endpointId, state: "verifying", failures: 0, now });
+				// A fresh verification, whose own failures alone are its reason.
+				const resumed = webhooks.update({ userId: botId, endpointId: hook.endpointId, state: "verifying", reason: null, failures: 0, now });
 				if (resumed) this.ctx.waitUntil(this.verifyWebhook(resumed));
 			}
 			if (action === "remove") webhooks.forget({ userId: botId, endpointId: hook.endpointId, now });
@@ -8217,7 +8278,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const verb = { show: "", pause: "Paused. ", resume: "Resumed; each is verified again before it calls. ", remove: "Removed. " }[action];
 		for (const hook of action === "remove" ? hooks : webhooks.of(botId, now)) {
-			lines.push(`- ${hook.url} (\`${hook.endpointId}\`): ${hook.state}, wakes for ${scopeNames(hook.wake).join(", ")}, format ${hook.format}${hook.error ? `; last error: ${hook.error}` : ""}`);
+			const why = hook.reason && (hook.state === "verifying" || hook.state === "failing") ? `; ${hook.reason}` : "";
+			lines.push(`- ${hook.url} (\`${hook.endpointId}\`): ${hook.state}, called for ${scopeNames(hook.triggers).join(", ")}, mode ${hook.mode}${why}`);
 		}
 		this.sendNotice(socket, roomId, [`${verb}Your bot's webhooks (\`${botId}\`):`, ...lines].join("\n"));
 		this.reply(socket, request, {});
@@ -8883,8 +8945,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Pushes a message to each registration at once, each payload carrying
 	 * that registration's `push_id` and its user's `unread` (the sender was
 	 * charged for each when it was claimed), and forgets those whose push service says they are gone
-	 * (404 or 410) or refuses this server's key (403). Other failures are only logged: the
-	 * push is lost, not retried.
+	 * (404 or 410) or refuses this server's key (403). Any other failure is
+	 * logged, and the push is lost, not retried: given up at once, so the
+	 * registration is `failing` with why (§4.9.1) until a push to it
+	 * succeeds (Push.noteDeliveries, written only on a change).
 	 */
 	private async deliverPushes(push: Push, subscriptions: readonly ClaimedPush[], message: MessageSnapshot, vapid: VapidKeys, ttlSeconds: number): Promise<void> {
 		const payloads = new Map<string, string>();
@@ -8899,19 +8963,28 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const outcomes = await this.stalls.track("push", "", Promise.allSettled(subscriptions.map((subscription) =>
 			sendWebPush(subscription, payloadFor(subscription.pushId, subscription.unread), vapid, { ttlSeconds, urgency: subscription.reasons === WAKE_SCOPES.joined ? "normal" : "high", nowMs: nowMs() }))));
 		const gone: Array<{ userId: string; url: string; p256dh: string }> = [];
-		let failed = 0;
+		const failing: Array<{ userId: string; url: string; p256dh: string; reason: string }> = [];
+		const recovered: Array<{ userId: string; url: string; p256dh: string }> = [];
 		outcomes.forEach((outcome, index) => {
-			const { userId, url, p256dh } = subscriptions[index];
+			const { userId, url, p256dh, failure } = subscriptions[index];
 			const status = outcome.status === "fulfilled" ? outcome.value.status : 0;
-			if (status >= 200 && status < 300) return;
+			if (status >= 200 && status < 300) {
+				if (failure) recovered.push({ userId, url, p256dh });
+				return;
+			}
 			// 404 and 410: the subscription is gone (RFC 8030). 403: the push
 			// service refuses this server's VAPID key for it, so it was made with
 			// another one; the configuration check proves the key pair matches, so
 			// no push to it will ever succeed. The client registers again on its
 			// next connection, with a subscription for the current key.
 			if (outcome.status === "fulfilled" && (outcome.value.gone || status === 403)) gone.push({ userId, url, p256dh });
-			else failed++;
+			else {
+				// `<subject>: <reason>`, so a program can split it (§4.9.1).
+				const reason = status ? `delivery: HTTP ${status} from the push service` : "delivery: could not reach the push service";
+				if (reason !== failure) failing.push({ userId, url, p256dh, reason });
+			}
 		});
+		const failed = outcomes.length - gone.length - outcomes.filter((outcome) => outcome.status === "fulfilled" && outcome.value.status >= 200 && outcome.value.status < 300).length;
 		if (failed) console.warn(JSON.stringify({ event: "push_delivery_failed", failed, sent: subscriptions.length }));
 		const sent = subscriptions.length - failed - gone.length;
 		for (const [outcome, count] of [["sent", sent], ["failed", failed], ["gone", gone.length]] as const) {
@@ -8920,6 +8993,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		try {
 			if (gone.length) push.forgetSubscriptions(gone, nowMs());
 		} catch { /* a failed delete is retried by nothing: the next push tries again */ }
+		try {
+			if (failing.length || recovered.length) push.noteDeliveries({ failed: failing, recovered }, nowMs());
+		} catch { /* the state is kept by the next push that changes it */ }
 	}
 
 	/**

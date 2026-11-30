@@ -167,35 +167,64 @@ describe('server frame (v11)', () => {
 			const server = await peer.next();
 			expect(server.params.apron).toBe(11);
 			const push = server.params.push;
-			expect(push.webpush).toEqual({ vapid_key: env.VAPID_PUBLIC_KEY, wake: ['mentions', 'replies', 'private'], key: env.VAPID_PUBLIC_KEY });
-			// For clients of version 10, which read the scopes at the top.
+			expect(push.webpush).toEqual({ vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private'], key: env.VAPID_PUBLIC_KEY });
+			// For clients of version 10, which read the triggers at the top as `wake`, and the key as `key`.
 			expect(push.wake).toEqual(['mentions', 'replies', 'private']);
 			const key = await importWebhookSigningKey(env.WEBHOOK_SIGNING_KEY!);
-			expect(push.webhook).toEqual({ signature_keys: [key.publicText], wake: ['mentions', 'replies', 'private', 'joined'], format: ['full', 'knock'] });
+			expect(push.webhook).toEqual({ signature_keys: [key.publicText], triggers: ['mentions', 'replies', 'private', 'joined'], modes: ['full', 'thin'] });
 			expect(push.webhook.signature_keys[0]).toMatch(/^whpk_[A-Za-z0-9+/]{43}=$/);
 		} finally { peer.close(); }
 	});
 
-	it('refuses a webpush wake that selects no scope it supports for the user, which used to wake for nothing', async () => {
+	it('refuses webpush triggers that select none it supports for the user, which used to push for nothing', async () => {
 		const browser = await testBrowser();
 		const keys = { p256dh: browser.p256dh, auth: browser.auth };
-		const wakes = [[], ['ext:x'], ['joined'], ['records']];
+		const lists = [[], ['ext:x'], ['joined'], ['records']];
 		// Two bad requests per connection, below the repeated-violation close.
-		for (let index = 0; index < wakes.length; index += 2) {
+		for (let index = 0; index < lists.length; index += 2) {
 			const peer = await signedIn(unique('wakeless'));
 			try {
-				for (const wake of wakes.slice(index, index + 2)) {
-					const reply = await request(peer, `wake-${wake.join('-')}`, 'push_register', { kind: 'webpush', url: `https://push.example.net/w/${crypto.randomUUID()}`, keys, wake });
-					expect(reply.error?.code, JSON.stringify(wake)).toBe(-32602);
+				for (const triggers of lists.slice(index, index + 2)) {
+					const reply = await request(peer, `triggers-${triggers.join('-')}`, 'push_register', { kind: 'webpush', url: `https://push.example.net/w/${crypto.randomUUID()}`, subscription_keys: keys, triggers });
+					expect(reply.error?.code, JSON.stringify(triggers)).toBe(-32602);
 				}
-				expect((await request(peer, 'wake-ok', 'push_register', { kind: 'webpush', url: `https://push.example.net/w/${crypto.randomUUID()}`, keys, wake: ['joined', 'mentions'] })).result).toEqual({});
+				expect((await request(peer, 'triggers-ok', 'push_register', { kind: 'webpush', url: `https://push.example.net/w/${crypto.randomUUID()}`, subscription_keys: keys, triggers: ['joined', 'mentions'] })).result).toEqual({ state: 'on' });
 			} finally { peer.close(); }
 		}
+	});
+
+	it('still takes version 10\'s wake and keys in push_register when triggers and subscription_keys are absent', async () => {
+		const browser = await testBrowser();
+		const keys = { p256dh: browser.p256dh, auth: browser.auth };
+		const userId = unique('tenner');
+		const peer = await signedIn(userId);
+		try {
+			const url = `https://push.example.net/v10/${crypto.randomUUID()}`;
+			expect((await request(peer, 'v10', 'push_register', { kind: 'webpush', url, keys, wake: ['replies'] })).result).toEqual({ state: 'on' });
+			const stored = () => runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ wake: number; p256dh: string }>(
+				'SELECT wake, p256dh FROM push_subscriptions WHERE user_id = ? AND url = ?', userId, url).one());
+			expect(await stored()).toEqual({ wake: 2, p256dh: browser.p256dh });
+			// The new names win where both are sent.
+			expect((await request(peer, 'both', 'push_register', { kind: 'webpush', url, subscription_keys: keys, keys: { p256dh: 'x', auth: 'y' }, triggers: ['mentions'], wake: ['replies'] })).result).toEqual({ state: 'on' });
+			expect((await stored()).wake).toBe(1);
+			// A v10 `wake` with nothing this server supports is refused, naming the field it came in.
+			const refused = await request(peer, 'v10-empty', 'push_register', { kind: 'webpush', url, keys, wake: ['ext:x'] });
+			expect(refused.error).toMatchObject({ code: -32602, message: 'wake selects no trigger this server supports for webpush' });
+		} finally { peer.close(); }
+		// A webhook takes v10's `wake` too.
+		const owner = await signedIn(unique('tenowner'));
+		const { peer: bot, botId } = await botOf(owner);
+		try {
+			const url = `https://bot.example/v10/${crypto.randomUUID()}`;
+			await registered(bot, botId, url, { wake: ['replies'] });
+			expect((await hookOf(botId, url))?.triggers).toBe(2);
+			expect((await request(bot, 'unregister', 'push_unregister', { url })).result).toEqual({});
+		} finally { owner.close(); bot.close(); }
 	});
 });
 
 describe('webhook registration', () => {
-	it('takes a webhook from bots only, with a public https url, a supported wake and format', async () => {
+	it('takes a webhook from bots only, with a public https url, supported triggers and mode', async () => {
 		const ownerId = unique('hookowner');
 		const owner = await signedIn(ownerId);
 		const { peer: bot, token } = await botOf(owner);
@@ -208,9 +237,10 @@ describe('webhook registration', () => {
 				['an IP literal', { url: 'https://10.0.0.1/apron' }, -32602],
 				['an internal host', { url: 'https://bot.internal/apron' }, -32602],
 				['a port', { url: 'https://bot.example:8443/apron' }, -32602],
-				['an empty wake', { url: 'https://bot.example/apron', wake: [] }, -32602],
-				['only unknown scopes', { url: 'https://bot.example/apron', wake: ['records', 'ext:x'] }, -32602],
-				['an unknown format', { url: 'https://bot.example/apron', format: 'mail' }, -32602],
+				['empty triggers', { url: 'https://bot.example/apron', triggers: [] }, -32602],
+				['only unknown triggers', { url: 'https://bot.example/apron', triggers: ['records', 'ext:x'] }, -32602],
+				['an unknown mode', { url: 'https://bot.example/apron', mode: 'mail' }, -32602],
+				['the old mode name', { url: 'https://bot.example/apron', mode: 'knock' }, -32602],
 				['a long url', { url: `https://bot.example/${'x'.repeat(600)}` }, -32003],
 			];
 			// Two bad requests per connection, below the repeated-violation close.
@@ -259,7 +289,7 @@ describe('webhook registration', () => {
 		const { peer: bot, botId } = await botOf(owner);
 		try {
 			const url = `https://bot.example/verify/${crypto.randomUUID()}`;
-			const { endpointId, hits } = await registered(bot, botId, url, { wake: ['mentions'] });
+			const { endpointId, hits } = await registered(bot, botId, url, { triggers: ['mentions'] });
 			const verification = hits.find((hit) => hit.headers.get('webhook-challenge') !== null)!;
 			expect(verification.url).toBe(url);
 			// Signed as calls are: v2a over endpoint_id.msg_id.timestamp.body.
@@ -273,13 +303,13 @@ describe('webhook registration', () => {
 			expect(verification.json).toEqual({ method: 'webhook', params: { server: 'wss://demo.test/ws', you: { user_id: botId, name: expect.any(String), roles: ['bot'] } } });
 			// Registering again keeps the endpoint_id and returns the state, verifying nothing again.
 			const before = hits.length;
-			const again = await request(bot, 'again', 'push_register', { kind: 'webhook', url, wake: ['mentions'] });
+			const again = await request(bot, 'again', 'push_register', { kind: 'webhook', url, triggers: ['mentions'] });
 			expect(again.result).toEqual({ endpoint_id: endpointId, state: 'on' });
 			expect(hits.length).toBe(before);
 		} finally { owner.close(); bot.close(); }
 	});
 
-	it('marks a url that answers the challenge wrongly failing, with why, and verifies again when registered again', async () => {
+	it('marks a url that answers the challenge wrongly failing, with why, and verifies again when registered again, failing until it passes', async () => {
 		const owner = await signedIn(unique('wrong'));
 		const { peer: bot, botId } = await botOf(owner);
 		try {
@@ -290,19 +320,44 @@ describe('webhook registration', () => {
 			const reply = await request(bot, 'register', 'push_register', { kind: 'webhook', url });
 			endpointId = reply.result.endpoint_id;
 			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('failing'));
-			// The state and why, as registering again returns them; while failing, that verifies again.
+			// `<subject>: <reason>`, with no time in it (§4.9.1).
+			const why = 'verification: webhook-challenge-response does not answer the challenge for this endpoint_id';
+			expect((await hookOf(botId, url))?.reason).toBe(why);
+			// The state and why, as registering again returns them; while failing, that verifies again,
+			// and the state stays `failing` until the verification passes (§4.9.1).
 			const failing = await request(bot, 'failing', 'push_register', { kind: 'webhook', url });
-			expect(failing.result).toMatchObject({ endpoint_id: endpointId, state: 'verifying' });
-			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('failing'));
-			expect((await hookOf(botId, url))?.error).toMatch(/verification failed: webhook-challenge-response does not answer/);
+			expect(failing.result).toEqual({ endpoint_id: endpointId, state: 'failing', reason: why });
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			expect(await hookOf(botId, url)).toMatchObject({ state: 'failing', reason: why });
 			right = true;
 			vi.restoreAllMocks();
 			endpoint({ endpointId: () => endpointId });
 			const retried = await request(bot, 'retry', 'push_register', { kind: 'webhook', url });
-			expect(retried.result).toEqual({ endpoint_id: endpointId, state: 'verifying', error: expect.stringMatching(/verification failed/) });
+			expect(retried.result).toEqual({ endpoint_id: endpointId, state: 'failing', reason: why });
 			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('on'));
-			// The last failure stays in `error`, whatever the state (§4.9.4).
-			expect((await request(bot, 'kept', 'push_register', { kind: 'webhook', url })).result).toEqual({ endpoint_id: endpointId, state: 'on', error: expect.stringMatching(/verification failed/) });
+			// Passed: `on`, with no reason (§4.9.1).
+			expect((await request(bot, 'kept', 'push_register', { kind: 'webhook', url })).result).toEqual({ endpoint_id: endpointId, state: 'on' });
+			expect((await hookOf(botId, url))?.reason).toBeUndefined();
+		} finally { owner.close(); bot.close(); }
+	});
+
+	it('keeps why a verification failed while it is retried, as `verification: ...`', async () => {
+		const owner = await signedIn(unique('slowverify'));
+		const { peer: bot, botId } = await botOf(owner);
+		await runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).webhookRetryDelaysMs = [60_000, 60_000]; });
+		try {
+			const url = `https://bot.example/slow/${crypto.randomUUID()}`;
+			const hits = endpoint({ answer: () => null });
+			vi.mocked(globalThis.fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const request = new Request(input as RequestInfo, init as RequestInit);
+				hits.push({ url: request.url, headers: request.headers, body: '', json: undefined });
+				return new Response('down', { status: 503 });
+			});
+			const reply = await request(bot, 'register', 'push_register', { kind: 'webhook', url });
+			await vi.waitFor(async () => expect((await hookOf(botId, url))?.reason).toBe('verification: HTTP 503 from the URL'));
+			expect((await hookOf(botId, url))?.state).toBe('verifying');
+			const again = await request(bot, 'again', 'push_register', { kind: 'webhook', url });
+			expect(again.result).toEqual({ endpoint_id: reply.result.endpoint_id, state: 'verifying', reason: 'verification: HTTP 503 from the URL' });
 		} finally { owner.close(); bot.close(); }
 	});
 
@@ -322,7 +377,7 @@ describe('webhook registration', () => {
 			expect((await hookOf(botId, url))?.state).toBe('verifying');
 			// The bot has kept its endpoint_id now, and asks again: a new verification passes.
 			known = true;
-			expect((await request(bot, 'again', 'push_register', { kind: 'webhook', url })).result).toEqual({ endpoint_id: endpointId, state: 'verifying' });
+			expect((await request(bot, 'again', 'push_register', { kind: 'webhook', url })).result).toEqual({ endpoint_id: endpointId, state: 'verifying', reason: 'verification: webhook-challenge-response does not answer the challenge for this endpoint_id' });
 			await vi.waitFor(() => expect(challenges()).toHaveLength(2));
 			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('on'));
 		} finally { owner.close(); bot.close(); }
@@ -518,7 +573,7 @@ describe('webhook calls', () => {
 			const posted = await until(owner, (frame) => frame.method === 'message' && frame.params.from?.user_id === botId && frame.params.body?.text === 'Sunny, 21°C');
 			expect(posted.frame.params.reply_to).toEqual({ message_id: messageId });
 			await until(owner, (frame) => frame.method === 'reactions' && frame.params.message_id === messageId);
-			expect((await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0])).error).toBeUndefined();
+			expect((await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0])).reason).toBeUndefined();
 			// The same frames again (a retried call) post nothing twice: the ids deduplicate them (§1.2).
 			const count = async () => runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ n: number }>(
 				"SELECT COUNT(*) AS n FROM message_state WHERE author_id = ?", botId).one().n);
@@ -540,9 +595,10 @@ describe('webhook calls', () => {
 				await server.runWebhookFrames(hook, store.accounts.get(botId), lines.join('\n'), Date.now() + 60_000);
 			});
 			expect(await count()).toBe(before + 39);
+			// A frame's failure is no delivery's: the registration stays `on`, with no reason (§4.9.1).
 			const state = (await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0]));
-			expect(state.error).toMatch(/frame 1 failed: A webhook token may only post, react, show typing and read history/);
-			expect(state.state).toBe('on');
+			expect(state).toMatchObject({ state: 'on' });
+			expect(state.reason).toBeUndefined();
 			// Notifications run too: typing reaches the room; one the token does not allow sets `error`.
 			await runInDurableObject(stub(), async (instance) => {
 				const server = instance as unknown as Runtime & { config: Record<string, unknown>; runWebhookFrames(hook: unknown, identity: unknown, text: string, until: number): Promise<void> };
@@ -558,7 +614,7 @@ describe('webhook calls', () => {
 			const typing = await until(owner, (frame) => frame.method === 'activity');
 			expect(typing.frame.params).toMatchObject({ room_id: 'general', from: { user_id: botId }, typing: 5 });
 			const after = (await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0]));
-			expect(after.error).toMatch(/frame 2 failed: A webhook token acts only in the bot's rooms/);
+			expect(after.reason).toBeUndefined();
 		} finally { owner.close(); }
 	});
 
@@ -606,13 +662,13 @@ describe('webhook calls', () => {
 				expect(reacted).toEqual(expect.arrayContaining(asked));
 				expect(reacted).toHaveLength(21);
 			});
-			expect((await hookOf(botId, hits.filter(isCall)[1].url))?.error).toBeUndefined();
+			expect((await hookOf(botId, hits.filter(isCall)[1].url))?.reason).toBeUndefined();
 		} finally { for (const poster of posters) poster.close(); }
 	}, 30_000);
 
 	it('retries a 503 with the same webhook-id and a higher attempt, removes a 410, and fails 4xx at once', async () => {
 		const owner = await signedIn(unique('retried'));
-		const { peer: bot, botId } = await botOf(owner);
+		const { peer: bot, botId, token } = await botOf(owner);
 		const url = `https://bot.example/retry/${crypto.randomUUID()}`;
 		let endpointId: string | undefined;
 		const statuses = [503, 200, 404, 410];
@@ -630,25 +686,35 @@ describe('webhook calls', () => {
 			expect(retry.json.params.attempt).toBe(2);
 			expect(retry.headers.get('webhook-id')).toBe(first.headers.get('webhook-id'));
 			expect(retry.json.params.token).toBe(first.json.params.token);
-			// A 404 is not retried, and is kept as the last error.
+			// The 503 retried and then delivered left no reason.
+			expect((await hookOf(botId, url))?.reason).toBeUndefined();
+			// A 404 is not retried, and is kept as why, `<subject>: <reason>` with no time in it (§4.9.1).
 			await request(owner, 'two', 'message', { room_id: 'general', body: { text: `@${botId} two`, mentions: [botId] } });
 			await vi.waitFor(() => expect(calls()).toHaveLength(3));
-			await vi.waitFor(async () => expect((await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0])).error).toMatch(/call failed: HTTP 404/));
+			await vi.waitFor(async () => expect((await hookOf(botId, url))?.reason).toBe('delivery: HTTP 404 from the URL'));
 			// Given up, it is `failing` (§4.9.4), and still called until five are given up in a row.
 			expect((await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0])).state).toBe('failing');
 			await new Promise((resolve) => setTimeout(resolve, 100));
 			expect(calls()).toHaveLength(3);
+			// Registering again shows it, and verifies the url again: `failing` until that passes (§4.9.1).
+			const back = await again(token);
+			try {
+				expect((await request(back, 'state', 'push_register', { kind: 'webhook', url })).result).toEqual({ endpoint_id: endpointId, state: 'failing', reason: 'delivery: HTTP 404 from the URL' });
+				await vi.waitFor(async () => expect(await hookOf(botId, url)).toMatchObject({ state: 'on' }));
+				expect((await hookOf(botId, url))?.reason).toBeUndefined();
+			} finally { back.close(); }
+			await disconnected(botId);
 			// A 410 removes the registration.
 			await request(owner, 'three', 'message', { room_id: 'general', body: { text: `@${botId} three`, mentions: [botId] } });
 			await vi.waitFor(async () => expect(await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId))).toEqual([]));
 		} finally { owner.close(); }
 	});
 
-	it('calls with only a knock in the knock format, and for the bot\'s room changes', async () => {
+	it('calls with only a thin call in the thin mode, and for the bot\'s room changes', async () => {
 		const ownerId = unique('knocker');
 		const owner = await signedIn(ownerId);
 		const { peer: bot, botId } = await botOf(owner);
-		const { hits } = await registered(bot, botId, `https://bot.example/knock/${crypto.randomUUID()}`, { format: 'knock', wake: ['mentions'] });
+		const { hits } = await registered(bot, botId, `https://bot.example/thin/${crypto.randomUUID()}`, { mode: 'thin', triggers: ['mentions'] });
 		bot.close();
 		await disconnected(botId);
 		try {
@@ -690,6 +756,49 @@ describe('webhook calls', () => {
 			const privateCall = roomHits.find((hit) => hit.json?.params?.messages)!.json.params;
 			expect(Object.values(privateCall.wake)).toEqual([['private']]);
 		} finally { other.close(); }
+	});
+});
+
+describe('retry when back', () => {
+	it('retries a call that waits for a retry at once when the bot registers again, or its url passes a verification', async () => {
+		const owner = await signedIn(unique('comeback'));
+		const { peer: bot, botId, token } = await botOf(owner);
+		const url = `https://bot.example/comeback/${crypto.randomUUID()}`;
+		let down = true;
+		const { endpointId, hits } = await registered(bot, botId, url, {}, () => new Response(null, { status: down ? 503 : 202 }));
+		// Retries a minute apart: only the bot's return can bring one sooner.
+		await runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).webhookRetryDelaysMs = [60_000, 60_000]; });
+		bot.close();
+		await disconnected(botId);
+		try {
+			await request(owner, 'first', 'message', { room_id: 'general', body: { text: `@${botId} one`, mentions: [botId] } });
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			down = false;
+			// The bot restarts and registers again: the call is retried now, not in a minute.
+			const back = await again(token);
+			try {
+				expect((await request(back, 'again', 'push_register', { kind: 'webhook', url })).result).toEqual({ endpoint_id: endpointId, state: 'on' });
+				await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
+			} finally { back.close(); }
+			const [first, retry] = hits.filter(isCall);
+			expect(retry.headers.get('webhook-id')).toBe(first.headers.get('webhook-id'));
+			expect(retry.json.params.attempt).toBe(2);
+
+			// A verification that passes does the same.
+			await disconnected(botId);
+			down = true;
+			await request(owner, 'second', 'message', { room_id: 'general', body: { text: `@${botId} two`, mentions: [botId] } });
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(3));
+			down = false;
+			await runInDurableObject(stub(), async (instance) => {
+				const runtime = instance as unknown as Runtime & { verifyWebhook(hook: unknown): Promise<void> };
+				const hook = runtime.store.webhooks!.update({ userId: botId, endpointId, state: 'failing', reason: 'delivery: HTTP 503 from the URL', failures: 1 });
+				await runtime.verifyWebhook(hook);
+			});
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(4));
+			expect(hits.filter(isCall)[3].json.params.attempt).toBe(2);
+			expect(await hookOf(botId, url)).toMatchObject({ state: 'on' });
+		} finally { owner.close(); }
 	});
 });
 
@@ -818,9 +927,8 @@ describe('call token rooms', () => {
 			expect(answer.frame.params).toMatchObject({ room_id: thread, reply_to: { message_id: asked }, body: { text: 'answered in the thread' } });
 			await vi.waitFor(async () => expect(await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ n: number }>(
 				"SELECT COUNT(*) AS n FROM reaction_state WHERE message_id = ? AND user_id = ?", asked, botId).one().n)).toBe(1));
-			// The room the call did not carry is refused, and kept in `error`.
-			await vi.waitFor(async () => expect((await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0])).error)
-				.toMatch(/frame 3 failed: A webhook token acts only in the bot's rooms and those of its call's messages/));
+			// The room the call did not carry is refused.
+			await new Promise((resolve) => setTimeout(resolve, 200));
 			expect(await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ n: number }>(
 				"SELECT COUNT(*) AS n FROM message_state WHERE room_id = ?", elsewhere).one().n)).toBe(0);
 

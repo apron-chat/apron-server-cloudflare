@@ -15,7 +15,7 @@
 
 import { MAX_PUSH_CANDIDATES, MAX_PUSHES_PER_MESSAGE, type PushPolicy } from "../../../src/budget";
 import { isPrivateRoomId, JOINED_WAKE_ROLES, MAX_PUSH_URL_BYTES, PUSH_ID_PATTERN, WAKE_SCOPES } from "../../../src/domain";
-import { type MessageSnapshot, type Push, type PushCandidate, type PushClaim, StoreError } from "../../../src/store";
+import { type MessageSnapshot, type Push, type PushCandidate, type PushClaim, type PushRegistrationState, StoreError } from "../../../src/store";
 
 /** What the store holds besides push state, as a claim reads it. */
 export interface PushWorld {
@@ -41,6 +41,8 @@ interface Registration {
 	wake: number;
 	createdMs: number;
 	updatedMs: number;
+	/** Why its latest push failed, `""` while it is on (the store's `failure` column). */
+	failure: string;
 }
 
 /** A day's count, as a `principal_limits` row keeps one: the day it is for, and the counts. */
@@ -76,7 +78,7 @@ export class MemoryPush implements Push {
 		private readonly clock: { now(): number },
 	) {}
 
-	register(input: { userId: string; url: string; p256dh: string; auth: string; pushId?: string; wake?: number; now?: number }): void {
+	register(input: { userId: string; url: string; p256dh: string; auth: string; pushId?: string; wake?: number; now?: number }): PushRegistrationState {
 		if (new TextEncoder().encode(input.url).byteLength > MAX_PUSH_URL_BYTES) throw new StoreError("too_large", "url is too long");
 		if (input.pushId !== undefined && !PUSH_ID_PATTERN.test(input.pushId)) throw new StoreError("invalid_params", "push_id must be 1 to 64 letters, digits, _ or -");
 		const requested = input.wake ?? DEFAULT_WAKE;
@@ -89,12 +91,14 @@ export class MemoryPush implements Push {
 		let mine = this.registrations.get(input.userId);
 		if (!mine) this.registrations.set(input.userId, mine = new Map());
 		const existing = mine.get(input.url);
+		const state: PushRegistrationState = existing?.failure ? { state: "failing", reason: existing.failure } : { state: "on" };
 		if (existing && existing.p256dh === input.p256dh && existing.auth === input.auth && existing.pushId === pushId && existing.wake === wake &&
-			now - existing.updatedMs < REFRESH_MS) return;
-		mine.set(input.url, { url: input.url, p256dh: input.p256dh, auth: input.auth, pushId, wake, createdMs: existing?.createdMs ?? now, updatedMs: now });
+			now - existing.updatedMs < REFRESH_MS) return state;
+		mine.set(input.url, { url: input.url, p256dh: input.p256dh, auth: input.auth, pushId, wake, createdMs: existing?.createdMs ?? now, updatedMs: now, failure: existing?.failure ?? "" });
 		// The new one never goes; of the others, the most recently registered stay.
 		const others = [...mine.values()].filter((row) => row.url !== input.url).sort((a, b) => b.updatedMs - a.updatedMs);
 		for (const row of others.slice(this.policy.subscriptionsPerUser - 1)) mine.delete(row.url);
+		return state;
 	}
 
 	remove(input: { userId: string; url: string; now?: number }): void {
@@ -168,7 +172,7 @@ export class MemoryPush implements Push {
 			for (const row of rows.slice(0, allowed)) {
 				claim.subscriptions.push({
 					url: row.url, userId, p256dh: row.p256dh, auth: row.auth, ...(row.pushId !== null ? { pushId: row.pushId } : {}),
-					reasons: row.wake & why, ...(unread !== undefined ? { unread } : {}),
+					...(row.failure ? { failure: row.failure } : {}), reasons: row.wake & why, ...(unread !== undefined ? { unread } : {}),
 				});
 			}
 			sent += allowed;
@@ -198,6 +202,17 @@ export class MemoryPush implements Push {
 		for (const row of gone.slice(0, MAX_PUSHES_PER_MESSAGE)) {
 			const mine = this.registrations.get(row.userId);
 			if (mine?.get(row.url)?.p256dh === row.p256dh) mine.delete(row.url);
+		}
+	}
+
+	noteDeliveries(input: { failed?: ReadonlyArray<{ userId: string; url: string; p256dh: string; reason: string }>; recovered?: ReadonlyArray<{ userId: string; url: string; p256dh: string }> }): void {
+		for (const row of (input.failed ?? []).slice(0, MAX_PUSHES_PER_MESSAGE)) {
+			const held = this.registrations.get(row.userId)?.get(row.url);
+			if (held?.p256dh === row.p256dh) held.failure = row.reason;
+		}
+		for (const row of (input.recovered ?? []).slice(0, MAX_PUSHES_PER_MESSAGE)) {
+			const held = this.registrations.get(row.userId)?.get(row.url);
+			if (held?.p256dh === row.p256dh) held.failure = "";
 		}
 	}
 
