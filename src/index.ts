@@ -8266,8 +8266,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		};
 		setAvatar(attachment, identity.avatar);
 		setExt(attachment, identity.ext);
-		// Why the requests that do not run are refused: none could (the frames could not be reserved),
-		// past the number allowed, or the connection closed under them (a policy close).
+		// Why every request is refused, where the frames could not be reserved; those past the number
+		// allowed, or after the connection closed under them (a policy close), are refused below.
 		let refusal: ProtocolError | undefined;
 		if (toRun) {
 			try {
@@ -8285,10 +8285,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 				note(line.error);
 				continue;
 			}
-			if (refusal === undefined && socket.readyState !== 1) refusal = { name: "denied", message: `${line.subject}: not run, as the connection the response ran on closed` };
-			if (refusal !== undefined || ran >= allowed) {
+			const closed = socket.readyState !== 1;
+			if (refusal !== undefined || closed || ran >= allowed) {
 				// A notification gets no error, here as on any connection (§1.1).
-				const why = refusal ?? { name: "denied", message: `${line.subject}: past the ${allowed} frames that a response to this call may run` };
+				const why: ProtocolError = refusal ?? (closed
+					? { name: "denied", message: `${line.subject}: not run, as the connection the response ran on closed` }
+					: { name: "denied", message: `${line.subject}: past the ${allowed} frames that a response to this call may run` });
 				if (line.id !== undefined && !isNotification(line.method, line.id)) note(protocolError(line.id, why));
 				continue;
 			}

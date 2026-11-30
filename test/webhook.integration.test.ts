@@ -693,6 +693,24 @@ describe('webhook calls', () => {
 				...[49, 50, 51].map((index) => ({ id: `pair-${index}`, error: { code: -32001, message: 'message: past the 50 frames that a response to this call may run' } })),
 			]);
 			expect(errors[3].error.message).not.toMatch(/webhook/);
+			// A frame past the frame size closes the connection the response runs on, as it would a socket:
+			// the requests after it are refused, each naming its own method.
+			await runInDurableObject(stub(), async (instance) => {
+				const store = (instance as unknown as Runtime).store;
+				const hook = store.webhooks!.of(botId)[0];
+				const text = [
+					JSON.stringify({ id: 'huge', method: 'message', params: { room_id: 'general', body: { text: 'x'.repeat(40_000) } } }),
+					JSON.stringify({ id: 'after-post', method: 'message', params: { room_id: 'general', body: { text: 'too late' } } }),
+					JSON.stringify({ id: 'after-read', method: 'history', params: { room_id: 'general' } }),
+				].join('\n');
+				await (instance as unknown as FrameRunner).runWebhookFrames(hook, store.accounts.get(botId), text, Date.now() + 60_000);
+			});
+			await vi.waitFor(() => expect(hits.filter(isErrorCall)).toHaveLength(2));
+			expect(hits.filter(isErrorCall)[1].json.params.errors).toEqual([
+				{ error: { code: -32003, message: 'Frame exceeds the maximum size' } },
+				{ id: 'after-post', error: { code: -32001, message: 'message: not run, as the connection the response ran on closed' } },
+				{ id: 'after-read', error: { code: -32001, message: 'history: not run, as the connection the response ran on closed' } },
+			]);
 		} finally { owner.close(); }
 	});
 
