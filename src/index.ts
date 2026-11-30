@@ -2022,9 +2022,9 @@ interface WebhookQueue {
 	running: boolean;
 	since?: string;
 	/**
-	 * Records that matched were not sent since the last call (the bot was
-	 * connected, a limit, a pause or a failed verification, a call that
-	 * failed to be made): the next call leaves `since` out (§4.9.4).
+	 * Records that matched were not sent since the last call (a limit, a
+	 * pause or a failed verification, a call that failed to be made): the
+	 * next call leaves `since` out (§4.9.4).
 	 */
 	gap: boolean;
 	skipped: number;
@@ -6191,7 +6191,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				const joiner = state ? this.complete(state) : null;
 				if (joiner) this.sendToUser(userId, this.joinedUpdate(change.room ?? room, before.get(room.room_id), joiner, totals.get(room.room_id), change.membership));
 				else if (this.store.webhooks?.of(userId).length) {
-					// A bot away from its connections hears of it through its webhook (§4.9.4).
+					// A bot with no connection hears of it through its webhook alone (§4.9.4).
 					const stored = this.store.accounts.get(userId);
 					if (stored) this.webhookRoomChange(userId, this.joinedUpdate(change.room ?? room, before.get(room.room_id), { user_id: userId, name: stored.name, roles: stored.roles }, totals.get(room.room_id), change.membership));
 				}
@@ -7641,7 +7641,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	// Push kind `webhook` (§4.9.4). A bot registers a public https URL with
 	// `push_register`; the server verifies it with Standard Webhooks' endpoint
 	// verification, then POSTs it one signed `webhook` call for the new
-	// messages that match its scopes while the bot has no connection open,
+	// messages that match its scopes, whatever connections the bot has open,
 	// with a short-lived token, and runs the request frames its 2xx answer
 	// holds. Registrations are matched from memory (Webhooks.all), so a
 	// message that calls no webhook reads no row for it.
@@ -7758,11 +7758,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * The webhooks a registered user's new message calls (§4.9.4): each
 	 * registration that is `on`, not the sender's, whose scopes the message
 	 * matches (`mentions` of the bot, `replies` to it, by the replied-to
-	 * author the push wake looked up, `private`, `joined`), while the bot has
-	 * no connection open, which gets the broadcast itself. Membership, for a
-	 * private room and for `joined`, is checked as the call is made. None of
-	 * the person-oriented waits, holds, coalescing, mutes or `dnd`. From
-	 * memory: no SQL unless a webhook may be called.
+	 * author the push wake looked up, `private`, `joined`), whatever
+	 * connections the bot has open (§4.9.4: a connection signed in with a
+	 * call's token among them). Membership, for a private room and for
+	 * `joined`, is checked as the call is made. None of the person-oriented
+	 * waits, holds, coalescing, mutes or `dnd`. From memory: no SQL unless a
+	 * webhook may be called.
 	 */
 	private webhookFor(message: MessageSnapshot, replyAuthor: () => string | null): void {
 		const webhooks = this.store.webhooks;
@@ -7786,7 +7787,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (!why) continue;
 			// Matched but not sent (§4.9.4): the next call leaves `since` out. Membership is
 			// not checked for that, so a `private` or `joined` match may leave it out needlessly.
-			if (!webhookCallable(hook) || this.connectionsOf(hook.userId).length) {
+			if (!webhookCallable(hook)) {
 				this.webhookQueue(hook.endpointId).gap = true;
 				continue;
 			}
@@ -7798,9 +7799,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * A change to a bot's rooms that its connections get as `room_update`
 	 * (sendToUser): the membership record that changed its own membership
 	 * always calls its webhooks (§4.9.4), with the record's room in `joined`
-	 * or `left`, while it has no connection open. One open, or a webhook not
-	 * called, gets no call, and its next call leaves `since` out, as for a
-	 * message. No SQL.
+	 * or `left`, whatever connections it has open. A webhook not called gets
+	 * no call, and its next call leaves `since` out, as for a message. No SQL.
 	 */
 	private webhookRoomChange(userId: string, value: unknown): void {
 		const webhooks = this.store.webhooks;
@@ -7818,9 +7818,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// The logged membership the change made, the record that calls the webhook.
 		const record = Array.isArray(params.memberships) ? params.memberships[0] : undefined;
 		const membership = isObject(record) && typeof record.log_id === "string" ? record as Record<string, unknown> & { log_id: string } : undefined;
-		const connected = this.connectionsOf(userId).length > 0;
 		for (const hook of hooks) {
-			if (connected || !webhookCallable(hook)) {
+			if (!webhookCallable(hook)) {
 				if (membership) this.webhookQueue(hook.endpointId).gap = true;
 				continue;
 			}
@@ -7867,11 +7866,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 					queue.items.length = 0;
 					queue.gap = true;
 					break;
-				}
-				// Connected since: the bot got these as broadcasts, and the next call has no `since`.
-				if (this.connectionsOf(userId).length) {
-					queue.gap = true;
-					continue;
 				}
 				await this.callWebhook(hook, items, queue);
 			}
@@ -11499,8 +11493,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private sendToUser(userId: string, value: unknown): void {
 		const peers = this.connectionsOf(userId);
 		for (const peer of peers) this.deliverTo(peer, value);
-		// A bot with no connection hears of its rooms' changes through its webhook (§4.9.4);
-		// one with a connection open gets them there, and its next call has no `since`.
+		// A bot also hears of its rooms' changes through its webhook (§4.9.4), connected or not.
 		this.webhookRoomChange(userId, value);
 	}
 

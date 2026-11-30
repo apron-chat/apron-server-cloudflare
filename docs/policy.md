@@ -297,7 +297,7 @@ within it:
   it, then calls it, signed with Ed25519 (`v2a`), for each new message that
   mentions the bot, replies to it, or is in its private room (the default;
   `joined` adds every message in its rooms), and when it is added to or
-  removed from a room, but only while the bot has no connection open, and
+  removed from a room, whether or not the bot has a connection open, and
   with no wait, coalescing or mute. Each call carries the messages, their
   rooms and users with `roles`, the replied-to message, and a 15-minute
   token that signs in as the bot to post, react, show typing and read

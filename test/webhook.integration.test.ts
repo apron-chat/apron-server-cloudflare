@@ -7,7 +7,8 @@ import type { Store } from '../src/store';
 
 // Push kind `webhook` (protocol §4.9.4) against the real Durable Object: a
 // bot registers its URL, the server verifies it, calls it on a mention or a
-// reply while the bot has no connection, and runs the frames it answers with.
+// reply, whether or not the bot has a connection open, and runs the frames it
+// answers with.
 // Every outbound request is caught by a stand-in endpoint (`endpoint`) that
 // answers verifications as a Standard Webhooks consumer would.
 
@@ -459,36 +460,36 @@ describe('webhook calls', () => {
 		} finally { for (const poster of posters) poster.close(); }
 	}, 30_000);
 
-	it('does not call while the bot has a connection open', async () => {
+	it('calls while the bot has a connection open, one signed in with the call token too, and since chains through', async () => {
 		const owner = await signedIn(unique('present'));
-		const { peer: bot, botId, token } = await botOf(owner);
+		const { peer: bot, botId } = await botOf(owner);
 		const { hits } = await registered(bot, botId, `https://bot.example/present/${crypto.randomUUID()}`);
+		const mention = (id: string) => request(owner, id, 'message', { room_id: 'general', body: { text: `@${botId} ${id}`, mentions: [botId] } });
 		try {
-			await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId}`, mentions: [botId] } });
-			await until(bot, (frame) => frame.method === 'message' && frame.params.body?.text === `@${botId}`);
-			await new Promise((resolve) => setTimeout(resolve, 200));
-			expect(hits.filter((hit) => isCall(hit))).toEqual([]);
-			// Away, then back while a mention comes, then away again: the call after the one
-			// it missed leaves `since` out (§4.9.4), and the next carries it again.
-			const mention = (id: string) => request(owner, id, 'message', { room_id: 'general', body: { text: `@${botId} ${id}`, mentions: [botId] } });
+			// Connected with its own token: the broadcast reaches the connection, and the call is made all the same (§4.9.4).
+			await mention('connected');
+			await until(bot, (frame) => frame.method === 'message' && frame.params.body?.text === `@${botId} connected`);
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			// Away, then signed in with the call's own token, then away again: every mention calls,
+			// and each call's `since` is where the one before it ended.
 			bot.close();
 			await disconnected(botId);
 			await mention('away-1');
-			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
 			const back = await connect(null);
 			await back.next();
-			await request(back, 'auth', 'auth', { scheme: 'token', token });
+			expect((await request(back, 'auth', 'auth', { scheme: 'token', token: hits.filter(isCall)[1].json.params.token })).result.you.user_id).toBe(botId);
 			await mention('while-back');
 			await until(back, (frame) => frame.method === 'message' && frame.params.body?.text === `@${botId} while-back`);
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(3));
 			back.close();
 			await disconnected(botId);
 			await mention('away-2');
-			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
-			await mention('away-3');
-			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(3));
-			const [, second, third] = hits.filter(isCall).map((hit) => hit.json.params);
-			expect(second).not.toHaveProperty('since');
-			expect(third.since).toBe(second.last_log_id);
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(4));
+			const calls = hits.filter(isCall).map((hit) => hit.json.params);
+			expect(calls.map((params) => params.messages[0].body.text)).toEqual(['connected', 'away-1', 'while-back', 'away-2'].map((id) => `@${botId} ${id}`));
+			expect(calls[0]).not.toHaveProperty('since');
+			for (let index = 1; index < calls.length; index++) expect(calls[index].since).toBe(calls[index - 1].last_log_id);
 		} finally { owner.close(); bot.close(); }
 	});
 
@@ -730,17 +731,22 @@ describe('membership calls', () => {
 			expect(mention.since).toBe(leave.last_log_id);
 			expect(mention).not.toHaveProperty('memberships');
 
-			// A join while the bot is connected reaches it there: the next call leaves `since` out.
+			// A join while the bot is connected reaches it there and calls it too, and since chains on.
 			const back = await again(token);
 			const other = (await request(owner, 'room-2', 'room_set', { private: true })).result.room_id as string;
 			expect((await request(owner, 'add-2', 'room_join', { room_id: other, user_id: botId })).error).toBeUndefined();
 			await until(back, (frame) => frame.method === 'room_update' && frame.params.joined?.[0]?.room_id === other);
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(4));
+			const connectedJoin = hits.filter(isCall)[3].json.params;
+			expect(connectedJoin.since).toBe(mention.last_log_id);
+			expect(connectedJoin.joined).toEqual([expect.objectContaining({ room_id: other })]);
+			expect(connectedJoin.memberships).toEqual([expect.objectContaining({ room_id: other })]);
 			back.close();
 			await disconnected(botId);
 			await request(owner, 'mention-2', 'message', { room_id: 'general', body: { text: `@${botId} again`, mentions: [botId] } });
-			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(4));
-			const after = hits.filter(isCall)[3].json.params;
-			expect(after).not.toHaveProperty('since');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(5));
+			const after = hits.filter(isCall)[4].json.params;
+			expect(after.since).toBe(connectedJoin.last_log_id);
 			expect(after).not.toHaveProperty('memberships');
 		} finally { owner.close(); }
 	});
