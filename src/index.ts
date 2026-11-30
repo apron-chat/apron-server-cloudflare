@@ -36,7 +36,7 @@ import { looksLikeUploadToken, signUploadToken, verifyUploadToken } from "./uplo
 import { AUTH_SECRET_BYTES, base64UrlDecode, base64UrlEncode, sendWebPush, validP256PublicKey, type VapidKeys } from "./webpush";
 import {
 	describeOutcome, importWebhookSigningKey, newChallenge, newWebhookId, postWebhook, retryableOutcome, retryDelay, checkVerificationResponse,
-	signWebhookToken, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, MAX_WEBHOOK_TOKEN_ROOMS, WEBHOOK_LIMITS, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX, WEBHOOK_TOKEN_TTL_MS,
+	framesAllowed, signWebhookToken, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, MAX_WEBHOOK_TOKEN_ROOMS, WEBHOOK_LIMITS, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX, WEBHOOK_TOKEN_TTL_MS,
 	type WebhookOutcome, type WebhookSigningKey,
 } from "./webhook";
 import { extractClientIp, hashIpKey, hashIpv6PrefixKey, stripForwardingHeaders } from "./ip";
@@ -2093,17 +2093,23 @@ function laterLogId(a: string, b: string | undefined): boolean {
 /**
  * The connection a webhook response's frames run on (runWebhookFrames): in
  * memory only, never accepted by the runtime, so no broadcast reaches it;
- * it keeps what it is sent, to report a frame that failed.
+ * of what it is sent it keeps the error replies (§1.1), as any connection
+ * would get them, for the error call (§4.9.4). A notification that fails
+ * gets none, here as anywhere.
  */
 class WebhookSocket {
 	readyState = 1;
-	readonly sent: string[] = [];
-	/** The messages of the errors its frames failed with, notifications' included, which get no reply (ApronDemoServer.fail). */
-	readonly failures: string[] = [];
+	/** The error replies the frames got, in order, until the runner takes them. */
+	readonly errors: Record<string, unknown>[] = [];
 	private attachment: unknown;
 	serializeAttachment(value: unknown): void { this.attachment = structuredClone(value); }
 	deserializeAttachment(): unknown { return structuredClone(this.attachment); }
-	send(data: string): void { if (this.sent.length < 64) this.sent.push(data); }
+	send(data: string): void {
+		if (this.errors.length >= WEBHOOK_LIMITS.errorsPerCall) return;
+		let frame: unknown;
+		try { frame = JSON.parse(data); } catch { return; }
+		if (isObject(frame) && frame.method === undefined && isObject(frame.error)) this.errors.push(frame);
+	}
 	close(): void { this.readyState = 3; }
 }
 
@@ -3950,8 +3956,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	private fail(socket: WebSocketConnection, request: RequestFrame | null, error: ProtocolError): void {
 		this.noteRefusal(request, error);
-		// A webhook answer's frame, request or notification, that failed: kept for the registration's `error`.
-		if (this.webhookSockets.has(socket)) (socket as unknown as WebhookSocket).failures.push(error.message);
 		if (request && request.id === undefined) return;
 		this.send(socket, protocolError(request?.id, error));
 		const retry = error.data?.retry_after;
@@ -8204,7 +8208,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (outcome.status >= 200 && outcome.status < 300) {
 				// A success after calls given up is `on` again, with no reason (§4.9.1).
 				const current = hook.failures || hook.state !== "on" || hook.reason ? webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, now: nowMs() }) : hook;
-				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, tokenRooms);
+				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, tokenRooms, messages.length);
 				return;
 			}
 			if (outcome.status === 410) {
@@ -8225,22 +8229,30 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * Runs the frames a call's 2xx answer holds (§4.9.4), requests or
-	 * notifications (such as `activity` typing), one a line,
-	 * in order, at most WEBHOOK_LIMITS.framesPerResponse, as the bot with
-	 * the call token's limits (WEBHOOK_TOKEN_METHODS in its rooms and
-	 * `callRooms`, those of the call's messages, until the token expires): on a connection in memory only (WebhookSocket), through
-	 * the same path as a socket's frames, so each is charged, limited and
-	 * deduplicated as any request (§1.2), and gets no result. The first one
-	 * that the token does not allow or that failed (a notification's
-	 * included, caught in `fail`), or frames past the limit, are kept in the
-	 * registration's `error`, whatever its state.
+	 * notifications (such as `activity` typing), one a line, in order, as
+	 * the bot with the call token's limits (WEBHOOK_TOKEN_METHODS in its
+	 * rooms and `callRooms`, those the call listed, until the token
+	 * expires): on a connection in memory only (WebhookSocket), through the
+	 * same path as a socket's frames, so each is charged, limited and
+	 * deduplicated as any request (§1.2), and gets no result. At most
+	 * framesAllowed(`messages`) run: each request past them is refused
+	 * (`denied`), and a line that is not a frame is skipped. Then, if a
+	 * request failed, was refused, or a line was not a frame, an error call
+	 * reports each (sendWebhookErrors); nothing here changes the
+	 * registration (§4.9.1: its `reason` is a verification's or delivery's).
 	 */
-	private async runWebhookFrames(hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; rooms: string[]; avatar?: string; ext?: Record<string, unknown> }, text: string, until: number, callRooms: readonly string[] = []): Promise<void> {
-		const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	private async runWebhookFrames(
+		hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; rooms: string[]; avatar?: string; ext?: Record<string, unknown> },
+		text: string, until: number, callRooms: readonly string[] = [], messages = 0,
+	): Promise<void> {
+		const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => this.webhookLine(line));
 		if (!lines.length) return;
+		const allowed = framesAllowed(messages);
+		const toRun = Math.min(allowed, lines.filter((line) => line.error === undefined).length);
+		const errors: Record<string, unknown>[] = [];
+		const note = (reply: Record<string, unknown>) => { if (errors.length < WEBHOOK_LIMITS.errorsPerCall) errors.push(reply); };
 		const key = this.webhookSigning?.[0];
 		const roomTags = key ? await Promise.all(callRooms.map((roomId) => webhookRoomTag(key, roomId))) : [];
-		const frames = lines.slice(0, WEBHOOK_LIMITS.framesPerResponse);
 		const socket = new WebhookSocket();
 		this.webhookSockets.add(socket);
 		const connection = socket as unknown as WebSocketConnection;
@@ -8254,28 +8266,97 @@ export class ApronDemoServer extends DurableObject<Env> {
 		};
 		setAvatar(attachment, identity.avatar);
 		setExt(attachment, identity.ext);
-		let error: string | undefined;
-		try {
-			// The frames are reserved together, as a connection's block is, sized to them.
-			this.store.admission.reserveFrames({ ipKey, now, count: frames.length });
-			attachment.frameLease = { day: new Date(now).toISOString().slice(0, 10), remaining: frames.length };
-			writeAttachment(connection, attachment);
-			for (const [index, line] of frames.entries()) {
-				if (socket.readyState !== 1) break;
-				const before = socket.failures.length;
-				await this.processFrame(connection, line);
-				const failed = socket.failures[before];
-				if (failed !== undefined && error === undefined) error = `frame ${index + 1} failed: ${failed.slice(0, 120)}`;
+		// Why the requests that do not run are refused: none could (the frames could not be reserved),
+		// past the number allowed, or the connection closed under them (a policy close).
+		let refusal: ProtocolError | undefined;
+		if (toRun) {
+			try {
+				// The frames are reserved together, as a connection's block is, sized to them.
+				this.store.admission.reserveFrames({ ipKey, now, count: toRun });
+				attachment.frameLease = { day: new Date(now).toISOString().slice(0, 10), remaining: toRun };
+				writeAttachment(connection, attachment);
+			} catch (failure) {
+				refusal = errorToProtocol(failure);
 			}
-		} catch (failure) {
-			error = `frames not run: ${errorToProtocol(failure).message}`;
+		}
+		let ran = 0;
+		for (const line of lines) {
+			if (line.error !== undefined) {
+				note(line.error);
+				continue;
+			}
+			if (refusal === undefined && socket.readyState !== 1) refusal = { name: "denied", message: `${line.subject}: not run, as the connection the response ran on closed` };
+			if (refusal !== undefined || ran >= allowed) {
+				// A notification gets no error, here as on any connection (§1.1).
+				const why = refusal ?? { name: "denied", message: `${line.subject}: past the ${allowed} frames that a response to this call may run` };
+				if (line.id !== undefined && !isNotification(line.method, line.id)) note(protocolError(line.id, why));
+				continue;
+			}
+			ran += 1;
+			await this.processFrame(connection, line.text);
+			for (const reply of socket.errors.splice(0)) note(reply);
 		}
 		// Read cursors the frames moved are written as a closing connection's are.
 		const latest = connectionAttachment(connection);
 		if (latest?.reads) this.flushReads(latest, nowMs());
-		// Logged only: a registration's `reason` says why a verification or delivery failed, not a frame (§4.9.1).
-		if (error === undefined && lines.length > frames.length) error = `only the first ${frames.length} frames of an answer run`;
-		if (error !== undefined) console.warn(JSON.stringify({ event: "webhook_frames_failed", user_id: hook.userId, reason: error }));
+		if (errors.length) this.ctx.waitUntil(this.sendWebhookErrors(hook, identity, errors));
+	}
+
+	/**
+	 * One line of a response (runWebhookFrames): a frame, a JSON object with
+	 * a `method` (§1), with its `id` where it is a string, and its method as
+	 * an error's subject where it is short and plain; or a line that is not
+	 * a frame, with the error reply, without `id`, that a connection sending
+	 * it would get (parseFrame's).
+	 */
+	private webhookLine(text: string): { text: string; method: string; subject: string; id?: string; error?: undefined } | { error: Record<string, unknown> } {
+		let value: unknown;
+		try { value = JSON.parse(text); } catch { /* not a frame */ }
+		if (isObject(value) && typeof value.method === "string" && value.method.length > 0) {
+			const method = value.method;
+			return { text, method, subject: /^[A-Za-z0-9_:.-]{1,64}$/.test(method) ? method : "method", ...(typeof value.id === "string" ? { id: value.id } : {}) };
+		}
+		let protocol: ProtocolError = { name: "invalid_request", message: "Request must be an object" };
+		try {
+			parseFrame(text, {
+				maxFrameBytes: this.config.limits.maxFrameBytes, maxJsonDepth: this.config.limits.maxJsonDepth,
+				maxJsonNodes: this.config.limits.maxJsonNodes, maxRequestIdBytes: this.config.limits.maxRequestIdBytes,
+			});
+		} catch (error) {
+			if (error instanceof FrameError) protocol = error.protocol;
+		}
+		return { error: protocolError(undefined, protocol) };
+	}
+
+	/**
+	 * An error call (§4.9.4): after a response in which a request failed or
+	 * was refused, or which held a line that is not a frame, a `webhook`
+	 * call with only `server`, `you` and `errors`, the error replies (§1.1)
+	 * in the response's order. Signed as any call, with its own
+	 * `webhook-id`; never retried, its response ignored, and no `since`
+	 * moved. At most WEBHOOK_LIMITS.errorsPerCall errors, fewer where they
+	 * would pass callBytes (it MAY leave some out). Not charged to the day's
+	 * call allowances: at most one follows each call. Not sent to a webhook
+	 * removed or paused meanwhile. Never throws.
+	 */
+	private async sendWebhookErrors(hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; avatar?: string }, errors: readonly Record<string, unknown>[]): Promise<void> {
+		const keys = this.webhookSigning;
+		if (!keys || !errors.length) return;
+		try {
+			const current = this.store.webhooks?.all().find((entry) => entry.userId === hook.userId && entry.endpointId === hook.endpointId);
+			if (!current || current.state === "paused") return;
+			let kept = errors.slice(0, WEBHOOK_LIMITS.errorsPerCall);
+			const bodyOf = () => JSON.stringify({ method: "webhook", params: { server: current.server, you: webhookYou(identity), errors: kept } });
+			let body = bodyOf();
+			while (utf8Bytes(body) > WEBHOOK_LIMITS.callBytes && kept.length > 1) {
+				kept = kept.slice(0, Math.ceil(kept.length / 2));
+				body = bodyOf();
+			}
+			const outcome = await postWebhook({ url: current.url, endpointId: current.endpointId, msgId: newWebhookId("msg_"), body, keys, nowMs: nowMs() });
+			recordMetric(this.runtimeEnv.METRICS, "webhook", ["errors", String(outcome.status)], 1);
+		} catch (failure) {
+			console.warn(JSON.stringify({ event: "webhook_error_call_failed", reason: errorToProtocol(failure).message }));
+		}
 	}
 
 	/**

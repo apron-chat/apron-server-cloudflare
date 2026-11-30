@@ -59,12 +59,15 @@ export const WEBHOOK_LIMITS = {
 	 */
 	callBytes: 256 * 1024,
 	/**
-	 * Request frames a response body may hold that the server runs; the rest
-	 * are ignored. Two for each message a call may carry (messagesPerCall),
-	 * such as a reaction and a reply; they still run under the bot's own
-	 * rate limits.
+	 * Frames of a response body the server runs at least (framesAllowed):
+	 * two for each message a call may carry (messagesPerCall), such as a
+	 * reaction and a reply, and never fewer than two for each message the
+	 * call carries (§4.9.4). They still run under the bot's own rate limits;
+	 * each request past them is refused, and reported in an error call.
 	 */
 	framesPerResponse: 40,
+	/** Error replies an error call carries at most (§4.9.4: it MAY leave some out); it also stays within callBytes. */
+	errorsPerCall: 100,
 	/** Largest response body read, in bytes, as large as a call (callBytes); the frames past it are ignored. */
 	responseBytes: 256 * 1024,
 	/** How long a call or verification may take to answer (§4.9.4: 2xx within 30 seconds). */
@@ -76,6 +79,15 @@ export const WEBHOOK_LIMITS = {
 	/** Consecutive calls given up after which a webhook is `failing` and called no more until registered again. */
 	failingAfter: 5,
 } as const;
+
+/**
+ * The frames a response to a call of `messages` messages may run (§4.9.4:
+ * at least two, and two for each message the call carries):
+ * WEBHOOK_LIMITS.framesPerResponse, or two a message where that is more.
+ */
+export function framesAllowed(messages: number): number {
+	return Math.max(WEBHOOK_LIMITS.framesPerResponse, 2 * Math.max(0, Math.floor(messages)));
+}
 
 /** One signing key: its private key, and its public key as raw bytes and as `whpk_` text. */
 export interface WebhookSigningKey {

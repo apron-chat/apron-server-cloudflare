@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ConfigError, loadConfig } from "../src/config";
 import { storedReason } from "../src/store/webhooks";
 import {
-	base64Decode, base64Encode, checkVerificationResponse, describeOutcome, importWebhookSigningKey, newWebhookId, parseWebhookSigningKeys, retryDelay, signWebhook,
+	base64Decode, base64Encode, checkVerificationResponse, describeOutcome, framesAllowed, importWebhookSigningKey, newWebhookId, parseWebhookSigningKeys, retryDelay, signWebhook,
 	signWebhookToken, verificationResponse, verifyWebhookSignature, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX,
 } from "../src/webhook";
 
@@ -169,5 +169,15 @@ describe("a registration's reason (protocol §4.9.1)", () => {
 		expect(storedReason("2026-11-30T12:00:00.000Z frame 2 failed: A webhook token may only post")).toBe("");
 		expect(storedReason("2026-11-30T12:00:00.000Z only the first 40 frames of an answer run")).toBe("");
 		expect(storedReason("delivery: HTTP 404 from the URL")).toBe("delivery: HTTP 404 from the URL");
+	});
+});
+
+describe("frames a response may run (protocol §4.9.4)", () => {
+	it("are at least 40, and two for each message the call carries", () => {
+		expect(framesAllowed(0)).toBe(40);
+		expect(framesAllowed(1)).toBe(40);
+		expect(framesAllowed(20)).toBe(40);
+		expect(framesAllowed(21)).toBe(42);
+		expect(framesAllowed(25)).toBe(50);
 	});
 });

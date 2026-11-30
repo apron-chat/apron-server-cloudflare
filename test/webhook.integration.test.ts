@@ -92,8 +92,11 @@ async function disconnected(userId: string): Promise<void> {
 }
 
 type Hit = { url: string; headers: Headers; body: string; json: any };
-/** A call, not a verification (which is a webhook notification too, with a challenge). */
-const isCall = (hit: Hit) => hit.json?.method === 'webhook' && hit.headers.get('webhook-challenge') === null;
+/** A call, not a verification (which is a webhook notification too, with a challenge), nor an error call. */
+const isCall = (hit: Hit) => hit.json?.method === 'webhook' && hit.headers.get('webhook-challenge') === null && hit.json.params.errors === undefined;
+/** An error call (§4.9.4): a webhook call with `errors`. */
+const isErrorCall = (hit: Hit) => hit.json?.method === 'webhook' && hit.json.params.errors !== undefined;
+type FrameRunner = { runWebhookFrames(hook: unknown, identity: unknown, text: string, until: number, rooms?: string[], messages?: number): Promise<void> };
 
 /**
  * A stand-in for every outbound request: verifications are answered with
@@ -556,7 +559,7 @@ describe('webhook calls', () => {
 		} finally { owner.close(); bot.close(); }
 	});
 
-	it('runs the request frames a 2xx answer holds, as the bot, deduplicated, at most 40, recording a failure in error', async () => {
+	it('runs the request frames a 2xx answer holds, as the bot, deduplicated, at most 40, and reports what failed in an error call', async () => {
 		const ownerId = unique('answered');
 		const owner = await signedIn(ownerId);
 		// A `/role` bot, whose posting limit (100 a minute) lets all 40 frames post.
@@ -568,9 +571,16 @@ describe('webhook calls', () => {
 			JSON.stringify({ id: `react-${target}`, method: 'reactions', params: { room_id: 'general', message_id: target, emojis: ['👀'] } }),
 		].join('\r\n\n');
 		// Frames count whatever the Content-Type, and empty lines (CRLF, a trailing newline) are skipped (§1, §4.9.4).
-		const { hits } = await registered(bot, botId, url, {}, (hit) => new Response(`\n${frames(hit.json.params.messages[0].message_id)}\r\n\r\n`, { status: 200, headers: { 'Content-Type': 'text/plain' } }));
+		const { endpointId, hits } = await registered(bot, botId, url, {}, (hit) => isCall(hit)
+			? new Response(`\n${frames(hit.json.params.messages[0].message_id)}\r\n\r\n`, { status: 200, headers: { 'Content-Type': 'text/plain' } })
+			: new Response('ignored', { status: 500 }));
 		bot.close();
 		await disconnected(botId);
+		const run = (lines: string[], messages?: number) => runInDurableObject(stub(), async (instance) => {
+			const store = (instance as unknown as Runtime).store;
+			const hook = store.webhooks!.of(botId)[0];
+			await (instance as unknown as FrameRunner).runWebhookFrames(hook, store.accounts.get(botId), lines.join('\n'), Date.now() + 60_000, [], messages);
+		});
 		try {
 			const ask = async (id: string) => {
 				const posted = await request(owner, id, 'message', { room_id: 'general', body: { text: `@${botId} weather?`, mentions: [botId] } });
@@ -581,48 +591,108 @@ describe('webhook calls', () => {
 			const posted = await until(owner, (frame) => frame.method === 'message' && frame.params.from?.user_id === botId && frame.params.body?.text === 'Sunny, 21°C');
 			expect(posted.frame.params.reply_to).toEqual({ message_id: messageId });
 			await until(owner, (frame) => frame.method === 'reactions' && frame.params.message_id === messageId);
-			expect((await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0])).reason).toBeUndefined();
+			// Every frame worked: no error call.
+			expect(hits.filter(isErrorCall)).toEqual([]);
+			expect((await hookOf(botId, url))?.reason).toBeUndefined();
 			// The same frames again (a retried call) post nothing twice: the ids deduplicate them (§1.2).
 			const count = async () => runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ n: number }>(
 				"SELECT COUNT(*) AS n FROM message_state WHERE author_id = ?", botId).one().n);
 			const before = await count();
-			await runInDurableObject(stub(), async (instance) => {
-				const server = instance as unknown as { runWebhookFrames(hook: unknown, identity: unknown, text: string, until: number): Promise<void> };
-				const store = (instance as unknown as Runtime).store;
-				const hook = store.webhooks!.of(botId)[0];
-				await server.runWebhookFrames(hook, store.accounts.get(botId), frames(messageId), Date.now() + 60_000);
-			});
+			await run(frames(messageId).split('\r\n\n'));
 			expect(await count()).toBe(before);
-			// A frame the token may not send fails, and is kept in `error`; past 40 lines nothing runs.
-			await runInDurableObject(stub(), async (instance) => {
-				const server = instance as unknown as { runWebhookFrames(hook: unknown, identity: unknown, text: string, until: number): Promise<void> };
-				const store = (instance as unknown as Runtime).store;
-				const hook = store.webhooks!.of(botId)[0];
-				const lines = [JSON.stringify({ id: 'set', method: 'room_set', params: { room_id: 'general', title: 'Hijacked' } })];
-				for (let index = 0; index < 45; index++) lines.push(JSON.stringify({ id: `many-${index}`, method: 'message', params: { room_id: 'general', body: { text: `line ${index}` } } }));
-				await server.runWebhookFrames(hook, store.accounts.get(botId), lines.join('\n'), Date.now() + 60_000);
-			});
+			// A frame the token may not send fails; past 40 frames each request is refused. Both are
+			// reported in an error call right after, with the request's id (§4.9.4).
+			const lines = [JSON.stringify({ id: 'set', method: 'room_set', params: { room_id: 'general', title: 'Hijacked' } })];
+			for (let index = 0; index < 45; index++) lines.push(JSON.stringify({ id: `many-${index}`, method: 'message', params: { room_id: 'general', body: { text: `line ${index}` } } }));
+			await run(lines);
 			expect(await count()).toBe(before + 39);
-			// A frame's failure is no delivery's: the registration stays `on`, with no reason (§4.9.1).
-			const state = (await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0]));
+			await vi.waitFor(() => expect(hits.filter(isErrorCall)).toHaveLength(1));
+			const errorCall = hits.find(isErrorCall)!;
+			// Only server, you and errors: no attempt, since, token or records.
+			expect(Object.keys(errorCall.json.params).sort()).toEqual(['errors', 'server', 'you']);
+			expect(errorCall.json.params).toMatchObject({ server: 'wss://demo.test/ws', you: { user_id: botId, roles: ['bot'] } });
+			expect(errorCall.json.params.errors).toEqual([
+				{ id: 'set', error: { code: -32001, message: 'room_set: not allowed with a webhook token' } },
+				...[39, 40, 41, 42, 43, 44].map((index) => ({ id: `many-${index}`, error: { code: -32001, message: 'message: past the 40 frames that a response to this call may run' } })),
+			]);
+			// Signed as any call, with its own webhook-id.
+			const id = errorCall.headers.get('webhook-id')!;
+			expect(id).toMatch(/^msg_/);
+			expect(id).not.toBe(hits.find(isCall)!.headers.get('webhook-id'));
+			const timestamp = Number(errorCall.headers.get('webhook-timestamp'));
+			expect(await verifyWebhookSignature([await publicKey()], endpointId, id, timestamp, errorCall.body, errorCall.headers.get('webhook-signature')!)).toBe(true);
+			// Its response (500) is ignored and not retried, and a frame's failure is no delivery's:
+			// the registration stays `on`, with no reason (§4.9.1).
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(hits.filter(isErrorCall)).toHaveLength(1);
+			const state = await hookOf(botId, url);
 			expect(state).toMatchObject({ state: 'on' });
-			expect(state.reason).toBeUndefined();
-			// Notifications run too: typing reaches the room; one the token does not allow sets `error`.
-			await runInDurableObject(stub(), async (instance) => {
-				const server = instance as unknown as Runtime & { config: Record<string, unknown>; runWebhookFrames(hook: unknown, identity: unknown, text: string, until: number): Promise<void> };
+			expect(state?.reason).toBeUndefined();
+			// Notifications run too: typing reaches the room; one the token does not allow gets no error.
+			await runInDurableObject(stub(), (instance) => {
+				const server = instance as unknown as { config: Record<string, unknown> };
 				server.config = { ...server.config, activityEnabled: true };
-				const hook = server.store.webhooks!.of(botId)[0];
-				const lines = [
+			});
+			try {
+				await run([
 					JSON.stringify({ method: 'activity', params: { room_id: 'general', typing: 5 } }),
 					JSON.stringify({ method: 'activity', params: { room_id: 'private_elsewhere', typing: 5 } }),
-				];
-				await server.runWebhookFrames(hook, server.store.accounts.get(botId), lines.join('\n'), Date.now() + 60_000);
-				server.config = { ...server.config, activityEnabled: false };
-			});
+				]);
+			} finally {
+				await runInDurableObject(stub(), (instance) => {
+					const server = instance as unknown as { config: Record<string, unknown> };
+					server.config = { ...server.config, activityEnabled: false };
+				});
+			}
 			const typing = await until(owner, (frame) => frame.method === 'activity');
 			expect(typing.frame.params).toMatchObject({ room_id: 'general', from: { user_id: botId }, typing: 5 });
-			const after = (await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0]));
-			expect(after.reason).toBeUndefined();
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(hits.filter(isErrorCall)).toHaveLength(1);
+			// An error call carries no `since`, and moves none: the next call's is the last call's last_log_id.
+			await ask('second');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
+			const [firstCall, secondCall] = hits.filter(isCall).map((hit) => hit.json.params);
+			expect(secondCall.since).toBe(firstCall.last_log_id);
+		} finally { owner.close(); }
+	});
+
+	it('runs two frames for each message a call carries, and reports lines that are not frames, without an id', async () => {
+		const owner = await signedIn(unique('lines'));
+		// A `/role` bot, whose posting limit (100 a minute) lets 50 frames post.
+		const { peer: bot, botId } = await roleBot();
+		const url = `https://bot.example/lines/${crypto.randomUUID()}`;
+		const { hits } = await registered(bot, botId, url);
+		bot.close();
+		await disconnected(botId);
+		const count = async () => runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ n: number }>(
+			"SELECT COUNT(*) AS n FROM message_state WHERE author_id = ?", botId).one().n);
+		try {
+			const before = await count();
+			const lines = [
+				'not json',
+				'[1]',
+				JSON.stringify({ id: 'no-method' }),
+				// A request that fails gets the message any connection would get.
+				JSON.stringify({ id: 'empty', method: 'message', params: { room_id: 'general', body: { text: '' } } }),
+			];
+			for (let index = 0; index < 52; index++) lines.push(JSON.stringify({ id: `pair-${index}`, method: 'message', params: { room_id: 'general', body: { text: `pair ${index}` } } }));
+			// A call of 25 messages runs 50 frames (§4.9.4: at least two for each message it carries).
+			await runInDurableObject(stub(), async (instance) => {
+				const store = (instance as unknown as Runtime).store;
+				const hook = store.webhooks!.of(botId)[0];
+				await (instance as unknown as FrameRunner).runWebhookFrames(hook, store.accounts.get(botId), lines.join('\n'), Date.now() + 60_000, [], 25);
+			});
+			expect(await count()).toBe(before + 49);
+			await vi.waitFor(() => expect(hits.filter(isErrorCall)).toHaveLength(1));
+			const { errors } = hits.find(isErrorCall)!.json.params;
+			expect(errors).toEqual([
+				{ error: { code: -32700, message: 'Parse error' } },
+				{ error: { code: -32600, message: 'Request must be an object' } },
+				{ error: { code: -32600, message: 'Method must be a non-empty string' } },
+				{ id: 'empty', error: { code: -32602, message: expect.any(String) } },
+				...[49, 50, 51].map((index) => ({ id: `pair-${index}`, error: { code: -32001, message: 'message: past the 50 frames that a response to this call may run' } })),
+			]);
+			expect(errors[3].error.message).not.toMatch(/webhook/);
 		} finally { owner.close(); }
 	});
 
@@ -957,8 +1027,10 @@ describe('call token rooms', () => {
 			expect(answer.frame.params).toMatchObject({ room_id: thread, reply_to: { message_id: asked }, body: { text: 'answered in the thread' } });
 			await vi.waitFor(async () => expect(await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ n: number }>(
 				"SELECT COUNT(*) AS n FROM reaction_state WHERE message_id = ? AND user_id = ?", asked, botId).one().n)).toBe(1));
-			// The room the call did not carry is refused.
-			await new Promise((resolve) => setTimeout(resolve, 200));
+			// The room the call did not carry is refused, and reported in an error call.
+			await vi.waitFor(() => expect(hits.filter(isErrorCall).map((hit) => hit.json.params.errors)).toEqual([
+				[{ id: `stray-${asked}`, error: { code: -32001, message: "message: a webhook token acts only in the bot's rooms and the rooms its call listed" } }],
+			]));
 			expect(await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ n: number }>(
 				"SELECT COUNT(*) AS n FROM message_state WHERE room_id = ?", elsewhere).one().n)).toBe(0);
 
