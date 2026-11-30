@@ -57,10 +57,15 @@ export const WEBHOOK_LIMITS = {
 	 * calls (recipes/bot.md).
 	 */
 	callBytes: 256 * 1024,
-	/** Request frames a response body may hold that the server runs; the rest are ignored. */
-	framesPerResponse: 10,
-	/** Largest response body read, in bytes; the frames past it are ignored. */
-	responseBytes: 64 * 1024,
+	/**
+	 * Request frames a response body may hold that the server runs; the rest
+	 * are ignored. Two for each message a call may carry (messagesPerCall),
+	 * such as a reaction and a reply; they still run under the bot's own
+	 * rate limits.
+	 */
+	framesPerResponse: 40,
+	/** Largest response body read, in bytes, as large as a call (callBytes); the frames past it are ignored. */
+	responseBytes: 256 * 1024,
 	/** How long a call or verification may take to answer (§4.9.4: 2xx within 30 seconds). */
 	timeoutMs: 30_000,
 	/** Delays before each retry of a call or verification that timed out, could not connect, or got 429 or 5xx. */

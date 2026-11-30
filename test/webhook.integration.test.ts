@@ -57,6 +57,28 @@ async function botOf(owner: Peer): Promise<{ token: string; peer: Peer; botId: s
 	return { token, peer, botId: you.user_id };
 }
 
+/**
+ * A registered user an admin made a bot (`/role <user_id> bot`): it holds a
+ * role, so it posts under the trusted limits, unlike an owner's bot.
+ */
+async function roleBot(): Promise<{ peer: Peer; botId: string }> {
+	const botId = unique('rolebot');
+	// An invite token, as `/invite-token` keeps it: only its SHA-256.
+	const token = `apron_invite_${'A'.repeat(11)}${crypto.randomUUID().replace(/-/g, '')}`;
+	const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token)))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+	await runInDurableObject(stub(), async (instance, state) => {
+		const runtime = instance as unknown as Runtime;
+		runtime.store.accounts.createInvited({ userId: botId, name: `${botId} bot`, now: Date.now(), ipKey: `ip-${botId}` });
+		runtime.store.accounts.setRole({ userId: botId, role: 'bot' });
+		await state.storage.put(`invite-token:${digest}`, { v: 1, userId: botId });
+		await state.storage.put(`invite:${botId}`, { v: 1, tokenKey: `invite-token:${digest}` });
+	});
+	const peer = await connect(null);
+	await peer.next();
+	expect((await request(peer, 'auth', 'auth', { scheme: 'token', token })).result.you).toMatchObject({ user_id: botId, roles: ['bot'] });
+	return { peer, botId };
+}
+
 /** Waits until the object counts none of a user's connections, once they closed. */
 async function disconnected(userId: string): Promise<void> {
 	await vi.waitFor(async () => {
@@ -470,10 +492,11 @@ describe('webhook calls', () => {
 		} finally { owner.close(); bot.close(); }
 	});
 
-	it('runs the request frames a 2xx answer holds, as the bot, deduplicated, at most 10, recording a failure in error', async () => {
+	it('runs the request frames a 2xx answer holds, as the bot, deduplicated, at most 40, recording a failure in error', async () => {
 		const ownerId = unique('answered');
 		const owner = await signedIn(ownerId);
-		const { peer: bot, botId } = await botOf(owner);
+		// A `/role` bot, whose posting limit (100 a minute) lets all 40 frames post.
+		const { peer: bot, botId } = await roleBot();
 		const url = `https://bot.example/answer/${crypto.randomUUID()}`;
 		// The bot answers each call in its response: a reply and a reaction, one frame a line.
 		const frames = (target: string) => [
@@ -506,16 +529,16 @@ describe('webhook calls', () => {
 				await server.runWebhookFrames(hook, store.accounts.get(botId), frames(messageId), Date.now() + 60_000);
 			});
 			expect(await count()).toBe(before);
-			// A frame the token may not send fails, and is kept in `error`; past 10 lines nothing runs.
+			// A frame the token may not send fails, and is kept in `error`; past 40 lines nothing runs.
 			await runInDurableObject(stub(), async (instance) => {
 				const server = instance as unknown as { runWebhookFrames(hook: unknown, identity: unknown, text: string, until: number): Promise<void> };
 				const store = (instance as unknown as Runtime).store;
 				const hook = store.webhooks!.of(botId)[0];
 				const lines = [JSON.stringify({ id: 'set', method: 'room_set', params: { room_id: 'general', title: 'Hijacked' } })];
-				for (let index = 0; index < 12; index++) lines.push(JSON.stringify({ id: `many-${index}`, method: 'message', params: { room_id: 'general', body: { text: `line ${index}` } } }));
+				for (let index = 0; index < 45; index++) lines.push(JSON.stringify({ id: `many-${index}`, method: 'message', params: { room_id: 'general', body: { text: `line ${index}` } } }));
 				await server.runWebhookFrames(hook, store.accounts.get(botId), lines.join('\n'), Date.now() + 60_000);
 			});
-			expect(await count()).toBe(before + 9);
+			expect(await count()).toBe(before + 39);
 			const state = (await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0]));
 			expect(state.error).toMatch(/frame 1 failed: A webhook token may only post, react, show typing and read history/);
 			expect(state.state).toBe('on');
@@ -537,6 +560,54 @@ describe('webhook calls', () => {
 			expect(after.error).toMatch(/frame 2 failed: A webhook token acts only in the bot's rooms/);
 		} finally { owner.close(); }
 	});
+
+	it('runs a reaction and a reply for each of a full call\'s 20 messages from one answer', async () => {
+		const owner = await signedIn(unique('pairs'));
+		// A `/role` bot: 42 posts a minute are within its posting limit, not an owner's bot's 20.
+		const { peer: bot, botId } = await roleBot();
+		// A slow answer to the first call, so the mentions after it wait and come together in one call.
+		let hold = true;
+		const answer = (hit: Hit) => (hit.json.params.messages as Array<{ message_id: string }>).flatMap(({ message_id }) => [
+			JSON.stringify({ id: `eyes-${message_id}`, method: 'reactions', params: { room_id: 'general', message_id, emojis: ['👀'] } }),
+			JSON.stringify({ id: `reply-${message_id}`, method: 'message', params: { room_id: 'general', reply_to: { message_id }, body: { text: `on it: ${message_id}` } } }),
+		]).join('\n');
+		const { hits } = await registered(bot, botId, `https://bot.example/pairs/${crypto.randomUUID()}`, {}, async (hit) => {
+			if (hold) {
+				hold = false;
+				await new Promise((resolve) => setTimeout(resolve, 2_500));
+			}
+			return new Response(answer(hit), { status: 200 });
+		});
+		bot.close();
+		await disconnected(botId);
+		// Several posters, to stay under each one's posting limit.
+		const posters = [owner, await signedIn(unique('pairposter')), await signedIn(unique('pairposter')), await signedIn(unique('pairposter'))];
+		const mention = async (index: number) => {
+			const reply = await request(posters[index % posters.length], `pair-${index}`, 'message', { room_id: 'general', body: { text: `@${botId} ${index}`, mentions: [botId] } });
+			expect(reply.error).toBeUndefined();
+			return reply.result.message_id as string;
+		};
+		try {
+			await mention(posters.length * 10);
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			const asked: string[] = [];
+			for (let index = 0; index < 20; index++) asked.push(await mention(index));
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2), { timeout: 10_000 });
+			expect(hits.filter(isCall)[1].json.params.messages.map((message: { message_id: string }) => message.message_id)).toEqual(asked);
+			// All 40 frames run: every message gets its reaction and its reply.
+			const answered = () => runInDurableObject(stub(), (_instance, state) => ({
+				replies: state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM message_state WHERE author_id = ?", botId).one().n,
+				reacted: state.storage.sql.exec<{ message_id: string }>("SELECT message_id FROM reaction_state WHERE user_id = ?", botId).toArray().map((row) => row.message_id),
+			}));
+			await vi.waitFor(async () => {
+				const { replies, reacted } = await answered();
+				expect(replies).toBe(21);
+				expect(reacted).toEqual(expect.arrayContaining(asked));
+				expect(reacted).toHaveLength(21);
+			});
+			expect((await hookOf(botId, hits.filter(isCall)[1].url))?.error).toBeUndefined();
+		} finally { for (const poster of posters) poster.close(); }
+	}, 30_000);
 
 	it('retries a 503 with the same webhook-id and a higher attempt, removes a 410, and fails 4xx at once', async () => {
 		const owner = await signedIn(unique('retried'));

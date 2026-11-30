@@ -301,8 +301,9 @@ within it:
   with no wait, coalescing or mute. Each call carries the messages, their
   rooms and users with `roles`, the replied-to message, and a 15-minute
   token that signs in as the bot to post, react, show typing and read
-  history in its rooms. The bot may answer with up to 10 frames, requests
-  or notifications, which run as it with only that token's powers. The
+  history in its rooms. The bot may answer with up to 40 frames, requests
+  or notifications, which run as it with only that token's powers and
+  within its ordinary rate limits. The
   state is `verifying`, `on`, `paused` (by its owner) or `failing`, with
   the last failure in `error`; registering again while `verifying` or
   `failing` verifies again. Webhooks do not lapse; a bot with one is not signed out
