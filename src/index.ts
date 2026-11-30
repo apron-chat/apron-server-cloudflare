@@ -2059,7 +2059,7 @@ interface WebhookItem {
 	/**
 	 * A room change's logged membership, the record that called the webhook
 	 * (§4.9.4): a full call carries it in `memberships`, and its `log_id` is
-	 * within the call's bounds, or is a knock's `latest_log_id`.
+	 * within the call's bounds, or is a thin call's `latest_log_id`.
 	 */
 	membership?: Record<string, unknown> & { log_id: string };
 	joined?: unknown[];
@@ -8196,7 +8196,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		queue.gap = false;
 		queue.skipped = 0;
 		// The next call says where this one ended, delivered or not, so a bot that missed it catches up:
-		// a full call's `last_log_id`, a knock's `latest_log_id` (§4.9.4).
+		// a full call's `last_log_id`, a thin call's `latest_log_id` (§4.9.4).
 		const marker = hook.mode === "thin" ? newest : latest;
 		if (marker !== undefined) queue.since = marker;
 		const msgId = newWebhookId("msg_");
@@ -8418,11 +8418,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * `/webhook` (recipes/bot.md, owner controls): the sender's bot's webhooks
-	 * (`bot_<owner>`), each with its url, `endpoint_id`, scopes, format,
-	 * state, and last error; `pause` stops them calling and their tokens
-	 * signing in, keeping their settings (the bot's push_register then
-	 * answers `failing`, "paused"); `resume` verifies them again before they
-	 * call; `remove` deletes them. Pausing or removing closes the bot's
+	 * (`bot_<owner>`), each with its url, `endpoint_id`, triggers, mode,
+	 * state, and while `verifying` or `failing` its reason, in prose for
+	 * people; `pause` stops them calling and their tokens signing in,
+	 * keeping their settings (the bot's push_register then answers
+	 * `paused`); `resume` verifies them again before they call; `remove`
+	 * deletes them. Pausing or removing closes the bot's
 	 * connections signed in with a call's token. Shown in a `~private` notice.
 	 */
 	private webhookCommand(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, action: WebhookAction): void {
@@ -8453,7 +8454,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const verb = { show: "", pause: "Paused. ", resume: "Resumed; each is verified again before it calls. ", remove: "Removed. " }[action];
 		for (const hook of action === "remove" ? hooks : webhooks.of(botId, now)) {
-			const why = hook.reason && (hook.state === "verifying" || hook.state === "failing") ? `; ${hook.reason}` : "";
+			// The reason as prose, for people: "delivery: HTTP 503 from the URL" reads "the last delivery failed: HTTP 503 from the URL".
+			const reason = hook.reason && (hook.state === "verifying" || hook.state === "failing") ? hook.reason : undefined;
+			const split = reason?.indexOf(": ") ?? -1;
+			const why = reason === undefined ? "" : split > 0 ? `; the last ${reason.slice(0, split)} failed: ${reason.slice(split + 2)}` : `; ${reason}`;
 			lines.push(`- ${hook.url} (\`${hook.endpointId}\`): ${hook.state}, called for ${scopeNames(hook.triggers).join(", ")}, mode ${hook.mode}${why}`);
 		}
 		this.sendNotice(socket, roomId, [`${verb}Your bot's webhooks (\`${botId}\`):`, ...lines].join("\n"));

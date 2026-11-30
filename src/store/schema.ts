@@ -91,7 +91,7 @@ export const PUSH_FAILURE_COLUMN_PROBE = "SELECT failure FROM push_subscriptions
 /**
  * Webhook registrations (protocol §4.9.4, push kind `webhook`; webhooks.ts),
  * keyed by user and endpoint, with each one's `endpoint_id`, the server
- * address its calls name, its scopes, format, state and last error. At most
+ * address its calls name, its triggers (`wake`), mode (`format`), state and reason (`error`). At most
  * WEBHOOK_LIMITS.perServer rows, all read at once, so no index. Additive,
  * without a new schema version (a rollback to code without it keeps every
  * other table, and ignores this one): in SCHEMA_DDL for a new object, and

@@ -774,6 +774,8 @@ describe('webhook calls', () => {
 			expect((await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0])).state).toBe('failing');
 			await new Promise((resolve) => setTimeout(resolve, 100));
 			expect(calls()).toHaveLength(3);
+			// The owner's /webhook says it in prose.
+			expect((await command(owner, 'show', '/webhook')).notice!.params.body.text).toContain(': failing, called for mentions, replies, private, mode full; the last delivery failed: HTTP 404 from the URL');
 			// Registering again shows it, and verifies the url again: `failing` until that passes (§4.9.1).
 			const back = await again(token);
 			try {
