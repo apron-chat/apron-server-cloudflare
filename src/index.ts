@@ -36,7 +36,7 @@ import { looksLikeUploadToken, signUploadToken, verifyUploadToken } from "./uplo
 import { AUTH_SECRET_BYTES, base64UrlDecode, base64UrlEncode, sendWebPush, validP256PublicKey, type VapidKeys } from "./webpush";
 import {
 	describeOutcome, importWebhookSigningKey, newChallenge, newWebhookId, postWebhook, retryableOutcome, retryDelay, checkVerificationResponse,
-	signWebhookToken, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, WEBHOOK_LIMITS, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX, WEBHOOK_TOKEN_TTL_MS,
+	signWebhookToken, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, MAX_WEBHOOK_TOKEN_ROOMS, WEBHOOK_LIMITS, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX, WEBHOOK_TOKEN_TTL_MS,
 	type WebhookOutcome, type WebhookSigningKey,
 } from "./webhook";
 import { extractClientIp, hashIpKey, hashIpv6PrefixKey, stripForwardingHeaders } from "./ip";
@@ -122,6 +122,7 @@ import {
 	ROOM_ID,
 	seenStands,
 	type StoredCredential,
+	type StoredIdentity,
 	WAKE_SCOPES,
 } from "./domain";
 import { arity, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, requiredUserId, roomIdArgs, stripMention, userIdArg, usageError, type InviteUses, type IssuableUserId, type PasskeyNumber, type RoomIdArg, type UserIdArg } from "./commands/args";
@@ -1822,20 +1823,58 @@ function passkeyCredentialParam(params: Record<string, unknown>, action: "regist
 	return credential;
 }
 
-/** The wire identity (section 3.3); the internal quota tier stays private. */
+/** The wire identity (section 3.3), as a recorded object; the internal quota tier stays private. */
 function publicIdentity(attachment: ConnectionAttachment): { user_id: string; name?: string } | null {
-	const identity = identityOf(attachment);
-	return identity ? { user_id: identity.user_id, ...(identity.name ? { name: identity.name } : {}) } : null;
+	const facts = attachmentFacts(attachment);
+	return facts && userObject(facts, "recorded");
 }
 
 /**
- * A connection's user as a current object (§3.3): `you`, `new`, and room
- * `members` and `users`, which carry `avatar` (§4.8.7). Recorded objects,
- * such as a message's `from`, use publicIdentity and never do.
+ * How much of a user a user object carries (§3.3.1): `recorded`, the user
+ * as a record keeps them (`user_id` and `name`, such as a message's
+ * `from`); `current`, the user now (`avatar` too, §4.8.7, and a
+ * registered user's `roles`, `[]` when none, §3.3.4), as `new` and
+ * notifications carry them; `complete`, every profile field this server
+ * publishes (`ext` too, §4.13), as `you` in results, room `users` and a
+ * webhook call's `users` carry them.
  */
-function currentUser(attachment: ConnectionAttachment): PublicUser | null {
-	const identity = publicIdentity(attachment);
-	return identity && attachment.avatar ? { ...identity, avatar: attachment.avatar } : identity;
+type UserDetail = "recorded" | "current" | "complete";
+
+/** What is known of a user, from a connection or an identity row: `roles` only for a registered user. */
+interface UserFacts {
+	user_id: string;
+	name?: string;
+	avatar?: string;
+	roles?: readonly string[];
+	ext?: Record<string, unknown>;
+}
+
+/** A user object at a detail level (UserDetail), the one place that decides what each level carries. */
+function userObject(facts: UserFacts, detail: UserDetail): PublicUser {
+	const user: PublicUser = { user_id: facts.user_id, ...(facts.name ? { name: facts.name } : {}) };
+	if (detail === "recorded") return user;
+	if (facts.avatar) user.avatar = facts.avatar;
+	if (facts.roles) user.roles = [...facts.roles];
+	if (detail === "complete" && facts.ext && Object.keys(facts.ext).length) user.ext = facts.ext;
+	return user;
+}
+
+/** A connection's user as UserFacts, from its attachment; null before it signs in. */
+function attachmentFacts(attachment: ConnectionAttachment): UserFacts | null {
+	const identity = identityOf(attachment);
+	if (!identity) return null;
+	return {
+		user_id: identity.user_id, ...(identity.name ? { name: identity.name } : {}), ...(attachment.avatar ? { avatar: attachment.avatar } : {}),
+		...(attachment.tier === "registered" ? { roles: attachment.roles ?? [] } : {}), ...(attachment.ext ? { ext: attachment.ext } : {}),
+	};
+}
+
+/** A stored identity as UserFacts: a registered user, so with `roles`. */
+function storedFacts(stored: StoredIdentity): UserFacts {
+	return {
+		user_id: stored.userId, ...(stored.name ? { name: stored.name } : {}), ...(stored.avatar ? { avatar: stored.avatar } : {}),
+		roles: stored.roles, ...(stored.ext ? { ext: stored.ext } : {}),
+	};
 }
 
 /** Whether a connection's user is registered and has a role (§3.3), from its attachment. */
@@ -2006,7 +2045,11 @@ function scopeNames(mask: number): string[] {
 	return Object.entries(WAKE_SCOPES).flatMap(([name, bit]) => mask & bit ? [name] : []);
 }
 
-/** One thing a webhook call carries: a new message and the scopes it matched, or a change to the account's rooms (§4.2.3). */
+/**
+ * One thing a webhook call carries: a new message and every trigger it may
+ * match (§4.9.4 `matches`, `joined` before membership is checked as the call
+ * is made), or a change to the account's rooms (§4.2.3).
+ */
 interface WebhookItem {
 	message?: MessageSnapshot;
 	reasons?: number;
@@ -7823,14 +7866,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * The webhooks a registered user's new message calls (§4.9.4): each
-	 * registration that is `on`, not the sender's, whose scopes the message
-	 * matches (`mentions` of the bot, `replies` to it, by the replied-to
-	 * author the push wake looked up, `private`, `joined`), whatever
-	 * connections the bot has open (§4.9.4: a connection signed in with a
-	 * call's token among them). Membership, for a private room and for
-	 * `joined`, is checked as the call is made. None of the person-oriented
-	 * waits, holds, coalescing, mutes or `dnd`. From memory: no SQL unless a
-	 * webhook may be called.
+	 * registration that is `on`, not the sender's (§4.9.2: a user's own
+	 * messages match no trigger but `records`, which this server does not
+	 * offer), one of whose triggers the message matches (`mentions` of the
+	 * bot, `replies` to it, by the replied-to author the push wake looked
+	 * up, `private`, `joined`), whatever connections the bot has open
+	 * (§4.9.4: a connection signed in with a call's token among them). The
+	 * call's `matches` lists every trigger the message matches, chosen or
+	 * not, so each is worked out here. Membership, for a private room and
+	 * for `joined`, is checked as the call is made. None of the
+	 * person-oriented waits, holds, coalescing, mutes or `dnd`. From memory:
+	 * no SQL unless a webhook may be called.
 	 */
 	private webhookFor(message: MessageSnapshot, replyAuthor: () => string | null): void {
 		const webhooks = this.store.webhooks;
@@ -7846,12 +7892,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const mentions = new Set(Array.isArray(message.body?.mentions) ? (message.body.mentions as unknown[]).filter((id): id is string => typeof id === "string") : []);
 		const replying = message.reply_to?.message_id !== undefined;
 		for (const hook of live) {
-			let why = 0;
-			if (hook.triggers & WAKE_SCOPES.mentions && mentions.has(hook.userId)) why |= WAKE_SCOPES.mentions;
-			if (hook.triggers & WAKE_SCOPES.private && isPrivateRoomId(message.room_id)) why |= WAKE_SCOPES.private;
-			if (hook.triggers & WAKE_SCOPES.joined) why |= WAKE_SCOPES.joined;
-			if (hook.triggers & WAKE_SCOPES.replies && replying && replyAuthor() === hook.userId) why |= WAKE_SCOPES.replies;
-			if (!why) continue;
+			// `joined` and `private` stand until membership is checked, as the call is made.
+			let why = WAKE_SCOPES.joined;
+			if (mentions.has(hook.userId)) why |= WAKE_SCOPES.mentions;
+			if (isPrivateRoomId(message.room_id)) why |= WAKE_SCOPES.private;
+			// The replied-to author is looked up once, and only for a reply that may call a webhook.
+			if (replying && (why & hook.triggers || hook.triggers & WAKE_SCOPES.replies) && replyAuthor() === hook.userId) why |= WAKE_SCOPES.replies;
+			if (!(why & hook.triggers)) continue;
 			// Matched but not sent (§4.9.4): the next call leaves `since` out. Membership is
 			// not checked for that, so a `private` or `joined` match may leave it out needlessly.
 			if (!webhookCallable(hook)) {
@@ -7946,27 +7993,26 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 	}
 
-	/** A user object with its `roles` for a call (§4.9.4), from a connection of theirs, else their identity row. */
+	/**
+	 * A user as a call's `users` carry them (§4.9.4): their complete current
+	 * object (userOf), from a connection of theirs, else their identity row,
+	 * looked up once a call.
+	 */
 	private webhookUser(userId: string, known: Map<string, PublicUser | null>): PublicUser | null {
 		if (known.has(userId)) return known.get(userId)!;
-		let user: PublicUser | null = null;
-		const peer = this.connectionsOf(userId)[0];
-		const state = peer ? connectionAttachment(peer) : null;
-		if (state?.userId === userId) {
-			user = { user_id: userId, ...(state.name ? { name: state.name } : {}), roles: state.roles ?? [] };
-		} else if (!isGuestId(userId)) {
-			const stored = this.store.accounts.get(userId);
-			if (stored) user = { user_id: userId, name: stored.name, roles: stored.roles };
-		}
+		const user = this.userOf(userId, "complete")?.user ?? null;
 		known.set(userId, user);
 		return user;
 	}
 
-	/** A message as a call carries it: as recorded, its sender's `from` with `roles`, and terminal output put back where cached. */
+	/**
+	 * A message as a call carries it: as recorded, its `from` included
+	 * (§3.3.1: the bot reads `roles` from the call's `users`), terminal
+	 * output put back where cached; its sender is looked up for `users`.
+	 */
 	private webhookMessage(message: MessageSnapshot, users: Map<string, PublicUser | null>): Record<string, unknown> {
-		const { from, ...rest } = hasOutputRef(message) ? withTerminalOutputs(message, (key) => this.cachedOutput(key)) : message;
-		const sender = this.webhookUser(from.user_id, users);
-		return { ...rest, from: { user_id: from.user_id, ...(from.name !== undefined ? { name: from.name } : {}), ...(sender?.roles ? { roles: sender.roles } : {}) } };
+		this.webhookUser(message.from.user_id, users);
+		return { ...(hasOutputRef(message) ? withTerminalOutputs(message, (key) => this.cachedOutput(key)) : message) };
 	}
 
 	/**
@@ -7975,10 +8021,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * bounds); 3xx and other 4xx are not retried, and 410 removes the
 	 * registration. Only what the bot may see is sent: a private room's
 	 * messages to its members, and `joined` for a room it or its parent is
-	 * joined to. Charged to the day's allowances as it is made, delivered or
-	 * not; one past them is skipped, and counted in the next call's
-	 * `skipped`. A 2xx body's frames run as the bot (runWebhookFrames). Calls
-	 * given up in a row past WEBHOOK_LIMITS.failingAfter make it `failing`.
+	 * joined to; a message goes when one of the registration's triggers is
+	 * among those it matches, and `matches` lists them all. A `thin` call
+	 * carries, besides the fields of every call, `latest_log_id` and
+	 * `rooms`, each room with a record that called the webhook with only its
+	 * `room_id` and `latest_log_id`. The call's token acts in the rooms the
+	 * call lists in `rooms` (those of its messages), at most
+	 * MAX_WEBHOOK_TOKEN_ROOMS: records in rooms past that wait for the next
+	 * call. Charged to the day's allowances as it is made, delivered or not;
+	 * one past them is skipped, and counted in the next call's `skipped`. A
+	 * 2xx body's frames run as the bot (runWebhookFrames). Calls given up in
+	 * a row past WEBHOOK_LIMITS.failingAfter make it `failing`.
 	 */
 	private async callWebhook(hook: WebhookRecord, items: WebhookItem[], queue: WebhookQueue): Promise<void> {
 		const webhooks = this.store.webhooks;
@@ -7993,43 +8046,60 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (!records.has(roomId)) records.set(roomId, this.store.rooms.get(roomId, now));
 			return records.get(roomId) ?? null;
 		};
-		const wake: Record<string, string[]> = {};
+		// Each message's triggers, all it matches (§4.9.4), several snapshots of one combined.
+		const matched = new Map<string, number>();
 		const messages: MessageSnapshot[] = [];
 		// The bot's own memberships that called it, each once, by log_id.
 		const memberships = new Map<string, Record<string, unknown> & { log_id: string }>();
 		const joined: unknown[] = [];
 		const left: unknown[] = [];
 		const listed: unknown[] = [];
-		// The newest record that called the webhook, room changes' memberships included (a knock's `latest_log_id`).
+		// The newest record that called the webhook, room changes' memberships included (a thin call's `latest_log_id`).
 		let newest: string | undefined;
-		for (const item of items) {
+		// The rooms the call lists in `rooms`, which its token names (§4.9.4), with the newest record of each.
+		const callRooms = new Map<string, string>();
+		const noteRoom = (roomId: string, logId: string) => {
+			if (laterLogId(logId, callRooms.get(roomId))) callRooms.set(roomId, logId);
+		};
+		for (const [index, item] of items.entries()) {
+			const message = item.message;
+			let why = item.reasons ?? 0;
+			if (message) {
+				if (isPrivateRoomId(message.room_id) && !rooms.has(message.room_id)) continue;
+				if (why & WAKE_SCOPES.joined) {
+					const parent = roomOf(message.room_id)?.parent_room_id;
+					if (!rooms.has(message.room_id) && !(parent !== undefined && rooms.has(parent))) why &= ~WAKE_SCOPES.joined;
+				}
+				if (!(why & hook.triggers)) continue;
+			}
+			// A room the token cannot name too: this and what follows wait for the next call.
+			const roomId = message?.room_id ?? (hook.mode === "thin" && typeof item.membership?.room_id === "string" ? item.membership.room_id : undefined);
+			if (roomId !== undefined && !callRooms.has(roomId) && callRooms.size >= MAX_WEBHOOK_TOKEN_ROOMS) {
+				queue.items.unshift(...items.slice(index));
+				items = items.slice(0, index);
+				break;
+			}
 			if (item.membership) {
 				memberships.set(item.membership.log_id, item.membership);
 				if (laterLogId(item.membership.log_id, newest)) newest = item.membership.log_id;
+				if (roomId !== undefined) noteRoom(roomId, item.membership.log_id);
 			}
 			if (item.joined) joined.push(...item.joined);
 			if (item.left) left.push(...item.left);
 			if (item.users) listed.push(...item.users);
-			const message = item.message;
 			if (!message) continue;
-			let why = item.reasons ?? 0;
-			if (isPrivateRoomId(message.room_id) && !rooms.has(message.room_id)) continue;
-			if (why & WAKE_SCOPES.joined) {
-				const parent = roomOf(message.room_id)?.parent_room_id;
-				if (!rooms.has(message.room_id) && !(parent !== undefined && rooms.has(parent))) why &= ~WAKE_SCOPES.joined;
-			}
-			if (!why) continue;
 			messages.push(message);
-			wake[message.message_id] = scopeNames(why);
+			matched.set(message.message_id, (matched.get(message.message_id) ?? 0) | why);
 			if (laterLogId(message.log_id, newest)) newest = message.log_id;
+			noteRoom(message.room_id, message.log_id);
 		}
 		if (!messages.length && !joined.length && !left.length) return;
 		const you = webhookYou(identity);
 		const expires = now + WEBHOOK_TOKEN_TTL_MS;
-		// The token acts in the bot's rooms and in those of the messages that called it, such as a
-		// public room it has not joined where it was mentioned (§3.5.1: posting needs no join).
-		const callRooms = [...new Set(messages.map((message) => message.room_id))];
-		const token = await signWebhookToken(keys[0], { userId: identity.userId, createdMs: identity.createdMs ?? 0, expiresMs: expires, roomIds: callRooms });
+		// The token acts in the bot's rooms and in those the call lists, such as a public room it
+		// has not joined where it was mentioned (§3.5.1: posting needs no join).
+		const tokenRooms = [...callRooms.keys()];
+		const token = await signWebhookToken(keys[0], { userId: identity.userId, createdMs: identity.createdMs ?? 0, expiresMs: expires, roomIds: tokenRooms });
 		// Left out after records that matched were not sent (§4.9.4); taken from the queue once the call is charged.
 		const since = queue.gap ? undefined : queue.since;
 		const skipped = queue.skipped;
@@ -8041,9 +8111,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const latest = bounds.reduce<string | undefined>((high, id) => laterLogId(id, high) ? id : high, undefined);
 		let fields: Record<string, unknown>;
 		if (hook.mode === "thin") {
-			fields = { ...(newest !== undefined ? { latest_log_id: newest } : {}), token, token_expires: String(expires), ...(skipped ? { skipped } : {}) };
+			// Each room as `room_list` lists its head (§4.2.1), read as the call is made; a room
+			// gone meanwhile shows its newest record that called the webhook.
+			const thinRooms = [...callRooms].map(([roomId, logId]) => {
+				const head = roomOf(roomId)?.latest_log_id;
+				return { room_id: roomId, latest_log_id: head !== undefined && laterLogId(head, logId) ? head : logId };
+			});
+			fields = {
+				...(newest !== undefined ? { latest_log_id: newest } : {}), token, token_expires: String(expires), ...(skipped ? { skipped } : {}),
+				...(thinRooms.length ? { rooms: thinRooms } : {}),
+			};
 		} else {
-			const users = new Map<string, PublicUser | null>([[identity.userId, you]]);
+			const users = new Map<string, PublicUser | null>([[identity.userId, null]]);
 			const bare: Array<Record<string, unknown>> = [];
 			const out = messages.map((message) => {
 				const shown = this.webhookMessage(message, users);
@@ -8057,17 +8136,25 @@ export class ApronDemoServer extends DurableObject<Env> {
 				}
 				return shown;
 			});
-			const roomList = [...new Set(messages.map((message) => message.room_id))].flatMap((roomId) => {
+			const roomList = tokenRooms.flatMap((roomId) => {
 				const room = roomOf(roomId);
 				if (!room) return [];
 				const { history_log_id: history, ...rest } = room;
 				return [history === null ? rest : room];
 			});
+			// The users the call refers to, each once, as complete current objects (§4.9.4):
+			// the senders and replied-to authors, then those its room changes list.
 			const userList = [...users.values()].filter((user): user is PublicUser => !!user && user.user_id !== identity.userId);
-			for (const user of listed) if (isObject(user) && typeof user.user_id === "string" && user.user_id !== identity.userId && !users.has(user.user_id)) userList.push(user as PublicUser);
+			for (const user of listed) {
+				if (!isObject(user) || typeof user.user_id !== "string" || user.user_id === identity.userId || users.has(user.user_id)) continue;
+				users.set(user.user_id, user as PublicUser);
+				userList.push(user as PublicUser);
+			}
+			const matches = [...matched].map(([message_id, mask]) => ({ message_id, triggers: scopeNames(mask) }));
 			fields = {
 				...(first !== undefined ? { first_log_id: first, last_log_id: latest } : {}),
-				token, token_expires: String(expires), wake, ...(skipped ? { skipped } : {}),
+				token, token_expires: String(expires), ...(skipped ? { skipped } : {}),
+				...(matches.length ? { matches } : {}),
 				...(out.length ? { messages: out } : {}),
 				...(ownMemberships.length ? { memberships: ownMemberships } : {}),
 				...(roomList.length ? { rooms: roomList } : {}),
@@ -8114,7 +8201,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (outcome.status >= 200 && outcome.status < 300) {
 				// A success after calls given up is `on` again, with no reason (§4.9.1).
 				const current = hook.failures || hook.state !== "on" || hook.reason ? webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, now: nowMs() }) : hook;
-				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, callRooms);
+				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, tokenRooms);
 				return;
 			}
 			if (outcome.status === 410) {
@@ -10566,8 +10653,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * notification. Guests carry no `roles`.
 	 */
 	private current(attachment: ConnectionAttachment): PublicUser | null {
-		const user = currentUser(attachment);
-		return user && attachment.tier === "registered" ? { ...user, roles: attachment.roles ?? [] } : user;
+		const facts = attachmentFacts(attachment);
+		return facts && userObject(facts, "current");
 	}
 
 	/**
@@ -10577,27 +10664,30 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * only the `ext` keys it changed, so they use current.
 	 */
 	private complete(attachment: ConnectionAttachment): PublicUser | null {
-		const user = this.current(attachment);
-		return user && attachment.ext ? { ...user, ext: attachment.ext } : user;
+		const facts = attachmentFacts(attachment);
+		return facts && userObject(facts, "complete");
 	}
 
 	/**
-	 * A registered user's current object (§3.3) whether or not they are
-	 * connected: from a live connection, else their stored identity (one
-	 * read). Null for an unknown user.
+	 * A user's object at `detail` (UserDetail) whether or not they are
+	 * connected, with the rooms they are in: from a live connection, guests
+	 * included, else a registered user's stored identity (one read). Null
+	 * for an unknown user.
 	 */
-	private currentOf(userId: string): { user: PublicUser; rooms: string[] } | null {
+	private userOf(userId: string, detail: UserDetail): { user: PublicUser; rooms: string[] } | null {
 		for (const peer of this.connectionsOf(userId)) {
 			const state = connectionAttachment(peer);
-			const user = state && !state.closing ? this.current(state) : null;
-			if (user) return { user, rooms: this.liveRoomsOf(userId) ?? state!.rooms ?? [] };
+			const facts = state && !state.closing && state.userId === userId ? attachmentFacts(state) : null;
+			if (facts) return { user: userObject(facts, detail), rooms: this.liveRoomsOf(userId) ?? state!.rooms ?? [] };
 		}
+		if (isGuestId(userId)) return null;
 		const stored = this.store.accounts.get(userId);
-		if (!stored) return null;
-		return {
-			user: { user_id: userId, ...(stored.name ? { name: stored.name } : {}), ...(stored.avatar ? { avatar: stored.avatar } : {}), roles: stored.roles },
-			rooms: stored.rooms,
-		};
+		return stored ? { user: userObject(storedFacts(stored), detail), rooms: stored.rooms } : null;
+	}
+
+	/** A registered user's current object (§3.3) whether or not they are connected (userOf). */
+	private currentOf(userId: string): { user: PublicUser; rooms: string[] } | null {
+		return this.userOf(userId, "current");
 	}
 
 	/**

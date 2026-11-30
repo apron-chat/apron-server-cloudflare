@@ -414,6 +414,8 @@ describe('webhook calls', () => {
 		bot.close();
 		await disconnected(botId);
 		try {
+			// A profile field beyond the current object's, which a complete object carries.
+			expect((await request(owner, 'profile', 'me', { ext: { tz: 'Europe/Oslo' } })).error).toBeUndefined();
 			const posted = await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId} hello`, mentions: [botId] } });
 			const messageId = posted.result.message_id;
 			await vi.waitFor(() => expect(hits.filter((hit) => isCall(hit))).toHaveLength(1));
@@ -434,15 +436,20 @@ describe('webhook calls', () => {
 				attempt: 1,
 				first_log_id: expect.any(String), last_log_id: expect.any(String),
 				token: expect.stringMatching(/^apron_webhook_/), token_expires: expect.stringMatching(/^\d+$/),
-				wake: { [messageId]: ['mentions'] },
+				// Every trigger the message matches, `joined` too, which the bot did not choose (§4.9.4).
+				matches: [{ message_id: messageId, triggers: ['mentions', 'joined'] }],
 				rooms: [expect.objectContaining({ room_id: 'general' })],
-				users: [{ user_id: ownerId, name: `Name of ${ownerId}`, roles: [] }],
+				// Complete current objects, with `roles` and `ext` (§4.9.4).
+				users: [{ user_id: ownerId, name: `Name of ${ownerId}`, roles: [], ext: { tz: 'Europe/Oslo' } }],
 			});
+			expect(params).not.toHaveProperty('wake');
 			expect(params).not.toHaveProperty('since');
 			expect(Number(params.token_expires) - Date.now()).toBeGreaterThan(14 * 60_000);
 			expect(params.messages).toHaveLength(1);
 			const [message] = params.messages;
-			expect(message).toMatchObject({ message_id: messageId, room_id: 'general', from: { user_id: ownerId, roles: [] }, body: { text: `@${botId} hello`, mentions: [botId] } });
+			// Its `from` as recorded, with no `roles`: those are in `users`.
+			expect(message).toMatchObject({ message_id: messageId, room_id: 'general', from: { user_id: ownerId, name: `Name of ${ownerId}` }, body: { text: `@${botId} hello`, mentions: [botId] } });
+			expect(message.from).not.toHaveProperty('roles');
 			expect(params.first_log_id).toBe(message.log_id);
 			expect(params.last_log_id).toBe(message.log_id);
 
@@ -456,9 +463,10 @@ describe('webhook calls', () => {
 			const second = hits.filter((hit) => isCall(hit))[1].json.params;
 			expect(second.since).toBe(params.last_log_id);
 			const [answer] = second.messages;
-			expect(Object.values(second.wake)).toEqual([['replies']]);
-			// The replied-to message as a full snapshot, its author with roles.
-			expect(answer.reply_to).toMatchObject({ message_id: botPost.message_id, log_id: expect.any(String), from: { user_id: botId, roles: ['bot'] }, body: { text: 'Sunny today.' } });
+			expect(second.matches).toEqual([{ message_id: answer.message_id, triggers: ['replies', 'joined'] }]);
+			// The replied-to message as a full snapshot, its `from` as recorded.
+			expect(answer.reply_to).toMatchObject({ message_id: botPost.message_id, log_id: expect.any(String), from: { user_id: botId }, body: { text: 'Sunny today.' } });
+			expect(answer.reply_to.from).not.toHaveProperty('roles');
 		} finally { owner.close(); }
 	});
 
@@ -511,7 +519,7 @@ describe('webhook calls', () => {
 			for (const call of calls) expect(new TextEncoder().encode(call.body).length).toBeLessThanOrEqual(256 * 1024);
 			// Each says where the one before it ended.
 			for (let index = 1; index < calls.length; index++) expect(calls[index].json.params.since).toBe(calls[index - 1].json.params.last_log_id);
-			for (const call of calls.slice(1)) expect(Object.keys(call.json.params.wake)).toEqual(call.json.params.messages.map((message: { message_id: string }) => message.message_id));
+			for (const call of calls.slice(1)) expect(call.json.params.matches.map((match: { message_id: string }) => match.message_id)).toEqual(call.json.params.messages.map((message: { message_id: string }) => message.message_id));
 		} finally { for (const poster of posters) poster.close(); }
 	}, 30_000);
 
@@ -721,18 +729,33 @@ describe('webhook calls', () => {
 			const posted = await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId}`, mentions: [botId] } });
 			await vi.waitFor(() => expect(hits.filter((hit) => isCall(hit))).toHaveLength(1));
 			const params = hits.find((hit) => isCall(hit))!.json.params;
-			// No records, and none of wake, rooms, joined, left or users (§4.9.4).
-			expect(Object.keys(params).sort()).toEqual(['attempt', 'latest_log_id', 'server', 'token', 'token_expires', 'you']);
+			// No records, and none of the fields of "full": only the rooms with new records (§4.9.4).
+			expect(Object.keys(params).sort()).toEqual(['attempt', 'latest_log_id', 'rooms', 'server', 'token', 'token_expires', 'you']);
 			expect(BigInt(params.latest_log_id)).toBeGreaterThan(0n);
-			expect(posted.result.message_id).toBeDefined();
-			// A room change calls it too: the knock's latest_log_id is the membership that did.
-			const room = (await request(owner, 'knock-room', 'room_set', { private: true })).result.room_id as string;
-			expect((await request(owner, 'knock-add', 'room_join', { room_id: room, user_id: botId })).error).toBeUndefined();
+			// Each room with only its room_id and latest_log_id, as room_list lists it (§4.2.1).
+			expect(params.rooms).toEqual([{ room_id: 'general', latest_log_id: expect.stringMatching(/^\d+$/) }]);
+			expect(BigInt(params.rooms[0].latest_log_id)).toBeGreaterThanOrEqual(BigInt(params.latest_log_id));
+			// A room change calls it too: the thin call's latest_log_id is the membership that did, in its room.
+			const room = (await request(owner, 'thin-room', 'room_set', { private: true })).result.room_id as string;
+			expect((await request(owner, 'thin-add', 'room_join', { room_id: room, user_id: botId })).error).toBeUndefined();
 			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
 			const change = hits.filter(isCall)[1].json.params;
-			expect(Object.keys(change).sort()).toEqual(['attempt', 'latest_log_id', 'server', 'since', 'token', 'token_expires', 'you']);
+			expect(Object.keys(change).sort()).toEqual(['attempt', 'latest_log_id', 'rooms', 'server', 'since', 'token', 'token_expires', 'you']);
 			expect(change.since).toBe(params.latest_log_id);
 			expect(BigInt(change.latest_log_id)).toBeGreaterThan(BigInt(params.latest_log_id));
+			expect(change.rooms).toEqual([{ room_id: room, latest_log_id: change.latest_log_id }]);
+			// The thin call's token reads history in the rooms it lists, such as a thread the bot never joined.
+			const thread = (await request(owner, 'thin-thread', 'room_set', { parent_room_id: 'general', title: 'Thin thread' })).result.room_id as string;
+			await request(owner, 'thin-ask', 'message', { room_id: thread, body: { text: `@${botId} here?`, mentions: [botId] } });
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(3));
+			const asked = hits.filter(isCall)[2].json.params;
+			expect(asked.rooms).toEqual([{ room_id: thread, latest_log_id: asked.latest_log_id }]);
+			const reader = await connect(null);
+			try {
+				await reader.next();
+				expect((await request(reader, 'auth', 'auth', { scheme: 'token', token: asked.token })).result.you.user_id).toBe(botId);
+				expect((await request(reader, 'read', 'history', { room_id: thread })).result.messages).toEqual([expect.objectContaining({ room_id: thread })]);
+			} finally { reader.close(); }
 		} finally { owner.close(); }
 
 		// A full webhook hears of the rooms it is added to.
@@ -754,7 +777,7 @@ describe('webhook calls', () => {
 			await request(other, 'private-post', 'message', { room_id: roomId, body: { text: 'ops only' } });
 			await vi.waitFor(() => expect(roomHits.filter((hit) => hit.json?.params?.messages)).toHaveLength(1));
 			const privateCall = roomHits.find((hit) => hit.json?.params?.messages)!.json.params;
-			expect(Object.values(privateCall.wake)).toEqual([['private']]);
+			expect(privateCall.matches).toEqual([{ message_id: privateCall.messages[0].message_id, triggers: ['private', 'joined'] }]);
 		} finally { other.close(); }
 	});
 });
