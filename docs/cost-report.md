@@ -599,6 +599,16 @@ their attachments). Unmarked, a return runs no SQL (measured), and the
 update runs only when the count is not 0 (2/1 otherwise). So a user who is
 never pushed pays one read a sign-in.
 
+**Delivery state.** A push that fails (not 404, 410 or 403, which delete
+the registration) writes its registration's `failure` (one row by its
+primary key), and the first push that succeeds after it clears it; a push
+that goes as the last one did writes nothing, so a healthy registration
+costs no write. The claim reads the column with the row it reads anyway.
+On an object made before the column, the first query that names it adds it
+(`ALTER TABLE ... ADD COLUMN`, which rewrites no row); a probe that reads no
+row tells it is missing, once an instance. Not measured in the matrix: at
+most `pushesPerDay` such writes a day.
+
 **Read cursors drop pushes.** A read cursor that passes a message drops the
 user's waiting and held wakes for it with no SQL of its own; only when it
 passes the newest of held wakes released together does the next one left
@@ -629,11 +639,15 @@ author's lookup is shared with the web push wake.
 A call reads the bot's identity row, each message's room row and, for a
 reply, the replied-to message (one metered read each), and writes the two
 call counters (`principal_limits` scope `webhook`, `global` and
-`user:<bot>`). The registration is written only when its state, error or
-failure count changes: a verification, a failed or given-up call, the first
-success after failures, a frame of an answer that failed. The frames an
+`user:<bot>`). A thin call reads each listed room's row instead of the
+messages' replied-to messages, and a full call the identity row of each
+user in `users` with no connection open (at most two a message). The
+registration is written only when its state, reason or failure count
+changes: a verification's failure or pass, a failed or given-up call, the
+first success after failures; never for a frame of an answer. The frames an
 answer holds cost what the same frames cost on a socket, and reserve a
-frame block of exactly their number. `callsPerDay` (5,000) bounds the
+frame block of exactly their number. An error call after them is one more
+outbound request, at most one a call, and writes nothing. `callsPerDay` (5,000) bounds the
 counter writes at about 10,000 a day. The calls are outbound requests; the
 object stays awake while one waits for an answer (up to 30 seconds) or a
 retry (5 and 30 seconds), at most about two and a half minutes for a call

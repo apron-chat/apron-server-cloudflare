@@ -291,23 +291,27 @@ within it:
   most 2048 bytes.
 - Webhooks (`server.push` kind `webhook`, where `WEBHOOK_SIGNING_KEY` is
   set): only bots (an owner's bot, or an account with the role `bot`)
-  register one, `push_register` `{kind: "webhook", url, wake?, format?}`, on
+  register one, `push_register` `{kind: "webhook", url, triggers?, mode?}`, on
   any public `https` host, at most 2 a bot and 32 on the server. The server
   verifies the url (Standard Webhooks endpoint verification) before calling
   it, then calls it, signed with Ed25519 (`v2a`), for each new message that
   mentions the bot, replies to it, or is in its private room (the default;
   `joined` adds every message in its rooms), and when it is added to or
   removed from a room, whether or not the bot has a connection open, and
-  with no wait, coalescing or mute. Each call carries the messages, their
-  rooms and users with `roles`, the replied-to message, and a 15-minute
-  token that signs in as the bot to post, react, show typing and read
-  history in its rooms and in the rooms of the call's messages (a public
-  room it was mentioned in but has not joined, say). The bot may answer with up to 40 frames, requests
-  or notifications, which run as it with only that token's powers and
-  within its ordinary rate limits. The
-  state is `verifying`, `on`, `paused` (by its owner) or `failing`, with
-  the last failure in `error`; registering again while `verifying` or
-  `failing` verifies again. Webhooks do not lapse; a bot with one is not signed out
+  with no wait, coalescing or mute. Each call carries the messages, every
+  trigger each matches, their rooms, the complete objects of their users,
+  the replied-to message, and a 15-minute token that signs in as the bot
+  to post, react, show typing, read history and leave in its rooms and in
+  the rooms the call lists (a public room it was mentioned in but has not
+  joined, say), and to list its rooms and read its profile; a `thin` call
+  carries only the rooms with new records. The bot may answer with frames,
+  requests or notifications, at least 40 and two for each message, which
+  run as it with only that token's powers and within its ordinary rate
+  limits; what failed comes back in an error call. The state is
+  `verifying`, `on`, `paused` (by its owner) or `failing`, with why the
+  latest verification or delivery failed in `reason` while `verifying` or
+  `failing`; registering again while `verifying` or `failing` verifies
+  again, and retries at once a call waiting for a retry. Webhooks do not lapse; a bot with one is not signed out
   as idle. Its owner sees, pauses, resumes and removes it with `/webhook`.
   At most 1,000 calls a bot and 5,000 in all a day; see
   [SPEC section 4.4](../SPEC.md#webhooks) and [limits](limits.md#webhooks).
