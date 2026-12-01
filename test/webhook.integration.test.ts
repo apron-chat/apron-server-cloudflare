@@ -1225,3 +1225,40 @@ describe('stopped for failures', () => {
 	});
 });
 
+describe('call token message rooms', () => {
+	it('refuses a reaction or a move that names a message in a room the token may not act in, whatever room_id says', async () => {
+		const owner = await signedIn(unique('scoper'));
+		const { peer: bot, botId } = await botOf(owner);
+		const thread = (await request(owner, 'thread', 'room_set', { parent_room_id: 'general', title: 'Asked here' })).result.room_id as string;
+		const elsewhere = (await request(owner, 'elsewhere-room', 'room_set', { parent_room_id: 'general', title: 'Not in the call' })).result.room_id as string;
+		const { hits } = await registered(bot, botId, `https://bot.example/scope/${crypto.randomUUID()}`);
+		// A message of the owner's and one of the bot's in a room the call will not list.
+		const theirs = (await request(owner, 'theirs', 'message', { room_id: elsewhere, body: { text: 'not for the bot' } })).result.message_id as string;
+		const mine = (await request(bot, 'mine', 'message', { room_id: elsewhere, body: { text: 'the bot was here' } })).result.message_id as string;
+		bot.close();
+		await disconnected(botId);
+		const refused = (method: string) => ({ code: -32001, message: `${method}: a webhook token acts only in the bot's rooms and the rooms its call listed` });
+		try {
+			const asked = (await request(owner, 'ask', 'message', { room_id: thread, body: { text: `@${botId} help?`, mentions: [botId] } })).result.message_id as string;
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			const peer = await connect(null);
+			try {
+				await peer.next();
+				expect((await request(peer, 'auth', 'auth', { scheme: 'token', token: hits.filter(isCall)[0].json.params.token })).result.you.user_id).toBe(botId);
+				// A reaction names only the message: its room is the message's.
+				expect((await request(peer, 'react-theirs', 'reactions', { message_id: theirs, emojis: ['👀'] })).error).toMatchObject(refused('reactions'));
+				expect((await request(peer, 'react-theirs-claimed', 'reactions', { room_id: thread, message_id: theirs, emojis: ['👀'] })).error).toMatchObject(refused('reactions'));
+				expect((await request(peer, 'react-asked', 'reactions', { message_id: asked, emojis: ['👀'] })).error).toBeUndefined();
+				// A move into a listed room needs its source room in scope too.
+				expect((await request(peer, 'move-in', 'message', { message_id: mine, room_id: thread, body: { text: 'moved' } })).error).toMatchObject(refused('message'));
+				expect((await request(peer, 'edit-there', 'message', { message_id: mine, room_id: elsewhere, body: { text: 'edited' } })).error).toMatchObject(refused('message'));
+			} finally { peer.close(); }
+			const stored = await runInDurableObject(stub(), (_instance, state) => ({
+				reactions: state.storage.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM reaction_state WHERE message_id = ?', theirs).one().n,
+				room: state.storage.sql.exec<{ room_id: string }>('SELECT room_id FROM message_state WHERE message_id = ?', mine).one().room_id,
+			}));
+			expect(stored).toEqual({ reactions: 0, room: elsewhere });
+		} finally { owner.close(); }
+	});
+});
+

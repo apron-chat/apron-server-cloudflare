@@ -312,6 +312,16 @@ export class WebhooksModule {
   }
 
   /**
+   * The room a retained message is in now, deleted or not, for a call
+   * token's room limits (protocol §4.9.4): null when unknown or expired.
+   * One metered lookup.
+   */
+  messageRoom(messageId: string, now = this.core.clock.now()): string | null {
+    this.core.ensureReady();
+    return this.core.reserved("webhookMessageRoom", { reads: 8 }, false, now, (sql) => sql.currentMessage(messageId, sql.logState().history_floor)?.room_id ?? null);
+  }
+
+  /**
    * A message as it is now, for a call's `reply_to` (protocol §4.9.4: the
    * replied-to message as a full snapshot): null when unknown, expired or
    * deleted. One metered lookup.

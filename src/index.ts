@@ -8469,7 +8469,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * refused, if it is (§4.9.4; recipes/bot.md): a method beyond
 	 * WEBHOOK_TOKEN_METHODS, or for one of WEBHOOK_TOKEN_ROOM_METHODS a room
 	 * that is neither one the bot has joined nor one the call listed (the
-	 * token's room tags), such as a public room it was mentioned in. Only a
+	 * token's room tags), such as a public room it was mentioned in. A frame
+	 * that names a `message_id` (a reaction, a save that edits or moves a
+	 * message) acts in the message's room too, as it is now (one metered
+	 * lookup), so that room must be one of those as well: a move, both
+	 * rooms. A message not known here is left to the method's own check. Only a
 	 * connection signed in so is refused this way, so the message reads
 	 * `<method>: <reason>`, for a program to split at the first `: `. A
 	 * frame past the token's expiry closes the connection instead
@@ -8481,11 +8485,23 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const subject = /^[A-Za-z0-9_:.-]{1,64}$/.test(request.method) ? request.method : "method";
 		if (!WEBHOOK_TOKEN_METHODS.has(request.method)) return { name: "denied", message: `${subject}: not allowed with a webhook token` };
 		if (!WEBHOOK_TOKEN_ROOM_METHODS.has(request.method)) return undefined;
+		const refusal: ProtocolError = { name: "denied", message: `${subject}: a webhook token acts only in the bot's rooms and the rooms its call listed` };
+		const inScope = async (roomId: unknown): Promise<boolean> => roomId === undefined || (typeof roomId === "string" && ((attachment.rooms ?? []).includes(roomId) ||
+			(roomId.length <= 64 && await webhookTokenNamesRoom(this.webhookSigning ?? [], attachment.webhookRooms ?? [], roomId))));
 		const roomId = request.params.room_id;
-		const scoped = request.method === "message" || request.method === "activity" ? roomId ?? ROOM_ID : roomId;
-		if (scoped === undefined || (typeof scoped === "string" && (attachment.rooms ?? []).includes(scoped))) return undefined;
-		if (typeof scoped === "string" && scoped.length <= 64 && await webhookTokenNamesRoom(this.webhookSigning ?? [], attachment.webhookRooms ?? [], scoped)) return undefined;
-		return { name: "denied", message: `${subject}: a webhook token acts only in the bot's rooms and the rooms its call listed` };
+		if (!await inScope(request.method === "message" || request.method === "activity" ? roomId ?? ROOM_ID : roomId)) return refusal;
+		// The room of the message a frame names, where it is now: a reaction's, or the source of a save or move.
+		const messageId = request.params.message_id;
+		if ((request.method === "message" || request.method === "reactions") && typeof messageId === "string" && messageId.length <= 64) {
+			let source: string | null = null;
+			try {
+				source = this.store.webhooks?.messageRoom(messageId, nowMs()) ?? null;
+			} catch {
+				return refusal;
+			}
+			if (source !== null && !await inScope(source)) return refusal;
+		}
+		return undefined;
 	}
 
 	/**

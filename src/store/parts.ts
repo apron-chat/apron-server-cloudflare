@@ -1034,6 +1034,8 @@ export interface Webhooks {
   update(input: { userId: string; endpointId: string; state?: WebhookState; reason?: string | null; failures?: number | "increment"; from?: readonly WebhookState[]; now?: number }): WebhookRecord | undefined;
   /** Charges one call to the day's allowances: whether it may go. */
   chargeCall(userId: string, now?: number): boolean;
+  /** The room a retained message is in now, deleted or not, or null: one metered lookup. */
+  messageRoom(messageId: string, now?: number): string | null;
   /** A message as it is now (not deleted), for a call's `reply_to`: one metered lookup. */
   message(messageId: string, now?: number): MessageSnapshot | null;
   /** Calls made today, for `/status`. */

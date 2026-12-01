@@ -251,6 +251,7 @@ export function sqliteWebhooks(sqlite: SqliteStore): Webhooks {
     forget: (input) => hooks.forget(input),
     update: (input) => hooks.update(input),
     chargeCall: (userId, now) => hooks.chargeCall(userId, now),
+    messageRoom: (messageId, now) => hooks.messageRoom(messageId, now),
     message: (messageId, now) => hooks.message(messageId, now),
     callsToday: (now) => hooks.callsToday(now),
   };

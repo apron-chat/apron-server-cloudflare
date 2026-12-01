@@ -648,7 +648,9 @@ first success after failures; never for a frame of an answer. The frames an
 answer holds cost what the same frames cost on a socket, and reserve a
 frame block of exactly their number. An error call after them is one more
 outbound request, at most one a call, and writes nothing. `callsPerDay` (5,000) bounds the
-counter writes at about 10,000 a day. The calls are outbound requests; the
+counter writes at about 10,000 a day. A frame of a call
+token's connection that names a `message_id` (a reaction, a save) reads that
+message's room (one metered read). The calls are outbound requests; the
 object stays awake while one waits for an answer (up to 30 seconds) or a
 retry (5 and 30 seconds), at most about two and a half minutes for a call
 that never answers; a call answered at once leaves no timer behind.
