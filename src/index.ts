@@ -94,7 +94,9 @@ import {
 	type UploadWrite,
 	type WebhookMode,
 	type WebhookRecord,
+	type WebhookState,
 	webhookAccount,
+	webhookStopped,
 	STORAGE_UNAVAILABLE,
 } from "./store";
 import {
@@ -2018,15 +2020,32 @@ function webhookEndpointError(value: string, devUrls: readonly string[] = []): s
 }
 
 /**
+ * A webhook's state as the protocol reports it (§4.9.1): as stored, but
+ * `paused` while it is stopped after calls given up in a row
+ * (webhookStopped), as well as while its bot's owner paused it.
+ */
+function webhookState(hook: WebhookRecord): WebhookState {
+	return webhookStopped(hook) ? "paused" : hook.state;
+}
+
+/**
+ * Why a webhook's latest verification or delivery failed, where §4.9.1
+ * reports it: while `verifying` or `failing`, or `paused` because its
+ * calls failed (webhookStopped), never for a pause by its bot's owner.
+ */
+function webhookReason(hook: WebhookRecord): string | undefined {
+	return hook.state === "verifying" || hook.state === "failing" ? hook.reason : undefined;
+}
+
+/**
  * A webhook registration as `push_register` answers it (§4.9.1, §4.9.4):
- * its `endpoint_id` and `state` (`verifying`, `on`, `paused` while its
- * bot's owner paused it, or `failing`), with `reason`, why its latest
- * verification or delivery failed, only while `verifying` or `failing`
- * (this server pauses a webhook only for its owner, never for failures).
+ * its `endpoint_id` and `state` (`verifying`, `on`, `failing`, or `paused`
+ * while its bot's owner paused it or while it is stopped after calls given
+ * up in a row), with `reason` (webhookReason).
  */
 function webhookResult(hook: WebhookRecord): Record<string, unknown> {
-	const troubled = hook.state === "verifying" || hook.state === "failing";
-	return { endpoint_id: hook.endpointId, state: hook.state, ...(troubled && hook.reason ? { reason: hook.reason } : {}) };
+	const reason = webhookReason(hook);
+	return { endpoint_id: hook.endpointId, state: webhookState(hook), ...(reason ? { reason } : {}) };
 }
 
 /** The account a webhook call or verification is for, as `you` (§4.9.4): its user object with `roles`. */
@@ -2042,6 +2061,9 @@ function webhookYou(identity: { userId: string; name: string; roles: string[]; a
 function webhookCallable(hook: WebhookRecord): boolean {
 	return hook.state === "on" || (hook.state === "failing" && hook.failures > 0 && hook.failures < WEBHOOK_LIMITS.failingAfter);
 }
+
+/** The states of a webhook that a call's outcome may change: one paused or being verified keeps its state (callWebhook). */
+const WEBHOOK_CALLED_STATES: readonly WebhookState[] = ["on", "failing"];
 
 /** The scope names of a WAKE_SCOPES bitmask, in their order. */
 function scopeNames(mask: number): string[] {
@@ -7841,7 +7863,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * or `failing` with why, until it is registered again. A registration
 	 * registered again while `failing` stays `failing` until this passes
 	 * (§4.9.1). It stops when a newer verification replaces it, or the
-	 * registration is removed, paused or `on` meanwhile. Never throws.
+	 * registration is removed, paused or `on` meanwhile; what it decides is
+	 * written only while the registration is still `verifying` or `failing`
+	 * (compare-and-set), so a pause that lands during a try stands.
+	 * Never throws.
 	 */
 	private async verifyWebhook(hook: WebhookRecord): Promise<void> {
 		const webhooks = this.store.webhooks;
@@ -7852,7 +7877,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.webhookVerifications.set(hook.endpointId, generation);
 		const replaced = () => this.webhookVerifications.get(hook.endpointId) !== generation;
 		// Still this verification's to decide: the registration is there, and verifying or failing.
-		const pending = () => !replaced() && webhooks.all().some((entry) => entry.endpointId === hook.endpointId && (entry.state === "verifying" || entry.state === "failing"));
+		const deciding: readonly WebhookState[] = ["verifying", "failing"];
+		const pending = () => !replaced() && webhooks.all().some((entry) => entry.endpointId === hook.endpointId && deciding.includes(entry.state));
 		let reason = "verification: no answer";
 		try {
 			const identity = this.store.accounts.get(hook.userId);
@@ -7865,8 +7891,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (!pending()) return;
 				const answered = outcome.status >= 200 && outcome.status < 300;
 				if (answered && await checkVerificationResponse(keys, hook.endpointId, challenge, outcome.challengeResponse)) {
-					// Passed: `on`, with no reason (§4.9.1), and called again.
-					webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, now: nowMs() });
+					// Passed: `on`, with no reason (§4.9.1), and called again, unless paused, removed or replaced meanwhile.
+					if (replaced() || !webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, from: deciding, now: nowMs() })) return;
 					this.retryWebhookNow(hook.endpointId);
 					return;
 				}
@@ -7880,13 +7906,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 				const delay = answered || retryableOutcome(outcome) ? this.webhookRetryDelay(outcome, retry) : undefined;
 				if (delay === undefined) break;
 				// Why it failed, while it is retried: registering again shows it (§4.9.1).
-				webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, reason, now: nowMs() });
+				webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, reason, from: deciding, now: nowMs() });
 				await this.webhookWait(delay);
 				// Registered again or removed meanwhile: that registration's own verification decides.
 				if (!pending()) return;
 			}
 			// Not called while it fails its verification (no failed calls counted: webhookCallable).
-			webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: 0, reason, now: nowMs() });
+			if (!replaced()) webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: 0, reason, from: deciding, now: nowMs() });
 		} catch (failure) {
 			console.warn(JSON.stringify({ event: "webhook_verification_failed", reason: errorToProtocol(failure).message }));
 		} finally {
@@ -8069,8 +8095,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * MAX_WEBHOOK_TOKEN_ROOMS: records in rooms past that wait for the next
 	 * call. Charged to the day's allowances as it is made, delivered or not;
 	 * one past them is skipped, and counted in the next call's `skipped`. A
-	 * 2xx body's frames run as the bot (runWebhookFrames). Calls given up in
-	 * a row past WEBHOOK_LIMITS.failingAfter make it `failing`.
+	 * 2xx body's frames run as the bot (runWebhookFrames). A call given up makes it `failing`, and
+	 * WEBHOOK_LIMITS.failingAfter in a row stop it (webhookStopped). What a
+	 * call's outcome decides is written only while the webhook is still `on`
+	 * or `failing` (compare-and-set), so a pause, removal or re-verification
+	 * that came while it waited stands.
 	 */
 	private async callWebhook(hook: WebhookRecord, items: WebhookItem[], queue: WebhookQueue): Promise<void> {
 		const webhooks = this.store.webhooks;
@@ -8238,8 +8267,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const outcome = await postWebhook({ url: hook.url, endpointId: hook.endpointId, msgId, body, keys, nowMs: nowMs(), readBody: true });
 			recordMetric(this.runtimeEnv.METRICS, "webhook", ["call", String(outcome.status)], 1);
 			if (outcome.status >= 200 && outcome.status < 300) {
-				// A success after calls given up is `on` again, with no reason (§4.9.1).
-				const current = hook.failures || hook.state !== "on" || hook.reason ? webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, now: nowMs() }) : hook;
+				// A success after calls given up is `on` again, with no reason (§4.9.1); one paused,
+				// removed or being verified again meanwhile stays as it is, and its frames do not run.
+				const current = webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, from: WEBHOOK_CALLED_STATES, now: nowMs() });
 				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, tokenRooms, messages.length);
 				return;
 			}
@@ -8255,8 +8285,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const still = webhooks.all().find((entry) => entry.endpointId === hook.endpointId);
 			if (!still || !webhookCallable(still)) return;
 		}
-		// Given up: `failing` (§4.9.1), with why, still called until WEBHOOK_LIMITS.failingAfter in a row (webhookCallable).
-		webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: hook.failures + 1, reason, now: nowMs() });
+		// Given up: `failing` (§4.9.1), with why, still called until WEBHOOK_LIMITS.failingAfter in a row (webhookCallable),
+		// counted from the count it has now, not the one this call began with.
+		webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: "increment", reason, from: WEBHOOK_CALLED_STATES, now: nowMs() });
 	}
 
 	/**
@@ -8272,6 +8303,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * request failed, was refused, or a line was not a frame, an error call
 	 * reports each (sendWebhookErrors); nothing here changes the
 	 * registration (§4.9.1: its `reason` is a verification's or delivery's).
+	 * A webhook paused, removed or sent to be verified again while they wait
+	 * runs none of the frames left, and gets no error call.
 	 */
 	private async runWebhookFrames(
 		hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; rooms: string[]; avatar?: string; ext?: Record<string, unknown> },
@@ -8311,11 +8344,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 				refusal = errorToProtocol(failure);
 			}
 		}
+		// Still the webhook's to answer: not paused, removed or being verified again since the call (§4.9.1: the kill switch).
+		const stillCalled = () => this.store.webhooks?.all().some((entry) => entry.endpointId === hook.endpointId && WEBHOOK_CALLED_STATES.includes(entry.state)) ?? false;
 		let ran = 0;
+		let stopped = false;
 		for (const line of lines) {
 			if (line.error !== undefined) {
 				note(line.error);
 				continue;
+			}
+			if (!stillCalled()) {
+				stopped = true;
+				break;
 			}
 			const closed = socket.readyState !== 1;
 			if (refusal !== undefined || closed || ran >= allowed) {
@@ -8333,7 +8373,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Read cursors the frames moved are written as a closing connection's are.
 		const latest = connectionAttachment(connection);
 		if (latest?.reads) this.flushReads(latest, nowMs());
-		if (errors.length) this.ctx.waitUntil(this.sendWebhookErrors(hook, identity, errors));
+		if (errors.length && !stopped) this.ctx.waitUntil(this.sendWebhookErrors(hook, identity, errors));
 	}
 
 	/**
@@ -8472,8 +8512,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const lines: string[] = [];
 		for (const hook of hooks) {
-			if (action === "pause" && hook.state !== "paused") webhooks.update({ userId: botId, endpointId: hook.endpointId, state: "paused", now });
-			if (action === "resume" && hook.state === "paused") {
+			// The owner's pause, with no reason, also over a stop for failures (webhookStopped), which registering again would end.
+			if (action === "pause" && hook.state !== "paused") webhooks.update({ userId: botId, endpointId: hook.endpointId, state: "paused", reason: null, failures: 0, now });
+			if (action === "resume" && webhookState(hook) === "paused") {
 				// A fresh verification, whose own failures alone are its reason.
 				const resumed = webhooks.update({ userId: botId, endpointId: hook.endpointId, state: "verifying", reason: null, failures: 0, now });
 				if (resumed) this.ctx.waitUntil(this.verifyWebhook(resumed));
@@ -8489,10 +8530,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const verb = { show: "", pause: "Paused. ", resume: "Resumed; each is verified again before it calls. ", remove: "Removed. " }[action];
 		for (const hook of action === "remove" ? hooks : webhooks.of(botId, now)) {
 			// The reason as prose, for people: "delivery: HTTP 503 from the URL" reads "the last delivery failed: HTTP 503 from the URL".
-			const reason = hook.reason && (hook.state === "verifying" || hook.state === "failing") ? hook.reason : undefined;
+			const reason = webhookReason(hook);
 			const split = reason?.indexOf(": ") ?? -1;
 			const why = reason === undefined ? "" : split > 0 ? `; the last ${reason.slice(0, split)} failed: ${reason.slice(split + 2)}` : `; ${reason}`;
-			lines.push(`- ${hook.url} (\`${hook.endpointId}\`): ${hook.state}, called for ${scopeNames(hook.triggers).join(", ")}, mode ${hook.mode}${why}`);
+			const state = webhookStopped(hook) ? "paused after its calls failed, until the bot registers it again or you resume it" : hook.state;
+			lines.push(`- ${hook.url} (\`${hook.endpointId}\`): ${state}, called for ${scopeNames(hook.triggers).join(", ")}, mode ${hook.mode}${why}`);
 		}
 		this.sendNotice(socket, roomId, [`${verb}Your bot's webhooks (\`${botId}\`):`, ...lines].join("\n"));
 		this.reply(socket, request, {});

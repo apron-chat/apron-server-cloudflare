@@ -1,7 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { connect as open, exchange, request, until, type Frame, type Peer } from './helpers/socket';
-import { base64Decode, importWebhookSigningKey, verificationResponse, verifyWebhookSignature } from '../src/webhook';
+import { base64Decode, importWebhookSigningKey, verificationResponse, verifyWebhookSignature, WEBHOOK_LIMITS } from '../src/webhook';
 import { testBrowser } from './helpers/webpush';
 import type { Store } from '../src/store';
 
@@ -1073,3 +1073,155 @@ describe('owner controls', () => {
 		} finally { owner.close(); }
 	});
 });
+
+/**
+ * A response the test sends when it chooses: the call waits until then, as
+ * one to a slow bot does. The answer is made where the call waits (a
+ * promise the test resolved would be another context's I/O).
+ */
+function held() {
+	const answers: Array<{ status: number; body?: string }> = [];
+	return {
+		respond: async () => {
+			while (!answers.length) await new Promise((resolve) => setTimeout(resolve, 10));
+			const { status, body } = answers.shift()!;
+			return new Response(body ?? null, { status });
+		},
+		release: (status: number, body?: string) => { answers.push({ status, ...(body !== undefined ? { body } : {}) }); },
+	};
+}
+
+/** The bot's posts, as stored. */
+const postsOf = (botId: string) => runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ n: number }>(
+	'SELECT COUNT(*) AS n FROM message_state WHERE author_id = ?', botId).one().n);
+
+describe('kill switch', () => {
+	it('keeps an owner\'s pause that lands while a call is out: its failure, success and frames change nothing', async () => {
+		const owner = await signedIn(unique('killswitch'));
+		const { peer: bot, botId } = await botOf(owner);
+		const url = `https://bot.example/kill/${crypto.randomUUID()}`;
+		const answer = held();
+		const { endpointId, hits } = await registered(bot, botId, url, {}, answer.respond);
+		// No retries: an answer that fails is given up at once.
+		await runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).webhookRetryDelaysMs = []; });
+		bot.close();
+		await disconnected(botId);
+		const mention = (id: string) => request(owner, id, 'message', { room_id: 'general', body: { text: `@${botId} ${id}`, mentions: [botId] } });
+		const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
+		try {
+			// A 503 that comes back after the pause: not `failing`, and no failure counted.
+			await mention('one');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			await command(owner, 'pause', '/webhook pause');
+			answer.release(503);
+			await settle();
+			expect(await hookOf(botId, url)).toMatchObject({ state: 'paused', failures: 0 });
+			expect((await hookOf(botId, url))?.reason).toBeUndefined();
+
+			// A 2xx that comes back after the pause: not `on`, and its frames do not run.
+			await command(owner, 'resume', '/webhook resume');
+			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('on'));
+			await mention('two');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
+			await command(owner, 'pause-again', '/webhook pause');
+			answer.release(200, JSON.stringify({ id: 'late', method: 'message', params: { room_id: 'general', body: { text: 'after the pause' } } }));
+			await settle();
+			expect((await hookOf(botId, url))?.state).toBe('paused');
+			expect(await postsOf(botId)).toBe(0);
+			expect(hits.filter(isErrorCall)).toEqual([]);
+
+			// A count of calls given up that a verification reset while a call was out is not written back.
+			await command(owner, 'resume-again', '/webhook resume');
+			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('on'));
+			await runInDurableObject(stub(), (instance) => {
+				(instance as unknown as Runtime).store.webhooks!.update({ userId: botId, endpointId, state: 'failing', reason: 'delivery: HTTP 503 from the URL', failures: 3 });
+			});
+			await mention('three');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(3));
+			await runInDurableObject(stub(), async (instance) => {
+				const runtime = instance as unknown as Runtime & { verifyWebhook(hook: unknown): Promise<void> };
+				await runtime.verifyWebhook(runtime.store.webhooks!.of(botId)[0]);
+			});
+			expect(await hookOf(botId, url)).toMatchObject({ state: 'on', failures: 0 });
+			answer.release(503);
+			await vi.waitFor(async () => expect(await hookOf(botId, url)).toMatchObject({ state: 'failing', failures: 1, reason: 'delivery: HTTP 503 from the URL' }));
+		} finally { owner.close(); }
+	});
+
+	it('runs none of a 2xx answer\'s frames left once the owner pauses the webhook while they run', async () => {
+		const owner = await signedIn(unique('midpause'));
+		const { peer: bot, botId } = await roleBot();
+		const url = `https://bot.example/midpause/${crypto.randomUUID()}`;
+		await registered(bot, botId, url);
+		bot.close();
+		await disconnected(botId);
+		try {
+			const ownerId = (await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId)[0])).userId;
+			expect(ownerId).toBe(botId);
+			// The first frame pauses the webhook as its owner would (a /role bot has none: through the store), the rest must not run.
+			await runInDurableObject(stub(), async (instance) => {
+				const runtime = instance as unknown as Runtime & FrameRunner & { processFrame(connection: unknown, text: string): Promise<void> };
+				const store = runtime.store;
+				const hook = store.webhooks!.of(botId)[0];
+				const original = runtime.processFrame.bind(runtime);
+				let frames = 0;
+				runtime.processFrame = async (connection, text) => {
+					frames += 1;
+					await original(connection, text);
+					if (frames === 1) store.webhooks!.update({ userId: botId, endpointId: hook.endpointId, state: 'paused' });
+				};
+				try {
+					const post = (id: string) => JSON.stringify({ id, method: 'message', params: { room_id: 'general', body: { text: id } } });
+					await runtime.runWebhookFrames(hook, store.accounts.get(botId), [post('first'), post('second'), post('third')].join('\n'), Date.now() + 60_000, [], 1);
+				} finally {
+					runtime.processFrame = original;
+				}
+				expect(frames).toBe(1);
+			});
+			expect(await postsOf(botId)).toBe(1);
+		} finally { owner.close(); }
+	});
+});
+
+describe('stopped for failures', () => {
+	it('reports a webhook stopped after calls given up in a row as paused, with why, apart from its owner\'s pause, until it registers again', async () => {
+		const owner = await signedIn(unique('stopped'));
+		const { peer: bot, botId, token } = await botOf(owner);
+		const url = `https://bot.example/stopped/${crypto.randomUUID()}`;
+		const { endpointId, hits } = await registered(bot, botId, url, {}, () => new Response(null, { status: 404 }));
+		bot.close();
+		await disconnected(botId);
+		const mention = (id: string) => request(owner, id, 'message', { room_id: 'general', body: { text: `@${botId} ${id}`, mentions: [botId] } });
+		try {
+			// One short of the calls given up in a row that stop it; the next is given up too.
+			await runInDurableObject(stub(), (instance) => {
+				(instance as unknown as Runtime).store.webhooks!.update({ userId: botId, endpointId, state: 'failing', reason: 'delivery: HTTP 404 from the URL', failures: WEBHOOK_LIMITS.failingAfter - 1 });
+			});
+			await mention('last-straw');
+			await vi.waitFor(async () => expect((await hookOf(botId, url))?.failures).toBe(WEBHOOK_LIMITS.failingAfter));
+			const calls = hits.filter(isCall).length;
+			// `paused` while server policy stops the deliveries, with why, as the delivery failed (§4.9.1).
+			const shown = (await command(owner, 'show', '/webhook')).notice!.params.body.text as string;
+			expect(shown).toContain(`(\`${endpointId}\`): paused after its calls failed, until the bot registers it again or you resume it, called for mentions, replies, private, mode full; the last delivery failed: HTTP 404 from the URL`);
+			await mention('not-called');
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(hits.filter(isCall)).toHaveLength(calls);
+			// Registering again ends it: verified again, and `failing`, with why, until that passes (§4.9.1).
+			const back = await again(token);
+			try {
+				expect((await request(back, 'again', 'push_register', { kind: 'webhook', url })).result).toEqual({ endpoint_id: endpointId, state: 'failing', reason: 'delivery: HTTP 404 from the URL' });
+				await vi.waitFor(async () => expect(await hookOf(botId, url)).toMatchObject({ state: 'on', failures: 0 }));
+				// The owner's pause, over a stop for failures too, has no reason; resume still verifies it again.
+				await runInDurableObject(stub(), (instance) => {
+					(instance as unknown as Runtime).store.webhooks!.update({ userId: botId, endpointId, state: 'failing', reason: 'delivery: HTTP 404 from the URL', failures: WEBHOOK_LIMITS.failingAfter });
+				});
+				await command(owner, 'pause', '/webhook pause');
+				expect((await request(back, 'paused', 'push_register', { kind: 'webhook', url })).result).toEqual({ endpoint_id: endpointId, state: 'paused' });
+				expect((await command(owner, 'show-paused', '/webhook')).notice!.params.body.text).toContain(`(\`${endpointId}\`): paused, called for`);
+				await command(owner, 'resume', '/webhook resume');
+				await vi.waitFor(async () => expect(await hookOf(botId, url)).toMatchObject({ state: 'on', failures: 0 }));
+			} finally { back.close(); }
+		} finally { owner.close(); }
+	});
+});
+

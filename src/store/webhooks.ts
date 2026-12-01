@@ -98,6 +98,18 @@ function shortReason(text: string): string {
 }
 
 /**
+ * Whether a webhook is stopped after WEBHOOK_LIMITS.failingAfter calls in a
+ * row were given up (recipes/bot.md: stop calling when most calls fail):
+ * stored as `failing` with that count, so code before this reads it as it
+ * did, and reported as `paused`, with its `delivery: …` reason (protocol
+ * §4.9.1: `paused` while server policy stops the deliveries). Registering
+ * again ends it; a pause by its bot's owner is state `paused`, with no reason.
+ */
+export function webhookStopped(hook: Pick<WebhookRecord, "state" | "failures">): boolean {
+  return hook.state === "failing" && hook.failures >= WEBHOOK_LIMITS.failingAfter;
+}
+
+/**
  * Whether an account may hold a webhook: an owner's bot (`bot_<owner>`, an
  * identity of tier `bot`), or a registered user with the role `bot`. A
  * connection's tier is `registered` for both.
@@ -206,14 +218,17 @@ export class WebhooksModule {
         return { row: { ...record({ user_id: input.userId, url: input.url, endpoint_id: input.endpointId, server: input.server, wake: input.triggers, format: input.mode, state: "verifying", error: "", failures: 0, created_ms: effective, updated_ms: effective }) }, verify: true };
       }
       const held = record(existing);
-      const changed = held.triggers !== input.triggers || held.mode !== input.mode || held.server !== input.server || existing.format !== input.mode;
+      // Stopped after calls given up in a row (webhookStopped): registering again ends that, and it
+      // is `failing`, its reason kept, until the verification this starts passes (§4.9.1).
+      const failures = webhookStopped(held) ? 0 : held.failures;
+      const changed = held.triggers !== input.triggers || held.mode !== input.mode || held.server !== input.server || existing.format !== input.mode || failures !== held.failures;
       if (changed) {
         sql.exec(
-          "UPDATE webhooks SET wake = ?, format = ?, server = ?, updated_ms = ? WHERE user_id = ? AND url = ?",
-          input.triggers, input.mode, input.server, effective, input.userId, input.url,
+          "UPDATE webhooks SET wake = ?, format = ?, server = ?, failures = ?, updated_ms = ? WHERE user_id = ? AND url = ?",
+          input.triggers, input.mode, input.server, failures, effective, input.userId, input.url,
         );
       }
-      const row: WebhookRecord = { ...held, triggers: input.triggers, mode: input.mode, server: input.server, ...(changed ? { updatedMs: effective } : {}) };
+      const row: WebhookRecord = { ...held, triggers: input.triggers, mode: input.mode, server: input.server, failures, ...(changed ? { updatedMs: effective } : {}) };
       return { row, verify: held.state === "verifying" || held.state === "failing" };
     }));
     this.invalidate();
@@ -245,26 +260,32 @@ export class WebhooksModule {
 
   /**
    * Sets a registration's state and `reason` (null clears it, undefined
-   * keeps it), and its count of failures, only while it is still the same
-   * registration (its `endpoint_id`), so a call that ends after a
-   * re-registration or removal changes nothing. One primary-key write; none
-   * when nothing changes.
+   * keeps it), and its count of failures (`increment` adds one to the count
+   * it has now), only while it is still the same registration (its
+   * `endpoint_id`) and, with `from`, in one of those states now, so work
+   * that ends long after it began (a call retried for minutes, a
+   * verification) changes nothing its bot's owner or a newer verification
+   * decided meanwhile: a pause, a removal, a reset. Compare-and-set: the
+   * write names the state and count it was decided from, which the copy in
+   * memory holds, as every write here refreshes it. The registration as it
+   * is after, or undefined where it is gone or not in `from` (nothing
+   * written). One primary-key write; none when nothing changes.
    */
-  update(input: { userId: string; endpointId: string; state?: WebhookState; reason?: string | null; failures?: number; now?: number }): WebhookRecord | undefined {
+  update(input: { userId: string; endpointId: string; state?: WebhookState; reason?: string | null; failures?: number | "increment"; from?: readonly WebhookState[]; now?: number }): WebhookRecord | undefined {
     const now = input.now ?? this.core.clock.now();
     const hook = this.all(now).find((entry) => entry.userId === input.userId && entry.endpointId === input.endpointId);
-    if (!hook) return undefined;
+    if (!hook || (input.from && !input.from.includes(hook.state))) return undefined;
     const state = input.state ?? hook.state;
     const reason = input.reason === undefined ? hook.reason ?? "" : input.reason === null ? "" : shortReason(input.reason);
-    const failures = input.failures ?? hook.failures;
+    const failures = input.failures === "increment" ? hook.failures + 1 : input.failures ?? hook.failures;
     if (state === hook.state && reason === (hook.reason ?? "") && failures === hook.failures) return hook;
-    this.core.reserved("updateWebhook", { reads: 8, writes: 8 }, false, now, (sql) => {
-      sql.exec(
-        "UPDATE webhooks SET state = ?, error = ?, failures = ?, updated_ms = ? WHERE user_id = ? AND url = ? AND endpoint_id = ?",
-        state, reason, failures, this.core.effectiveNow(now), hook.userId, hook.url, hook.endpointId,
-      );
-    });
+    const written = this.core.reserved("updateWebhook", { reads: 8, writes: 8 }, false, now, (sql) => sql.exec(
+      "UPDATE webhooks SET state = ?, error = ?, failures = ?, updated_ms = ? WHERE user_id = ? AND url = ? AND endpoint_id = ? AND state = ? AND failures = ?",
+      state, reason, failures, this.core.effectiveNow(now), hook.userId, hook.url, hook.endpointId, hook.state, hook.failures,
+    ).rowsWritten ?? 1);
     this.invalidate();
+    // Changed under the copy in memory (it never is while every write goes through here): read again.
+    if (!written) return undefined;
     const { reason: _previous, ...rest } = hook;
     return { ...rest, state, failures, ...(reason ? { reason } : {}) };
   }

@@ -312,10 +312,12 @@ within it:
   requests or notifications, at least 40 and two for each message, which
   run as it with only that token's powers and within its ordinary rate
   limits; what failed comes back in an error call. The state is
-  `verifying`, `on`, `paused` (by its owner) or `failing`, with why the
-  latest verification or delivery failed in `reason` while `verifying` or
-  `failing`; registering again while `verifying` or `failing` verifies
-  again, and retries at once a call waiting for a retry. Webhooks do not lapse; a bot with one is not signed out
+  `verifying`, `on`, `paused` (by its owner, or after five calls in a row
+  failed) or `failing`, with why the latest verification or delivery failed
+  in `reason` while `verifying` or `failing`, or `paused` after failed
+  calls; registering again while `verifying`, `failing` or paused after
+  failed calls verifies again, and retries at once a call waiting for a
+  retry. Webhooks do not lapse; a bot with one is not signed out
   as idle. Its owner sees, pauses, resumes and removes it with `/webhook`.
   At most 1,000 calls a bot and 5,000 in all a day; see
   [SPEC section 4.4](../SPEC.md#webhooks) and [limits](limits.md#webhooks).

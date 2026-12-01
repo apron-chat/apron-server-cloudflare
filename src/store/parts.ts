@@ -1025,8 +1025,13 @@ export interface Webhooks {
   remove(input: { userId: string; url: string; now?: number }): boolean;
   /** Removes a registration by its endpoint ID (a 410, or its bot's owner). */
   forget(input: { userId: string; endpointId: string; now?: number }): boolean;
-  /** Sets a registration's state, `reason` (null clears it) and failures, while it is still the one with `endpointId`. */
-  update(input: { userId: string; endpointId: string; state?: WebhookState; reason?: string | null; failures?: number; now?: number }): WebhookRecord | undefined;
+  /**
+   * Sets a registration's state, `reason` (null clears it) and failures
+   * (`increment` adds one), while it is still the one with `endpointId` and,
+   * with `from`, in one of those states (compare-and-set): undefined, with
+   * nothing written, otherwise.
+   */
+  update(input: { userId: string; endpointId: string; state?: WebhookState; reason?: string | null; failures?: number | "increment"; from?: readonly WebhookState[]; now?: number }): WebhookRecord | undefined;
   /** Charges one call to the day's allowances: whether it may go. */
   chargeCall(userId: string, now?: number): boolean;
   /** A message as it is now (not deleted), for a call's `reply_to`: one metered lookup. */
