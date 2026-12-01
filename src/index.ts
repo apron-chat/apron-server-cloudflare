@@ -8773,10 +8773,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const botId = BOT_ID_PREFIX + attachment.userId!;
 		const now = nowMs();
 		if (args.action === "add") {
-			if (!this.store.accounts.get(botId)) throw { name: "invalid_params", message: "You have no bot yet; /invite-bot creates it" } satisfies ProtocolError;
+			// Counted before anything is read or checked, as push_register's are, so refused adds count too.
 			if (!this.pushRegisters.take(botId, now)) {
 				throw { name: "retry_after", message: "Push registrations limited", data: { retry_after: this.pushRegisters.retry(botId, now) ?? 1 } } satisfies ProtocolError;
 			}
+			// The owner's own bot: only /invite-bot makes `bot_<owner>`, which holds the role `bot` (no other user_id starts `bot_`).
+			if (!this.store.accounts.get(botId)?.roles.includes("bot")) throw { name: "invalid_params", message: "You have no bot yet; /invite-bot creates it" } satisfies ProtocolError;
 			const params = { url: args.url, ...(args.triggers ? { triggers: args.triggers } : {}), ...(args.mode ? { mode: args.mode } : {}) };
 			const { hook, verify } = this.registerWebhook(webhooks, botId, params, attachment.endpoint ?? `wss://${this.config.serverHost}/`);
 			this.sendNotice(socket, roomId, `Registered ${hook.url} for your bot (\`${botId}\`): ${hook.state}, called for ${scopeNames(hook.triggers).join(", ")}, mode ${hook.mode}. Its \`endpoint_id\` is \`${hook.endpointId}\`: the bot answers the verification with it, so give it to the bot. ${verify ? "The url is verified now, and tried again after 5 and 30 seconds; if the bot is not ready by then, run this command again once it is." : "It is not verified again."}`);
