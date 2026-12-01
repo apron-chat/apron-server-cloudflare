@@ -477,6 +477,16 @@ describe('configuration policy boundaries', () => {
 		expect(() => config({ ATTACK_PAUSE: 'off' })).toThrow(ConfigError);
 	});
 
+	// compat_v10: the setting (test/compat-v10.integration.test.ts covers what it does).
+	it('speaks to protocol version 10 clients unless COMPAT_V10=false', () => {
+		expect(config().compatV10).toBe(true);
+		expect(config({ COMPAT_V10: '' }).compatV10).toBe(true);
+		expect(config({ COMPAT_V10: 'true' }).compatV10).toBe(true);
+		expect(config({ COMPAT_V10: 'false' }).compatV10).toBe(false);
+		expect(config({ COMPAT_V10: 'FALSE' }).compatV10).toBe(false);
+		expect(() => config({ COMPAT_V10: '0' })).toThrow(ConfigError);
+	});
+
 	it('requires exact origins and bounds the browser display name', () => {
 		expect(() => loadConfig({})).toThrow(ConfigError);
 		expect(config({ ENVIRONMENT: 'development' }).allowedOrigins).toEqual([

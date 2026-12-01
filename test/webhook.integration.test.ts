@@ -164,15 +164,14 @@ beforeEach(async () => {
 });
 
 describe('server frame (v11)', () => {
-	it('announces apron 11 with each push kind\'s own configuration, and the v10 fields', async () => {
+	it('announces apron 11 with each push kind\'s own configuration', async () => {
 		const peer = await connect();
 		try {
 			const server = await peer.next();
 			expect(server.params.apron).toBe(11);
 			const push = server.params.push;
-			expect(push.webpush).toEqual({ vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private'], key: env.VAPID_PUBLIC_KEY });
-			// For clients of version 10, which read the triggers at the top as `wake`, and the key as `key`.
-			expect(push.wake).toEqual(['mentions', 'replies', 'private']);
+			// COMPAT_V10 adds version 10's fields (test/compat-v10.integration.test.ts).
+			expect(push.webpush).toMatchObject({ vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private'] });
 			const key = await importWebhookSigningKey(env.WEBHOOK_SIGNING_KEY!);
 			expect(push.webhook).toEqual({ signature_keys: [key.publicText], triggers: ['mentions', 'replies', 'private', 'joined'], modes: ['full', 'thin'] });
 			expect(push.webhook.signature_keys[0]).toMatch(/^whpk_[A-Za-z0-9+/]{43}=$/);
@@ -194,35 +193,6 @@ describe('server frame (v11)', () => {
 				expect((await request(peer, 'triggers-ok', 'push_register', { kind: 'webpush', url: `https://push.example.net/w/${crypto.randomUUID()}`, subscription_keys: keys, triggers: ['joined', 'mentions'] })).result).toEqual({ state: 'on' });
 			} finally { peer.close(); }
 		}
-	});
-
-	it('still takes version 10\'s wake and keys in push_register when triggers and subscription_keys are absent', async () => {
-		const browser = await testBrowser();
-		const keys = { p256dh: browser.p256dh, auth: browser.auth };
-		const userId = unique('tenner');
-		const peer = await signedIn(userId);
-		try {
-			const url = `https://push.example.net/v10/${crypto.randomUUID()}`;
-			expect((await request(peer, 'v10', 'push_register', { kind: 'webpush', url, keys, wake: ['replies'] })).result).toEqual({ state: 'on' });
-			const stored = () => runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ wake: number; p256dh: string }>(
-				'SELECT wake, p256dh FROM push_subscriptions WHERE user_id = ? AND url = ?', userId, url).one());
-			expect(await stored()).toEqual({ wake: 2, p256dh: browser.p256dh });
-			// The new names win where both are sent.
-			expect((await request(peer, 'both', 'push_register', { kind: 'webpush', url, subscription_keys: keys, keys: { p256dh: 'x', auth: 'y' }, triggers: ['mentions'], wake: ['replies'] })).result).toEqual({ state: 'on' });
-			expect((await stored()).wake).toBe(1);
-			// A v10 `wake` with nothing this server supports is refused, naming the field it came in.
-			const refused = await request(peer, 'v10-empty', 'push_register', { kind: 'webpush', url, keys, wake: ['ext:x'] });
-			expect(refused.error).toMatchObject({ code: -32602, message: 'wake selects no trigger this server supports for webpush' });
-		} finally { peer.close(); }
-		// A webhook takes v10's `wake` too.
-		const owner = await signedIn(unique('tenowner'));
-		const { peer: bot, botId } = await botOf(owner);
-		try {
-			const url = `https://bot.example/v10/${crypto.randomUUID()}`;
-			await registered(bot, botId, url, { wake: ['replies'] });
-			expect((await hookOf(botId, url))?.triggers).toBe(2);
-			expect((await request(bot, 'unregister', 'push_unregister', { url })).result).toEqual({});
-		} finally { owner.close(); bot.close(); }
 	});
 });
 

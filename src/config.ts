@@ -149,6 +149,16 @@ export interface RuntimeConfig {
 	 */
 	webhookDevUrls: readonly string[];
 	/**
+	 * compat_v10: whether this server still speaks to protocol version 10
+	 * clients (`COMPAT_V10`, on unless `false`): it then also sends v10's
+	 * `server.push.webpush.key` and `server.push.wake`, takes v10's `keys`
+	 * and `wake` in `push_register` where `subscription_keys` and `triggers`
+	 * are absent, and takes a v10 `wake` that selects nothing as v10 meant
+	 * it, removing that registration. Every such behaviour carries this
+	 * comment's marker (docs/configuration.md, Version 10 clients).
+	 */
+	compatV10: boolean;
+	/**
 	 * The hosts whose media a client-built `og` may keep (`OG_MEDIA_HOSTS`,
 	 * plus `OG_MEDIA_HOSTS_EXTRA`):
 	 * exact hosts, or `*.host` for its subdomains; `"*"` allows any host, and
@@ -323,6 +333,7 @@ type EnvLike = {
 	PUSH_DELAY_SECONDS?: string;
 	WEBHOOK_SIGNING_KEY?: string;
 	WEBHOOK_DEV_URLS?: string;
+	COMPAT_V10?: string; // compat_v10: the setting
 	OG_MEDIA_HOSTS?: string;
 	OG_MEDIA_HOSTS_EXTRA?: string;
 	BACKUP_EVERY?: string;
@@ -709,6 +720,8 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	const pushDelaySeconds = loadPushDelay(env.PUSH_DELAY_SECONDS);
 	const webhook = loadWebhook(env.WEBHOOK_SIGNING_KEY);
 	const webhookDevUrls = loadWebhookDevUrls(env.WEBHOOK_DEV_URLS);
+	// compat_v10: the setting, on unless `false`.
+	const compatV10 = parseSwitch(env.COMPAT_V10, "COMPAT_V10", true);
 	const ogMediaHosts = withExtraHosts(loadOgMediaHosts(env.OG_MEDIA_HOSTS), env.OG_MEDIA_HOSTS_EXTRA, "OG_MEDIA_HOSTS_EXTRA");
 	const rpName = String(env.RP_NAME ?? "Apron Demo");
 	if (!rpName.trim() || [...rpName].length > limits.maxNameCodePoints || new TextEncoder().encode(rpName).byteLength > limits.maxNameBytes) {
@@ -748,6 +761,7 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 		pushDelaySeconds,
 		...(webhook ? { webhook } : {}),
 		webhookDevUrls,
+		compatV10, // compat_v10: the setting
 		ogMediaHosts,
 		billCap: cap,
 		attackPause,
