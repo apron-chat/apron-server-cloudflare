@@ -256,6 +256,18 @@ signs in nor posts for a week is signed out and taken out of its rooms (what
 it posted stays); run `/invite-bot` again for a new token. See
 [SPEC section 5](../SPEC.md#bots).
 
+A bot that runs only when called, such as a serverless function, can have
+the server call its HTTPS URL instead of keeping a connection open (push kind
+`webhook`, [recipes/bot.md](https://github.com/shazow/apron/blob/main/recipes/bot.md)).
+Run `/webhook add <url>` to register one for your bot, optionally with its
+triggers (`mentions,replies,private,joined`) and `thin`. The notice gives its
+`endpoint_id`: give it to the bot, which answers the server's verification
+with it. Until the bot has it, the verification fails, so then run
+`/webhook add <url>` again: it keeps the triggers and mode you gave.
+`/webhook` shows its state, and `/webhook pause`, `resume` and `remove`
+control it. A bot that keeps a connection can register its own with
+`push_register`.
+
 A bot streams an LLM's reply as it generates with live text: a `message`
 whose body has `{"kind": "append"}` in `embeds` gets a `write_url` in its
 result, and the bot `PUT`s the text there as a streaming body; everyone sees

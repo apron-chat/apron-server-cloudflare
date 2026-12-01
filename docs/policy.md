@@ -114,7 +114,8 @@ within it:
   sender may run. Registered users other than bots have `/invite-bot` (a bot
   token), `/invite-device add [<id>]`, `/invite-device list` and
   `/invite-device remove <id>` (tokens for other devices), `/passkeys`, and
-  with webhooks `/webhook [pause|resume|remove]` (their bot's webhooks),
+  with webhooks `/webhook [pause|resume|remove]` and `/webhook add <url>
+  [mentions,replies,private,joined] [full|thin]` (their bot's webhooks),
   and all registered users, bots included, have `/avatar` with uploads (all
   below); anyone who may post has, with live text, `/embed-terminal
   [<title>]` and `/embed-append [<markdown>]` (below); those with the role
@@ -319,7 +320,7 @@ within it:
   calls; registering again while `verifying`, `failing` or paused after
   failed calls verifies again, and retries at once a call waiting for a
   retry. Webhooks do not lapse; a bot with one that is called is not
-  signed out as idle. Its owner sees, pauses, resumes and removes it with `/webhook`.
+  signed out as idle. Its owner adds, sees, pauses, resumes and removes it with `/webhook`.
   At most 1,000 calls a bot and 5,000 in all a day, verifications
   included; see
   [SPEC section 4.4](../SPEC.md#webhooks) and [limits](limits.md#webhooks).
