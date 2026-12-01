@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigError, loadConfig } from "../src/config";
 import { storedReason } from "../src/store/webhooks";
 import {
-	base64Decode, base64Encode, checkVerificationResponse, describeOutcome, framesAllowed, importWebhookSigningKey, newWebhookId, parseWebhookSigningKeys, retryDelay, signWebhook,
-	signWebhookToken, verificationResponse, verifyWebhookSignature, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX,
+	base64Decode, base64Encode, checkVerificationResponse, describeOutcome, framesAllowed, importWebhookSigningKey, newWebhookId, parseWebhookSigningKeys, postWebhook, retryDelay, signWebhook,
+	signWebhookToken, verificationResponse, verifyWebhookSignature, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, WEBHOOK_LIMITS, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX,
 } from "../src/webhook";
 
 // The asymmetric (`v2a`) test vectors of the Standard Webhooks spec and of its
@@ -179,5 +179,39 @@ describe("frames a response may run (protocol §4.9.4)", () => {
 		expect(framesAllowed(20)).toBe(40);
 		expect(framesAllowed(21)).toBe(42);
 		expect(framesAllowed(25)).toBe(50);
+	});
+});
+
+describe("a response's body (protocol §4.9.4)", () => {
+	afterEach(() => { vi.restoreAllMocks(); });
+
+	/** The body postWebhook reads from a 200 that answers with `body`, sent in 64 KiB chunks. */
+	async function read(body: string): Promise<string | undefined> {
+		const bytes = new TextEncoder().encode(body);
+		vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new ReadableStream({
+			start(controller) {
+				for (let offset = 0; offset < bytes.length; offset += 65_536) controller.enqueue(bytes.slice(offset, offset + 65_536));
+				controller.close();
+			},
+		}), { status: 200 }));
+		const keys = [await importWebhookSigningKey(SECRET)];
+		return (await postWebhook({ url: "https://bot.example/apron", endpointId: ENDPOINT, msgId: MSG, body: "{}", keys, nowMs: Date.now(), readBody: true })).body;
+	}
+
+	const frame = '{"method": "activity", "params": {"room_id": "general", "typing": true}}';
+
+	it("drops the line a cut at its size limit runs through, rather than reading it as a line that is not a frame", async () => {
+		const limit = WEBHOOK_LIMITS.responseBytes;
+		const whole = `${frame}\n`.repeat(Math.floor(limit / (frame.length + 1)));
+		// Whole lines, then one the cut runs through, and more past it.
+		const cut = await read(`${whole}{"method": "message", "params": {"body": {"text": "${"x".repeat(1_000)}"}}}\n${frame}\n`);
+		expect(cut).toBe(whole);
+		// A body that ends within the limit, with or without a last newline, is read whole.
+		expect(await read(`${frame}\n${frame}`)).toBe(`${frame}\n${frame}`);
+		const exact = `${"x".repeat(limit - frame.length - 1)}\n${frame}`;
+		expect(new TextEncoder().encode(exact).byteLength).toBe(limit);
+		expect(await read(exact)).toBe(exact);
+		// A single line past the limit leaves nothing.
+		expect(await read(`{"method": "x", "params": {"pad": "${"y".repeat(limit)}"}}`)).toBe("");
 	});
 });

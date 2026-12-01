@@ -68,7 +68,7 @@ export const WEBHOOK_LIMITS = {
 	framesPerResponse: 40,
 	/** Error replies an error call carries at most (§4.9.4: it MAY leave some out); it also stays within callBytes. */
 	errorsPerCall: 100,
-	/** Largest response body read, in bytes, as large as a call (callBytes); the frames past it are ignored. */
+	/** Largest response body read, in bytes, as large as a call (callBytes); the frames past it, and the line it cuts, are ignored. */
 	responseBytes: 256 * 1024,
 	/** How long a call or verification may take to answer (§4.9.4: 2xx within 30 seconds). */
 	timeoutMs: 30_000,
@@ -349,7 +349,7 @@ export interface WebhookOutcome {
 	retryAfterMs?: number;
 	/** `webhook-challenge-response`, for a verification. */
 	challengeResponse: string | null;
-	/** A 2xx body, cut to WEBHOOK_LIMITS.responseBytes. */
+	/** A 2xx body, cut to its whole lines within WEBHOOK_LIMITS.responseBytes. */
 	body?: string;
 	/** Why nothing answered. */
 	error?: string;
@@ -363,14 +363,20 @@ function retryAfterMs(value: string | null, now: number): number | undefined {
 	return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
 }
 
-/** Reads at most `limit` bytes of a body as text, then lets the rest go. */
+/**
+ * Reads at most `limit` bytes of a body as text, then lets the rest go. A
+ * body longer than that is cut after its last whole line within the limit:
+ * the line the cut runs through is not the bot's frame, so it is dropped
+ * rather than read as a line that is not a frame (§4.9.4's error call).
+ */
 async function boundedText(response: Response, limit: number): Promise<string> {
 	if (!response.body) return "";
 	const reader = response.body.getReader();
 	const chunks: Uint8Array[] = [];
 	let size = 0;
 	try {
-		while (size < limit) {
+		// One byte past the limit tells a body cut from one that ends right at it.
+		while (size <= limit) {
 			const { done, value } = await reader.read();
 			if (done) break;
 			chunks.push(value);
@@ -379,7 +385,7 @@ async function boundedText(response: Response, limit: number): Promise<string> {
 	} finally {
 		await reader.cancel().catch(() => undefined);
 	}
-	const bytes = new Uint8Array(Math.min(size, limit));
+	let bytes = new Uint8Array(Math.min(size, limit));
 	let offset = 0;
 	for (const chunk of chunks) {
 		const room = bytes.length - offset;
@@ -387,6 +393,7 @@ async function boundedText(response: Response, limit: number): Promise<string> {
 		bytes.set(chunk.subarray(0, room), offset);
 		offset += Math.min(room, chunk.byteLength);
 	}
+	if (size > limit) bytes = bytes.subarray(0, bytes.lastIndexOf(0x0a) + 1);
 	return new TextDecoder().decode(bytes);
 }
 
