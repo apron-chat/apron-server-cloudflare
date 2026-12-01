@@ -2540,10 +2540,15 @@ async function handleLiveWrite(request: Request, env: Env, key: string): Promise
 	// this request controls: the object may answer before the body ends (at a
 	// time or size limit), and the pipe is then aborted here, before the
 	// answer is returned, since nothing may read a request's body after its
-	// response.
+	// response. That abort cancels the body but leaves the pipe's writable
+	// side to be closed: aborting it would error the stream the object's
+	// fetch still pumps, which nothing can catch (workerd logs it as an
+	// uncaught AbortError). A body that fails on its own still aborts it, so
+	// the object reads the writer as gone.
 	const pipe = new IdentityTransformStream();
 	const abort = new AbortController();
-	request.body.pipeTo(pipe.writable, { signal: abort.signal }).catch(() => undefined);
+	request.body.pipeTo(pipe.writable, { signal: abort.signal, preventAbort: true })
+		.catch((error: unknown) => (abort.signal.aborted ? pipe.writable.close() : pipe.writable.abort(error)).catch(() => undefined));
 	const forwarded = new Request(`https://live.internal${LIVE_WRITE_PATH}${encodeURIComponent(key)}`, {
 		method: "PUT",
 		headers: { [INTERNAL_IP_HEADER]: admitted.ipKey },
