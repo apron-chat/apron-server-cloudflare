@@ -1081,6 +1081,43 @@ describe('owner controls', () => {
 			expect((await command(owner, 'bad', '/webhook bogus')).frame.error).toBeDefined();
 		} finally { owner.close(); }
 	});
+
+	it('lets the owner add a webhook for a bot that sends no push_register, showing the endpoint_id it answers with', async () => {
+		const owner = await signedIn(unique('adder'));
+		try {
+			// No bot yet: /invite-bot creates it.
+			const early = await command(owner, 'early', '/webhook add https://bot.example/none');
+			expect(early.frame.error).toMatchObject({ message: 'You have no bot yet; /invite-bot creates it' });
+			const { peer: bot, botId } = await botOf(owner);
+			bot.close();
+			// The bot's endpoint is not ready at first: it learns its endpoint_id from the owner.
+			let endpointId: string | undefined;
+			const hits = endpoint({ endpointId: () => endpointId });
+			const url = `https://bot.example/added/${crypto.randomUUID()}`;
+			const added = await command(owner, 'add', `/webhook add ${url} thin mentions,private`);
+			expect(added.frame.result).toEqual({});
+			const text = added.notice!.params.body.text as string;
+			const shown = text.match(/`(wh_[A-Za-z0-9_-]+)`/)![1];
+			expect(text).toContain(`Registered ${url} for your bot (\`${botId}\`): verifying, called for mentions, private, mode thin.`);
+			const stored = await hookOf(botId, url);
+			expect(stored).toMatchObject({ endpointId: shown, mode: 'thin', state: 'verifying' });
+			// Its tries go unanswered, so it ends failing; adding it again, once the bot knows its endpoint_id, verifies it.
+			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('failing'));
+			endpointId = shown;
+			const again = await command(owner, 'again', `/webhook add ${url} thin mentions,private`);
+			expect(again.notice!.params.body.text).toContain(`\`${shown}\``);
+			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('on'));
+			expect(hits.some((hit) => hit.headers.get('webhook-challenge') !== null)).toBe(true);
+			// It is called as one the bot registered: a mention, while the bot has no connection open.
+			await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId} hi`, mentions: [botId] } });
+			await vi.waitFor(() => expect(hits.filter(isCall).length).toBeGreaterThan(0));
+			// Bad arguments are the push_register refusals, and the usage error.
+			expect((await command(owner, 'http', '/webhook add http://bot.example/plain')).frame.error).toBeDefined();
+			expect((await command(owner, 'none-supported', `/webhook add ${url} badge`)).frame.error).toMatchObject({ message: 'triggers selects no trigger this server supports for webhooks' });
+			expect((await command(owner, 'too-many', `/webhook add ${url} thin mentions extra`)).frame.error).toBeDefined();
+			await command(owner, 'cleanup', '/webhook remove');
+		} finally { owner.close(); }
+	});
 });
 
 /**

@@ -691,12 +691,28 @@ function deviceArgs(words: readonly string[], usage: string): DeviceArgs {
 	return { action: "remove", id: words[2] };
 }
 
-/** `/webhook`'s action: show the owner's bot's webhooks, or pause, resume or remove them. */
-type WebhookAction = "show" | "pause" | "resume" | "remove";
+/**
+ * `/webhook`'s arguments: show the owner's bot's webhooks, pause, resume or
+ * remove them, or add one. `add` takes the url, then optionally its
+ * triggers, comma-separated, and its mode, in either order: `push_register`'s
+ * `url`, `triggers` and `mode`.
+ */
+type WebhookArgs =
+	| { action: "show" | "pause" | "resume" | "remove" }
+	| { action: "add"; url: string; triggers?: string[]; mode?: string };
 
-function webhookArgs(words: readonly string[], usage: string): WebhookAction {
-	if (words.length === 1) return "show";
-	if (words.length === 2 && (words[1] === "pause" || words[1] === "resume" || words[1] === "remove")) return words[1];
+function webhookArgs(words: readonly string[], usage: string): WebhookArgs {
+	if (words.length === 1) return { action: "show" };
+	if (words.length === 2 && (words[1] === "pause" || words[1] === "resume" || words[1] === "remove")) return { action: words[1] };
+	if (words[1] === "add" && words.length >= 3 && words.length <= 5) {
+		const args: WebhookArgs = { action: "add", url: words[2] };
+		for (const word of words.slice(3)) {
+			if ((WEBHOOK_MODES as readonly string[]).includes(word) && args.mode === undefined) args.mode = word;
+			else if (args.triggers === undefined) args.triggers = word.split(",").filter((name) => name !== "");
+			else throw usageError(`Usage: ${usage}`);
+		}
+		return args;
+	}
 	throw usageError(`Usage: ${usage}`);
 }
 
@@ -7841,7 +7857,21 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!webhookAccount(attachment.userId!, attachment.tier, attachment.roles ?? [])) {
 			throw { name: "denied", message: "Only bots may register a webhook here" } satisfies ProtocolError;
 		}
-		const params = request.params;
+		const server = attachment.endpoint ?? `wss://${this.config.serverHost}/`;
+		const { hook, verify } = this.registerWebhook(webhooks, attachment.userId!, request.params, server);
+		this.reply(socket, request, webhookResult(hook));
+		this.startWebhook(hook, verify);
+	}
+
+	/**
+	 * Registers a webhook for `userId`, a bot, from `push_register`'s params
+	 * (handleWebhookRegister) or `/webhook add` (webhookCommand): checks
+	 * `url`, `triggers` and `mode` as handleWebhookRegister says, stores it,
+	 * and removes the user's web push registration of the same url. Throws
+	 * the ProtocolError of a bad param. Call startWebhook once the result
+	 * that carries its `endpoint_id` is sent.
+	 */
+	private registerWebhook(webhooks: Webhooks, userId: string, params: Record<string, unknown>, server: string): { hook: WebhookRecord; verify: boolean } {
 		const sent = requiredString(params, "url");
 		const requested = triggersParam(params, this.config.compatV10);
 		const triggers = requested?.mask ?? DEFAULT_WEBHOOK_TRIGGERS;
@@ -7853,12 +7883,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (problem) throw { name: "invalid_params", message: problem } satisfies ProtocolError;
 		const url = new URL(sent).href;
 		if (utf8Bytes(url) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
-		const server = attachment.endpoint ?? `wss://${this.config.serverHost}/`;
-		const { hook, verify } = webhooks.register({ userId: attachment.userId!, url, server, triggers, mode: mode as WebhookMode, endpointId: newWebhookId("wh_"), now: nowMs() });
+		const registered = webhooks.register({ userId, url, server, triggers, mode: mode as WebhookMode, endpointId: newWebhookId("wh_"), now: nowMs() });
 		// One registration a user and url (§4.9.1): a web push one of the same url gives way.
-		this.store.push?.remove({ userId: attachment.userId!, url, now: nowMs() });
-		this.reply(socket, request, webhookResult(hook));
-		// After the result, which carries the endpoint_id the answer needs (§4.9.4).
+		this.store.push?.remove({ userId, url, now: nowMs() });
+		return registered;
+	}
+
+	/**
+	 * After a registration's result, which carries the endpoint_id the answer
+	 * needs (§4.9.4): verifies it if registerWebhook said to, and retries at
+	 * once a call that waits for a retry (retryWebhookNow).
+	 */
+	private startWebhook(hook: WebhookRecord, verify: boolean): void {
 		if (verify) this.ctx.waitUntil(this.verifyWebhook(hook));
 		this.retryWebhookNow(hook.endpointId);
 		// After its own verification has started, so this one is not started twice.
@@ -8724,15 +8760,34 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * keeping their settings (the bot's push_register then answers
 	 * `paused`); `resume` verifies them again before they call; `remove`
 	 * deletes them. Pausing or removing closes the bot's
-	 * connections signed in with a call's token. Shown in a `~private` notice.
+	 * connections signed in with a call's token. `add` registers a webhook
+	 * for the bot as its own `push_register` would (registerWebhook), for a
+	 * bot that cannot send one, such as one that runs only when called; the
+	 * notice gives its `endpoint_id`, which the bot needs to answer the
+	 * verification, and adding the same url again verifies it again. It
+	 * counts against the bot's `registersPerUserMinute`. Shown in a
+	 * `~private` notice.
 	 */
-	private webhookCommand(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, action: WebhookAction): void {
+	private webhookCommand(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, args: WebhookArgs): void {
 		const webhooks = this.store.webhooks!;
 		const botId = BOT_ID_PREFIX + attachment.userId!;
 		const now = nowMs();
+		if (args.action === "add") {
+			if (!this.store.accounts.get(botId)) throw { name: "invalid_params", message: "You have no bot yet; /invite-bot creates it" } satisfies ProtocolError;
+			if (!this.pushRegisters.take(botId, now)) {
+				throw { name: "retry_after", message: "Push registrations limited", data: { retry_after: this.pushRegisters.retry(botId, now) ?? 1 } } satisfies ProtocolError;
+			}
+			const params = { url: args.url, ...(args.triggers ? { triggers: args.triggers } : {}), ...(args.mode ? { mode: args.mode } : {}) };
+			const { hook, verify } = this.registerWebhook(webhooks, botId, params, attachment.endpoint ?? `wss://${this.config.serverHost}/`);
+			this.sendNotice(socket, roomId, `Registered ${hook.url} for your bot (\`${botId}\`): ${hook.state}, called for ${scopeNames(hook.triggers).join(", ")}, mode ${hook.mode}. Its \`endpoint_id\` is \`${hook.endpointId}\`: the bot answers the verification with it, so give it to the bot. ${verify ? "The url is verified now, and tried again after 5 and 30 seconds; if the bot is not ready by then, run this command again once it is." : "It is not verified again."}`);
+			this.reply(socket, request, {});
+			this.startWebhook(hook, verify);
+			return;
+		}
+		const action = args.action;
 		const hooks = webhooks.of(botId, now);
 		if (!hooks.length) {
-			this.sendNotice(socket, roomId, `Your bot (\`${botId}\`) has no webhook. It registers one with \`push_register\`, kind \`webhook\`.`);
+			this.sendNotice(socket, roomId, `Your bot (\`${botId}\`) has no webhook. \`/webhook add <url>\` registers one, as the bot's \`push_register\` of kind \`webhook\` does.`);
 			this.reply(socket, request, {});
 			return;
 		}
@@ -9841,13 +9896,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 			name: "webhook", usageErrors: "reply",
 			forms: [
 				{ description: "Show your bot's webhooks: where they call, their state, and why they last failed" },
+				{ words: "add", hint: "<url> [mentions,replies,private,joined] [full|thin]", description: "Register a webhook for your bot, and show the endpoint_id it answers the verification with" },
 				{ words: "pause", description: "Stop your bot's webhooks calling, keeping their settings" },
 				{ words: "remove", description: "Remove your bot's webhooks" },
 				{ words: "resume", description: "Let your bot's paused webhooks call again, once verified" },
 			],
 			available: (runtime) => !!runtime.store.webhooks && !!runtime.webhookSigning,
 			parse: ({ words, usage }) => webhookArgs(words, usage),
-			run: ({ runtime, socket, attachment, request, roomId }, action) => runtime.webhookCommand(socket, attachment, request, roomId, action),
+			run: ({ runtime, socket, attachment, request, roomId }, args) => runtime.webhookCommand(socket, attachment, request, roomId, args),
 		}),
 	]);
 
