@@ -25,13 +25,19 @@ export class PushModule {
   /** Whether this instance has made sure `push_subscriptions` has its `failure` column (ensureFailureColumn). */
   private failureColumnReady = false;
 
-  constructor(private readonly core: StoreCore) {}
+  constructor(private readonly core: StoreCore) {
+    // The column is added inside the caller's transaction: if that rolls back, so
+    // does the column, and the next query here probes for it again.
+    let ready = false;
+    core.journal({ begin: () => { ready = this.failureColumnReady; }, commit: () => {}, rollback: () => { this.failureColumnReady = ready; } });
+  }
 
   /**
    * Adds `push_subscriptions.failure` where an object made before it lacks
    * it, once an instance, before the first query here that names it. The
    * probe reads no row (PUSH_FAILURE_COLUMN_PROBE); adding the column
    * rewrites none. Older code ignores the column, so a rollback keeps working.
+   * Kept as made only once the transaction that added it commits (the journal).
    */
   private ensureFailureColumn(sql: Sql): void {
     if (this.failureColumnReady) return;

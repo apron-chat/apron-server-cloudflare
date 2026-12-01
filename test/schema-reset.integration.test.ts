@@ -499,3 +499,66 @@ it('upgrades a schema 7 store in place: it gains the push and user status tables
 		expect(store.accounts.get('kept_user')).not.toHaveProperty('ext');
 	});
 });
+
+const columnsOf = (sql: SqlStorage, table: string) => sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}') ORDER BY cid`).toArray().map((row) => row.name);
+
+it('adds push_subscriptions.failure to an object made before it, again after a transaction that added it rolls back', async () => {
+	const stub = env.DEMO.getByName(`schema-push-failure-${crypto.randomUUID()}`);
+	const now = Date.now();
+	await runInDurableObject(stub, (instance, state) => {
+		const { store } = instance as unknown as Runtime;
+		store.accounts.register({
+			userId: 'push_user', name: 'Pusher', userHandle: 'handle-push_user', now, ipKey: 'ip-push_user',
+			credential: { credentialId: 'cred-push_user', userId: 'push_user', publicKey: 'AAAA', counter: 0 },
+		});
+		// Last: code before the column made the table without it.
+		state.storage.sql.exec('ALTER TABLE push_subscriptions DROP COLUMN failure');
+	});
+	await evictDurableObject(stub);
+	await runInDurableObject(stub, (instance, state) => {
+		const { store } = instance as unknown as Runtime;
+		const sql = state.storage.sql;
+		expect(columnsOf(sql, 'push_subscriptions')).not.toContain('failure');
+		// The registration adds the column, then is refused (an unknown user): its transaction, the column included, rolls back.
+		expect(() => store.push!.register({ userId: 'nobody_here', url: 'https://push.example.net/w/a', p256dh: 'p', auth: 'a', now })).toThrow(/Sign in/);
+		expect(columnsOf(sql, 'push_subscriptions')).not.toContain('failure');
+		// The next query that names it adds it again rather than failing on it.
+		expect(store.push!.register({ userId: 'push_user', url: 'https://push.example.net/w/b', p256dh: 'p', auth: 'a', now })).toEqual({ state: 'on' });
+		expect(columnsOf(sql, 'push_subscriptions')).toContain('failure');
+		expect(pushSubscriptionsOf(state, 'push_user').map((row) => row.url)).toEqual(['https://push.example.net/w/b']);
+	});
+});
+
+it('makes the webhooks table for an object made before it, again after a /purge that made it rolls back', async () => {
+	const stub = env.DEMO.getByName(`schema-webhooks-${crypto.randomUUID()}`);
+	const now = Date.now();
+	await runInDurableObject(stub, (instance, state) => {
+		const { store } = instance as unknown as Runtime;
+		store.accounts.register({
+			userId: 'purged_user', name: 'Purged', userHandle: 'handle-purged_user', now, ipKey: 'ip-purged_user',
+			credential: { credentialId: 'cred-purged_user', userId: 'purged_user', publicKey: 'AAAA', counter: 0 },
+		});
+		// Last: code before webhooks had no such table.
+		state.storage.sql.exec('DROP TABLE webhooks');
+	});
+	await evictDurableObject(stub);
+	await runInDurableObject(stub, (instance, state) => {
+		const { store } = instance as unknown as Runtime;
+		const sql = state.storage.sql;
+		const hasTable = () => sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'webhooks'").toArray().length === 1;
+		expect(hasTable()).toBe(false);
+		// The purge makes the table, then fails at its end: its transaction, the table included, rolls back.
+		const sqlite = sqliteOf(store) as unknown as { adjustCount: (...args: unknown[]) => void };
+		sqlite.adjustCount = () => { throw new Error('injected purge failure'); };
+		try {
+			expect(() => store.accounts.purge({ userIds: ['purged_user'], now })).toThrow(/injected purge failure/);
+		} finally {
+			delete (sqlite as { adjustCount?: unknown }).adjustCount;
+		}
+		expect(hasTable()).toBe(false);
+		expect(store.accounts.get('purged_user')?.name).toBe('Purged');
+		// The next read makes it again rather than failing on it.
+		expect(store.webhooks!.all()).toEqual([]);
+		expect(hasTable()).toBe(true);
+	});
+});

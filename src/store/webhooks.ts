@@ -114,12 +114,18 @@ export class WebhooksModule {
   /** Whether this instance has made sure the table exists (WEBHOOKS_DDL). */
   private tableReady = false;
 
-  constructor(private readonly core: StoreCore) {}
+  constructor(private readonly core: StoreCore) {
+    // /purge and the idle prune make the table inside their transaction: if that
+    // rolls back, so does the table, and the next read probes for it again.
+    let ready = false;
+    core.journal({ begin: () => { ready = this.tableReady; }, commit: () => {}, rollback: () => { this.tableReady = ready; } });
+  }
 
   /**
    * Makes the table where an object made before it lacks it, once an
    * instance. Every query here runs after `all`, whose read finds whether it
-   * is there, and so does /purge, which names the table.
+   * is there, and so does /purge, which names the table. Kept as made only
+   * once the transaction that made it commits (the journal).
    */
   ensureTable(sql: Sql): void {
     if (this.tableReady) return;
