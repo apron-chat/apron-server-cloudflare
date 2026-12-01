@@ -619,6 +619,8 @@ const MAX_ATTACHED_READS = 64;
 const READ_CURSOR_FLUSH_MS = 60_000;
 /** The close reason of a connection that did not sign in within `authTimeoutSeconds`. */
 const AUTH_TIMEOUT_REASON = "Authentication timed out";
+/** The close reason of a connection whose webhook call's token expired (§4.9.4). */
+const WEBHOOK_TOKEN_EXPIRED_REASON = "Webhook token expired; sign in again";
 /** At most how many frames a connection's sign-in holds for it (holdDeliveries). */
 const MAX_HELD_FRAMES = 256;
 /**
@@ -1579,12 +1581,14 @@ function openSocket(socket: WebSocketConnection): boolean {
 }
 
 /** What falls due on a connection by itself, with no frame from it: see connectionDeadlines. */
-type ConnectionDue = "auth" | "challenge" | "reads";
+type ConnectionDue = "auth" | "challenge" | "reads" | "webhook";
 
 /**
  * When each piece of a connection's own state falls due, from its attachment
  * alone: a pending connection's sign-in deadline, its passkey challenge's
- * expiry, and when its unwritten read cursors are written (flushReads). The
+ * expiry, when its unwritten read cursors are written (flushReads), and when
+ * the webhook call's token it signed in with expires (§4.9.4: closed then,
+ * though it only pings, which never wakes the object). The
  * one list that schedules the alarm (rescheduleAlarm) and that the alarm
  * works through (runConnectionDeadlines), so no deadline can be acted on
  * but never scheduled, or scheduled but never acted on. A closing
@@ -1596,6 +1600,7 @@ function connectionDeadlines(attachment: ConnectionAttachment): Array<[Connectio
 	if (attachment.tier === "pending") due.push(["auth", attachment.authDeadline]);
 	if (attachment.challenge) due.push(["challenge", attachment.challenge.expiresAt]);
 	if (attachment.reads) due.push(["reads", (attachment.readsAt ?? 0) + READ_CURSOR_FLUSH_MS]);
+	if (attachment.webhookUntil !== undefined) due.push(["webhook", attachment.webhookUntil]);
 	return due;
 }
 
@@ -3630,8 +3635,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		try {
 			for (const userId of this.store.accounts.idleBots({ now, before: now - BOT_IDLE_MS, limit: 4, intervalMs: BOT_SWEEP_INTERVAL_MS, graceMs: BOT_IDLE_MS }) ?? []) {
-				// A bot its webhook calls stays signed in however rarely it is called (recipes/bot.md): it counts as active instead.
-				if (this.store.webhooks?.of(userId).some((hook) => hook.state !== "paused")) {
+				// A bot its webhook calls, or will once verified, stays signed in however rarely it is called
+				// (recipes/bot.md): it counts as active instead. Not one paused, stopped after its calls failed,
+				// or failing its verification.
+				if (this.store.webhooks?.of(userId).some((hook) => webhookCallable(hook) || hook.state === "verifying")) {
 					this.store.accounts.markBotActive(userId, now);
 					continue;
 				}
@@ -3702,8 +3709,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * Acts on each connection's deadlines that have passed (connectionDeadlines):
-	 * closes a connection that never signed in, drops an expired passkey
-	 * challenge, and writes read cursors held for a minute.
+	 * closes a connection that never signed in, or one whose webhook call's
+	 * token expired, drops an expired passkey challenge, and writes read
+	 * cursors held for a minute.
 	 */
 	private runConnectionDeadlines(now: number): void {
 		for (const ws of this.ctx.getWebSockets()) {
@@ -3718,6 +3726,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 				// new frames come), as lastFrameAt is unset.
 				const silent = attachment.frameTimes.length === 0 && !this.ctx.getWebSocketAutoResponseTimestamp(socket);
 				this.closePolicy(socket, attachment, 1008, AUTH_TIMEOUT_REASON, silent ? "silent" : "");
+				continue;
+			}
+			if (due.has("webhook")) {
+				// Its read cursors are written as a closing connection's are (connectionGone).
+				this.closePolicy(socket, attachment, 1008, WEBHOOK_TOKEN_EXPIRED_REASON);
 				continue;
 			}
 			if (due.has("challenge")) {
@@ -4232,7 +4245,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// A connection signed in with a webhook call's token: closed once it expires, limited until then (§4.9.4).
 		if (attachment.webhookUntil !== undefined) {
 			if (nowMs() >= attachment.webhookUntil) {
-				this.closePolicy(socket, attachment, 1008, "Webhook token expired; sign in again");
+				this.closePolicy(socket, attachment, 1008, WEBHOOK_TOKEN_EXPIRED_REASON);
 				return;
 			}
 			const refusal = await this.webhookTokenRefusal(attachment, request);
@@ -7770,7 +7783,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const state = push.register({ userId: current.userId, url, p256dh: base64UrlEncode(p256dh), auth: base64UrlEncode(auth), ...(pushId !== undefined ? { pushId } : {}), ...(wake !== undefined ? { wake } : {}), now: nowMs() });
 		// One registration a user and url (§4.9.1): a webhook of the same url gives way (no SQL when there is none).
-		if (this.store.webhooks?.remove({ userId: current.userId, url, now: nowMs() })) this.pruneWebhookQueues();
+		if (this.store.webhooks?.remove({ userId: current.userId, url, now: nowMs() })) this.webhookRemoved(current.userId);
 		this.reply(socket, request, state);
 	}
 
@@ -7798,7 +7811,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/** Removes a user's registration of `url`, of either kind: the protocol keys both by user and url (§4.9.1). */
 	private removePushRegistrations(userId: string, url: string): void {
 		this.store.push?.remove({ userId, url, now: nowMs() });
-		if (this.store.webhooks?.remove({ userId, url, now: nowMs() })) this.pruneWebhookQueues();
+		if (this.store.webhooks?.remove({ userId, url, now: nowMs() })) this.webhookRemoved(userId);
 	}
 
 	// Push kind `webhook` (§4.9.4). A bot registers a public https URL with
@@ -7875,6 +7888,36 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		this.webhookVerificationsResumed = true;
 		for (const hook of stuck) this.ctx.waitUntil(this.verifyWebhook(hook));
+	}
+
+	/**
+	 * After one of a bot's webhooks is removed (push_unregister, a 410, a web
+	 * push registration of its url): drops its calls in memory
+	 * (pruneWebhookQueues), and closes the bot's connections signed in with a
+	 * call's token if no webhook of its own is left called (closeWebhookTokens).
+	 */
+	private webhookRemoved(userId: string): void {
+		this.pruneWebhookQueues();
+		this.closeWebhookTokens(userId, "Webhook removed");
+	}
+
+	/**
+	 * Closes a bot's connections signed in with a webhook call's token
+	 * (1008, `reason`) once none of its webhooks is called (webhookCallable),
+	 * the rule a token signs in by (handleWebhookToken): removed, paused,
+	 * stopped after its calls failed, or being verified again. From memory
+	 * (Webhooks.all, read again after the change that led here).
+	 */
+	private closeWebhookTokens(userId: string, reason: string): void {
+		try {
+			if (this.store.webhooks?.of(userId).some(webhookCallable)) return;
+		} catch {
+			return;
+		}
+		for (const peer of this.connectionsOf(userId)) {
+			const state = connectionAttachment(peer);
+			if (state?.webhookUntil !== undefined) this.closePolicy(peer, state, 1008, reason);
+		}
 	}
 
 	/**
@@ -7987,7 +8030,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 					return;
 				}
 				if (outcome.status === 410) {
-					if (webhooks.forget({ userId: hook.userId, endpointId: hook.endpointId, now: nowMs() })) this.pruneWebhookQueues();
+					if (webhooks.forget({ userId: hook.userId, endpointId: hook.endpointId, now: nowMs() })) this.webhookRemoved(hook.userId);
 					return;
 				}
 				// A wrong answer is tried again too: the first challenge can come before the
@@ -8315,11 +8358,15 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		if (!messages.length && !joined.length && !left.length) return;
 		const you = webhookYou(identity);
-		const expires = now + WEBHOOK_TOKEN_TTL_MS;
 		// The token acts in the bot's rooms and in those the call lists, such as a public room it
-		// has not joined where it was mentioned (§3.5.1: posting needs no join).
+		// has not joined where it was mentioned (§3.5.1: posting needs no join). Each attempt
+		// carries its own (§4.9.4), signed as it is sent; this first one also sizes the call.
 		const tokenRooms = [...callRooms.keys()];
-		const token = await signWebhookToken(keys[0], { userId: identity.userId, createdMs: identity.createdMs ?? 0, expiresMs: expires, roomIds: tokenRooms });
+		const tokenFor = async (at: number) => {
+			const expires = at + WEBHOOK_TOKEN_TTL_MS;
+			return { expires, token: await signWebhookToken(keys[0], { userId: identity.userId, createdMs: identity.createdMs ?? 0, expiresMs: expires, roomIds: tokenRooms }) };
+		};
+		let { expires, token } = await tokenFor(now);
 		// Left out after records that matched were not sent (§4.9.4); taken from the queue once the call is charged.
 		const since = queue.gap ? undefined : queue.since;
 		const skipped = webhookSkipped(queue);
@@ -8416,6 +8463,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const msgId = newWebhookId("msg_");
 		let reason: string | undefined;
 		for (let attempt = 1; ; attempt++) {
+			if (attempt > 1) {
+				({ expires, token } = await tokenFor(nowMs()));
+				fields.token = token;
+				fields.token_expires = String(expires);
+			}
 			const body = JSON.stringify({ method: "webhook", params: { server: hook.server, you, attempt, ...(since !== undefined ? { since } : {}), ...fields } });
 			const outcome = await postWebhook({ url: hook.url, endpointId: hook.endpointId, msgId, body, keys, nowMs: nowMs(), readBody: true });
 			recordMetric(this.runtimeEnv.METRICS, "webhook", ["call", String(outcome.status)], 1);
@@ -8427,7 +8479,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				return;
 			}
 			if (outcome.status === 410) {
-				if (webhooks.forget({ userId: hook.userId, endpointId: hook.endpointId, now: nowMs() })) this.pruneWebhookQueues();
+				if (webhooks.forget({ userId: hook.userId, endpointId: hook.endpointId, now: nowMs() })) this.webhookRemoved(hook.userId);
 				return;
 			}
 			reason = describeOutcome(outcome, "delivery");
@@ -8440,7 +8492,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		// Given up: `failing` (§4.9.1), with why, still called until WEBHOOK_LIMITS.failingAfter in a row (webhookCallable),
 		// counted from the count it has now, not the one this call began with.
-		webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: "increment", reason, from: WEBHOOK_CALLED_STATES, now: nowMs() });
+		const given = webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: "increment", reason, from: WEBHOOK_CALLED_STATES, now: nowMs() });
+		// Stopped by this one (webhookStopped): its tokens no longer sign in, nor do the connections they signed in stay.
+		if (given && webhookStopped(given)) this.closeWebhookTokens(hook.userId, "Webhook stopped after its calls failed");
 	}
 
 	/**
@@ -8632,7 +8686,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * through the `token` scheme, from any origin as a bot token: one this
 	 * server signed (verifyWebhookToken) that has not expired, for an account
 	 * that is still the one it was made for (its creation time) and still
-	 * holds a webhook that its owner has not paused. The connection may then
+	 * holds a webhook that is called (webhookCallable: not paused by its
+	 * owner, stopped after its calls failed, being verified again, or
+	 * failing its verification). The connection may then
 	 * send only WEBHOOK_TOKEN_METHODS, in the bot's rooms and those the
 	 * token names (the rooms its call listed), until the token expires. It keeps no
 	 * credential and gets no token: the bot's own token stays as it was.
@@ -8647,7 +8703,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (!grant) throw invalid;
 			const identity = this.store.accounts.get(grant.userId);
 			if (!identity || (identity.createdMs ?? 0) !== grant.createdMs || !webhookAccount(identity.userId, "registered", identity.roles)) throw invalid;
-			if (!this.store.webhooks?.of(identity.userId).some((hook) => hook.state !== "paused")) throw invalid;
+			if (!this.store.webhooks?.of(identity.userId).some(webhookCallable)) throw invalid;
 			attachment.webhookUntil = grant.expiresMs;
 			if (grant.roomTags.length) attachment.webhookRooms = grant.roomTags;
 			try {

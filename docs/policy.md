@@ -318,8 +318,8 @@ within it:
   in `reason` while `verifying` or `failing`, or `paused` after failed
   calls; registering again while `verifying`, `failing` or paused after
   failed calls verifies again, and retries at once a call waiting for a
-  retry. Webhooks do not lapse; a bot with one is not signed out
-  as idle. Its owner sees, pauses, resumes and removes it with `/webhook`.
+  retry. Webhooks do not lapse; a bot with one that is called is not
+  signed out as idle. Its owner sees, pauses, resumes and removes it with `/webhook`.
   At most 1,000 calls a bot and 5,000 in all a day, verifications
   included; see
   [SPEC section 4.4](../SPEC.md#webhooks) and [limits](limits.md#webhooks).

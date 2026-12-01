@@ -753,7 +753,10 @@ describe('webhook calls', () => {
 			expect(first.json.params.attempt).toBe(1);
 			expect(retry.json.params.attempt).toBe(2);
 			expect(retry.headers.get('webhook-id')).toBe(first.headers.get('webhook-id'));
-			expect(retry.json.params.token).toBe(first.json.params.token);
+			// Each attempt carries its own token and token_expires (§4.9.4), signed as it is sent.
+			expect(retry.json.params.token).toMatch(/^apron_webhook_/);
+			expect(retry.json.params.token).not.toBe(first.json.params.token);
+			expect(Number(retry.json.params.token_expires)).toBeGreaterThan(Number(first.json.params.token_expires));
 			// The 503 retried and then delivered left no reason, and its wait left nothing in memory.
 			expect((await hookOf(botId, url))?.reason).toBeUndefined();
 			expect(await runInDurableObject(stub(), (instance) => (instance as unknown as { webhookRetryWaits: Map<string, unknown> }).webhookRetryWaits.has(endpointId!))).toBe(false);
@@ -1199,12 +1202,26 @@ describe('stopped for failures', () => {
 		await disconnected(botId);
 		const mention = (id: string) => request(owner, id, 'message', { room_id: 'general', body: { text: `@${botId} ${id}`, mentions: [botId] } });
 		try {
-			// One short of the calls given up in a row that stop it; the next is given up too.
+			// Two short of the calls given up in a row that stop it: still called, its call's token signs in.
 			await runInDurableObject(stub(), (instance) => {
-				(instance as unknown as Runtime).store.webhooks!.update({ userId: botId, endpointId, state: 'failing', reason: 'delivery: HTTP 404 from the URL', failures: WEBHOOK_LIMITS.failingAfter - 1 });
+				(instance as unknown as Runtime).store.webhooks!.update({ userId: botId, endpointId, state: 'failing', reason: 'delivery: HTTP 404 from the URL', failures: WEBHOOK_LIMITS.failingAfter - 2 });
 			});
+			await mention('warm');
+			await vi.waitFor(async () => expect((await hookOf(botId, url))?.failures).toBe(WEBHOOK_LIMITS.failingAfter - 1));
+			const callToken = hits.filter(isCall).at(-1)!.json.params.token as string;
+			const tokened = await connect(null);
+			await tokened.next();
+			expect((await request(tokened, 'auth', 'auth', { scheme: 'token', token: callToken })).result.you.user_id).toBe(botId);
+			// One short; the next is given up too.
 			await mention('last-straw');
 			await vi.waitFor(async () => expect((await hookOf(botId, url))?.failures).toBe(WEBHOOK_LIMITS.failingAfter));
+			// Stopped (reported `paused`): the connection a call's token signed in is closed, and the token signs in no more.
+			await vi.waitFor(() => expect(tokened.closed()).toEqual({ code: 1008, reason: 'Webhook stopped after its calls failed' }));
+			const late = await connect(null);
+			try {
+				await late.next();
+				expect((await request(late, 'auth', 'auth', { scheme: 'token', token: callToken })).error).toMatchObject({ code: -32001, message: 'auth: this webhook token is not valid or has expired' });
+			} finally { late.close(); }
 			const calls = hits.filter(isCall).length;
 			// `paused` while server policy stops the deliveries, with why, as the delivery failed (§4.9.1).
 			const shown = (await command(owner, 'show', '/webhook')).notice!.params.body.text as string;
@@ -1361,7 +1378,7 @@ describe('call allowances', () => {
 describe('webhook state in memory', () => {
 	type Queues = { webhookQueues: Map<string, unknown> };
 
-	it('drops a webhook\'s calls in memory when it is removed', async () => {
+	it('drops a webhook\'s calls in memory when it is removed, and closes the connections its calls\' tokens signed in', async () => {
 		const owner = await signedIn(unique('pruned'));
 		const { peer: bot, botId, token } = await botOf(owner);
 		const url = `https://bot.example/pruned/${crypto.randomUUID()}`;
@@ -1373,9 +1390,15 @@ describe('webhook state in memory', () => {
 			await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId} hi`, mentions: [botId] } });
 			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
 			expect(await queued()).toBe(true);
+			const tokened = await connect(null);
+			await tokened.next();
+			expect((await request(tokened, 'auth', 'auth', { scheme: 'token', token: hits.find(isCall)!.json.params.token })).result.you.user_id).toBe(botId);
 			const back = await again(token);
 			try {
 				expect((await request(back, 'unregister', 'push_unregister', { url })).error).toBeUndefined();
+				// The bot's own token's connection stays; the call token's is closed with its webhook.
+				await vi.waitFor(() => expect(tokened.closed()).toEqual({ code: 1008, reason: 'Webhook removed' }));
+				expect(back.closed()).toBeUndefined();
 			} finally { back.close(); }
 			expect(await queued()).toBe(false);
 		} finally { owner.close(); }
@@ -1405,6 +1428,41 @@ describe('webhook state in memory', () => {
 			expect(last.messages.map((message: { body: { text: string } }) => message.body.text)).toEqual([`@${botId} after`]);
 			expect(last).not.toHaveProperty('since');
 		} finally { owner.close(); }
+	});
+});
+
+describe('call token expiry', () => {
+	it('closes a connection signed in with a call token at token_expires by its own deadline, with no frame from it', async () => {
+		const owner = await signedIn(unique('expiring'));
+		const { peer: bot, botId } = await botOf(owner);
+		const { hits } = await registered(bot, botId, `https://bot.example/expiring/${crypto.randomUUID()}`);
+		bot.close();
+		await disconnected(botId);
+		const tokened = await connect(null);
+		try {
+			await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId}`, mentions: [botId] } });
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			const { token, token_expires: expires } = hits.find(isCall)!.json.params;
+			await tokened.next();
+			expect((await request(tokened, 'auth', 'auth', { scheme: 'token', token })).result.you.user_id).toBe(botId);
+			const alarm = await runInDurableObject(stub(), async (instance, state) => {
+				// The alarm comes by the token's expiry: pings, answered by the runtime, never wake the object.
+				const scheduled = await state.storage.getAlarm();
+				// Past its expiry, the alarm's pass over the connections' own deadlines closes it.
+				for (const socket of state.getWebSockets()) {
+					const attachment = socket.deserializeAttachment() as { webhookUntil?: number };
+					if (attachment.webhookUntil === Number(expires)) socket.serializeAttachment({ ...attachment, webhookUntil: Date.now() - 1 });
+				}
+				(instance as unknown as { runConnectionDeadlines(now: number): void }).runConnectionDeadlines(Date.now());
+				return scheduled;
+			});
+			expect(alarm).not.toBeNull();
+			expect(alarm!).toBeLessThanOrEqual(Number(expires));
+			await vi.waitFor(() => expect(tokened.closed()).toEqual({ code: 1008, reason: 'Webhook token expired; sign in again' }));
+		} finally {
+			tokened.close();
+			owner.close();
+		}
 	});
 });
 
