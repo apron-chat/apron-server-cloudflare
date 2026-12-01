@@ -34,6 +34,11 @@ import { EMPTY_MESSAGE, limitData } from "./store-error";
 import { ADMIN_USER_ID } from "./user-ids";
 import { looksLikeUploadToken, signUploadToken, verifyUploadToken } from "./upload-token";
 import { AUTH_SECRET_BYTES, base64UrlDecode, base64UrlEncode, sendWebPush, validP256PublicKey, type VapidKeys } from "./webpush";
+import {
+	describeOutcome, importWebhookSigningKey, newChallenge, newWebhookId, postWebhook, retryableOutcome, retryDelay, checkVerificationResponse,
+	framesAllowed, signWebhookToken, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, MAX_WEBHOOK_TOKEN_ROOMS, WEBHOOK_LIMITS, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX, WEBHOOK_TOKEN_TTL_MS,
+	type WebhookOutcome, type WebhookSigningKey,
+} from "./webhook";
 import { extractClientIp, hashIpKey, hashIpv6PrefixKey, stripForwardingHeaders } from "./ip";
 import {
 	apronLink,
@@ -65,6 +70,7 @@ import {
 	type LiveText,
 	type Push,
 	type Uploads,
+	type Webhooks,
 	type Store,
 	StoreError,
 	UPLOAD_SWEEP_BATCH,
@@ -86,6 +92,11 @@ import {
 	type StoredServerMetadata,
 	type UploadFinish,
 	type UploadWrite,
+	type WebhookMode,
+	type WebhookRecord,
+	type WebhookState,
+	webhookAccount,
+	webhookStopped,
 	STORAGE_UNAVAILABLE,
 } from "./store";
 import {
@@ -113,6 +124,7 @@ import {
 	ROOM_ID,
 	seenStands,
 	type StoredCredential,
+	type StoredIdentity,
 	WAKE_SCOPES,
 } from "./domain";
 import { arity, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, requiredUserId, roomIdArgs, stripMention, userIdArg, usageError, type InviteUses, type IssuableUserId, type PasskeyNumber, type RoomIdArg, type UserIdArg } from "./commands/args";
@@ -276,6 +288,14 @@ interface ConnectionAttachment {
 	challenge?: ChallengeRecord;
 	/** When the connection was accepted, which a connection that never pings is judged stale from (staleAfter). */
 	openedAt?: number;
+	/**
+	 * Signed in with a webhook call's short-lived token (§4.9.4): until when
+	 * it may send, and only WEBHOOK_TOKEN_METHODS in its rooms and
+	 * `webhookRooms`. Past it the connection is closed at its next frame.
+	 */
+	webhookUntil?: number;
+	/** With `webhookUntil`: the token's tags of the rooms its call listed in `rooms` (webhookRoomTag), which it may act in too. */
+	webhookRooms?: string[];
 	authDeadline: number;
 	pendingFrames: number;
 	pendingBytes: number;
@@ -385,8 +405,8 @@ interface ConnectionAttachment {
 	reads?: Record<string, string>;
 	readsAt?: number;
 	/**
-	 * The last `server` frame this connection got listed wake scope `joined`
-	 * in `push.wake` (wakesJoined), so a sign-in or role change that changes
+	 * The last `server` frame this connection got listed trigger `joined`
+	 * in `push.webpush.triggers` (wakesJoined), so a sign-in or role change that changes
 	 * it sends a new one (syncServer).
 	 */
 	wakeJoined?: boolean;
@@ -599,6 +619,8 @@ const MAX_ATTACHED_READS = 64;
 const READ_CURSOR_FLUSH_MS = 60_000;
 /** The close reason of a connection that did not sign in within `authTimeoutSeconds`. */
 const AUTH_TIMEOUT_REASON = "Authentication timed out";
+/** The close reason of a connection whose webhook call's token expired (§4.9.4). */
+const WEBHOOK_TOKEN_EXPIRED_REASON = "Webhook token expired; sign in again";
 /** At most how many frames a connection's sign-in holds for it (holdDeliveries). */
 const MAX_HELD_FRAMES = 256;
 /**
@@ -667,6 +689,15 @@ function deviceArgs(words: readonly string[], usage: string): DeviceArgs {
 	if (action === "list") return { action };
 	if (action === "add") return words.length === 3 ? { action, id: words[2] } : { action };
 	return { action: "remove", id: words[2] };
+}
+
+/** `/webhook`'s action: show the owner's bot's webhooks, or pause, resume or remove them. */
+type WebhookAction = "show" | "pause" | "resume" | "remove";
+
+function webhookArgs(words: readonly string[], usage: string): WebhookAction {
+	if (words.length === 1) return "show";
+	if (words.length === 2 && (words[1] === "pause" || words[1] === "resume" || words[1] === "remove")) return words[1];
+	throw usageError(`Usage: ${usage}`);
 }
 
 /** `/passkeys`' arguments: list the sender's passkeys, or remove the one numbered `remove`. */
@@ -797,6 +828,23 @@ function isGuestId(userId: string): boolean {
 const ALERT_IP_KEY = "alert";
 /** Admins one alert mentions and pushes to: as many as one message may wake, which bounds the claim's reservation. */
 const MAX_ALERT_ADMINS = PUSH_POLICY?.wakesPerMessage ?? 10;
+/** The triggers this server supports for push kind `webhook` (§4.9.2): not `records`. */
+const WEBHOOK_TRIGGERS = ["mentions", "replies", "private", "joined"] as const;
+/** Without `triggers`, a webhook's (§4.9.2: `mentions`, `replies`, and `private` for a webhook). */
+const DEFAULT_WEBHOOK_TRIGGERS = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private;
+/** The modes this server offers for webhook calls (§4.9.4). */
+const WEBHOOK_MODES: readonly WebhookMode[] = ["full", "thin"];
+/**
+ * What a connection signed in with a webhook call's token may send
+ * (§4.9.4 `token`; recipes/bot.md step 13): what §4.9.4 lists and no more.
+ * Post, react, show typing, read history and leave, in the account's rooms
+ * and the rooms the call lists in `rooms` (WEBHOOK_TOKEN_ROOM_METHODS,
+ * webhookTokenRefusal); list its rooms and read or set its profile (`me`);
+ * and `ping`, and `auth`, refused as on any connection already signed in.
+ */
+const WEBHOOK_TOKEN_METHODS: ReadonlySet<string> = new Set(["message", "reactions", "activity", "history", "room_leave", "room_list", "me", "ping", "auth"]);
+/** Those of WEBHOOK_TOKEN_METHODS that act in a room, which must be one the bot is in or the call listed. */
+const WEBHOOK_TOKEN_ROOM_METHODS: ReadonlySet<string> = new Set(["message", "reactions", "activity", "history", "room_leave"]);
 /** Bot tokens start with this, so `auth` tells them from passkey session tokens without a storage read. */
 const BOT_TOKEN_PREFIX = "apron_bot_";
 /** Key prefix for bot tokens in key-value storage, by the token's SHA-256 like sessions. */
@@ -1301,6 +1349,7 @@ export function asStoreConfig(config: RuntimeConfig): Partial<StoreConfig> {
 		ogMediaHosts: config.ogMediaHosts,
 		uploads: config.uploads && UPLOAD_POLICY ? { ...UPLOAD_POLICY, mediaOrigin: config.uploads.mediaOrigin } : null,
 		push: config.push && PUSH_POLICY ? { ...PUSH_POLICY } : null,
+		webhooks: !!config.webhook,
 		liveText: config.liveText ? { ...config.liveText.policy, publicOrigin: config.liveText.publicOrigin, enabled: config.liveTextEnabled } : null,
 		// A member listing is reused until anything it read is written, and
 		// never longer than a status change may wait.
@@ -1358,6 +1407,10 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 			...(typeof attachment.endpoint === "string" && attachment.endpoint.length <= MAX_ENDPOINT_CHARS ? { endpoint: attachment.endpoint } : {}),
 			...(typeof attachment.credential === "string" && CREDENTIAL_KEY_PATTERN.test(attachment.credential) ? { credential: attachment.credential } : {}),
 			...(challenge ? { challenge } : {}),
+			...(Number.isSafeInteger(attachment.webhookUntil) ? { webhookUntil: attachment.webhookUntil } : {}),
+			...(Array.isArray(attachment.webhookRooms) ? {
+				webhookRooms: attachment.webhookRooms.filter((tag): tag is string => typeof tag === "string" && /^[A-Za-z0-9_-]{8}$/.test(tag)).slice(0, WEBHOOK_LIMITS.messagesPerCall),
+			} : {}),
 			...(Array.isArray(attachment.rooms) ? {
 				rooms: attachment.rooms.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 64).slice(0, MAX_ATTACHED_ROOMS),
 			} : {}),
@@ -1528,12 +1581,14 @@ function openSocket(socket: WebSocketConnection): boolean {
 }
 
 /** What falls due on a connection by itself, with no frame from it: see connectionDeadlines. */
-type ConnectionDue = "auth" | "challenge" | "reads";
+type ConnectionDue = "auth" | "challenge" | "reads" | "webhook";
 
 /**
  * When each piece of a connection's own state falls due, from its attachment
  * alone: a pending connection's sign-in deadline, its passkey challenge's
- * expiry, and when its unwritten read cursors are written (flushReads). The
+ * expiry, when its unwritten read cursors are written (flushReads), and when
+ * the webhook call's token it signed in with expires (§4.9.4: closed then,
+ * though it only pings, which never wakes the object). The
  * one list that schedules the alarm (rescheduleAlarm) and that the alarm
  * works through (runConnectionDeadlines), so no deadline can be acted on
  * but never scheduled, or scheduled but never acted on. A closing
@@ -1545,6 +1600,7 @@ function connectionDeadlines(attachment: ConnectionAttachment): Array<[Connectio
 	if (attachment.tier === "pending") due.push(["auth", attachment.authDeadline]);
 	if (attachment.challenge) due.push(["challenge", attachment.challenge.expiresAt]);
 	if (attachment.reads) due.push(["reads", (attachment.readsAt ?? 0) + READ_CURSOR_FLUSH_MS]);
+	if (attachment.webhookUntil !== undefined) due.push(["webhook", attachment.webhookUntil]);
 	return due;
 }
 
@@ -1553,7 +1609,7 @@ function connectionDeadlines(attachment: ConnectionAttachment): Array<[Connectio
  * connection now is, its rooms and credential, and the read cursors it
  * wrote for the user before.
  */
-const SIGN_IN_FIELDS = ["tier", "userId", "name", "avatar", "roles", "ext", "rooms", "listedJoined", "credential", "reads", "readsAt"] as const satisfies ReadonlyArray<keyof ConnectionAttachment>;
+const SIGN_IN_FIELDS = ["tier", "userId", "name", "avatar", "roles", "ext", "rooms", "listedJoined", "credential", "reads", "readsAt", "webhookUntil", "webhookRooms"] as const satisfies ReadonlyArray<keyof ConnectionAttachment>;
 
 /**
  * Writes the fields `owned` of a copy of a connection's attachment read
@@ -1777,20 +1833,58 @@ function passkeyCredentialParam(params: Record<string, unknown>, action: "regist
 	return credential;
 }
 
-/** The wire identity (section 3.3); the internal quota tier stays private. */
+/** The wire identity (section 3.3), as a recorded object; the internal quota tier stays private. */
 function publicIdentity(attachment: ConnectionAttachment): { user_id: string; name?: string } | null {
-	const identity = identityOf(attachment);
-	return identity ? { user_id: identity.user_id, ...(identity.name ? { name: identity.name } : {}) } : null;
+	const facts = attachmentFacts(attachment);
+	return facts && userObject(facts, "recorded");
 }
 
 /**
- * A connection's user as a current object (§3.3): `you`, `new`, and room
- * `members` and `users`, which carry `avatar` (§4.8.7). Recorded objects,
- * such as a message's `from`, use publicIdentity and never do.
+ * How much of a user a user object carries (§3.3.1): `recorded`, the user
+ * as a record keeps them (`user_id` and `name`, such as a message's
+ * `from`); `current`, the user now (`avatar` too, §4.8.7, and a
+ * registered user's `roles`, `[]` when none, §3.3.4), as `new` and
+ * notifications carry them; `complete`, every profile field this server
+ * publishes (`ext` too, §4.13), as `you` in results, room `users` and a
+ * webhook call's `users` carry them.
  */
-function currentUser(attachment: ConnectionAttachment): PublicUser | null {
-	const identity = publicIdentity(attachment);
-	return identity && attachment.avatar ? { ...identity, avatar: attachment.avatar } : identity;
+type UserDetail = "recorded" | "current" | "complete";
+
+/** What is known of a user, from a connection or an identity row: `roles` only for a registered user. */
+interface UserFacts {
+	user_id: string;
+	name?: string;
+	avatar?: string;
+	roles?: readonly string[];
+	ext?: Record<string, unknown>;
+}
+
+/** A user object at a detail level (UserDetail), the one place that decides what each level carries. */
+function userObject(facts: UserFacts, detail: UserDetail): PublicUser {
+	const user: PublicUser = { user_id: facts.user_id, ...(facts.name ? { name: facts.name } : {}) };
+	if (detail === "recorded") return user;
+	if (facts.avatar) user.avatar = facts.avatar;
+	if (facts.roles) user.roles = [...facts.roles];
+	if (detail === "complete" && facts.ext && Object.keys(facts.ext).length) user.ext = facts.ext;
+	return user;
+}
+
+/** A connection's user as UserFacts, from its attachment; null before it signs in. */
+function attachmentFacts(attachment: ConnectionAttachment): UserFacts | null {
+	const identity = identityOf(attachment);
+	if (!identity) return null;
+	return {
+		user_id: identity.user_id, ...(identity.name ? { name: identity.name } : {}), ...(attachment.avatar ? { avatar: attachment.avatar } : {}),
+		...(attachment.tier === "registered" ? { roles: attachment.roles ?? [] } : {}), ...(attachment.ext ? { ext: attachment.ext } : {}),
+	};
+}
+
+/** A stored identity as UserFacts: a registered user, so with `roles`. */
+function storedFacts(stored: StoredIdentity): UserFacts {
+	return {
+		user_id: stored.userId, ...(stored.name ? { name: stored.name } : {}), ...(stored.avatar ? { avatar: stored.avatar } : {}),
+		roles: stored.roles, ...(stored.ext ? { ext: stored.ext } : {}),
+	};
 }
 
 /** Whether a connection's user is registered and has a role (§3.3), from its attachment. */
@@ -1910,25 +2004,196 @@ function pushEndpointError(value: string, hosts: RuntimeConfig["pushHosts"]): st
 	return null;
 }
 
-/** Entries a `push_register` `wake` may list, known or not. */
-const MAX_WAKE_ENTRIES = 16;
+/**
+ * A webhook endpoint (§4.9.4): a public `https` URL with no credentials or
+ * port, like a push endpoint (pushEndpointError) but on any public host,
+ * since PUSH_HOSTS names push services. Endpoint verification (verifyWebhook)
+ * then shows that the URL answers for the account.
+ */
+function webhookEndpointError(value: string, devUrls: readonly string[] = []): string | null {
+	// Local development (WEBHOOK_DEV_URLS): a loopback prefix the deployment lists.
+	if (devUrls.length && utf8Bytes(value) <= MAX_PUSH_URL_BYTES) {
+		try {
+			const href = new URL(value).href;
+			if (devUrls.some((prefix) => href.startsWith(prefix))) return null;
+		} catch {
+			// Not a URL: the checks below say so.
+		}
+	}
+	const problem = pushEndpointError(value, "*");
+	return problem === "url must name a public push service" ? "url must name a public host" : problem;
+}
 
 /**
- * A `push_register` `wake` (§4.9) as a WAKE_SCOPES bitmask, undefined when
- * absent. Unknown scopes are ignored, as the protocol asks; an array that is
- * too long, or entries that are not short strings, are `invalid_params`.
+ * A webhook's state as the protocol reports it (§4.9.1): as stored, but
+ * `paused` while it is stopped after calls given up in a row
+ * (webhookStopped), as well as while its bot's owner paused it.
  */
-function wakeParam(value: unknown): number | undefined {
-	if (value === undefined) return undefined;
+function webhookState(hook: WebhookRecord): WebhookState {
+	return webhookStopped(hook) ? "paused" : hook.state;
+}
+
+/**
+ * Why a webhook's latest verification or delivery failed, where §4.9.1
+ * reports it: while `verifying` or `failing`, or `paused` because its
+ * calls failed (webhookStopped), never for a pause by its bot's owner.
+ */
+function webhookReason(hook: WebhookRecord): string | undefined {
+	return hook.state === "verifying" || hook.state === "failing" ? hook.reason : undefined;
+}
+
+/**
+ * A webhook registration as `push_register` answers it (§4.9.1, §4.9.4):
+ * its `endpoint_id` and `state` (`verifying`, `on`, `failing`, or `paused`
+ * while its bot's owner paused it or while it is stopped after calls given
+ * up in a row), with `reason` (webhookReason).
+ */
+function webhookResult(hook: WebhookRecord): Record<string, unknown> {
+	const reason = webhookReason(hook);
+	return { endpoint_id: hook.endpointId, state: webhookState(hook), ...(reason ? { reason } : {}) };
+}
+
+/** The account a webhook call or verification is for, as `you` (§4.9.4): its user object with `roles`. */
+function webhookYou(identity: { userId: string; name: string; roles: string[]; avatar?: string }): { user_id: string; name: string; roles: string[]; avatar?: string } {
+	return { user_id: identity.userId, name: identity.name, roles: identity.roles, ...(identity.avatar ? { avatar: identity.avatar } : {}) };
+}
+
+/**
+ * Whether a webhook is called: `on`, or `failing` from calls given up
+ * (`failures`) fewer than WEBHOOK_LIMITS.failingAfter in a row. One failing
+ * its verification (no failures counted) is not, nor one paused.
+ */
+function webhookCallable(hook: WebhookRecord): boolean {
+	return hook.state === "on" || (hook.state === "failing" && hook.failures > 0 && hook.failures < WEBHOOK_LIMITS.failingAfter);
+}
+
+/**
+ * The triggers of a message in `roomId` that a webhook's bot, in `rooms`,
+ * may be called for (§4.9.2): none in a private room it has not joined, and
+ * `joined` only where it joined the room or the thread's parent.
+ * `parentOf`, the room's parent, is asked only where `joined` needs it.
+ */
+function webhookReasonsSeen(why: number, roomId: string, rooms: ReadonlySet<string>, parentOf: () => string | undefined): number {
+	if (isPrivateRoomId(roomId) && !rooms.has(roomId)) return 0;
+	if (why & WAKE_SCOPES.joined && !rooms.has(roomId)) {
+		const parent = parentOf();
+		if (parent === undefined || !rooms.has(parent)) why &= ~WAKE_SCOPES.joined;
+	}
+	return why;
+}
+
+/** The states of a webhook that a call's outcome may change: one paused or being verified keeps its state (callWebhook). */
+const WEBHOOK_CALLED_STATES: readonly WebhookState[] = ["on", "failing"];
+
+/** The scope names of a WAKE_SCOPES bitmask, in their order. */
+function scopeNames(mask: number): string[] {
+	return Object.entries(WAKE_SCOPES).flatMap(([name, bit]) => mask & bit ? [name] : []);
+}
+
+/**
+ * One thing a webhook call carries: a new message and every trigger it may
+ * match (§4.9.4 `matches`, `joined` before membership is checked as the call
+ * is made), or a change to the account's rooms (§4.2.3).
+ */
+interface WebhookItem {
+	message?: MessageSnapshot;
+	reasons?: number;
+	/**
+	 * A room change's logged membership, the record that called the webhook
+	 * (§4.9.4): a full call carries it in `memberships`, and its `log_id` is
+	 * within the call's bounds, or is a thin call's `latest_log_id`.
+	 */
+	membership?: Record<string, unknown> & { log_id: string };
+	joined?: unknown[];
+	left?: unknown[];
+	users?: unknown[];
+}
+
+/**
+ * One webhook's calls in memory: what waits for the next call, whether one
+ * is being made, where the last call ended (`since`), and what was left out
+ * for a limit since, which the next call's `skipped` counts as calls
+ * (webhookSkipped).
+ */
+interface WebhookQueue {
+	items: WebhookItem[];
+	running: boolean;
+	since?: string;
+	/**
+	 * Records that matched were not sent since the last call (a limit, a
+	 * pause or a failed verification, a call that failed to be made): the
+	 * next call leaves `since` out (§4.9.4).
+	 */
+	gap: boolean;
+	/** Calls not made since the last call because a day's call allowance was spent. */
+	skipped: number;
+	/** Records left out since the last call because WEBHOOK_LIMITS.messagesPerCall already waited. */
+	overflow: number;
+}
+
+/**
+ * A call's `skipped` (§4.9.4: calls left out for a limit since the
+ * previous call): those an allowance stopped, and the calls the records
+ * left out past WEBHOOK_LIMITS.messagesPerCall would have taken, at most
+ * that many records each.
+ */
+function webhookSkipped(queue: WebhookQueue): number {
+	return queue.skipped + Math.ceil(queue.overflow / WEBHOOK_LIMITS.messagesPerCall);
+}
+
+/** Whether decimal log ID `a` is after `b` (log IDs are decimal strings, §2.1). */
+function laterLogId(a: string, b: string | undefined): boolean {
+	return b === undefined || a.length > b.length || (a.length === b.length && a > b);
+}
+
+/**
+ * The connection a webhook response's frames run on (runWebhookFrames): in
+ * memory only, never accepted by the runtime, so no broadcast reaches it;
+ * of what it is sent it keeps the error replies (§1.1), as any connection
+ * would get them, for the error call (§4.9.4). A notification that fails
+ * gets none, here as anywhere.
+ */
+class WebhookSocket {
+	readyState = 1;
+	/** The error replies the frames got, in order, until the runner takes them. */
+	readonly errors: Record<string, unknown>[] = [];
+	private attachment: unknown;
+	serializeAttachment(value: unknown): void { this.attachment = structuredClone(value); }
+	deserializeAttachment(): unknown { return structuredClone(this.attachment); }
+	send(data: string): void {
+		if (this.errors.length >= WEBHOOK_LIMITS.errorsPerCall) return;
+		let frame: unknown;
+		try { frame = JSON.parse(data); } catch { return; }
+		if (isObject(frame) && frame.method === undefined && isObject(frame.error)) this.errors.push(frame);
+	}
+	close(): void { this.readyState = 3; }
+}
+
+/** Entries a `push_register` `triggers` may list, known or not. */
+const MAX_TRIGGER_ENTRIES = 16;
+
+/**
+ * A `push_register`'s triggers (§4.9.2) as a WAKE_SCOPES bitmask, with the
+ * name of the field they came in, undefined when absent: `triggers`, or,
+ * with `compatV10` (COMPAT_V10), version 10's `wake` where `triggers` is
+ * absent. Unknown triggers are ignored, as the protocol asks; an array that
+ * is too long, or entries that are not short strings, are refused.
+ */
+function triggersParam(params: Record<string, unknown>, compatV10: boolean): { mask: number; field: string } | undefined {
+	let field = params.triggers !== undefined ? "triggers" : undefined;
+	// compat_v10: version 10's name for `triggers`, which apron-web and StupidSocial still send.
+	if (compatV10 && field === undefined && params.wake !== undefined) field = "wake";
+	if (field === undefined) return undefined;
+	const value = params[field];
 	if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
-		throw { name: "invalid_params", message: "wake must be an array of scope names" } satisfies ProtocolError;
+		throw { name: "invalid_params", message: `${field} must be an array of trigger names` } satisfies ProtocolError;
 	}
 	// Past the server's count limit, denied; an entry past its size, too_large (§1.1).
-	if (value.length > MAX_WAKE_ENTRIES) throw { name: "denied", message: `wake lists at most ${MAX_WAKE_ENTRIES} scope names` } satisfies ProtocolError;
-	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: "a wake scope name is at most 64 characters" } satisfies ProtocolError;
+	if (value.length > MAX_TRIGGER_ENTRIES) throw { name: "denied", message: `${field} lists at most ${MAX_TRIGGER_ENTRIES} trigger names` } satisfies ProtocolError;
+	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: `a trigger name in ${field} is at most 64 characters` } satisfies ProtocolError;
 	let mask = 0;
 	for (const entry of value as string[]) if (Object.hasOwn(WAKE_SCOPES, entry)) mask |= WAKE_SCOPES[entry as keyof typeof WAKE_SCOPES];
-	return mask;
+	return { mask, field };
 }
 
 /** Longest `body.text` a push carries, in code points; longer text is cut, ending in `…`. */
@@ -2331,10 +2596,15 @@ async function handleLiveWrite(request: Request, env: Env, key: string): Promise
 	// this request controls: the object may answer before the body ends (at a
 	// time or size limit), and the pipe is then aborted here, before the
 	// answer is returned, since nothing may read a request's body after its
-	// response.
+	// response. That abort cancels the body but leaves the pipe's writable
+	// side to be closed: aborting it would error the stream the object's
+	// fetch still pumps, which nothing can catch (workerd logs it as an
+	// uncaught AbortError). A body that fails on its own still aborts it, so
+	// the object reads the writer as gone.
 	const pipe = new IdentityTransformStream();
 	const abort = new AbortController();
-	request.body.pipeTo(pipe.writable, { signal: abort.signal }).catch(() => undefined);
+	request.body.pipeTo(pipe.writable, { signal: abort.signal, preventAbort: true })
+		.catch((error: unknown) => (abort.signal.aborted ? pipe.writable.close() : pipe.writable.abort(error)).catch(() => undefined));
 	const forwarded = new Request(`https://live.internal${LIVE_WRITE_PATH}${encodeURIComponent(key)}`, {
 		method: "PUT",
 		headers: { [INTERNAL_IP_HEADER]: admitted.ipKey },
@@ -2878,6 +3148,25 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private presenceBusy = false;
 	private readonly presenceQueue: Array<() => void> = [];
 
+	/** Push kind `webhook`'s signing keys (WEBHOOK_SIGNING_KEY), current first, imported as the object starts; undefined without webhooks. */
+	private webhookSigning: WebhookSigningKey[] | undefined;
+	/**
+	 * Each webhook's calls waiting and its place (`since`), by endpoint ID, in
+	 * memory (queueWebhook); a restart starts over. One goes with its webhook
+	 * (pruneWebhookQueues).
+	 */
+	private readonly webhookQueues = new Map<string, WebhookQueue>();
+	/** The newest verification of each webhook's url, by endpoint_id: a newer one replaces one still being retried (§4.9.4). */
+	private readonly webhookVerifications = new Map<string, symbol>();
+	/** Whether this instance has restarted the verifications a lost one left `verifying` (resumeWebhookVerifications). */
+	private webhookVerificationsResumed = false;
+	/** What ends the wait of each call waiting for a retry, by endpoint_id (webhookWait, retryWebhookNow). */
+	private readonly webhookRetryWaits = new Map<string, Set<() => void>>();
+	/** The in-memory connections that run a webhook response's frames (runWebhookFrames). */
+	private readonly webhookSockets = new WeakSet<object>();
+	/** The waits before each retry of a webhook call or verification (WEBHOOK_LIMITS.retryDelaysMs); tests shorten them. */
+	private webhookRetryDelaysMs: readonly number[] = WEBHOOK_LIMITS.retryDelaysMs;
+
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
 		this.runtimeEnv = env;
@@ -2926,6 +3215,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// webSocketMessage; the time of the last answer tells a live peer from
 		// one that vanished without a close frame (see isStale).
 		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING_REQUEST, PING_RESPONSE));
+		// The webhook keys before any event: the server frame advertises their public halves.
+		const webhookKeys = this.config.webhook?.signingKeys;
+		if (webhookKeys) {
+			void ctx.blockConcurrencyWhile(async () => {
+				this.webhookSigning = await Promise.all(webhookKeys.map((key) => importWebhookSigningKey(key)));
+			});
+		}
 		if (this.store.lifecycle.requiresReset()) {
 			// Stored data from another schema version is wiped, not migrated. The
 			// input gate holds every event until the fresh schema exists.
@@ -3339,6 +3635,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		try {
 			for (const userId of this.store.accounts.idleBots({ now, before: now - BOT_IDLE_MS, limit: 4, intervalMs: BOT_SWEEP_INTERVAL_MS, graceMs: BOT_IDLE_MS }) ?? []) {
+				// A bot its webhook calls, or will once verified, stays signed in however rarely it is called
+				// (recipes/bot.md): it counts as active instead. Not one paused, stopped after its calls failed,
+				// or failing its verification.
+				if (this.store.webhooks?.of(userId).some((hook) => webhookCallable(hook) || hook.state === "verifying")) {
+					this.store.accounts.markBotActive(userId, now);
+					continue;
+				}
 				await this.expireBot(userId);
 			}
 		} catch { /* a bot not yet signed out is found again by the next sweep */ }
@@ -3406,8 +3709,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * Acts on each connection's deadlines that have passed (connectionDeadlines):
-	 * closes a connection that never signed in, drops an expired passkey
-	 * challenge, and writes read cursors held for a minute.
+	 * closes a connection that never signed in, or one whose webhook call's
+	 * token expired, drops an expired passkey challenge, and writes read
+	 * cursors held for a minute.
 	 */
 	private runConnectionDeadlines(now: number): void {
 		for (const ws of this.ctx.getWebSockets()) {
@@ -3422,6 +3726,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 				// new frames come), as lastFrameAt is unset.
 				const silent = attachment.frameTimes.length === 0 && !this.ctx.getWebSocketAutoResponseTimestamp(socket);
 				this.closePolicy(socket, attachment, 1008, AUTH_TIMEOUT_REASON, silent ? "silent" : "");
+				continue;
+			}
+			if (due.has("webhook")) {
+				// Its read cursors are written as a closing connection's are (connectionGone).
+				this.closePolicy(socket, attachment, 1008, WEBHOOK_TOKEN_EXPIRED_REASON);
 				continue;
 			}
 			if (due.has("challenge")) {
@@ -3482,6 +3791,38 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return protocol.name === "retry_after" ? response : remembered(response, protocol.name);
 	}
 
+	/**
+	 * `server.push` (§4.9): each kind this server offers, with its public
+	 * configuration and the triggers it supports (§4.9.2). `webpush` carries
+	 * the VAPID key browsers subscribe with, and `joined` only for a
+	 * connection whose user may push for it (wakesJoined), since a server
+	 * advertises only the triggers it implements. As this server's own
+	 * compatibility choice (the protocol no longer names them; v11 clients
+	 * ignore them), with COMPAT_V10 it also carries the key as `key`, and
+	 * the top-level `wake` the web push triggers, version 10's names, which
+	 * apron-web and StupidSocial still read. `webhook`, where WEBHOOK_SIGNING_KEY is set,
+	 * carries the `whpk_` keys that sign its calls, its triggers (`joined`
+	 * for every bot, which alone may register one) and its modes; never
+	 * `records`, which this server does not implement.
+	 */
+	private pushConfiguration(wakeJoined: boolean): Record<string, unknown> {
+		const push: Record<string, unknown> = {};
+		if (this.config.push) {
+			const triggers = Object.keys(WAKE_SCOPES).filter((trigger) => wakeJoined || trigger !== "joined");
+			const webpush: Record<string, unknown> = { vapid_key: this.config.push.publicKey, triggers };
+			push.webpush = webpush;
+			// compat_v10: version 10's names, `webpush.key` and the top-level `wake`, for clients that still read them.
+			if (this.config.compatV10) {
+				webpush.key = this.config.push.publicKey;
+				push.wake = triggers;
+			}
+		}
+		if (this.webhookSigning) {
+			push.webhook = { signature_keys: this.webhookSigning.map((key) => key.publicText), triggers: [...WEBHOOK_TRIGGERS], modes: [...WEBHOOK_MODES] };
+		}
+		return push;
+	}
+
 	private serverAnnouncement(origin: string | null, endpoint: string | undefined, wakeJoined = false): Record<string, unknown> {
 		const limits = this.config.limits;
 		const presence = this.presenceMode();
@@ -3494,8 +3835,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			params: {
 				// The protocol version, the implementation string, and the
 				// capabilities (§3.1).
-				apron: 10,
-				agent: "apron-cloudflare-demo/10",
+				apron: 11,
+				agent: "apron-cloudflare-demo/11",
 				capabilities: [
 					"history", "edit", "rooms", "reactions", "command",
 					...(this.activityOn() ? ["activity"] : []),
@@ -3546,11 +3887,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 				...this.serverMetadata(general),
 				// Answered by the runtime without waking the object (see PING_REQUEST).
 				ping: limits.pingSeconds,
-				// Web Push (§4.9), with the VAPID key browsers subscribe with and
-				// the wake scopes: `joined` only to a connection whose user may wake
-				// for it (wakesJoined), since a server advertises only the scopes it
-				// implements, and ignores the others in `wake`.
-				...(this.config.push ? { push: { webpush: { key: this.config.push.publicKey }, wake: Object.keys(WAKE_SCOPES).filter((scope) => wakeJoined || scope !== "joined") } } : {}),
+				// Push (§4.9): each kind's configuration with the wake scopes it
+				// supports (pushConfiguration).
+				...(this.config.push || this.webhookSigning ? { push: this.pushConfiguration(wakeJoined) } : {}),
 				// The optional `status` values `me` accepts (§3.1, §4.5), only while
 				// others are shown them: with presence off a choice is still kept,
 				// but nobody sees `dnd` or `invisible`, so clients offer neither.
@@ -3767,7 +4106,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		attachment.closing = true;
 		writeAttachment(socket, attachment);
 		try { socket.close(code, reason.slice(0, 120)); } catch { /* already closed */ }
-		if (!closed) {
+		// A webhook answer's connection (WebhookSocket) was never the user's: its close changes no status.
+		if (!closed && !this.webhookSockets.has(socket)) {
 			this.refusals.note("close", `${code} ${reason}`, detail, nowMs());
 			this.connectionGone(attachment);
 		}
@@ -3902,6 +4242,15 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// A request method sent without an `id` is ignored, as §1.1 lets a
 		// server (REQUEST_METHODS): no change, and no reply.
 		if (request.id === undefined && REQUEST_METHODS.has(request.method)) return;
+		// A connection signed in with a webhook call's token: closed once it expires, limited until then (§4.9.4).
+		if (attachment.webhookUntil !== undefined) {
+			if (nowMs() >= attachment.webhookUntil) {
+				this.closePolicy(socket, attachment, 1008, WEBHOOK_TOKEN_EXPIRED_REASON);
+				return;
+			}
+			const refusal = await this.webhookTokenRefusal(attachment, request);
+			if (refusal) throw refusal;
+		}
 		// A frame from a connection not idle is its user attended (see attended),
 		// a stale one resuming included: what was pushed is unread no longer.
 		if (!attachment.idle) this.clearUnread(attachment);
@@ -3939,18 +4288,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (!this.config.push) break;
 				this.handleStatus(socket, request);
 				return;
-			case "push_register": {
-				const push = this.store.push;
-				if (!push) break;
-				await this.handlePushRegister(push, socket, attachment, request);
+			case "push_register":
+				if (!this.store.push && !this.store.webhooks) break;
+				await this.handlePushRegister(socket, attachment, request);
 				return;
-			}
-			case "push_unregister": {
-				const push = this.store.push;
-				if (!push) break;
-				this.handlePushUnregister(push, socket, attachment, request);
+			case "push_unregister":
+				if (!this.store.push && !this.store.webhooks) break;
+				this.handlePushUnregister(socket, attachment, request);
 				return;
-			}
 			case "room_list":
 				await this.handleRoomList(socket, attachment, request);
 				return;
@@ -4042,6 +4387,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const token = requiredString(params, "token");
 			if (this.config.adminToken !== undefined && await sameToken(token, this.config.adminToken)) await this.handleAdminToken(socket, attachment, request);
 			else if (token.startsWith(BOT_TOKEN_PREFIX)) await this.handleBotToken(socket, attachment, request, token);
+			else if (token.startsWith(WEBHOOK_TOKEN_PREFIX)) await this.handleWebhookToken(socket, attachment, request, token);
 			else if (token.startsWith(INVITE_TOKEN_PREFIX)) await this.handleInviteToken(socket, attachment, request, token);
 			else if (token.startsWith(DEVICE_TOKEN_PREFIX)) await this.handleDeviceToken(socket, attachment, request, token);
 			else if (token.startsWith(JOIN_TOKEN_PREFIX)) await this.handleJoinToken(socket, attachment, request, token);
@@ -5799,7 +6145,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// Posting in a room shows its poster saw it: their waiting and held wakes for it go.
 			this.dropWakes(identity.user_id, created.room_id);
 			this.dropHeld(identity.user_id, created.room_id);
-			if (identity.tier === "registered") this.wakeFor(created);
+			// A guest's message calls webhooks too (§4.9.4), but pushes to no one (wakeFor).
+			this.wakeFor(created, identity.tier === "registered");
 		}
 		// Pending writes that never come are failed by the alarm (§4.8.3).
 		if (started) await this.rescheduleAlarm();
@@ -5991,6 +6338,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 				const state = peer ? connectionAttachment(peer) : null;
 				const joiner = state ? this.complete(state) : null;
 				if (joiner) this.sendToUser(userId, this.joinedUpdate(change.room ?? room, before.get(room.room_id), joiner, totals.get(room.room_id), change.membership));
+				else if (this.store.webhooks?.of(userId).length) {
+					// A bot with no connection hears of it through its webhook alone (§4.9.4).
+					const stored = this.store.accounts.get(userId);
+					if (stored) this.webhookRoomChange(userId, this.joinedUpdate(change.room ?? room, before.get(room.room_id), { user_id: userId, name: stored.name, roles: stored.roles }, totals.get(room.room_id), change.membership));
+				}
 				this.announceJoiner(userId, room.room_id);
 			}
 			this.reply(socket, request, {});
@@ -7341,24 +7693,32 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * `push_register` (§4.9) for push kind `webpush`: `{kind: "webpush", url,
-	 * keys: {p256dh, auth}, push_id?}`, the browser's `PushSubscription.toJSON()`
-	 * with `kind` added (`expirationTime` is ignored). `push_id`, 1 to 64
-	 * letters, digits, `_` or `-`, goes unchanged into every push to this
-	 * registration. `wake` lists the scopes it wakes for (§4.9): at most
-	 * MAX_WAKE_ENTRIES strings of at most 64 characters; scopes this server
-	 * does not implement are ignored, and so is `joined` for a user without
-	 * one of JOINED_WAKE_ROLES (the store drops it); `[]` wakes for nothing,
-	 * and without it the registration wakes for `mentions` and `replies`. At most
-	 * `registersPerUserMinute` a user, across their
-	 * connections; past that, `retry_after`. Registered users only; a
-	 * guest's identity lasts one connection, so there is no one to wake. The
-	 * endpoint must be a public `https` URL (pushEndpointError), `p256dh` an
-	 * uncompressed P-256 point and `auth` 16 bytes, both base64url. A user
-	 * registering a `url` again replaces their own registration of it
-	 * (Store.registerPushSubscription).
+	 * `push_register` (§4.9.1): kind `webhook` goes to handleWebhookRegister
+	 * where webhooks are on; this handles kind `webpush` (§4.9.3), and any
+	 * other kind is `invalid_params`. For `webpush`: `{kind: "webpush", url,
+	 * subscription_keys: {p256dh, auth}, push_id?, triggers?}`, the
+	 * browser's `PushSubscription.toJSON()` endpoint and `keys`, with `kind`
+	 * added (`expirationTime` is ignored); with COMPAT_V10, version 10's
+	 * `keys` and `wake` are taken in their place when the new names are
+	 * absent, as apron-web and StupidSocial still send them, and a v10
+	 * `wake` that selects nothing removes the registration (below). `push_id`, 1 to 64 letters, digits,
+	 * `_` or `-`, goes unchanged into every push to this registration.
+	 * `triggers` lists what it pushes for (§4.9.2): at most
+	 * MAX_TRIGGER_ENTRIES strings of at most 64 characters; triggers this
+	 * server does not implement are ignored, and so is `joined` for a user
+	 * without one of JOINED_WAKE_ROLES (the store drops it); a list left
+	 * with no trigger, `[]` included, is `invalid_params`, and without one
+	 * the registration pushes for `mentions` and `replies`. At most
+	 * `registersPerUserMinute` a user, across their connections; past that,
+	 * `retry_after`. Registered users only; a guest's identity lasts one
+	 * connection, so there is no one to push to. The endpoint must be a
+	 * public `https` URL (pushEndpointError), `p256dh` an uncompressed P-256
+	 * point and `auth` 16 bytes, both base64url. A user registering a `url`
+	 * again replaces their own registration of it, keeping its state
+	 * (Store.registerPushSubscription). The result is its `state`, `on` or
+	 * `failing` with a `reason` (§4.9.1: see deliverPushes).
 	 */
-	private async handlePushRegister(push: Push, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
+	private async handlePushRegister(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
 		if (!identityOf(attachment)) throw { name: "denied", message: "Authenticate first" } satisfies ProtocolError;
 		if (attachment.tier !== "registered") throw { name: "denied", message: "Sign in to receive push notifications" } satisfies ProtocolError;
 		const now = nowMs();
@@ -7366,11 +7726,24 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!this.pushRegisters.take(attachment.userId!, now)) {
 			throw { name: "retry_after", message: "Push registrations limited", data: { retry_after: this.pushRegisters.retry(attachment.userId!, now) ?? 1 } } satisfies ProtocolError;
 		}
+		const kind = requiredString(request.params, "kind");
+		const webhooks = this.store.webhooks;
+		if (kind === "webhook" && webhooks && this.webhookSigning) return this.handleWebhookRegister(webhooks, socket, attachment, request);
+		const push = this.store.push;
+		if (kind !== "webpush" || !push) {
+			const offered = [...(push ? ["webpush"] : []), ...(webhooks ? ["webhook"] : [])].join(" and ");
+			throw { name: "invalid_params", message: `Unknown push kind; this server offers ${offered}` } satisfies ProtocolError;
+		}
 		const params = request.params;
-		const kind = requiredString(params, "kind");
-		if (kind !== "webpush") throw { name: "invalid_params", message: "Unknown push kind; this server offers webpush" } satisfies ProtocolError;
 		const sent = requiredString(params, "url");
-		const wake = wakeParam(params.wake);
+		const triggers = triggersParam(params, this.config.compatV10);
+		const wake = triggers?.mask;
+		// `triggers` that select none this server supports for the kind are refused (§4.9.2):
+		// `joined` counts only for a user who may push for it, as the store checks again.
+		// Only `triggers` is refused here: a version 10 `wake` that selects nothing is taken below (compat_v10).
+		if (triggers?.field === "triggers" && (triggers.mask & ~(this.wakesJoined(attachment) ? 0 : WAKE_SCOPES.joined)) === 0) {
+			throw { name: "invalid_params", message: "triggers selects no trigger this server supports for webpush" } satisfies ProtocolError;
+		}
 		const pushId = optionalString(params, "push_id");
 		if (pushId !== undefined && !PUSH_ID_PATTERN.test(pushId)) throw { name: "invalid_params", message: "push_id must be 1 to 64 letters, digits, _ or -" } satisfies ProtocolError;
 		// A url past the size limit is too_large (§1.1); other endpoint problems are invalid_params.
@@ -7380,19 +7753,38 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Stored as the URL parser spells it, so one endpoint has one key.
 		const url = new URL(sent).href;
 		if (utf8Bytes(url) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
-		const keys = objectParam(params, "keys")!;
+		// `subscription_keys` (§4.9.3).
+		let keysField = "subscription_keys";
+		// compat_v10: version 10's name for `subscription_keys`, taken where that is absent.
+		if (this.config.compatV10 && params.subscription_keys === undefined && params.keys !== undefined) keysField = "keys";
+		const keys = objectParam(params, keysField);
+		if (!keys) throw { name: "invalid_params", message: "subscription_keys is required" } satisfies ProtocolError;
 		const key = (name: string): Uint8Array | null => typeof keys[name] === "string" && keys[name].length <= 256 ? base64UrlDecode(keys[name]) : null;
 		const p256dh = key("p256dh");
 		if (!p256dh || !await validP256PublicKey(p256dh)) {
-			throw { name: "invalid_params", message: "keys.p256dh must be an uncompressed P-256 public key in base64url" } satisfies ProtocolError;
+			throw { name: "invalid_params", message: `${keysField}.p256dh must be an uncompressed P-256 public key in base64url` } satisfies ProtocolError;
 		}
 		const auth = key("auth");
-		if (auth?.byteLength !== AUTH_SECRET_BYTES) throw { name: "invalid_params", message: `keys.auth must be ${AUTH_SECRET_BYTES} bytes in base64url` } satisfies ProtocolError;
+		if (auth?.byteLength !== AUTH_SECRET_BYTES) throw { name: "invalid_params", message: `${keysField}.auth must be ${AUTH_SECRET_BYTES} bytes in base64url` } satisfies ProtocolError;
 		// The key check awaited: register for the connection as it is now (a /rename may have moved it).
 		const current = connectionAttachment(socket);
 		if (!current || current.closing || current.tier !== "registered" || !current.userId) return;
-		push.register({ userId: current.userId, url, p256dh: base64UrlEncode(p256dh), auth: base64UrlEncode(auth), ...(pushId !== undefined ? { pushId } : {}), ...(wake !== undefined ? { wake } : {}), now: nowMs() });
-		this.reply(socket, request, {});
+		// compat_v10: a v10 `wake` (taken only with COMPAT_V10) that selects no trigger this
+		// server supports for the user, `[]` included, meant "wake for nothing" in version 10
+		// (v10 §4.9.4), where v11 refuses it. So it removes the user's registration of `url`,
+		// of either kind, as push_unregister does, and answers as registering does with
+		// nothing that fails: `{"state": "on"}` (§4.9.1: every result carries a `state`). Read
+		// from the connection as it is now, which a role change updates with the identity row
+		// the store reads, so the store's own refusal is not reached.
+		if (triggers?.field === "wake" && (triggers.mask & ~(this.wakesJoined(current) ? 0 : WAKE_SCOPES.joined)) === 0) {
+			this.removePushRegistrations(current.userId, url);
+			this.reply(socket, request, { state: "on" });
+			return;
+		}
+		const state = push.register({ userId: current.userId, url, p256dh: base64UrlEncode(p256dh), auth: base64UrlEncode(auth), ...(pushId !== undefined ? { pushId } : {}), ...(wake !== undefined ? { wake } : {}), now: nowMs() });
+		// One registration a user and url (§4.9.1): a webhook of the same url gives way (no SQL when there is none).
+		if (this.store.webhooks?.remove({ userId: current.userId, url, now: nowMs() })) this.webhookRemoved(current.userId);
+		this.reply(socket, request, state);
 	}
 
 	/**
@@ -7400,7 +7792,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * an unknown one is already gone, as is one too long to have been
 	 * registered, which is answered without SQL.
 	 */
-	private handlePushUnregister(push: Push, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): void {
+	private handlePushUnregister(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): void {
 		if (!identityOf(attachment)) throw { name: "denied", message: "Authenticate first" } satisfies ProtocolError;
 		if (attachment.tier !== "registered") throw { name: "denied", message: "Sign in to receive push notifications" } satisfies ProtocolError;
 		const sent = requiredString(request.params, "url");
@@ -7412,7 +7804,967 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// As registration stores it; an unparsable url was never registered.
 		let url = sent;
 		try { url = new URL(sent).href; } catch { /* removes nothing */ }
-		push.remove({ userId: attachment.userId!, url, now: nowMs() });
+		this.removePushRegistrations(attachment.userId!, url);
+		this.reply(socket, request, {});
+	}
+
+	/** Removes a user's registration of `url`, of either kind: the protocol keys both by user and url (§4.9.1). */
+	private removePushRegistrations(userId: string, url: string): void {
+		this.store.push?.remove({ userId, url, now: nowMs() });
+		if (this.store.webhooks?.remove({ userId, url, now: nowMs() })) this.webhookRemoved(userId);
+	}
+
+	// Push kind `webhook` (§4.9.4). A bot registers a public https URL with
+	// `push_register`; the server verifies it with Standard Webhooks' endpoint
+	// verification, then POSTs it one signed `webhook` call for the new
+	// messages that match its scopes, whatever connections the bot has open,
+	// with a short-lived token, and runs the request frames its 2xx answer
+	// holds. Registrations are matched from memory (Webhooks.all), so a
+	// message that calls no webhook reads no row for it.
+
+	/**
+	 * `push_register` kind `webhook`: `{kind: "webhook", url, triggers?, mode?}`
+	 * from a bot (webhookAccount: an owner's bot, or a registered user with
+	 * the role `bot`); anyone else's is `denied`. The url is any public https
+	 * host (webhookEndpointError); `triggers` (or, with COMPAT_V10, version 10's `wake`)
+	 * defaults to `mentions`, `replies` and `private`, and a list with none
+	 * of WEBHOOK_TRIGGERS is `invalid_params`; `mode` is `full` (the
+	 * default) or `thin`. The result is `{endpoint_id, state, reason?}`
+	 * (webhookResult); a `url` registered again keeps its `endpoint_id` and
+	 * its state. A new registration, or one still `verifying` or `failing`,
+	 * is verified after the result (verifyWebhook), which carries what the
+	 * answer needs; one `failing` stays so until the verification passes,
+	 * and one paused by its bot's owner stays `paused`. A call waiting to be
+	 * retried is retried at once (retryWebhookNow): the bot is back.
+	 */
+	private async handleWebhookRegister(webhooks: Webhooks, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
+		if (!webhookAccount(attachment.userId!, attachment.tier, attachment.roles ?? [])) {
+			throw { name: "denied", message: "Only bots may register a webhook here" } satisfies ProtocolError;
+		}
+		const params = request.params;
+		const sent = requiredString(params, "url");
+		const requested = triggersParam(params, this.config.compatV10);
+		const triggers = requested?.mask ?? DEFAULT_WEBHOOK_TRIGGERS;
+		if (triggers === 0) throw { name: "invalid_params", message: `${requested!.field} selects no trigger this server supports for webhooks` } satisfies ProtocolError;
+		const mode = optionalString(params, "mode") ?? "full";
+		if (!WEBHOOK_MODES.includes(mode as WebhookMode)) throw { name: "invalid_params", message: `mode must be one of ${WEBHOOK_MODES.join(", ")}` } satisfies ProtocolError;
+		if (utf8Bytes(sent) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
+		const problem = webhookEndpointError(sent, this.config.webhookDevUrls);
+		if (problem) throw { name: "invalid_params", message: problem } satisfies ProtocolError;
+		const url = new URL(sent).href;
+		if (utf8Bytes(url) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
+		const server = attachment.endpoint ?? `wss://${this.config.serverHost}/`;
+		const { hook, verify } = webhooks.register({ userId: attachment.userId!, url, server, triggers, mode: mode as WebhookMode, endpointId: newWebhookId("wh_"), now: nowMs() });
+		// One registration a user and url (§4.9.1): a web push one of the same url gives way.
+		this.store.push?.remove({ userId: attachment.userId!, url, now: nowMs() });
+		this.reply(socket, request, webhookResult(hook));
+		// After the result, which carries the endpoint_id the answer needs (§4.9.4).
+		if (verify) this.ctx.waitUntil(this.verifyWebhook(hook));
+		this.retryWebhookNow(hook.endpointId);
+		// After its own verification has started, so this one is not started twice.
+		this.resumeWebhookVerifications();
+	}
+
+	/**
+	 * Restarts, once an instance, the verification of each webhook still
+	 * `verifying` that no verification here is deciding: one a lost
+	 * instance was running (verifications run under waitUntil, so a deploy,
+	 * reset or eviction ends them), which would otherwise stay `verifying`,
+	 * never called. Runs where the registrations are first read anyway (a
+	 * message that may call a webhook, a registration, `/webhook`), so it
+	 * costs no read of its own. A verification running here is left alone,
+	 * so two never run for one url; a newer one still replaces an older one
+	 * (§4.9.4). Never throws.
+	 */
+	private resumeWebhookVerifications(): void {
+		if (this.webhookVerificationsResumed || !this.webhookSigning) return;
+		const webhooks = this.store.webhooks;
+		if (!webhooks) return;
+		let stuck: WebhookRecord[];
+		try {
+			stuck = webhooks.all().filter((hook) => hook.state === "verifying" && !this.webhookVerifications.has(hook.endpointId));
+		} catch {
+			return;
+		}
+		this.webhookVerificationsResumed = true;
+		for (const hook of stuck) this.ctx.waitUntil(this.verifyWebhook(hook));
+	}
+
+	/**
+	 * After one of a bot's webhooks is removed (push_unregister, a 410, a web
+	 * push registration of its url): drops its calls in memory
+	 * (pruneWebhookQueues), and closes the bot's connections signed in with a
+	 * call's token if no webhook of its own is left called (closeWebhookTokens).
+	 */
+	private webhookRemoved(userId: string): void {
+		this.pruneWebhookQueues();
+		this.closeWebhookTokens(userId, "Webhook removed");
+	}
+
+	/**
+	 * Closes a bot's connections signed in with a webhook call's token
+	 * (1008, `reason`) once none of its webhooks is called (webhookCallable),
+	 * the rule a token signs in by (handleWebhookToken): removed, paused,
+	 * stopped after its calls failed, or being verified again. From memory
+	 * (Webhooks.all, read again after the change that led here).
+	 */
+	private closeWebhookTokens(userId: string, reason: string): void {
+		try {
+			if (this.store.webhooks?.of(userId).some(webhookCallable)) return;
+		} catch {
+			return;
+		}
+		for (const peer of this.connectionsOf(userId)) {
+			const state = connectionAttachment(peer);
+			if (state?.webhookUntil !== undefined) this.closePolicy(peer, state, 1008, reason);
+		}
+	}
+
+	/**
+	 * Drops the calls in memory (webhookQueues) of each webhook that is no
+	 * longer registered: removed (push_unregister, a 410, `/webhook remove`,
+	 * a web push registration of its url, /purge), so its endpoint_id is
+	 * never called again. A call being made stops at its own check. No SQL
+	 * where the registrations are in memory.
+	 */
+	private pruneWebhookQueues(): void {
+		if (!this.webhookQueues.size) return;
+		let held: Set<string>;
+		try {
+			held = new Set((this.store.webhooks?.all() ?? []).map((hook) => hook.endpointId));
+		} catch {
+			return;
+		}
+		for (const endpointId of this.webhookQueues.keys()) if (!held.has(endpointId)) this.webhookQueues.delete(endpointId);
+	}
+
+	/**
+	 * Waits `ms` within a webhook's delivery (kept alive by waitUntil), as
+	 * Retry-After or the retry schedule asks; a call's wait (`endpointId`)
+	 * ends early when retryWebhookNow says the bot is back.
+	 */
+	private webhookWait(ms: number, endpointId?: string): Promise<void> {
+		return new Promise((resolve) => {
+			let waiting: Set<() => void> | undefined;
+			const done = () => {
+				clearTimeout(timer);
+				waiting?.delete(done);
+				// The last wait of a webhook to end takes its entry with it.
+				if (waiting?.size === 0 && this.webhookRetryWaits.get(endpointId!) === waiting) this.webhookRetryWaits.delete(endpointId!);
+				resolve();
+			};
+			const timer = setTimeout(done, ms);
+			if (endpointId === undefined) return;
+			waiting = this.webhookRetryWaits.get(endpointId);
+			if (!waiting) this.webhookRetryWaits.set(endpointId, waiting = new Set());
+			waiting.add(done);
+		});
+	}
+
+	/**
+	 * Ends the wait of each call to a webhook that waits for a retry, so it
+	 * is retried at once (recipes/bot.md, step 11): the bot registered again,
+	 * or its url passed a verification, so a bot that restarts gets its calls
+	 * without waiting for the next retry. A call whose webhook is no longer
+	 * called (webhookCallable) still stops at its check after the wait.
+	 */
+	private retryWebhookNow(endpointId: string): void {
+		const waiting = this.webhookRetryWaits.get(endpointId);
+		if (!waiting) return;
+		this.webhookRetryWaits.delete(endpointId);
+		for (const wake of waiting) wake();
+	}
+
+	/**
+	 * Verifies a webhook's url (Standard Webhooks endpoint verification): a
+	 * signed POST of a `webhook` notification with only `server` and `you`
+	 * (§4.9.4), so a url that serves several registrations can tell which
+	 * `endpoint_id` to answer with, and a fresh `webhook-challenge`; it passes on a
+	 * 2xx whose `webhook-challenge-response` answers it for one of the
+	 * signing keys and the `endpoint_id`. One that times out, cannot connect,
+	 * gets 429 or 5xx, or answers wrongly is tried again on the retry
+	 * schedule, each failure kept as the registration's `reason`
+	 * (`verification: ...`); a 410 removes the registration. It is then `on`,
+	 * and a call waiting for a retry is retried at once (retryWebhookNow),
+	 * or `failing` with why, until it is registered again. A registration
+	 * registered again while `failing` stays `failing` until this passes
+	 * (§4.9.1). It stops when a newer verification replaces it, or the
+	 * registration is removed, paused or `on` meanwhile; what it decides is
+	 * written only while the registration is still `verifying` or `failing`
+	 * (compare-and-set), so a pause that lands during a try stands. Each try
+	 * is charged to the day's call allowances as a call is (chargeCall): one
+	 * past them is not sent, and the registration is `failing` with why.
+	 * Never throws.
+	 */
+	private async verifyWebhook(hook: WebhookRecord): Promise<void> {
+		const webhooks = this.store.webhooks;
+		const keys = this.webhookSigning;
+		if (!webhooks || !keys) return;
+		// This verification replaces any older one of the url that is still being retried (§4.9.4).
+		const generation = Symbol(hook.endpointId);
+		this.webhookVerifications.set(hook.endpointId, generation);
+		const replaced = () => this.webhookVerifications.get(hook.endpointId) !== generation;
+		// Still this verification's to decide: the registration is there, and verifying or failing.
+		const deciding: readonly WebhookState[] = ["verifying", "failing"];
+		const pending = () => !replaced() && webhooks.all().some((entry) => entry.endpointId === hook.endpointId && deciding.includes(entry.state));
+		let reason = "verification: no answer";
+		try {
+			const identity = this.store.accounts.get(hook.userId);
+			if (!identity) return;
+			const body = JSON.stringify({ method: "webhook", params: { server: hook.server, you: webhookYou(identity) } });
+			for (let retry = 0; ; retry++) {
+				// Charged as a call, so registering again and again costs the bot's own allowance.
+				if (!webhooks.chargeCall(hook.userId, nowMs())) {
+					reason = "verification: the day's webhook calls are spent";
+					break;
+				}
+				const challenge = newChallenge();
+				const outcome = await postWebhook({ url: hook.url, endpointId: hook.endpointId, msgId: newWebhookId("msg_"), body, keys, nowMs: nowMs(), challenge });
+				recordMetric(this.runtimeEnv.METRICS, "webhook", ["verify", String(outcome.status)], 1);
+				if (!pending()) return;
+				const answered = outcome.status >= 200 && outcome.status < 300;
+				if (answered && await checkVerificationResponse(keys, hook.endpointId, challenge, outcome.challengeResponse)) {
+					// Passed: `on`, with no reason (§4.9.1), and called again, unless paused, removed or replaced meanwhile.
+					if (replaced() || !webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, from: deciding, now: nowMs() })) return;
+					this.retryWebhookNow(hook.endpointId);
+					return;
+				}
+				if (outcome.status === 410) {
+					if (webhooks.forget({ userId: hook.userId, endpointId: hook.endpointId, now: nowMs() })) this.webhookRemoved(hook.userId);
+					return;
+				}
+				// A wrong answer is tried again too: the first challenge can come before the
+				// account has kept the endpoint_id from the result.
+				reason = answered ? "verification: webhook-challenge-response does not answer the challenge for this endpoint_id" : describeOutcome(outcome, "verification");
+				const delay = answered || retryableOutcome(outcome) ? this.webhookRetryDelay(outcome, retry) : undefined;
+				if (delay === undefined) break;
+				// Why it failed, while it is retried: registering again shows it (§4.9.1).
+				webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, reason, from: deciding, now: nowMs() });
+				await this.webhookWait(delay);
+				// Registered again or removed meanwhile: that registration's own verification decides.
+				if (!pending()) return;
+			}
+			// Not called while it fails its verification (no failed calls counted: webhookCallable).
+			if (!replaced()) webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: 0, reason, from: deciding, now: nowMs() });
+		} catch (failure) {
+			console.warn(JSON.stringify({ event: "webhook_verification_failed", reason: errorToProtocol(failure).message }));
+		} finally {
+			if (!replaced()) this.webhookVerifications.delete(hook.endpointId);
+		}
+	}
+
+	/** The wait before retry `index` (retryDelay over webhookRetryDelaysMs), or undefined to give up. */
+	private webhookRetryDelay(outcome: WebhookOutcome, index: number): number | undefined {
+		const base = this.webhookRetryDelaysMs[index];
+		if (base === undefined) return undefined;
+		const bounded = retryDelay(outcome, Math.min(index, WEBHOOK_LIMITS.retryDelaysMs.length - 1));
+		if (bounded === undefined) return undefined;
+		return outcome.retryAfterMs === undefined ? base : Math.max(base, Math.min(bounded, outcome.retryAfterMs));
+	}
+
+	/**
+	 * The webhooks a new message calls (§4.9.4), a registered user's or a
+	 * guest's: each registration that is `on`, not the sender's (§4.9.2: a
+	 * user's own messages match no trigger but `records`, which this server
+	 * does not offer), one of whose triggers the message matches
+	 * (`mentions` of the bot, `replies` to it, by the replied-to author the
+	 * push wake looked up, `private`, `joined`), whatever connections the
+	 * bot has open (§4.9.4: a connection signed in with a call's token among
+	 * them). The call's `matches` lists every trigger the message matches,
+	 * chosen or not, so each is worked out here. Membership, for a private
+	 * room and for `joined`, is checked as the call is made; while a call is
+	 * being made, where a match depends on it, also here (the bot's rooms
+	 * from a connection of its own, else its identity row, and a thread's
+	 * parent, each read once), so a record the bot may not see never takes
+	 * one of the WEBHOOK_LIMITS.messagesPerCall places that wait for the
+	 * next call.
+	 * None of the person-oriented waits, holds, coalescing, mutes or `dnd`.
+	 * From memory: no SQL unless a webhook may be called.
+	 */
+	private webhookFor(message: MessageSnapshot, replyAuthor: () => string | null): void {
+		const webhooks = this.store.webhooks;
+		if (!webhooks || !this.webhookSigning || !message.message_id || !message.log_id) return;
+		let live: WebhookRecord[];
+		try {
+			live = webhooks.all().filter((hook) => hook.userId !== message.from.user_id);
+		} catch (error) {
+			console.warn(JSON.stringify({ event: "webhook_lookup_failed", reason: errorToProtocol(error).message }));
+			return;
+		}
+		this.resumeWebhookVerifications();
+		if (!live.length) return;
+		const mentions = new Set(Array.isArray(message.body?.mentions) ? (message.body.mentions as unknown[]).filter((id): id is string => typeof id === "string") : []);
+		const replying = message.reply_to?.message_id !== undefined;
+		// Each bot's rooms and the room's parent, read only where a membership check needs them, once.
+		const botRooms = new Map<string, Set<string> | null>();
+		const roomsOf = (userId: string): Set<string> | null => {
+			if (botRooms.has(userId)) return botRooms.get(userId)!;
+			let rooms: Set<string> | null = null;
+			try {
+				const listed = this.liveRoomsOf(userId) ?? this.store.accounts.get(userId)?.rooms;
+				if (listed) rooms = new Set(listed);
+			} catch { /* the call checks it */ }
+			botRooms.set(userId, rooms);
+			return rooms;
+		};
+		let parent: { id: string | undefined } | undefined;
+		const parentOf = (): string | undefined => {
+			if (parent) return parent.id;
+			parent = { id: undefined };
+			try { parent.id = this.store.rooms.get(message.room_id, nowMs())?.parent_room_id; } catch { /* taken as none */ }
+			return parent.id;
+		};
+		for (const hook of live) {
+			// `joined` and `private` stand until membership is checked.
+			let why: number = WAKE_SCOPES.joined;
+			if (mentions.has(hook.userId)) why |= WAKE_SCOPES.mentions;
+			if (isPrivateRoomId(message.room_id)) why |= WAKE_SCOPES.private;
+			// The replied-to author is looked up once, and only for a reply that may call a webhook.
+			if (replying && (why & hook.triggers || hook.triggers & WAKE_SCOPES.replies) && replyAuthor() === hook.userId) why |= WAKE_SCOPES.replies;
+			if (!(why & hook.triggers)) continue;
+			// Matched but not sent (§4.9.4): the next call leaves `since` out. Membership is
+			// not checked for that, so a `private` or `joined` match may leave it out needlessly.
+			if (!webhookCallable(hook)) {
+				this.webhookQueue(hook.endpointId).gap = true;
+				continue;
+			}
+			// Behind a call being made, it waits among at most WEBHOOK_LIMITS.messagesPerCall: a match
+			// that depends on membership is checked first, so one the bot may not see takes no place,
+			// and leaves `since` as it is. Otherwise the call, made at once, checks it.
+			const dependsOnMembership = isPrivateRoomId(message.room_id) || !(why & hook.triggers & ~WAKE_SCOPES.joined);
+			if (dependsOnMembership && this.webhookQueues.get(hook.endpointId)?.running) {
+				const rooms = roomsOf(hook.userId);
+				if (rooms) {
+					why = webhookReasonsSeen(why, message.room_id, rooms, parentOf);
+					if (!(why & hook.triggers)) continue;
+				}
+			}
+			this.queueWebhook(hook, { message, reasons: why });
+		}
+	}
+
+	/**
+	 * A change to a bot's rooms that its connections get as `room_update`
+	 * (sendToUser): the membership record that changed its own membership
+	 * always calls its webhooks (§4.9.4), with the record's room in `joined`
+	 * or `left`, whatever connections it has open. A webhook not called gets
+	 * no call, and its next call leaves `since` out, as for a message. No SQL.
+	 */
+	private webhookRoomChange(userId: string, value: unknown): void {
+		const webhooks = this.store.webhooks;
+		if (!webhooks || !this.webhookSigning || !isObject(value) || value.method !== "room_update" || !isObject(value.params)) return;
+		const params = value.params;
+		const joined = Array.isArray(params.joined) ? params.joined : undefined;
+		const left = Array.isArray(params.left) ? params.left : undefined;
+		if (!joined && !left) return;
+		let hooks: WebhookRecord[];
+		try {
+			hooks = webhooks.all().filter((hook) => hook.userId === userId);
+		} catch {
+			return;
+		}
+		this.resumeWebhookVerifications();
+		// The logged membership the change made, the record that calls the webhook.
+		const record = Array.isArray(params.memberships) ? params.memberships[0] : undefined;
+		const membership = isObject(record) && typeof record.log_id === "string" ? record as Record<string, unknown> & { log_id: string } : undefined;
+		for (const hook of hooks) {
+			if (!webhookCallable(hook)) {
+				if (membership) this.webhookQueue(hook.endpointId).gap = true;
+				continue;
+			}
+			this.queueWebhook(hook, {
+				...(joined ? { joined } : {}), ...(left ? { left } : {}), ...(Array.isArray(params.users) ? { users: params.users } : {}),
+				...(membership ? { membership } : {}),
+			});
+		}
+	}
+
+	/**
+	 * Adds to a webhook's next call; makes it now unless one is being made,
+	 * whose end makes the next with all that came meanwhile (one call MAY
+	 * carry several records). At most WEBHOOK_LIMITS.messagesPerCall wait;
+	 * past that a record is left out, and the calls such records would have
+	 * taken are counted in the next call's `skipped` (webhookSkipped). Where
+	 * a day's call allowance is known spent (Webhooks.spent), the call this
+	 * would make is skipped at once, with no SQL, and counted.
+	 */
+	private queueWebhook(hook: WebhookRecord, item: WebhookItem): void {
+		const queue = this.webhookQueue(hook.endpointId);
+		if (!queue.running && this.store.webhooks?.spent(hook.userId)) {
+			queue.skipped += 1;
+			queue.gap = true;
+			return;
+		}
+		if (queue.items.length >= WEBHOOK_LIMITS.messagesPerCall) {
+			queue.overflow += 1;
+			queue.gap = true;
+			return;
+		}
+		queue.items.push(item);
+		if (queue.running) return;
+		queue.running = true;
+		this.ctx.waitUntil(this.drainWebhook(hook.userId, hook.endpointId, queue));
+	}
+
+	/**
+	 * A webhook's calls in memory, made on first use (a restart starts with
+	 * no `since`); making one first drops those of webhooks removed since
+	 * (pruneWebhookQueues), so they never outnumber the registrations long.
+	 */
+	private webhookQueue(endpointId: string): WebhookQueue {
+		let queue = this.webhookQueues.get(endpointId);
+		if (!queue) {
+			this.pruneWebhookQueues();
+			this.webhookQueues.set(endpointId, queue = { items: [], running: false, gap: false, skipped: 0, overflow: 0 });
+		}
+		return queue;
+	}
+
+	/** Makes a webhook's calls until nothing waits; never throws. */
+	private async drainWebhook(userId: string, endpointId: string, queue: WebhookQueue): Promise<void> {
+		try {
+			while (queue.items.length) {
+				const items = queue.items.splice(0, WEBHOOK_LIMITS.messagesPerCall);
+				const hook = this.store.webhooks?.all().find((entry) => entry.userId === userId && entry.endpointId === endpointId);
+				if (!hook || !webhookCallable(hook)) {
+					queue.items.length = 0;
+					queue.gap = true;
+					// Removed: its calls go with it.
+					if (!hook && this.webhookQueues.get(endpointId) === queue) this.webhookQueues.delete(endpointId);
+					break;
+				}
+				await this.callWebhook(hook, items, queue);
+			}
+		} catch (error) {
+			// What waits is dropped with the failed call: the next has no `since`, so the bot catches up.
+			queue.items.length = 0;
+			queue.gap = true;
+			console.warn(JSON.stringify({ event: "webhook_call_failed", reason: errorToProtocol(error).message }));
+		} finally {
+			queue.running = false;
+		}
+	}
+
+	/**
+	 * A user as a call's `users` carry them (§4.9.4): their complete current
+	 * object (userOf), from a connection of theirs, else their identity row,
+	 * looked up once a call.
+	 */
+	private webhookUser(userId: string, known: Map<string, PublicUser | null>): PublicUser | null {
+		if (known.has(userId)) return known.get(userId)!;
+		const user = this.userOf(userId, "complete")?.user ?? null;
+		known.set(userId, user);
+		return user;
+	}
+
+	/**
+	 * A message as a call carries it: as recorded, its `from` included
+	 * (§3.3.1: the bot reads `roles` from the call's `users`), terminal
+	 * output put back where cached; its sender is looked up for `users`.
+	 */
+	private webhookMessage(message: MessageSnapshot, users: Map<string, PublicUser | null>): Record<string, unknown> {
+		this.webhookUser(message.from.user_id, users);
+		return { ...(hasOutputRef(message) ? withTerminalOutputs(message, (key) => this.cachedOutput(key)) : message) };
+	}
+
+	/**
+	 * Makes one call (§4.9.4) for `items`, retried on the schedule while it
+	 * times out, cannot connect, or gets 429 or 5xx (Retry-After within
+	 * bounds); 3xx and other 4xx are not retried, and 410 removes the
+	 * registration. Only what the bot may see is sent: a private room's
+	 * messages to its members, and `joined` for a room it or its parent is
+	 * joined to; a message goes when one of the registration's triggers is
+	 * among those it matches, and `matches` lists them all. A `thin` call
+	 * carries, besides the fields of every call, `latest_log_id` and
+	 * `rooms`, each room with a record that called the webhook with only its
+	 * `room_id` and `latest_log_id`. The call's token acts in the rooms the
+	 * call lists in `rooms` (those of its messages and memberships), at most
+	 * MAX_WEBHOOK_TOKEN_ROOMS: records in rooms past that wait for the next
+	 * call. Charged to the day's allowances as it is made, delivered or not;
+	 * one past them is skipped, and counted in the next call's `skipped`; once
+	 * an allowance is known spent (Webhooks.spent), a call is skipped before
+	 * anything is read, looked up or signed for it. A 2xx body's frames run
+	 * as the bot (runWebhookFrames). A call given up makes it `failing`, and
+	 * WEBHOOK_LIMITS.failingAfter in a row stop it (webhookStopped). What a
+	 * call's outcome decides is written only while the webhook is still `on`
+	 * or `failing` (compare-and-set), so a pause, removal or re-verification
+	 * that came while it waited stands.
+	 */
+	private async callWebhook(hook: WebhookRecord, items: WebhookItem[], queue: WebhookQueue): Promise<void> {
+		const webhooks = this.store.webhooks;
+		const keys = this.webhookSigning;
+		if (!webhooks || !keys) return;
+		const now = nowMs();
+		if (webhooks.spent(hook.userId, now)) {
+			queue.skipped += 1;
+			queue.gap = true;
+			return;
+		}
+		const identity = this.store.accounts.get(hook.userId);
+		// Gone, or no longer a bot: its records are dropped, so the next call has no `since`.
+		if (!identity || !webhookAccount(identity.userId, "registered", identity.roles)) {
+			queue.gap = true;
+			return;
+		}
+		const rooms = new Set(this.liveRoomsOf(identity.userId) ?? identity.rooms);
+		const records = new Map<string, RoomRecord | null>();
+		const roomOf = (roomId: string) => {
+			if (!records.has(roomId)) records.set(roomId, this.store.rooms.get(roomId, now));
+			return records.get(roomId) ?? null;
+		};
+		// Each message's triggers, all it matches (§4.9.4), several snapshots of one combined.
+		const matched = new Map<string, number>();
+		const messages: MessageSnapshot[] = [];
+		// The bot's own memberships that called it, each once, by log_id.
+		const memberships = new Map<string, Record<string, unknown> & { log_id: string }>();
+		const joined: unknown[] = [];
+		const left: unknown[] = [];
+		const listed: unknown[] = [];
+		// The newest record that called the webhook, room changes' memberships included (a thin call's `latest_log_id`).
+		let newest: string | undefined;
+		// The rooms the call lists in `rooms`, which its token names (§4.9.4), with the newest record of each.
+		const callRooms = new Map<string, string>();
+		const noteRoom = (roomId: string, logId: string) => {
+			if (laterLogId(logId, callRooms.get(roomId))) callRooms.set(roomId, logId);
+		};
+		for (const [index, item] of items.entries()) {
+			const message = item.message;
+			let why = item.reasons ?? 0;
+			if (message) {
+				why = webhookReasonsSeen(why, message.room_id, rooms, () => roomOf(message.room_id)?.parent_room_id);
+				if (!(why & hook.triggers)) continue;
+			}
+			// A room the token cannot name too: this and what follows wait for the next call.
+			// A membership's room is listed in `rooms` in either mode (§4.9.4).
+			const roomId = message?.room_id ?? (typeof item.membership?.room_id === "string" ? item.membership.room_id : undefined);
+			if (roomId !== undefined && !callRooms.has(roomId) && callRooms.size >= MAX_WEBHOOK_TOKEN_ROOMS) {
+				queue.items.unshift(...items.slice(index));
+				items = items.slice(0, index);
+				break;
+			}
+			if (item.membership) {
+				memberships.set(item.membership.log_id, item.membership);
+				if (laterLogId(item.membership.log_id, newest)) newest = item.membership.log_id;
+				if (roomId !== undefined) noteRoom(roomId, item.membership.log_id);
+			}
+			if (item.joined) joined.push(...item.joined);
+			if (item.left) left.push(...item.left);
+			if (item.users) listed.push(...item.users);
+			if (!message) continue;
+			messages.push(message);
+			matched.set(message.message_id, (matched.get(message.message_id) ?? 0) | why);
+			if (laterLogId(message.log_id, newest)) newest = message.log_id;
+			noteRoom(message.room_id, message.log_id);
+		}
+		if (!messages.length && !joined.length && !left.length) return;
+		const you = webhookYou(identity);
+		// The token acts in the bot's rooms and in those the call lists, such as a public room it
+		// has not joined where it was mentioned (§3.5.1: posting needs no join). Each attempt
+		// carries its own (§4.9.4), signed as it is sent; this first one also sizes the call.
+		const tokenRooms = [...callRooms.keys()];
+		const tokenFor = async (at: number) => {
+			const expires = at + WEBHOOK_TOKEN_TTL_MS;
+			return { expires, token: await signWebhookToken(keys[0], { userId: identity.userId, createdMs: identity.createdMs ?? 0, expiresMs: expires, roomIds: tokenRooms }) };
+		};
+		let { expires, token } = await tokenFor(now);
+		// Left out after records that matched were not sent (§4.9.4); taken from the queue once the call is charged.
+		const since = queue.gap ? undefined : queue.since;
+		const skipped = webhookSkipped(queue);
+		// A full call's records in log_id order, and its bounds over all of them (§4.9.4).
+		const byLogId = (a: { log_id: string }, b: { log_id: string }) => laterLogId(a.log_id, b.log_id) ? 1 : laterLogId(b.log_id, a.log_id) ? -1 : 0;
+		const ownMemberships = [...memberships.values()].sort(byLogId);
+		const bounds = [messages[0]?.log_id, messages.at(-1)?.log_id, ownMemberships[0]?.log_id, ownMemberships.at(-1)?.log_id].filter((id): id is string => id !== undefined);
+		const first = bounds.reduce<string | undefined>((low, id) => low === undefined || laterLogId(low, id) ? id : low, undefined);
+		const latest = bounds.reduce<string | undefined>((high, id) => laterLogId(id, high) ? id : high, undefined);
+		let fields: Record<string, unknown>;
+		if (hook.mode === "thin") {
+			// Each room as `room_list` lists its head (§4.2.1), read as the call is made; a room
+			// gone meanwhile shows its newest record that called the webhook.
+			const thinRooms = [...callRooms].map(([roomId, logId]) => {
+				const head = roomOf(roomId)?.latest_log_id;
+				return { room_id: roomId, latest_log_id: head !== undefined && laterLogId(head, logId) ? head : logId };
+			});
+			fields = {
+				...(newest !== undefined ? { latest_log_id: newest } : {}), token, token_expires: String(expires), ...(skipped ? { skipped } : {}),
+				...(thinRooms.length ? { rooms: thinRooms } : {}),
+			};
+		} else {
+			const users = new Map<string, PublicUser | null>([[identity.userId, null]]);
+			const bare: Array<Record<string, unknown>> = [];
+			const out = messages.map((message) => {
+				const shown = this.webhookMessage(message, users);
+				bare.push({ ...shown });
+				// The message it replies to, as a full snapshot where it is retained (§3.5.4): one lookup.
+				const replyTo = message.reply_to?.message_id;
+				if (replyTo !== undefined) {
+					let target: MessageSnapshot | null = null;
+					try { target = webhooks.message(replyTo, now); } catch { /* sent bare */ }
+					if (target) shown.reply_to = this.webhookMessage(target, users);
+				}
+				return shown;
+			});
+			const roomList = tokenRooms.flatMap((roomId) => {
+				const room = roomOf(roomId);
+				if (!room) return [];
+				const { history_log_id: history, ...rest } = room;
+				return [history === null ? rest : room];
+			});
+			// The users the call refers to, each once, as complete current objects (§4.9.4):
+			// the senders and replied-to authors, then those its room changes list.
+			const userList = [...users.values()].filter((user): user is PublicUser => !!user && user.user_id !== identity.userId);
+			for (const user of listed) {
+				if (!isObject(user) || typeof user.user_id !== "string" || user.user_id === identity.userId || users.has(user.user_id)) continue;
+				users.set(user.user_id, user as PublicUser);
+				userList.push(user as PublicUser);
+			}
+			const matches = [...matched].map(([message_id, mask]) => ({ message_id, triggers: scopeNames(mask) }));
+			fields = {
+				...(first !== undefined ? { first_log_id: first, last_log_id: latest } : {}),
+				token, token_expires: String(expires), ...(skipped ? { skipped } : {}),
+				...(matches.length ? { matches } : {}),
+				...(out.length ? { messages: out } : {}),
+				...(ownMemberships.length ? { memberships: ownMemberships } : {}),
+				...(roomList.length ? { rooms: roomList } : {}),
+				...(joined.length ? { joined } : {}),
+				...(left.length ? { left } : {}),
+				...(userList.length ? { users: sortedUsers(userList) } : {}),
+			};
+			// Within WEBHOOK_LIMITS.callBytes (recipes/bot.md): first each `reply_to` bare, then
+			// without the `rooms` and `users` that only help read the call, then the later
+			// records put back for the next call, which the bot reads as any other.
+			const callBytes = () => utf8Bytes(JSON.stringify({ method: "webhook", params: { server: hook.server, you, attempt: WEBHOOK_LIMITS.retryDelaysMs.length + 1, ...(since !== undefined ? { since } : {}), ...fields } }));
+			if (callBytes() > WEBHOOK_LIMITS.callBytes && out.length) fields.messages = bare;
+			if (callBytes() > WEBHOOK_LIMITS.callBytes) {
+				delete fields.rooms;
+				delete fields.users;
+			}
+			if (callBytes() > WEBHOOK_LIMITS.callBytes && messages.length > 1) {
+				// Keep the first half of the messages (and the room changes before them) in this call.
+				const cut = items.indexOf(items.find((item) => item.message === messages[Math.ceil(messages.length / 2)])!);
+				if (cut > 0) {
+					queue.items.unshift(...items.slice(cut));
+					return this.callWebhook(hook, items.slice(0, cut), queue);
+				}
+			}
+		}
+		if (!webhooks.chargeCall(hook.userId, now)) {
+			queue.skipped += 1;
+			queue.gap = true;
+			console.warn(JSON.stringify({ event: "webhook_allowance_reached", user_id: hook.userId }));
+			return;
+		}
+		queue.gap = false;
+		queue.skipped = 0;
+		queue.overflow = 0;
+		// The next call says where this one ended, delivered or not, so a bot that missed it catches up:
+		// a full call's `last_log_id`, a thin call's `latest_log_id` (§4.9.4).
+		const marker = hook.mode === "thin" ? newest : latest;
+		if (marker !== undefined) queue.since = marker;
+		const msgId = newWebhookId("msg_");
+		let reason: string | undefined;
+		for (let attempt = 1; ; attempt++) {
+			if (attempt > 1) {
+				({ expires, token } = await tokenFor(nowMs()));
+				fields.token = token;
+				fields.token_expires = String(expires);
+			}
+			const body = JSON.stringify({ method: "webhook", params: { server: hook.server, you, attempt, ...(since !== undefined ? { since } : {}), ...fields } });
+			const outcome = await postWebhook({ url: hook.url, endpointId: hook.endpointId, msgId, body, keys, nowMs: nowMs(), readBody: true });
+			recordMetric(this.runtimeEnv.METRICS, "webhook", ["call", String(outcome.status)], 1);
+			if (outcome.status >= 200 && outcome.status < 300) {
+				// A success after calls given up is `on` again, with no reason (§4.9.1); one paused,
+				// removed or being verified again meanwhile stays as it is, and its frames do not run.
+				const current = webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, from: WEBHOOK_CALLED_STATES, now: nowMs() });
+				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, tokenRooms, messages.length);
+				return;
+			}
+			if (outcome.status === 410) {
+				if (webhooks.forget({ userId: hook.userId, endpointId: hook.endpointId, now: nowMs() })) this.webhookRemoved(hook.userId);
+				return;
+			}
+			reason = describeOutcome(outcome, "delivery");
+			const delay = retryableOutcome(outcome) ? this.webhookRetryDelay(outcome, attempt - 1) : undefined;
+			if (delay === undefined) break;
+			// Waits for the retry, ended early when the bot is back (retryWebhookNow).
+			await this.webhookWait(delay, hook.endpointId);
+			const still = webhooks.all().find((entry) => entry.endpointId === hook.endpointId);
+			if (!still || !webhookCallable(still)) return;
+		}
+		// Given up: `failing` (§4.9.1), with why, still called until WEBHOOK_LIMITS.failingAfter in a row (webhookCallable),
+		// counted from the count it has now, not the one this call began with.
+		const given = webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "failing", failures: "increment", reason, from: WEBHOOK_CALLED_STATES, now: nowMs() });
+		// Stopped by this one (webhookStopped): its tokens no longer sign in, nor do the connections they signed in stay.
+		if (given && webhookStopped(given)) this.closeWebhookTokens(hook.userId, "Webhook stopped after its calls failed");
+	}
+
+	/**
+	 * Runs the frames a call's 2xx answer holds (§4.9.4), requests or
+	 * notifications (such as `activity` typing), one a line, in order, as
+	 * the bot with the call token's limits (WEBHOOK_TOKEN_METHODS in its
+	 * rooms and `callRooms`, those the call listed, until the token
+	 * expires): on a connection in memory only (WebhookSocket), through the
+	 * same path as a socket's frames, so each is charged, limited and
+	 * deduplicated as any request (§1.2), and gets no result. At most
+	 * framesAllowed(`messages`) run: each request past them is refused
+	 * (`denied`), and a line that is not a frame is skipped. Then, if a
+	 * request failed, was refused, or a line was not a frame, an error call
+	 * reports each (sendWebhookErrors); nothing here changes the
+	 * registration (§4.9.1: its `reason` is a verification's or delivery's).
+	 * A webhook paused, removed or sent to be verified again while they wait
+	 * runs none of the frames left, and gets no error call.
+	 */
+	private async runWebhookFrames(
+		hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; rooms: string[]; avatar?: string; ext?: Record<string, unknown> },
+		text: string, until: number, callRooms: readonly string[] = [], messages = 0,
+	): Promise<void> {
+		const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => this.webhookLine(line));
+		if (!lines.length) return;
+		const allowed = framesAllowed(messages);
+		const toRun = Math.min(allowed, lines.filter((line) => line.error === undefined).length);
+		const errors: Record<string, unknown>[] = [];
+		const note = (reply: Record<string, unknown>) => { if (errors.length < WEBHOOK_LIMITS.errorsPerCall) errors.push(reply); };
+		const key = this.webhookSigning?.[0];
+		const roomTags = key ? await Promise.all(callRooms.map((roomId) => webhookRoomTag(key, roomId))) : [];
+		const socket = new WebhookSocket();
+		this.webhookSockets.add(socket);
+		const connection = socket as unknown as WebSocketConnection;
+		const now = nowMs();
+		const ipKey = `webhook:${identity.userId}`;
+		const attachment: ConnectionAttachment = {
+			v: 1, connId: randomId("w"), ipKey, tier: "registered", userId: identity.userId, name: identity.name, roles: identity.roles,
+			rooms: this.liveRoomsOf(identity.userId) ?? identity.rooms, endpoint: hook.server, openedAt: now, authDeadline: 0,
+			pendingFrames: 0, pendingBytes: 0, policyViolations: [], historyInFlight: 0, frameTimes: [], webhookUntil: until,
+			...(roomTags.length ? { webhookRooms: roomTags } : {}),
+		};
+		setAvatar(attachment, identity.avatar);
+		setExt(attachment, identity.ext);
+		// Why every request is refused, where the frames could not be reserved; those past the number
+		// allowed, or after the connection closed under them (a policy close), are refused below.
+		let refusal: ProtocolError | undefined;
+		if (toRun) {
+			try {
+				// The frames are reserved together, as a connection's block is, sized to them.
+				this.store.admission.reserveFrames({ ipKey, now, count: toRun });
+				attachment.frameLease = { day: new Date(now).toISOString().slice(0, 10), remaining: toRun };
+				writeAttachment(connection, attachment);
+			} catch (failure) {
+				refusal = errorToProtocol(failure);
+			}
+		}
+		// Still the webhook's to answer: not paused, removed or being verified again since the call (§4.9.1: the kill switch).
+		const stillCalled = () => this.store.webhooks?.all().some((entry) => entry.endpointId === hook.endpointId && WEBHOOK_CALLED_STATES.includes(entry.state)) ?? false;
+		let ran = 0;
+		let stopped = false;
+		for (const line of lines) {
+			if (line.error !== undefined) {
+				note(line.error);
+				continue;
+			}
+			if (!stillCalled()) {
+				stopped = true;
+				break;
+			}
+			const closed = socket.readyState !== 1;
+			if (refusal !== undefined || closed || ran >= allowed) {
+				// A notification gets no error, here as on any connection (§1.1).
+				const why: ProtocolError = refusal ?? (closed
+					? { name: "denied", message: `${line.subject}: not run, as the connection the response ran on closed` }
+					: { name: "denied", message: `${line.subject}: past the ${allowed} frames that a response to this call may run` });
+				if (line.id !== undefined && !isNotification(line.method, line.id)) note(protocolError(line.id, why));
+				continue;
+			}
+			ran += 1;
+			await this.processFrame(connection, line.text);
+			for (const reply of socket.errors.splice(0)) note(reply);
+		}
+		// Read cursors the frames moved are written as a closing connection's are.
+		const latest = connectionAttachment(connection);
+		if (latest?.reads) this.flushReads(latest, nowMs());
+		if (errors.length && !stopped) this.ctx.waitUntil(this.sendWebhookErrors(hook, identity, errors));
+	}
+
+	/**
+	 * One line of a response (runWebhookFrames): a frame, a JSON object with
+	 * a `method` (§1), with its `id` where it is a string, and its method as
+	 * an error's subject where it is short and plain; or a line that is not
+	 * a frame, with the error reply, without `id`, that a connection sending
+	 * it would get (parseFrame's).
+	 */
+	private webhookLine(text: string): { text: string; method: string; subject: string; id?: string; error?: undefined } | { error: Record<string, unknown> } {
+		let value: unknown;
+		try { value = JSON.parse(text); } catch { /* not a frame */ }
+		if (isObject(value) && typeof value.method === "string" && value.method.length > 0) {
+			const method = value.method;
+			return { text, method, subject: /^[A-Za-z0-9_:.-]{1,64}$/.test(method) ? method : "method", ...(typeof value.id === "string" ? { id: value.id } : {}) };
+		}
+		let protocol: ProtocolError = { name: "invalid_request", message: "Request must be an object" };
+		try {
+			parseFrame(text, {
+				maxFrameBytes: this.config.limits.maxFrameBytes, maxJsonDepth: this.config.limits.maxJsonDepth,
+				maxJsonNodes: this.config.limits.maxJsonNodes, maxRequestIdBytes: this.config.limits.maxRequestIdBytes,
+			});
+		} catch (error) {
+			if (error instanceof FrameError) protocol = error.protocol;
+		}
+		return { error: protocolError(undefined, protocol) };
+	}
+
+	/**
+	 * An error call (§4.9.4): after a response in which a request failed or
+	 * was refused, or which held a line that is not a frame, a `webhook`
+	 * call with only `server`, `you` and `errors`, the error replies (§1.1)
+	 * in the response's order. Signed as any call, with its own
+	 * `webhook-id`; never retried, its response ignored, and no `since`
+	 * moved. At most WEBHOOK_LIMITS.errorsPerCall errors, fewer where they
+	 * would pass callBytes (it MAY leave some out). Not charged to the day's
+	 * call allowances: at most one follows each call. Sent only to a webhook
+	 * still called (webhookCallable): not one removed, paused, stopped or
+	 * sent to be verified again meanwhile. Never throws.
+	 */
+	private async sendWebhookErrors(hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; avatar?: string }, errors: readonly Record<string, unknown>[]): Promise<void> {
+		const keys = this.webhookSigning;
+		if (!keys || !errors.length) return;
+		try {
+			const current = this.store.webhooks?.all().find((entry) => entry.userId === hook.userId && entry.endpointId === hook.endpointId);
+			if (!current || !webhookCallable(current)) return;
+			let kept = errors.slice(0, WEBHOOK_LIMITS.errorsPerCall);
+			const bodyOf = () => JSON.stringify({ method: "webhook", params: { server: current.server, you: webhookYou(identity), errors: kept } });
+			let body = bodyOf();
+			while (utf8Bytes(body) > WEBHOOK_LIMITS.callBytes && kept.length > 1) {
+				kept = kept.slice(0, Math.ceil(kept.length / 2));
+				body = bodyOf();
+			}
+			const outcome = await postWebhook({ url: current.url, endpointId: current.endpointId, msgId: newWebhookId("msg_"), body, keys, nowMs: nowMs() });
+			recordMetric(this.runtimeEnv.METRICS, "webhook", ["errors", String(outcome.status)], 1);
+		} catch (failure) {
+			console.warn(JSON.stringify({ event: "webhook_error_call_failed", reason: errorToProtocol(failure).message }));
+		}
+	}
+
+	/**
+	 * Why a frame from a connection signed in with a webhook call's token is
+	 * refused, if it is (§4.9.4; recipes/bot.md): a method beyond
+	 * WEBHOOK_TOKEN_METHODS, or for one of WEBHOOK_TOKEN_ROOM_METHODS a room
+	 * that is neither one the bot has joined nor one the call listed (the
+	 * token's room tags), such as a public room it was mentioned in. A frame
+	 * that names a `message_id` (a reaction, a save that edits or moves a
+	 * message) acts in the message's room too, as it is now (one metered
+	 * lookup), so that room must be one of those as well: a move, both
+	 * rooms. A message not known here is left to the method's own check. Only a
+	 * connection signed in so is refused this way, so the message reads
+	 * `<method>: <reason>`, for a program to split at the first `: `. A
+	 * frame past the token's expiry closes the connection instead
+	 * (dispatch). Whether the bot may then do it there is the method's own
+	 * check, as on any connection.
+	 */
+	private async webhookTokenRefusal(attachment: ConnectionAttachment, request: RequestFrame): Promise<ProtocolError | undefined> {
+		// The method as sent, where it is short and plain enough to repeat.
+		const subject = /^[A-Za-z0-9_:.-]{1,64}$/.test(request.method) ? request.method : "method";
+		if (!WEBHOOK_TOKEN_METHODS.has(request.method)) return { name: "denied", message: `${subject}: not allowed with a webhook token` };
+		if (!WEBHOOK_TOKEN_ROOM_METHODS.has(request.method)) return undefined;
+		const refusal: ProtocolError = { name: "denied", message: `${subject}: a webhook token acts only in the bot's rooms and the rooms its call listed` };
+		const inScope = async (roomId: unknown): Promise<boolean> => roomId === undefined || (typeof roomId === "string" && ((attachment.rooms ?? []).includes(roomId) ||
+			(roomId.length <= 64 && await webhookTokenNamesRoom(this.webhookSigning ?? [], attachment.webhookRooms ?? [], roomId))));
+		const roomId = request.params.room_id;
+		if (!await inScope(request.method === "message" || request.method === "activity" ? roomId ?? ROOM_ID : roomId)) return refusal;
+		// The room of the message a frame names, where it is now: a reaction's, or the source of a save or move.
+		const messageId = request.params.message_id;
+		if ((request.method === "message" || request.method === "reactions") && typeof messageId === "string" && messageId.length <= 64) {
+			let source: string | null = null;
+			try {
+				source = this.store.webhooks?.messageRoom(messageId, nowMs()) ?? null;
+			} catch {
+				return refusal;
+			}
+			if (source !== null && !await inScope(source)) return refusal;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Signs a bot in with a webhook call's token (§4.9.4 `token`, §3.2.1),
+	 * through the `token` scheme, from any origin as a bot token: one this
+	 * server signed (verifyWebhookToken) that has not expired, for an account
+	 * that is still the one it was made for (its creation time) and still
+	 * holds a webhook that is called (webhookCallable: not paused by its
+	 * owner, stopped after its calls failed, being verified again, or
+	 * failing its verification). The connection may then
+	 * send only WEBHOOK_TOKEN_METHODS, in the bot's rooms and those the
+	 * token names (the rooms its call listed), until the token expires. It keeps no
+	 * credential and gets no token: the bot's own token stays as it was.
+	 */
+	private async handleWebhookToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
+		return this.withSessionLock(async () => {
+			if (attachment.tier === "registered") throw { name: "denied", message: "Identity switching requires reconnect" } satisfies ProtocolError;
+			const invalid = { name: "denied", message: "auth: this webhook token is not valid or has expired" } satisfies ProtocolError;
+			const keys = this.webhookSigning;
+			if (!keys || token.length > WEBHOOK_TOKEN_MAX_CHARS) throw invalid;
+			const grant = await verifyWebhookToken(keys, token, nowMs());
+			if (!grant) throw invalid;
+			const identity = this.store.accounts.get(grant.userId);
+			if (!identity || (identity.createdMs ?? 0) !== grant.createdMs || !webhookAccount(identity.userId, "registered", identity.roles)) throw invalid;
+			if (!this.store.webhooks?.of(identity.userId).some(webhookCallable)) throw invalid;
+			attachment.webhookUntil = grant.expiresMs;
+			if (grant.roomTags.length) attachment.webhookRooms = grant.roomTags;
+			try {
+				await this.signInKeyless(socket, attachment, request, identity);
+			} catch (error) {
+				delete attachment.webhookUntil;
+				delete attachment.webhookRooms;
+				throw error;
+			}
+		});
+	}
+
+	/**
+	 * `/webhook` (recipes/bot.md, owner controls): the sender's bot's webhooks
+	 * (`bot_<owner>`), each with its url, `endpoint_id`, triggers, mode,
+	 * state, and while `verifying` or `failing` its reason, in prose for
+	 * people; `pause` stops them calling and their tokens signing in,
+	 * keeping their settings (the bot's push_register then answers
+	 * `paused`); `resume` verifies them again before they call; `remove`
+	 * deletes them. Pausing or removing closes the bot's
+	 * connections signed in with a call's token. Shown in a `~private` notice.
+	 */
+	private webhookCommand(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, action: WebhookAction): void {
+		const webhooks = this.store.webhooks!;
+		const botId = BOT_ID_PREFIX + attachment.userId!;
+		const now = nowMs();
+		const hooks = webhooks.of(botId, now);
+		if (!hooks.length) {
+			this.sendNotice(socket, roomId, `Your bot (\`${botId}\`) has no webhook. It registers one with \`push_register\`, kind \`webhook\`.`);
+			this.reply(socket, request, {});
+			return;
+		}
+		const lines: string[] = [];
+		for (const hook of hooks) {
+			// The owner's pause, with no reason, also over a stop for failures (webhookStopped), which registering again would end.
+			if (action === "pause" && hook.state !== "paused") webhooks.update({ userId: botId, endpointId: hook.endpointId, state: "paused", reason: null, failures: 0, now });
+			if (action === "resume" && webhookState(hook) === "paused") {
+				// A fresh verification, whose own failures alone are its reason.
+				const resumed = webhooks.update({ userId: botId, endpointId: hook.endpointId, state: "verifying", reason: null, failures: 0, now });
+				if (resumed) this.ctx.waitUntil(this.verifyWebhook(resumed));
+			}
+			if (action === "remove") webhooks.forget({ userId: botId, endpointId: hook.endpointId, now });
+		}
+		if (action === "remove") this.pruneWebhookQueues();
+		this.resumeWebhookVerifications();
+		if (action === "pause" || action === "remove") {
+			for (const peer of this.connectionsOf(botId)) {
+				const state = connectionAttachment(peer);
+				if (state?.webhookUntil !== undefined) this.closePolicy(peer, state, 1008, action === "pause" ? "Webhook paused by the bot's owner" : "Webhook removed by the bot's owner");
+			}
+		}
+		const verb = { show: "", pause: "Paused. ", resume: "Resumed; each is verified again before it calls. ", remove: "Removed. " }[action];
+		for (const hook of action === "remove" ? hooks : webhooks.of(botId, now)) {
+			// The reason as prose, for people: "delivery: HTTP 503 from the URL" reads "the last delivery failed: HTTP 503 from the URL".
+			const reason = webhookReason(hook);
+			const split = reason?.indexOf(": ") ?? -1;
+			const why = reason === undefined ? "" : split > 0 ? `; the last ${reason.slice(0, split)} failed: ${reason.slice(split + 2)}` : `; ${reason}`;
+			const state = webhookStopped(hook) ? "paused after its calls failed, until the bot registers it again or you resume it" : hook.state;
+			lines.push(`- ${hook.url} (\`${hook.endpointId}\`): ${state}, called for ${scopeNames(hook.triggers).join(", ")}, mode ${hook.mode}${why}`);
+		}
+		this.sendNotice(socket, roomId, [`${verb}Your bot's webhooks (\`${botId}\`):`, ...lines].join("\n"));
 		this.reply(socket, request, {});
 	}
 
@@ -7422,9 +8774,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * message it replies to (scope `replies`, one metered lookup), a private
 	 * room's members (scope `private`), and the moderators who kept `joined`
 	 * (Store.joinedWakers, one metered read; the claim wakes only those in
-	 * the room); guests' messages wake no one. The candidates, the replied-to
-	 * author first so mentions cannot crowd them out, then mentions in order,
-	 * private members, and `joined` last, so it crowds out nothing, deduplicated
+	 * the room); a guest's message (`pushes` false) wakes no one, and only
+	 * calls webhooks (webhookFor), as every new message does. The
+	 * candidates, the replied-to author first so mentions cannot crowd them
+	 * out, then mentions in order, private members, and `joined` last, so it
+	 * crowds out nothing, deduplicated
 	 * with their reasons combined, are users other than the sender (and not
 	 * guests) with no attended connection (see attended), at most
 	 * MAX_PUSH_CANDIDATES. Store.claimPushes then wakes up to
@@ -7439,9 +8793,24 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * transient notice (no `message_id`, such as a `~private` command reply)
 	 * is never pushed (§4.9), and never reaches here.
 	 */
-	private wakeFor(message: MessageSnapshot): void {
+	private wakeFor(message: MessageSnapshot, pushes = true): void {
+		// The replied-to author, looked up once for pushes and webhooks, and only when one needs it.
+		let author: string | null | undefined;
+		const replyAuthor = (): string | null => {
+			if (author !== undefined) return author;
+			author = null;
+			const replyTo = message.reply_to?.message_id;
+			if (replyTo === undefined) return author;
+			try {
+				author = this.store.messages.author(replyTo, nowMs());
+			} catch (error) {
+				console.warn(JSON.stringify({ event: "push_reply_lookup_failed", reason: errorToProtocol(error).message }));
+			}
+			return author;
+		};
+		this.webhookFor(message, replyAuthor);
 		const push = this.store.push;
-		if (!push || !PUSH_POLICY || !message.message_id || !message.log_id) return;
+		if (!pushes || !push || !PUSH_POLICY || !message.message_id || !message.log_id) return;
 		const now = nowMs();
 		const sender = message.from.user_id;
 		const reasons = new Map<string, number>();
@@ -7457,17 +8826,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (reasons.size < MAX_PUSH_CANDIDATES) reasons.set(userId, reason);
 			} else if (held.size < MAX_PUSH_CANDIDATES) held.set(userId, reason);
 		};
-		const replyTo = message.reply_to?.message_id;
-		if (replyTo !== undefined) {
-			try {
-				consider(this.store.messages.author(replyTo, now), WAKE_SCOPES.replies);
-			} catch (error) {
-				console.warn(JSON.stringify({ event: "push_reply_lookup_failed", reason: errorToProtocol(error).message }));
-			}
-		}
+		if (message.reply_to?.message_id !== undefined) consider(replyAuthor(), WAKE_SCOPES.replies);
 		const mentions = message.body?.mentions;
 		if (Array.isArray(mentions)) for (const userId of mentions) consider(userId, WAKE_SCOPES.mentions);
-		// Every member of a private room may wake for it (`private`, §4.9.4); claimPushes
+		// Every member of a private room may wake for it (`private`, §4.9.2); claimPushes
 		// wakes only members there, for whatever reason they were considered.
 		if (isPrivateRoomId(message.room_id)) {
 			try {
@@ -7476,7 +8838,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				console.warn(JSON.stringify({ event: "push_members_lookup_failed", reason: errorToProtocol(error).message }));
 			}
 		}
-		// Moderators may wake for every message in a room they joined (`joined`, §4.9.4,
+		// Moderators may wake for every message in a room they joined (`joined`, §4.9.2,
 		// JOINED_WAKE_ROLES); claimPushes checks the role and the membership.
 		try {
 			for (const userId of push.joinedWakers(now)) consider(userId, WAKE_SCOPES.joined);
@@ -7563,7 +8925,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Drops a user from the wakes waiting to push (pendingWakes): all of them
 	 * when they come back (`idle: false`); `roomId`'s when they post there;
 	 * and its messages up to `through` when their read cursor passes them
-	 * (§4.9.4's suggested convention), which their client sends only for
+	 * (§4.9.3's suggested convention), which their client sends only for
 	 * what was on screen. For held wakes released together (`others`), the
 	 * messages seen go, and if the newest is one, the next left waits in its
 	 * place (scheduleHeld).
@@ -7993,7 +9355,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Posts `text` in `general` as the admin user, mentioning every other
 	 * user with the `admin` role (at most MAX_ALERT_ADMINS), and pushes it to
 	 * them at once, attended or not, skipping the wait: a mention is how the
-	 * protocol lets a server reach a phone (§4.9.4). Its storage work runs in
+	 * protocol lets a server reach a phone (§4.9.3). Its storage work runs in
 	 * Store.alert, so neither an exhausted budget nor closed accounting stops
 	 * it. Called through notifyTrigger, which catches what this throws; the
 	 * budget guard calls it over RPC, which the edge stop does not block.
@@ -8068,8 +9430,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Pushes a message to each registration at once, each payload carrying
 	 * that registration's `push_id` and its user's `unread` (the sender was
 	 * charged for each when it was claimed), and forgets those whose push service says they are gone
-	 * (404 or 410) or refuses this server's key (403). Other failures are only logged: the
-	 * push is lost, not retried.
+	 * (404 or 410) or refuses this server's key (403). Any other failure is
+	 * logged, and the push is lost, not retried: given up at once, so the
+	 * registration is `failing` with why (§4.9.1) until a push to it
+	 * succeeds (Push.noteDeliveries, written only on a change).
 	 */
 	private async deliverPushes(push: Push, subscriptions: readonly ClaimedPush[], message: MessageSnapshot, vapid: VapidKeys, ttlSeconds: number): Promise<void> {
 		const payloads = new Map<string, string>();
@@ -8084,19 +9448,28 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const outcomes = await this.stalls.track("push", "", Promise.allSettled(subscriptions.map((subscription) =>
 			sendWebPush(subscription, payloadFor(subscription.pushId, subscription.unread), vapid, { ttlSeconds, urgency: subscription.reasons === WAKE_SCOPES.joined ? "normal" : "high", nowMs: nowMs() }))));
 		const gone: Array<{ userId: string; url: string; p256dh: string }> = [];
-		let failed = 0;
+		const failing: Array<{ userId: string; url: string; p256dh: string; reason: string }> = [];
+		const recovered: Array<{ userId: string; url: string; p256dh: string }> = [];
 		outcomes.forEach((outcome, index) => {
-			const { userId, url, p256dh } = subscriptions[index];
+			const { userId, url, p256dh, failure } = subscriptions[index];
 			const status = outcome.status === "fulfilled" ? outcome.value.status : 0;
-			if (status >= 200 && status < 300) return;
+			if (status >= 200 && status < 300) {
+				if (failure) recovered.push({ userId, url, p256dh });
+				return;
+			}
 			// 404 and 410: the subscription is gone (RFC 8030). 403: the push
 			// service refuses this server's VAPID key for it, so it was made with
 			// another one; the configuration check proves the key pair matches, so
 			// no push to it will ever succeed. The client registers again on its
 			// next connection, with a subscription for the current key.
 			if (outcome.status === "fulfilled" && (outcome.value.gone || status === 403)) gone.push({ userId, url, p256dh });
-			else failed++;
+			else {
+				// `<subject>: <reason>`, so a program can split it (§4.9.1).
+				const reason = status ? `delivery: HTTP ${status} from the push service` : "delivery: could not reach the push service";
+				if (reason !== failure) failing.push({ userId, url, p256dh, reason });
+			}
 		});
+		const failed = outcomes.length - gone.length - outcomes.filter((outcome) => outcome.status === "fulfilled" && outcome.value.status >= 200 && outcome.value.status < 300).length;
 		if (failed) console.warn(JSON.stringify({ event: "push_delivery_failed", failed, sent: subscriptions.length }));
 		const sent = subscriptions.length - failed - gone.length;
 		for (const [outcome, count] of [["sent", sent], ["failed", failed], ["gone", gone.length]] as const) {
@@ -8105,6 +9478,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		try {
 			if (gone.length) push.forgetSubscriptions(gone, nowMs());
 		} catch { /* a failed delete is retried by nothing: the next push tries again */ }
+		try {
+			if (failing.length || recovered.length) push.noteDeliveries({ failed: failing, recovered }, nowMs());
+		} catch { /* the state is kept by the next push that changes it */ }
 	}
 
 	/**
@@ -8460,6 +9836,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			audit: (feature) => ({ target: feature }),
 			run: ({ cap, runtime, socket, request, roomId }, feature) => runtime.toggle(cap, socket, request, roomId, feature),
+		}),
+		ownerCommand({
+			name: "webhook", usageErrors: "reply",
+			forms: [
+				{ description: "Show your bot's webhooks: where they call, their state, and why they last failed" },
+				{ words: "pause", description: "Stop your bot's webhooks calling, keeping their settings" },
+				{ words: "remove", description: "Remove your bot's webhooks" },
+				{ words: "resume", description: "Let your bot's paused webhooks call again, once verified" },
+			],
+			available: (runtime) => !!runtime.store.webhooks && !!runtime.webhookSigning,
+			parse: ({ words, usage }) => webhookArgs(words, usage),
+			run: ({ runtime, socket, attachment, request, roomId }, action) => runtime.webhookCommand(socket, attachment, request, roomId, action),
 		}),
 	]);
 
@@ -9262,7 +10650,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * Whether a connection's user may be woken by push for wake scope
-	 * `joined` (§4.9.4), so its `server` frame lists it: where push is on,
+	 * `joined` (§4.9.2), so its `server` frame lists it: where push is on,
 	 * a registered user holding one of JOINED_WAKE_ROLES but an owner's bot
 	 * (the store checks the same at registration and when it wakes).
 	 */
@@ -9663,8 +11051,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * notification. Guests carry no `roles`.
 	 */
 	private current(attachment: ConnectionAttachment): PublicUser | null {
-		const user = currentUser(attachment);
-		return user && attachment.tier === "registered" ? { ...user, roles: attachment.roles ?? [] } : user;
+		const facts = attachmentFacts(attachment);
+		return facts && userObject(facts, "current");
 	}
 
 	/**
@@ -9674,27 +11062,30 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * only the `ext` keys it changed, so they use current.
 	 */
 	private complete(attachment: ConnectionAttachment): PublicUser | null {
-		const user = this.current(attachment);
-		return user && attachment.ext ? { ...user, ext: attachment.ext } : user;
+		const facts = attachmentFacts(attachment);
+		return facts && userObject(facts, "complete");
 	}
 
 	/**
-	 * A registered user's current object (§3.3) whether or not they are
-	 * connected: from a live connection, else their stored identity (one
-	 * read). Null for an unknown user.
+	 * A user's object at `detail` (UserDetail) whether or not they are
+	 * connected, with the rooms they are in: from a live connection, guests
+	 * included, else a registered user's stored identity (one read). Null
+	 * for an unknown user.
 	 */
-	private currentOf(userId: string): { user: PublicUser; rooms: string[] } | null {
+	private userOf(userId: string, detail: UserDetail): { user: PublicUser; rooms: string[] } | null {
 		for (const peer of this.connectionsOf(userId)) {
 			const state = connectionAttachment(peer);
-			const user = state && !state.closing ? this.current(state) : null;
-			if (user) return { user, rooms: this.liveRoomsOf(userId) ?? state!.rooms ?? [] };
+			const facts = state && !state.closing && state.userId === userId ? attachmentFacts(state) : null;
+			if (facts) return { user: userObject(facts, detail), rooms: this.liveRoomsOf(userId) ?? state!.rooms ?? [] };
 		}
+		if (isGuestId(userId)) return null;
 		const stored = this.store.accounts.get(userId);
-		if (!stored) return null;
-		return {
-			user: { user_id: userId, ...(stored.name ? { name: stored.name } : {}), ...(stored.avatar ? { avatar: stored.avatar } : {}), roles: stored.roles },
-			rooms: stored.rooms,
-		};
+		return stored ? { user: userObject(storedFacts(stored), detail), rooms: stored.rooms } : null;
+	}
+
+	/** A registered user's current object (§3.3) whether or not they are connected (userOf). */
+	private currentOf(userId: string): { user: PublicUser; rooms: string[] } | null {
+		return this.userOf(userId, "current");
 	}
 
 	/**
@@ -10682,7 +12073,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/** Sends a frame to every connection of one user. */
 	private sendToUser(userId: string, value: unknown): void {
-		for (const peer of this.connectionsOf(userId)) this.deliverTo(peer, value);
+		const peers = this.connectionsOf(userId);
+		for (const peer of peers) this.deliverTo(peer, value);
+		// A bot also hears of its rooms' changes through its webhook (§4.9.4), connected or not.
+		this.webhookRoomChange(userId, value);
 	}
 
 	/**

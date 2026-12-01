@@ -48,8 +48,8 @@ async function signedIn(userId: string, existing = false): Promise<Peer> {
 async function subscribe(peer: Peer, name: string, pushId?: string, wake?: unknown): Promise<{ url: string; browser: TestBrowser }> {
 	const browser = await testBrowser();
 	const url = `https://push.example.net/send/${name}-${crypto.randomUUID()}`;
-	const reply = await request(peer, `subscribe-${name}`, 'push_register', { kind: 'webpush', url, keys: { p256dh: browser.p256dh, auth: browser.auth }, ...(pushId !== undefined ? { push_id: pushId } : {}), ...(wake !== undefined ? { wake } : {}) });
-	expect(reply.result).toEqual({});
+	const reply = await request(peer, `subscribe-${name}`, 'push_register', { kind: 'webpush', url, subscription_keys: { p256dh: browser.p256dh, auth: browser.auth }, ...(pushId !== undefined ? { push_id: pushId } : {}), ...(wake !== undefined ? { triggers: wake } : {}) });
+	expect(reply.result).toEqual({ state: 'on' });
 	return { url, browser };
 }
 
@@ -132,13 +132,15 @@ describe('push over the socket', () => {
 		const peer = await connect();
 		try {
 			const server = await peer.next();
-			// Before sign-in, without `joined`: only admins and mods wake for it.
-			expect(server.params.push).toEqual({ webpush: { key: env.VAPID_PUBLIC_KEY }, wake: ['mentions', 'replies', 'private'] });
+			// Before sign-in, without `joined`: only admins and mods push for it. Each kind
+			// carries its own triggers (v11; COMPAT_V10's fields are in test/compat-v10.integration.test.ts).
+			expect(server.params.push).toMatchObject({ webpush: { vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private'] } });
+			expect(server.params.push.webpush).not.toHaveProperty('wake');
 		} finally { peer.close(); }
 	});
 
 	it('lists wake scope joined only to connections whose user may wake for it, with a new server frame when that changes', async () => {
-		const wakeOf = (frame: Frame) => frame.params.push.wake;
+		const wakeOf = (frame: Frame) => frame.params.push.webpush.triggers;
 		// A role change is an admin's: the capability `/role` would carry, its audit event dropped.
 		const changeRole = (userId: string, on: boolean) => runInDurableObject(stub(), (instance) => {
 			const cap = authorizeAdmin({ tier: 'registered', userId: 'admin', roles: ['admin'] }, 'role', { record() {} }, Date.now());
@@ -178,7 +180,7 @@ describe('push over the socket', () => {
 			await guest.next();
 			await request(guest, 'auth', 'auth', { scheme: 'guest' });
 			const browser = await testBrowser();
-			const denied = await request(guest, 'register', 'push_register', { kind: 'webpush', url: 'https://push.example.net/x', keys: { p256dh: browser.p256dh, auth: browser.auth } });
+			const denied = await request(guest, 'register', 'push_register', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: { p256dh: browser.p256dh, auth: browser.auth } });
 			expect(denied.error.code).toBe(-32001);
 			expect((await request(guest, 'unregister', 'push_unregister', { url: 'https://push.example.net/x' })).error.code).toBe(-32001);
 		} finally { guest.close(); }
@@ -192,30 +194,31 @@ describe('push over the socket', () => {
 		})();
 		const cases: Array<[string, Record<string, unknown>]> = [
 			['an unknown kind', { kind: 'relay', url: 'https://push.example.net/x', token: 't' }],
-			['plain http', { kind: 'webpush', url: 'http://push.example.net/x', keys }],
-			['an IPv4 literal', { kind: 'webpush', url: 'https://10.0.0.1/x', keys }],
-			['an IPv4 spelled as a number', { kind: 'webpush', url: 'https://2130706433/x', keys }],
-			['an IPv6 literal', { kind: 'webpush', url: 'https://[::1]/x', keys }],
-			['localhost', { kind: 'webpush', url: 'https://push.localhost/x', keys }],
-			['a single-label host', { kind: 'webpush', url: 'https://metadata/x', keys }],
-			['an internal suffix', { kind: 'webpush', url: 'https://push.corp.internal/x', keys }],
-			['a port', { kind: 'webpush', url: 'https://push.example.net:8443/x', keys }],
-			['credentials', { kind: 'webpush', url: 'https://user:pw@push.example.net/x', keys }],
-			['a long url', { kind: 'webpush', url: `https://push.example.net/${'x'.repeat(1024)}`, keys }],
+			['plain http', { kind: 'webpush', url: 'http://push.example.net/x', subscription_keys: keys }],
+			['an IPv4 literal', { kind: 'webpush', url: 'https://10.0.0.1/x', subscription_keys: keys }],
+			['an IPv4 spelled as a number', { kind: 'webpush', url: 'https://2130706433/x', subscription_keys: keys }],
+			['an IPv6 literal', { kind: 'webpush', url: 'https://[::1]/x', subscription_keys: keys }],
+			['localhost', { kind: 'webpush', url: 'https://push.localhost/x', subscription_keys: keys }],
+			['a single-label host', { kind: 'webpush', url: 'https://metadata/x', subscription_keys: keys }],
+			['an internal suffix', { kind: 'webpush', url: 'https://push.corp.internal/x', subscription_keys: keys }],
+			['a port', { kind: 'webpush', url: 'https://push.example.net:8443/x', subscription_keys: keys }],
+			['credentials', { kind: 'webpush', url: 'https://user:pw@push.example.net/x', subscription_keys: keys }],
+			['a long url', { kind: 'webpush', url: `https://push.example.net/${'x'.repeat(1024)}`, subscription_keys: keys }],
 			['no keys', { kind: 'webpush', url: 'https://push.example.net/x' }],
-			['a short p256dh', { kind: 'webpush', url: 'https://push.example.net/x', keys: { ...keys, p256dh: keys.p256dh.slice(0, 40) } }],
-			['a p256dh off the curve', { kind: 'webpush', url: 'https://push.example.net/x', keys: { ...keys, p256dh: offCurve } }],
-			['a long auth', { kind: 'webpush', url: 'https://push.example.net/x', keys: { ...keys, auth: `${keys.auth}AAAA` } }],
-			['a non-base64url auth', { kind: 'webpush', url: 'https://push.example.net/x', keys: { ...keys, auth: 'a+b/c'.repeat(4) } }],
-			['a push service not in PUSH_HOSTS', { kind: 'webpush', url: 'https://push.other.example/x', keys }],
-			['a push_id past 64 characters', { kind: 'webpush', url: 'https://push.example.net/x', keys, push_id: 'x'.repeat(65) }],
-			['an empty push_id', { kind: 'webpush', url: 'https://push.example.net/x', keys, push_id: '' }],
-			['a push_id with other characters', { kind: 'webpush', url: 'https://push.example.net/x', keys, push_id: 'é' }],
-			['a push_id that is not a string', { kind: 'webpush', url: 'https://push.example.net/x', keys, push_id: 7 }],
-			['a wake that is not an array', { kind: 'webpush', url: 'https://push.example.net/x', keys, wake: 'mentions' }],
-			['a wake entry that is not a string', { kind: 'webpush', url: 'https://push.example.net/x', keys, wake: ['mentions', 2] }],
-			['a wake past 16 entries', { kind: 'webpush', url: 'https://push.example.net/x', keys, wake: Array.from({ length: 17 }, (_, index) => `ext:s${index}`) }],
-			['a wake entry past 64 characters', { kind: 'webpush', url: 'https://push.example.net/x', keys, wake: ['x'.repeat(65)] }],
+			['subscription_keys that are not an object', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: 'k' }],
+			['a short subscription_keys.p256dh', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: { ...keys, p256dh: keys.p256dh.slice(0, 40) } }],
+			['triggers that are not an array', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: keys, triggers: 'mentions' }],
+			['a p256dh off the curve', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: { ...keys, p256dh: offCurve } }],
+			['a long auth', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: { ...keys, auth: `${keys.auth}AAAA` } }],
+			['a non-base64url auth', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: { ...keys, auth: 'a+b/c'.repeat(4) } }],
+			['a push service not in PUSH_HOSTS', { kind: 'webpush', url: 'https://push.other.example/x', subscription_keys: keys }],
+			['a push_id past 64 characters', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: keys, push_id: 'x'.repeat(65) }],
+			['an empty push_id', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: keys, push_id: '' }],
+			['a push_id with other characters', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: keys, push_id: 'é' }],
+			['a push_id that is not a string', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: keys, push_id: 7 }],
+			['a triggers entry that is not a string', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: keys, triggers: ['mentions', 2] }],
+			['triggers past 16 entries', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: keys, triggers: Array.from({ length: 17 }, (_, index) => `ext:s${index}`) }],
+			['a triggers entry past 64 characters', { kind: 'webpush', url: 'https://push.example.net/x', subscription_keys: keys, triggers: ['x'.repeat(65)] }],
 		];
 		// Two bad requests per connection, below the repeated-violation close.
 		for (let index = 0; index < cases.length; index += 2) {
@@ -224,7 +227,7 @@ describe('push over the socket', () => {
 				for (const [label, params] of cases.slice(index, index + 2)) {
 					const reply = await request(peer, `bad-${index}`, 'push_register', params);
 					// Sizes are too_large and the server's count limit denied (§1.1); the rest invalid_params.
-					const code = ['a long url', 'a wake entry past 64 characters'].includes(label) ? -32003 : label === 'a wake past 16 entries' ? -32001 : -32602;
+					const code = ['a long url', 'a triggers entry past 64 characters'].includes(label) ? -32003 : label === 'triggers past 16 entries' ? -32001 : -32602;
 					expect(reply.error?.code, label).toBe(code);
 					if (label.includes('PUSH_HOSTS')) expect(reply.error.message).toBe('push service not allowed here');
 				}
@@ -239,7 +242,7 @@ describe('push over the socket', () => {
 			// Without `wake`, a registration wakes for mentions and replies.
 			expect((await subscriptionsOf(userId)).map((row) => [row.url, row.pushId, row.wake])).toEqual([[url, pushId, ['mentions', 'replies']]]);
 			// Unknown scopes are ignored, and a changed wake is written at once.
-			await request(peer, 'wake-scopes', 'push_register', { kind: 'webpush', url, push_id: pushId, keys: (await subscriptionsOf(userId)).map((row) => ({ p256dh: row.p256dh, auth: row.auth }))[0], wake: ['replies', 'private', 'ext:x'] });
+			await request(peer, 'wake-scopes', 'push_register', { kind: 'webpush', url, push_id: pushId, subscription_keys: (await subscriptionsOf(userId)).map((row) => ({ p256dh: row.p256dh, auth: row.auth }))[0], triggers: ['replies', 'private', 'ext:x'] });
 			expect((await subscriptionsOf(userId))[0].wake).toEqual(['replies', 'private']);
 			// Unregistering removes it; an unknown url is already gone.
 			expect((await request(peer, 'unregister', 'push_unregister', { url })).result).toEqual({});
@@ -602,6 +605,43 @@ describe('push over the socket', () => {
 		} finally { alice.close(); }
 	});
 
+	it('marks a registration failing, with why, when its push fails, keeps it when registered again, and makes it on once a push succeeds', async () => {
+		let status = 503;
+		const pushes = capturePushes(() => status);
+		const [aliceId, erinId] = [unique('alice'), unique('erin')];
+		const alice = await signedIn(aliceId);
+		const erin = await signedIn(erinId);
+		// A second room, so the second push is not coalesced with the first.
+		const threadRoom = (await request(alice, 'thread-room', 'room_set', { parent_room_id: 'general', title: 'Failing pushes' })).result.room_id as string;
+		let subscription: { url: string; browser: TestBrowser };
+		try {
+			subscription = await subscribe(erin, 'failing');
+		} finally { erin.close(); }
+		const registerAgain = async (id: string) => {
+			const peer = await signedIn(erinId, true);
+			try {
+				const { browser, url } = subscription;
+				return (await request(peer, id, 'push_register', { kind: 'webpush', url, subscription_keys: { p256dh: browser.p256dh, auth: browser.auth } })).result;
+			} finally { peer.close(); }
+		};
+		try {
+			await vi.waitFor(async () => expect(await idleOf(erinId)).toEqual([]), { timeout: 5_000 });
+			await post(alice, 'first', { body: { text: 'hi', mentions: [erinId] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(1), { timeout: 5_000 });
+			const failure = () => runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ failure: string }>(
+				'SELECT failure FROM push_subscriptions WHERE user_id = ?', erinId).one().failure);
+			await vi.waitFor(async () => expect(await failure()).not.toBe(''), { timeout: 5_000 });
+			expect(await registerAgain('again')).toEqual({ state: 'failing', reason: 'delivery: HTTP 503 from the push service' });
+			// Pushes still go to a failing registration (§4.9.1: failing alone stops nothing); this one succeeds.
+			status = 201;
+			await vi.waitFor(async () => expect(await idleOf(erinId)).toEqual([]), { timeout: 5_000 });
+			await post(alice, 'second', { room_id: threadRoom, body: { text: 'again', mentions: [erinId] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 5_000 });
+			await vi.waitFor(async () => expect(await failure()).toBe(''), { timeout: 5_000 });
+			expect(await registerAgain('recovered')).toEqual({ state: 'on' });
+		} finally { alice.close(); }
+	});
+
 	it('wakes at most wakesPerMessage users for one message', async () => {
 		const pushes = capturePushes();
 		const aliceId = unique('alice');
@@ -655,7 +695,8 @@ describe('wake scopes', () => {
 			mentionsOnlyRepliedTo: await gone('mr', ['mentions']),
 			repliesOnlyRepliedTo: await gone('rr', ['replies']),
 			repliesOnlyMentioned: await gone('rm', ['replies']),
-			nothing: await gone('none', []),
+			// A wake that selects no supported scope is refused (§4.9.2); this one wakes only for private rooms.
+			nothing: await gone('none', ['private']),
 			both: await gone('both'),
 			attended: '',
 			control: await gone('ctrl'),
@@ -724,8 +765,8 @@ describe('wake scopes', () => {
 		await vi.waitFor(async () => expect(await idleOf(moderatorId)).toEqual([]), { timeout: 5_000 });
 		expect((await subscriptionsOf(moderatorId)).map((row) => row.wake)).toEqual([['mentions', 'joined']]);
 		// Anyone else's `joined` is dropped as it is registered.
-		const regular = await gone('jreg', ['joined']);
-		expect((await subscriptionsOf(userOf(regular))).map((row) => row.wake)).toEqual([[]]);
+		const regular = await gone('jreg', ['joined', 'private']);
+		expect((await subscriptionsOf(userOf(regular))).map((row) => row.wake)).toEqual([['private']]);
 		const senderId = unique('sender');
 		const sender = await signedIn(senderId);
 		try {
@@ -1603,10 +1644,10 @@ describe('security review fixes', () => {
 	it('limits push_register per user across reconnects', async () => {
 		const userId = unique('regs');
 		const browser = await testBrowser();
-		const params = { kind: 'webpush', url: 'https://push.example.net/again', keys: { p256dh: browser.p256dh, auth: browser.auth } };
+		const params = { kind: 'webpush', url: 'https://push.example.net/again', subscription_keys: { p256dh: browser.p256dh, auth: browser.auth } };
 		const first = await signedIn(userId);
 		for (let index = 0; index < POLICY.registersPerUserMinute; index++) {
-			expect((await request(first, `reg-${index}`, 'push_register', params)).result).toEqual({});
+			expect((await request(first, `reg-${index}`, 'push_register', params)).result).toEqual({ state: 'on' });
 		}
 		first.close();
 		const second = await signedIn(userId, true);
@@ -1623,11 +1664,11 @@ describe('security review fixes', () => {
 		try {
 			const browser = await testBrowser();
 			const keys = { p256dh: browser.p256dh, auth: browser.auth };
-			expect((await request(peer, 'spelled', 'push_register', { kind: 'webpush', url: 'https://PUSH.example.net:443/a/../b', keys })).result).toEqual({});
-			expect((await request(peer, 'plain', 'push_register', { kind: 'webpush', url: 'https://push.example.net/b', keys })).result).toEqual({});
+			expect((await request(peer, 'spelled', 'push_register', { kind: 'webpush', url: 'https://PUSH.example.net:443/a/../b', subscription_keys: keys })).result).toEqual({ state: 'on' });
+			expect((await request(peer, 'plain', 'push_register', { kind: 'webpush', url: 'https://push.example.net/b', subscription_keys: keys })).result).toEqual({ state: 'on' });
 			expect((await subscriptionsOf(userId)).map((row) => row.url)).toEqual(['https://push.example.net/b']);
-			expect((await request(peer, 'dot', 'push_register', { kind: 'webpush', url: 'https://push.example.net./c', keys })).error.code).toBe(-32602);
-			expect((await request(peer, 'long', 'push_register', { kind: 'webpush', url: `https://push.example.net/${'x'.repeat(500)}`, keys })).error.code).toBe(-32003);
+			expect((await request(peer, 'dot', 'push_register', { kind: 'webpush', url: 'https://push.example.net./c', subscription_keys: keys })).error.code).toBe(-32602);
+			expect((await request(peer, 'long', 'push_register', { kind: 'webpush', url: `https://push.example.net/${'x'.repeat(500)}`, subscription_keys: keys })).error.code).toBe(-32003);
 			// Unregistering by another spelling removes it too.
 			expect((await request(peer, 'unregister', 'push_unregister', { url: 'https://PUSH.example.net/b' })).result).toEqual({});
 			expect(await subscriptionsOf(userId)).toEqual([]);
@@ -1710,9 +1751,9 @@ describe('push limits over the socket', () => {
 		const peer = await signedIn(userId);
 		try {
 			const browser = await testBrowser();
-			const params = { kind: 'webpush', url: 'https://push.example.net/again', keys: { p256dh: browser.p256dh, auth: browser.auth } };
+			const params = { kind: 'webpush', url: 'https://push.example.net/again', subscription_keys: { p256dh: browser.p256dh, auth: browser.auth } };
 			for (let index = 0; index < POLICY.registersPerUserMinute; index++) {
-				expect((await request(peer, `again-${index}`, 'push_register', params)).result).toEqual({});
+				expect((await request(peer, `again-${index}`, 'push_register', params)).result).toEqual({ state: 'on' });
 			}
 			const limited = await request(peer, 'over', 'push_register', params);
 			expect(limited.error.code).toBe(-32002);

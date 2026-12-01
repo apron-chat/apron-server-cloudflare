@@ -10,7 +10,7 @@ import { newTerminalOutputKey } from "./rows";
 import { type HeadStore, type RestoreStore, storeExport, storeHead, storeRestore } from "./history";
 import type { SqliteStore } from "./sqlite-store";
 import type {
-  Accounts, Admission, Credentials, History, Lifecycle, LiveText, Messages, Meter, Ops, Push, Reads, Rooms, Server, Uploads,
+  Accounts, Admission, Credentials, History, Lifecycle, LiveText, Messages, Meter, Ops, Push, Reads, Rooms, Server, Uploads, Webhooks,
 } from "./parts";
 
 /** Accounts over SqliteStore. */
@@ -240,6 +240,24 @@ export function sqliteHistory(sqlite: SqliteStore): History {
   };
 }
 
+/** Webhooks over SqliteStore. */
+export function sqliteWebhooks(sqlite: SqliteStore): Webhooks {
+  const hooks = sqlite.webhooks;
+  return {
+    all: (now) => hooks.all(now),
+    of: (userId, now) => hooks.of(userId, now),
+    register: (input) => hooks.register(input),
+    remove: (input) => hooks.remove(input),
+    forget: (input) => hooks.forget(input),
+    update: (input) => hooks.update(input),
+    chargeCall: (userId, now) => hooks.chargeCall(userId, now),
+    spent: (userId, now) => hooks.spent(userId, now),
+    messageRoom: (messageId, now) => hooks.messageRoom(messageId, now),
+    message: (messageId, now) => hooks.message(messageId, now),
+    callsToday: (now) => hooks.callsToday(now),
+  };
+}
+
 /** Push over SqliteStore. */
 export function sqlitePush(sqlite: SqliteStore): Push {
   return {
@@ -250,6 +268,7 @@ export function sqlitePush(sqlite: SqliteStore): Push {
     clearUnread: (userId, now) => sqlite.pushes.clearPushUnread(userId, now),
     clearSubscriptions: (userId, now) => sqlite.pushes.clearPushSubscriptions(userId, now),
     forgetSubscriptions: (gone, now) => sqlite.pushes.forgetPushSubscriptions(gone, now),
+    noteDeliveries: (input, now) => sqlite.pushes.notePushDeliveries(input, now),
     message: (messageId, now) => sqlite.pushes.pushedMessage(messageId, now),
     sentToday: (now) => sqlite.pushes.pushesToday(now),
   };

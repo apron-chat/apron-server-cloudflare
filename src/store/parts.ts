@@ -10,6 +10,7 @@
 import type { AccountUsageSnapshot } from "../account-usage";
 import type { BudgetSnapshot, CostEstimate } from "../budget-ledger";
 import type { StoredCredential, StoredIdentity } from "../domain";
+import type { WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
 import type { ChunkIndex } from "../history/cold/chunks";
 import type { QueuedRewrite } from "../history/records";
 import type { ChainStatePort } from "../history/state";
@@ -19,7 +20,7 @@ import type { StatusChoice } from "../presence";
 import type { StoreConfig } from "./config";
 import type {
   Broadcast, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, OverrunNotice, PendingHistory, PendingUpload,
-  PushCandidate, PushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
+  PushCandidate, PushClaim, PushRegistrationState, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
   StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored, UploadFinish, UploadWrite,
 } from "./types";
 
@@ -805,13 +806,14 @@ export interface Push {
    * loses the least recently registered of the others. Clients register on
    * every connection, so an unchanged registration (keys, `push_id`, scopes)
    * registered again within a day writes nothing; one not registered for
-   * `pushExpiryDays` is skipped by wakes and deleted by cleanup.
+   * `pushExpiryDays` is skipped by wakes and deleted by cleanup. Returns its
+   * state (protocol §4.9.1), which registering again keeps.
    */
-  register(input: { userId: string; url: string; p256dh: string; auth: string; pushId?: string; wake?: number; now?: number }): void;
+  register(input: { userId: string; url: string; p256dh: string; auth: string; pushId?: string; wake?: number; now?: number }): PushRegistrationState;
   /** `push_unregister` (protocol §4.9): removes the user's own registration of `url`, if any. */
   remove(input: { userId: string; url: string; now?: number }): void;
   /**
-   * The users who may wake for `joined` (§4.9.4): those with a live
+   * The users who may wake for `joined` (§4.9.2): those with a live
    * registration that kept it (JOINED_WAKE_ROLES), most recently registered
    * first, at most MAX_PUSH_CANDIDATES. One range of
    * `push_subscriptions_joined_idx`, which only their registrations are in,
@@ -881,6 +883,12 @@ export interface Push {
    * pushes and to expiry.
    */
   forgetSubscriptions(gone: ReadonlyArray<{ userId: string; url: string; p256dh: string }>, now?: number): void;
+  /**
+   * Keeps how pushes went (protocol §4.9.1): each of `failed` is `failing`
+   * with its reason, and each of `recovered`, failing until its push
+   * succeeded, `on` again; each only while it still has the keys pushed to.
+   */
+  noteDeliveries(input: { failed?: ReadonlyArray<{ userId: string; url: string; p256dh: string; reason: string }>; recovered?: ReadonlyArray<{ userId: string; url: string; p256dh: string }> }, now?: number): void;
   /**
    * A message as it is now, for a push held until its user went idle
    * (protocol §4.9): null when unknown or expired. One metered lookup.
@@ -1005,6 +1013,37 @@ export interface LiveText {
   expire(streaming: ReadonlySet<string>, now?: number): { broadcasts: Broadcast[]; ended: LiveEntry[]; next?: number };
 }
 
+/** Webhook registrations and call counters (protocol §4.9.4, webhooks.ts). Present only where webhooks are configured. */
+export interface Webhooks {
+  /** Every registration, from memory once read (no SQL after the first read of an instance, until a write). */
+  all(now?: number): readonly WebhookRecord[];
+  /** A user's registrations, from memory. */
+  of(userId: string, now?: number): WebhookRecord[];
+  /** `push_register` kind `webhook` (WebhooksModule.register). */
+  register(input: { userId: string; url: string; server: string; triggers: number; mode: WebhookMode; endpointId: string; now?: number }): { hook: WebhookRecord; verify: boolean };
+  /** `push_unregister`: whether a registration of `url` went. */
+  remove(input: { userId: string; url: string; now?: number }): boolean;
+  /** Removes a registration by its endpoint ID (a 410, or its bot's owner). */
+  forget(input: { userId: string; endpointId: string; now?: number }): boolean;
+  /**
+   * Sets a registration's state, `reason` (null clears it) and failures
+   * (`increment` adds one), while it is still the one with `endpointId` and,
+   * with `from`, in one of those states (compare-and-set): undefined, with
+   * nothing written, otherwise.
+   */
+  update(input: { userId: string; endpointId: string; state?: WebhookState; reason?: string | null; failures?: number | "increment"; from?: readonly WebhookState[]; now?: number }): WebhookRecord | undefined;
+  /** Charges one call or verification to the day's allowances: whether it may go. */
+  chargeCall(userId: string, now?: number): boolean;
+  /** Whether the server's or the bot's call allowance is known spent today (no SQL). */
+  spent(userId: string, now?: number): boolean;
+  /** The room a retained message is in now, deleted or not, or null: one metered lookup. */
+  messageRoom(messageId: string, now?: number): string | null;
+  /** A message as it is now (not deleted), for a call's `reply_to`: one metered lookup. */
+  message(messageId: string, now?: number): MessageSnapshot | null;
+  /** Calls made today, for `/status`. */
+  callsToday(now?: number): number;
+}
+
 /**
  * The store, as code outside src/store sees it: its parts. `push`,
  * `uploads` and `liveText` are present only where the deploy configures
@@ -1024,6 +1063,8 @@ export interface Store {
   readonly history: History;
   /** Present where push is configured (VAPID keys and the plan's PUSH_POLICY). */
   readonly push?: Push;
+  /** Present where webhooks are configured (WEBHOOK_SIGNING_KEY). */
+  readonly webhooks?: Webhooks;
   /** Present where uploads are configured (MEDIA, its origins, the signing key and the plan's UPLOAD_POLICY). */
   readonly uploads?: Uploads;
   /** Present where live text is configured (the plan's LIVE_TEXT_POLICY and the deployment's origin and key). */

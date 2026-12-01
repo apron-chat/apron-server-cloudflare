@@ -320,7 +320,12 @@ export interface PushSubscriptionRecord {
   p256dh: string;
   auth: string;
   pushId?: string;
+  /** Why its latest push failed, while it is `failing` (protocol §4.9.1). */
+  failure?: string;
 }
+
+/** A Web Push registration's state, as push_register returns it (protocol §4.9.1). */
+export type PushRegistrationState = { state: "on" } | { state: "failing"; reason: string };
 
 /**
  * A registration a wake claimed, with the scopes it is pushed for: what it

@@ -599,6 +599,16 @@ their attachments). Unmarked, a return runs no SQL (measured), and the
 update runs only when the count is not 0 (2/1 otherwise). So a user who is
 never pushed pays one read a sign-in.
 
+**Delivery state.** A push that fails (not 404, 410 or 403, which delete
+the registration) writes its registration's `failure` (one row by its
+primary key), and the first push that succeeds after it clears it; a push
+that goes as the last one did writes nothing, so a healthy registration
+costs no write. The claim reads the column with the row it reads anyway.
+On an object made before the column, the first query that names it adds it
+(`ALTER TABLE ... ADD COLUMN`, which rewrites no row); a probe that reads no
+row tells it is missing, once an instance. Not measured in the matrix: at
+most `pushesPerDay` such writes a day.
+
 **Read cursors drop pushes.** A read cursor that passes a message drops the
 user's waiting and held wakes for it with no SQL of its own; only when it
 passes the newest of held wakes released together does the next one left
@@ -613,6 +623,38 @@ Durable Object request is billed for them, and the object is awake for the
 post anyway. `pushesPerDay` (5,000 on Paid, 1,000 on Free) bounds them; on
 Paid that is at most about 50,000 claim writes a day if every push were its
 own wake, about 7% of the foreground write ceiling.
+
+### Webhooks
+
+Push kind `webhook` (SPEC section 4.4, Webhooks) is matched from memory:
+an instance reads every registration once (at most 32 rows, one range of
+the `webhooks` table's key, which has no other index), on the first new
+message after a wake, and keeps them until it writes one. On a server with
+`WEBHOOK_SIGNING_KEY` set that read is in the cost profile's first post of
+the day (2 rows read and 1 written with its reservation, where the table is
+empty), and the table's creation in a new object's wake (1 row read, 2
+written). A message that calls no webhook reads nothing more; the replied-to
+author's lookup is shared with the web push wake.
+
+A call reads the bot's identity row, each message's room row and, for a
+reply, the replied-to message (one metered read each), and writes the two
+call counters (so does each verification try) (`principal_limits` scope `webhook`, `global` and
+`user:<bot>`). A thin call reads each listed room's row instead of the
+messages' replied-to messages, and a full call the identity row of each
+user in `users` with no connection open (at most two a message). The
+registration is written only when its state, reason or failure count
+changes: a verification's failure or pass, a failed or given-up call, the
+first success after failures; never for a frame of an answer. The frames an
+answer holds cost what the same frames cost on a socket, and reserve a
+frame block of exactly their number. An error call after them is one more
+outbound request, at most one a call, and writes nothing. `callsPerDay` (5,000) bounds the
+counter writes at about 10,000 a day. Once an allowance is found spent, a
+call is skipped from memory, reading and writing nothing. A frame of a call
+token's connection that names a `message_id` (a reaction, a save) reads that
+message's room (one metered read). The calls are outbound requests; the
+object stays awake while one waits for an answer (up to 30 seconds) or a
+retry (5 and 30 seconds), at most about two and a half minutes for a call
+that never answers; a call answered at once leaves no timer behind.
 
 ## User status
 

@@ -113,7 +113,8 @@ within it:
 - Commands: `/help` replies with a `~private` notice listing the commands the
   sender may run. Registered users other than bots have `/invite-bot` (a bot
   token), `/invite-device add [<id>]`, `/invite-device list` and
-  `/invite-device remove <id>` (tokens for other devices), and `/passkeys`,
+  `/invite-device remove <id>` (tokens for other devices), `/passkeys`, and
+  with webhooks `/webhook [pause|resume|remove]` (their bot's webhooks),
   and all registered users, bots included, have `/avatar` with uploads (all
   below); anyone who may post has, with live text, `/embed-terminal
   [<title>]` and `/embed-append [<markdown>]` (below); those with the role
@@ -247,14 +248,21 @@ within it:
   presence only: posts, reactions, typing and room joins still show.
 - Push (`server.push` kind `webpush`, where VAPID keys are set): registered
   users, bots included, register a browser's push subscription with
-  `push_register` `{kind: "webpush", url, keys: {p256dh, auth}, push_id?,
-  wake?}` (its `PushSubscription` JSON with `kind`, an optional `push_id` of
-  1 to 64 letters, digits, `_` or `-`, and an optional `wake` list of
-  scopes), at most 5 each; guests cannot. The scopes are `mentions` and
-  `replies` (the default), `private`, and `joined`, which is kept only for an
-  `admin` or `mod` (not an owner's bot) and listed in `server.push.wake` only
-  on their connections; a sign-in or role change that changes that sends a
-  new `server` frame. Registrations are each user's own, and lapse after 7
+  `push_register` `{kind: "webpush", url, subscription_keys: {p256dh,
+  auth}, push_id?, triggers?}` (its `PushSubscription` JSON with `kind`, its
+  `keys` as `subscription_keys`, an optional `push_id` of 1 to 64 letters,
+  digits, `_` or `-`, and an optional `triggers` list), at most 5 each;
+  guests cannot. The triggers are `mentions` and `replies` (the default),
+  `private`, and `joined`, which is kept only for an `admin` or `mod` (not
+  an owner's bot) and listed in `server.push.webpush.triggers` only on their
+  connections; a sign-in or role change that changes that sends a new
+  `server` frame. `triggers` with none of these, `[]` included, is refused
+  (`invalid_params`). With `COMPAT_V10` (the default) the server also
+  speaks to version 10 clients: it takes `keys` and `wake` for
+  `subscription_keys` and `triggers`, a `wake` with none of these removes
+  that registration (version 10's "wake for nothing"), and `server.push`
+  also carries version 10's `webpush.key` and `wake`
+  ([configuration](configuration.md#version-10-clients)). Registrations are each user's own, and lapse after 7
   days without being registered again (clients register on every
   connection). Endpoints must be public `https` hosts on an allowed push
   service (the browsers' own, plus `push.stupidtech.net` on the demo), not
@@ -285,6 +293,36 @@ within it:
   cursor), left out of a push only for `joined`; and the message without
   `log_id`, its text cut to 200 characters, without format or embeds, in at
   most 2048 bytes.
+- Webhooks (`server.push` kind `webhook`, where `WEBHOOK_SIGNING_KEY` is
+  set): only bots (an owner's bot, or an account with the role `bot`)
+  register one, `push_register` `{kind: "webhook", url, triggers?, mode?}`, on
+  any public `https` host, at most 2 a bot and 32 on the server. The server
+  verifies the url (Standard Webhooks endpoint verification) before calling
+  it, then calls it, signed with Ed25519 (`v2a`), for each new message, a
+  guest's included, that mentions the bot, replies to it, or is in its
+  private room (the default; `joined` adds every message in its rooms),
+  and when it is added to or
+  removed from a room, whether or not the bot has a connection open, and
+  with no wait, coalescing or mute. Each call carries the messages, every
+  trigger each matches, their rooms, the complete objects of their users,
+  the replied-to message, and a 15-minute token that signs in as the bot
+  to post, react, show typing, read history and leave in its rooms and in
+  the rooms the call lists (a public room it was mentioned in but has not
+  joined, say), and to list its rooms and read its profile; a `thin` call
+  carries only the rooms with new records. The bot may answer with frames,
+  requests or notifications, at least 40 and two for each message, which
+  run as it with only that token's powers and within its ordinary rate
+  limits; what failed comes back in an error call. The state is
+  `verifying`, `on`, `paused` (by its owner, or after five calls in a row
+  failed) or `failing`, with why the latest verification or delivery failed
+  in `reason` while `verifying` or `failing`, or `paused` after failed
+  calls; registering again while `verifying`, `failing` or paused after
+  failed calls verifies again, and retries at once a call waiting for a
+  retry. Webhooks do not lapse; a bot with one that is called is not
+  signed out as idle. Its owner sees, pauses, resumes and removes it with `/webhook`.
+  At most 1,000 calls a bot and 5,000 in all a day, verifications
+  included; see
+  [SPEC section 4.4](../SPEC.md#webhooks) and [limits](limits.md#webhooks).
 - Messages: a request without `room_id` is in `general`, except a command
   that requires one (`/kick`, `/embed-terminal`, `/embed-append`), which is
   refused without it. A new message with

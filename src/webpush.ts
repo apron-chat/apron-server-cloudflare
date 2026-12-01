@@ -221,22 +221,30 @@ export async function sendWebPush(
 	const auth = base64UrlDecode(subscription.auth);
 	if (!p256dh || !auth) throw new Error("subscription keys are not base64url");
 	const body = await encryptPushPayload(encoder.encode(payload), { p256dh, auth });
-	const response = await fetch(subscription.url, {
-		method: "POST",
-		headers: {
-			Authorization: await vapidAuthorization(subscription.url, vapid, options.nowMs),
-			"Content-Encoding": "aes128gcm",
-			"Content-Type": "application/octet-stream",
-			TTL: String(options.ttlSeconds),
-			Urgency: options.urgency,
-		},
-		body,
-		// A push service answers directly; following a redirect could reach a
-		// host the endpoint checks never saw.
-		redirect: "manual",
-		signal: AbortSignal.timeout(options.timeoutMs ?? 10_000),
-	});
-	// Nothing in the answer is used; release the connection.
-	await response.body?.cancel().catch(() => undefined);
-	return { status: response.status, gone: response.status === 404 || response.status === 410 };
+	// A timer cleared once the answer is in, not AbortSignal.timeout: that one's timer outlives a quick
+	// answer by up to the whole timeout, which keeps the object awake (and an eviction waiting) for nothing.
+	const deadline = new AbortController();
+	const timer = setTimeout(() => deadline.abort(new DOMException("The operation timed out", "TimeoutError")), options.timeoutMs ?? 10_000);
+	try {
+		const response = await fetch(subscription.url, {
+			method: "POST",
+			headers: {
+				Authorization: await vapidAuthorization(subscription.url, vapid, options.nowMs),
+				"Content-Encoding": "aes128gcm",
+				"Content-Type": "application/octet-stream",
+				TTL: String(options.ttlSeconds),
+				Urgency: options.urgency,
+			},
+			body,
+			// A push service answers directly; following a redirect could reach a
+			// host the endpoint checks never saw.
+			redirect: "manual",
+			signal: deadline.signal,
+		});
+		// Nothing in the answer is used; release the connection.
+		await response.body?.cancel().catch(() => undefined);
+		return { status: response.status, gone: response.status === 404 || response.status === 410 };
+	} finally {
+		clearTimeout(timer);
+	}
 }

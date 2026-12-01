@@ -293,10 +293,10 @@ export interface MemberCacheEntry {
   count?: number;
 }
 
-export type RawPushRow = { url: string; p256dh: string; auth: string; push_id: string | null; wake: number };
+export type RawPushRow = { url: string; p256dh: string; auth: string; push_id: string | null; wake: number; failure?: string };
 
 export function pushRecord(row: RawPushRow, userId: string): PushSubscriptionRecord {
-  return { url: row.url, userId, p256dh: row.p256dh, auth: row.auth, ...(row.push_id !== null ? { pushId: row.push_id } : {}) };
+  return { url: row.url, userId, p256dh: row.p256dh, auth: row.auth, ...(row.push_id !== null ? { pushId: row.push_id } : {}), ...(row.failure ? { failure: row.failure } : {}) };
 }
 
 

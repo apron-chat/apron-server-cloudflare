@@ -339,7 +339,7 @@ describe('the status a user chooses (§4.5)', () => {
 		const observer = await signedIn(observerId);
 		const shy = await signedIn(shyId);
 		try {
-			await request(shy, 'register', 'push_register', { kind: 'webpush', url: `https://push.example.net/${shyId}`, keys: { p256dh: 'BDiU8ZnLVhCayOIihLkro6Di0XjZW7iK59umfbY--JzLTzNbhd94tTuBsIzrhXljFDqw5xn8gLqahSsSPDCauDM', auth: 'AAAAAAAAAAAAAAAAAAAAAA' }, push_id: 'shy-phone' });
+			await request(shy, 'register', 'push_register', { kind: 'webpush', url: `https://push.example.net/${shyId}`, subscription_keys: { p256dh: 'BDiU8ZnLVhCayOIihLkro6Di0XjZW7iK59umfbY--JzLTzNbhd94tTuBsIzrhXljFDqw5xn8gLqahSsSPDCauDM', auth: 'AAAAAAAAAAAAAAAAAAAAAA' }, push_id: 'shy-phone' });
 			await status(shy, { mute: true });
 			await status(shy, { room_id: 'general', mute: 600 });
 			await choose(shy, 'invisible');

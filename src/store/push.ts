@@ -13,12 +13,42 @@ import { ALL_WAKE, DEFAULT_WAKE, MAX_PUSH_SUBSCRIPTIONS_PER_USER, PUSH_REFRESH_M
 import { PUSH_UNREAD_SCOPE } from "./meta";
 import { type RawPushRow, dayCount, dayFor, integerColumn, parseJson, parseRoles, pushRecord, utf8Bytes } from "./rows";
 import { JOINED_WAKE_CONDITION } from "./schema";
-import type { MessageSnapshot, PushCandidate, PushClaim } from "./types";
+import type { MessageSnapshot, PushCandidate, PushClaim, PushRegistrationState } from "./types";
 import type { Sql, StoreCore } from "./core";
+import { PUSH_FAILURE_COLUMN_DDL, PUSH_FAILURE_COLUMN_PROBE } from "./schema";
+
+/** Longest `failure` kept, in bytes. */
+const MAX_FAILURE_BYTES = 200;
 
 /** Web Push (protocol §4.9) over the store's core: the Push part's implementation. */
 export class PushModule {
-  constructor(private readonly core: StoreCore) {}
+  /** Whether this instance has made sure `push_subscriptions` has its `failure` column (ensureFailureColumn). */
+  private failureColumnReady = false;
+
+  constructor(private readonly core: StoreCore) {
+    // The column is added inside the caller's transaction: if that rolls back, so
+    // does the column, and the next query here probes for it again.
+    let ready = false;
+    core.journal({ begin: () => { ready = this.failureColumnReady; }, commit: () => {}, rollback: () => { this.failureColumnReady = ready; } });
+  }
+
+  /**
+   * Adds `push_subscriptions.failure` where an object made before it lacks
+   * it, once an instance, before the first query here that names it. The
+   * probe reads no row (PUSH_FAILURE_COLUMN_PROBE); adding the column
+   * rewrites none. Older code ignores the column, so a rollback keeps working.
+   * Kept as made only once the transaction that added it commits (the journal).
+   */
+  private ensureFailureColumn(sql: Sql): void {
+    if (this.failureColumnReady) return;
+    try {
+      sql.rows(PUSH_FAILURE_COLUMN_PROBE);
+    } catch (error) {
+      if (!/no such column/i.test(error instanceof Error ? error.message : String(error))) throw error;
+      sql.exec(PUSH_FAILURE_COLUMN_DDL);
+    }
+    this.failureColumnReady = true;
+  }
 
   /**
    * `push_register` (protocol §4.9, kind `webpush`): keeps a registered
@@ -26,16 +56,18 @@ export class PushModule {
    * `wake` scopes it wakes for (a WAKE_SCOPES bitmask, DEFAULT_WAKE when not
    * given; `joined` is kept only for a user holding one of
    * JOINED_WAKE_ROLES, and dropped for anyone else, as a scope this server
-   * does not offer them). Registrations are the user's own: registering a `url` the user
+   * does not offer them; one left with no scope is `invalid_params`). Registrations are the user's own: registering a `url` the user
    * holds again replaces its keys, `push_id` (removing one now absent) and
    * scopes, and two
    * users may register the same `url`. A user past `subscriptionsPerUser`
    * loses the least recently registered of the others. Clients register on
    * every connection, so an unchanged registration (keys, `push_id`, scopes)
    * registered again within a day writes nothing; one not registered for
-   * `pushExpiryDays` is skipped by wakes and deleted by cleanup.
+   * `pushExpiryDays` is skipped by wakes and deleted by cleanup. Returns
+   * its state (protocol §4.9.1), which registering again keeps: `failing`,
+   * with why, from a push that failed until one succeeds (noteDeliveries).
    */
-  registerPushSubscription(input: { userId: string; url: string; p256dh: string; auth: string; pushId?: string; wake?: number; now?: number }): void {
+  registerPushSubscription(input: { userId: string; url: string; p256dh: string; auth: string; pushId?: string; wake?: number; now?: number }): PushRegistrationState {
     this.core.ensureReady();
     const policy = this.core.config.push;
     if (!policy) throw new StoreError("unsupported", "Push is not available here");
@@ -47,19 +79,24 @@ export class PushModule {
     // The row and the user's index range; each eviction rewrites a row and
     // its index entries, four for one that keeps `joined`.
     const rows = MAX_PUSH_SUBSCRIPTIONS_PER_USER + 2;
-    return this.core.reserved("registerPushSubscription", { reads: 32 + 2 * rows, writes: 32 + 6 * rows }, false, now, (sql) => sql.transaction(() => {
+    return this.core.reserved("registerPushSubscription", { reads: 32 + 2 * rows, writes: 32 + 6 * rows }, false, now, (sql) => sql.transaction((): PushRegistrationState => {
+      this.ensureFailureColumn(sql);
       const effective = this.core.effectiveNow(now);
       const identity = sql.identityRow(input.userId);
       if (!identity) throw new StoreError("denied", "Sign in to receive push notifications");
       const moderator = identity.tier === "registered" && parseRoles(identity.roles_json).some((role) => JOINED_WAKE_ROLES.includes(role));
       const wake = moderator ? requested : requested & ~WAKE_SCOPES.joined;
+      // A wake that selects no scope this server supports for the user is refused (protocol §4.9.2).
+      if (wake === 0) throw new StoreError("invalid_params", "wake selects no scope this server supports for webpush");
       const pushId = input.pushId ?? null;
-      const existing = sql.rows<{ p256dh: string; auth: string; push_id: string | null; wake: number; updated_ms: number }>(
-        "SELECT p256dh, auth, push_id, wake, updated_ms FROM push_subscriptions WHERE user_id = ? AND url = ? LIMIT 1",
+      const existing = sql.rows<{ p256dh: string; auth: string; push_id: string | null; wake: number; updated_ms: number; failure: string }>(
+        "SELECT p256dh, auth, push_id, wake, updated_ms, failure FROM push_subscriptions WHERE user_id = ? AND url = ? LIMIT 1",
         input.userId, input.url,
       )[0];
+      // Registering again keeps the state (protocol §4.9.1), new keys included: the client copies them unchanged.
+      const state: PushRegistrationState = existing?.failure ? { state: "failing", reason: existing.failure } : { state: "on" };
       if (existing && existing.p256dh === input.p256dh && existing.auth === input.auth && existing.push_id === pushId && integerColumn(existing.wake) === wake &&
-          effective - integerColumn(existing.updated_ms) < PUSH_REFRESH_MS) return;
+          effective - integerColumn(existing.updated_ms) < PUSH_REFRESH_MS) return state;
       if (!existing) sql.ensureGrowthCapacity(2 * MAX_PUSH_URL_BYTES);
       sql.exec(
         `INSERT INTO push_subscriptions (user_id, url, p256dh, auth, push_id, wake, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -73,6 +110,7 @@ export class PushModule {
            WHERE user_id = ? AND url <> ? ORDER BY updated_ms DESC LIMIT -1 OFFSET ?)`,
         input.userId, input.userId, input.url, policy.subscriptionsPerUser - 1,
       );
+      return state;
     }));
   }
 
@@ -86,7 +124,7 @@ export class PushModule {
   }
 
   /**
-   * The users who may wake for `joined` (§4.9.4): those with a live
+   * The users who may wake for `joined` (§4.9.2): those with a live
    * registration that kept it (JOINED_WAKE_ROLES), most recently registered
    * first, at most MAX_PUSH_CANDIDATES. One range of
    * `push_subscriptions_joined_idx`, which only their registrations are in,
@@ -163,6 +201,7 @@ export class PushModule {
     // the recipient counter, created on a user's first push of the day.
     const cost = { reads: 56 + candidates.length * (32 + 2 * policy.subscriptionsPerUser), writes: 32 + 12 * policy.wakesPerMessage };
     return this.core.reserved("claimPushes", cost, false, now, (sql) => sql.transaction(() => {
+      this.ensureFailureColumn(sql);
       const effective = this.core.effectiveNow(now);
       const day = dayFor(effective);
       const live = effective - policy.pushExpiryDays * 86_400_000;
@@ -191,7 +230,7 @@ export class PushModule {
         // range of the user's registrations, at most `subscriptionsPerUser`,
         // whatever the scopes.
         let rows = sql.rows<RawPushRow>(
-          `SELECT url, p256dh, auth, push_id, wake FROM push_subscriptions
+          `SELECT url, p256dh, auth, push_id, wake, failure FROM push_subscriptions
            WHERE user_id = ? AND wake != 0 AND updated_ms >= ? ORDER BY updated_ms DESC LIMIT ?`,
           userId, live, policy.subscriptionsPerUser,
         ).filter((row) => (integerColumn(row.wake) & why) !== 0 && (input.allowed?.(row.url) ?? true));
@@ -311,6 +350,33 @@ export class PushModule {
     this.core.reserved("forgetPushSubscriptions", { reads: 8 + 4 * rows.length, writes: 8 + 6 * rows.length }, false, now, (sql) => sql.transaction(() => {
       for (const row of rows) {
         sql.exec("DELETE FROM push_subscriptions WHERE user_id = ? AND url = ? AND p256dh = ?", row.userId, row.url, row.p256dh);
+      }
+    }));
+  }
+
+  /**
+   * Keeps how each push went (protocol §4.9.1): a registration whose push
+   * failed is `failing`, with why (`failed`, each `delivery: ...`), and one
+   * that was failing and whose push succeeded is `on` again (`recovered`),
+   * each only while it still has the keys that were pushed to. One
+   * primary-key write each; the caller passes only changes, so a push that
+   * goes as the last one did writes nothing.
+   */
+  notePushDeliveries(input: { failed?: ReadonlyArray<{ userId: string; url: string; p256dh: string; reason: string }>; recovered?: ReadonlyArray<{ userId: string; url: string; p256dh: string }> }, now = this.core.clock.now()): void {
+    this.core.ensureReady();
+    const failed = (input.failed ?? []).slice(0, MAX_PUSHES_PER_MESSAGE);
+    const recovered = (input.recovered ?? []).slice(0, MAX_PUSHES_PER_MESSAGE);
+    const count = failed.length + recovered.length;
+    if (!count) return;
+    this.core.reserved("notePushDeliveries", { reads: 8 + 4 * count, writes: 8 + 4 * count }, false, now, (sql) => sql.transaction(() => {
+      this.ensureFailureColumn(sql);
+      for (const row of failed) {
+        let reason = row.reason;
+        while (utf8Bytes(reason) > MAX_FAILURE_BYTES) reason = [...reason].slice(0, -1).join("");
+        sql.exec("UPDATE push_subscriptions SET failure = ? WHERE user_id = ? AND url = ? AND p256dh = ?", reason, row.userId, row.url, row.p256dh);
+      }
+      for (const row of recovered) {
+        sql.exec("UPDATE push_subscriptions SET failure = '' WHERE user_id = ? AND url = ? AND p256dh = ?", row.userId, row.url, row.p256dh);
       }
     }));
   }
