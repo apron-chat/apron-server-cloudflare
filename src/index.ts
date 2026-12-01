@@ -3120,6 +3120,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private readonly webhookQueues = new Map<string, WebhookQueue>();
 	/** The newest verification of each webhook's url, by endpoint_id: a newer one replaces one still being retried (§4.9.4). */
 	private readonly webhookVerifications = new Map<string, symbol>();
+	/** Whether this instance has restarted the verifications a lost one left `verifying` (resumeWebhookVerifications). */
+	private webhookVerificationsResumed = false;
 	/** What ends the wait of each call waiting for a retry, by endpoint_id (webhookWait, retryWebhookNow). */
 	private readonly webhookRetryWaits = new Map<string, Set<() => void>>();
 	/** The in-memory connections that run a webhook response's frames (runWebhookFrames). */
@@ -7812,6 +7814,33 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// After the result, which carries the endpoint_id the answer needs (§4.9.4).
 		if (verify) this.ctx.waitUntil(this.verifyWebhook(hook));
 		this.retryWebhookNow(hook.endpointId);
+		// After its own verification has started, so this one is not started twice.
+		this.resumeWebhookVerifications();
+	}
+
+	/**
+	 * Restarts, once an instance, the verification of each webhook still
+	 * `verifying` that no verification here is deciding: one a lost
+	 * instance was running (verifications run under waitUntil, so a deploy,
+	 * reset or eviction ends them), which would otherwise stay `verifying`,
+	 * never called. Runs where the registrations are first read anyway (a
+	 * message that may call a webhook, a registration, `/webhook`), so it
+	 * costs no read of its own. A verification running here is left alone,
+	 * so two never run for one url; a newer one still replaces an older one
+	 * (§4.9.4). Never throws.
+	 */
+	private resumeWebhookVerifications(): void {
+		if (this.webhookVerificationsResumed || !this.webhookSigning) return;
+		const webhooks = this.store.webhooks;
+		if (!webhooks) return;
+		let stuck: WebhookRecord[];
+		try {
+			stuck = webhooks.all().filter((hook) => hook.state === "verifying" && !this.webhookVerifications.has(hook.endpointId));
+		} catch {
+			return;
+		}
+		this.webhookVerificationsResumed = true;
+		for (const hook of stuck) this.ctx.waitUntil(this.verifyWebhook(hook));
 	}
 
 	/**
@@ -7953,6 +7982,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			console.warn(JSON.stringify({ event: "webhook_lookup_failed", reason: errorToProtocol(error).message }));
 			return;
 		}
+		this.resumeWebhookVerifications();
 		if (!live.length) return;
 		const mentions = new Set(Array.isArray(message.body?.mentions) ? (message.body.mentions as unknown[]).filter((id): id is string => typeof id === "string") : []);
 		const replying = message.reply_to?.message_id !== undefined;
@@ -7994,6 +8024,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		} catch {
 			return;
 		}
+		this.resumeWebhookVerifications();
 		// The logged membership the change made, the record that calls the webhook.
 		const record = Array.isArray(params.memberships) ? params.memberships[0] : undefined;
 		const membership = isObject(record) && typeof record.log_id === "string" ? record as Record<string, unknown> & { log_id: string } : undefined;
@@ -8521,6 +8552,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			if (action === "remove") webhooks.forget({ userId: botId, endpointId: hook.endpointId, now });
 		}
+		this.resumeWebhookVerifications();
 		if (action === "pause" || action === "remove") {
 			for (const peer of this.connectionsOf(botId)) {
 				const state = connectionAttachment(peer);

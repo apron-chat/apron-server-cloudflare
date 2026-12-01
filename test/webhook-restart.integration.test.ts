@@ -88,3 +88,33 @@ it('leaves no timer running once a call or verification is answered, so the obje
 	const evicted = evictDurableObject(stub()).then(() => 'evicted');
 	expect(await Promise.race([evicted, new Promise((resolve) => setTimeout(() => resolve('still busy'), 3_000))])).toBe('evicted');
 });
+
+it('verifies again a webhook a lost instance left verifying, once, where the registrations are first read', async () => {
+	const owner = await signedIn(unique('restarted'));
+	const { peer: bot, botId } = await botOf(owner);
+	const url = `https://bot.example/restarted/${crypto.randomUUID()}`;
+	const { endpointId } = await registered(bot, botId, url);
+	bot.close();
+	owner.close();
+	vi.restoreAllMocks();
+	// As a lost instance leaves it: `verifying`, the verification that was deciding it gone with it.
+	await runInDurableObject(stub(), (_instance, state) => {
+		state.storage.sql.exec("UPDATE webhooks SET state = 'verifying', error = 'verification: no answer within 30 seconds' WHERE endpoint_id = ?", endpointId);
+	});
+	await evictDurableObject(stub());
+	// The new instance: the challenge waits for the test, so a second verification would show.
+	let answer = false;
+	const hits = endpoint(() => endpointId, () => answer);
+	const poster = await signedIn(unique('poster'));
+	try {
+		expect((await hookOf(botId))?.state).toBe('verifying');
+		// Any message reads the registrations: the verification starts again, once.
+		await request(poster, 'any', 'message', { room_id: 'general', body: { text: 'anyone?' } });
+		await vi.waitFor(() => expect(challenges(hits)).toHaveLength(1));
+		await request(poster, 'another', 'message', { room_id: 'general', body: { text: 'still here' } });
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(challenges(hits)).toHaveLength(1);
+		answer = true;
+		await vi.waitFor(async () => expect((await hookOf(botId))?.state).toBe('on'));
+	} finally { poster.close(); }
+});
