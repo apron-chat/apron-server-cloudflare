@@ -414,9 +414,12 @@ export async function postWebhook(input: {
 		"webhook-signature": await signWebhook(input.keys, input.endpointId, input.msgId, timestamp, input.body),
 	};
 	if (input.challenge !== undefined) headers["webhook-challenge"] = input.challenge;
-	const signal = AbortSignal.timeout(WEBHOOK_LIMITS.timeoutMs);
+	// A timer cleared once the answer is read, not AbortSignal.timeout: that one's timer outlives a
+	// quick answer by up to 30 seconds, which keeps the object awake (and an eviction waiting) for nothing.
+	const deadline = new AbortController();
+	const timer = setTimeout(() => deadline.abort(new DOMException("The operation timed out", "TimeoutError")), WEBHOOK_LIMITS.timeoutMs);
 	try {
-		const response = await fetch(input.url, { method: "POST", headers, body: input.body, redirect: "manual", signal });
+		const response = await fetch(input.url, { method: "POST", headers, body: input.body, redirect: "manual", signal: deadline.signal });
 		const outcome: WebhookOutcome = { status: response.status, challengeResponse: response.headers.get("webhook-challenge-response") };
 		const retry = retryAfterMs(response.headers.get("retry-after"), Date.now());
 		if (retry !== undefined) outcome.retryAfterMs = retry;
@@ -424,8 +427,10 @@ export async function postWebhook(input: {
 		else await response.body?.cancel().catch(() => undefined);
 		return outcome;
 	} catch (error) {
-		const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+		const timedOut = deadline.signal.aborted || (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"));
 		return { status: 0, challengeResponse: null, error: timedOut ? "no answer within 30 seconds" : "could not connect to the URL" };
+	} finally {
+		clearTimeout(timer);
 	}
 }
 

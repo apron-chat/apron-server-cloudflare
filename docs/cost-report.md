@@ -651,7 +651,7 @@ outbound request, at most one a call, and writes nothing. `callsPerDay` (5,000) 
 counter writes at about 10,000 a day. The calls are outbound requests; the
 object stays awake while one waits for an answer (up to 30 seconds) or a
 retry (5 and 30 seconds), at most about two and a half minutes for a call
-that never answers.
+that never answers; a call answered at once leaves no timer behind.
 
 ## User status
 
