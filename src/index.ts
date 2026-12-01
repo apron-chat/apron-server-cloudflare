@@ -2062,6 +2062,21 @@ function webhookCallable(hook: WebhookRecord): boolean {
 	return hook.state === "on" || (hook.state === "failing" && hook.failures > 0 && hook.failures < WEBHOOK_LIMITS.failingAfter);
 }
 
+/**
+ * The triggers of a message in `roomId` that a webhook's bot, in `rooms`,
+ * may be called for (§4.9.2): none in a private room it has not joined, and
+ * `joined` only where it joined the room or the thread's parent.
+ * `parentOf`, the room's parent, is asked only where `joined` needs it.
+ */
+function webhookReasonsSeen(why: number, roomId: string, rooms: ReadonlySet<string>, parentOf: () => string | undefined): number {
+	if (isPrivateRoomId(roomId) && !rooms.has(roomId)) return 0;
+	if (why & WAKE_SCOPES.joined && !rooms.has(roomId)) {
+		const parent = parentOf();
+		if (parent === undefined || !rooms.has(parent)) why &= ~WAKE_SCOPES.joined;
+	}
+	return why;
+}
+
 /** The states of a webhook that a call's outcome may change: one paused or being verified keeps its state (callWebhook). */
 const WEBHOOK_CALLED_STATES: readonly WebhookState[] = ["on", "failing"];
 
@@ -6117,7 +6132,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// Posting in a room shows its poster saw it: their waiting and held wakes for it go.
 			this.dropWakes(identity.user_id, created.room_id);
 			this.dropHeld(identity.user_id, created.room_id);
-			if (identity.tier === "registered") this.wakeFor(created);
+			// A guest's message calls webhooks too (§4.9.4), but pushes to no one (wakeFor).
+			this.wakeFor(created, identity.tier === "registered");
 		}
 		// Pending writes that never come are failed by the alarm (§4.8.3).
 		if (started) await this.rescheduleAlarm();
@@ -8002,18 +8018,23 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * The webhooks a registered user's new message calls (§4.9.4): each
-	 * registration that is `on`, not the sender's (§4.9.2: a user's own
-	 * messages match no trigger but `records`, which this server does not
-	 * offer), one of whose triggers the message matches (`mentions` of the
-	 * bot, `replies` to it, by the replied-to author the push wake looked
-	 * up, `private`, `joined`), whatever connections the bot has open
-	 * (§4.9.4: a connection signed in with a call's token among them). The
-	 * call's `matches` lists every trigger the message matches, chosen or
-	 * not, so each is worked out here. Membership, for a private room and
-	 * for `joined`, is checked as the call is made. None of the
-	 * person-oriented waits, holds, coalescing, mutes or `dnd`. From memory:
-	 * no SQL unless a webhook may be called.
+	 * The webhooks a new message calls (§4.9.4), a registered user's or a
+	 * guest's: each registration that is `on`, not the sender's (§4.9.2: a
+	 * user's own messages match no trigger but `records`, which this server
+	 * does not offer), one of whose triggers the message matches
+	 * (`mentions` of the bot, `replies` to it, by the replied-to author the
+	 * push wake looked up, `private`, `joined`), whatever connections the
+	 * bot has open (§4.9.4: a connection signed in with a call's token among
+	 * them). The call's `matches` lists every trigger the message matches,
+	 * chosen or not, so each is worked out here. Membership, for a private
+	 * room and for `joined`, is checked as the call is made; while a call is
+	 * being made, where a match depends on it, also here (the bot's rooms
+	 * from a connection of its own, else its identity row, and a thread's
+	 * parent, each read once), so a record the bot may not see never takes
+	 * one of the WEBHOOK_LIMITS.messagesPerCall places that wait for the
+	 * next call.
+	 * None of the person-oriented waits, holds, coalescing, mutes or `dnd`.
+	 * From memory: no SQL unless a webhook may be called.
 	 */
 	private webhookFor(message: MessageSnapshot, replyAuthor: () => string | null): void {
 		const webhooks = this.store.webhooks;
@@ -8029,9 +8050,28 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!live.length) return;
 		const mentions = new Set(Array.isArray(message.body?.mentions) ? (message.body.mentions as unknown[]).filter((id): id is string => typeof id === "string") : []);
 		const replying = message.reply_to?.message_id !== undefined;
+		// Each bot's rooms and the room's parent, read only where a membership check needs them, once.
+		const botRooms = new Map<string, Set<string> | null>();
+		const roomsOf = (userId: string): Set<string> | null => {
+			if (botRooms.has(userId)) return botRooms.get(userId)!;
+			let rooms: Set<string> | null = null;
+			try {
+				const listed = this.liveRoomsOf(userId) ?? this.store.accounts.get(userId)?.rooms;
+				if (listed) rooms = new Set(listed);
+			} catch { /* the call checks it */ }
+			botRooms.set(userId, rooms);
+			return rooms;
+		};
+		let parent: { id: string | undefined } | undefined;
+		const parentOf = (): string | undefined => {
+			if (parent) return parent.id;
+			parent = { id: undefined };
+			try { parent.id = this.store.rooms.get(message.room_id, nowMs())?.parent_room_id; } catch { /* taken as none */ }
+			return parent.id;
+		};
 		for (const hook of live) {
-			// `joined` and `private` stand until membership is checked, as the call is made.
-			let why = WAKE_SCOPES.joined;
+			// `joined` and `private` stand until membership is checked.
+			let why: number = WAKE_SCOPES.joined;
 			if (mentions.has(hook.userId)) why |= WAKE_SCOPES.mentions;
 			if (isPrivateRoomId(message.room_id)) why |= WAKE_SCOPES.private;
 			// The replied-to author is looked up once, and only for a reply that may call a webhook.
@@ -8042,6 +8082,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (!webhookCallable(hook)) {
 				this.webhookQueue(hook.endpointId).gap = true;
 				continue;
+			}
+			// Behind a call being made, it waits among at most WEBHOOK_LIMITS.messagesPerCall: a match
+			// that depends on membership is checked first, so one the bot may not see takes no place,
+			// and leaves `since` as it is. Otherwise the call, made at once, checks it.
+			const dependsOnMembership = isPrivateRoomId(message.room_id) || !(why & hook.triggers & ~WAKE_SCOPES.joined);
+			if (dependsOnMembership && this.webhookQueues.get(hook.endpointId)?.running) {
+				const rooms = roomsOf(hook.userId);
+				if (rooms) {
+					why = webhookReasonsSeen(why, message.room_id, rooms, parentOf);
+					if (!(why & hook.triggers)) continue;
+				}
 			}
 			this.queueWebhook(hook, { message, reasons: why });
 		}
@@ -8182,7 +8233,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * carries, besides the fields of every call, `latest_log_id` and
 	 * `rooms`, each room with a record that called the webhook with only its
 	 * `room_id` and `latest_log_id`. The call's token acts in the rooms the
-	 * call lists in `rooms` (those of its messages), at most
+	 * call lists in `rooms` (those of its messages and memberships), at most
 	 * MAX_WEBHOOK_TOKEN_ROOMS: records in rooms past that wait for the next
 	 * call. Charged to the day's allowances as it is made, delivered or not;
 	 * one past them is skipped, and counted in the next call's `skipped`; once
@@ -8235,15 +8286,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const message = item.message;
 			let why = item.reasons ?? 0;
 			if (message) {
-				if (isPrivateRoomId(message.room_id) && !rooms.has(message.room_id)) continue;
-				if (why & WAKE_SCOPES.joined) {
-					const parent = roomOf(message.room_id)?.parent_room_id;
-					if (!rooms.has(message.room_id) && !(parent !== undefined && rooms.has(parent))) why &= ~WAKE_SCOPES.joined;
-				}
+				why = webhookReasonsSeen(why, message.room_id, rooms, () => roomOf(message.room_id)?.parent_room_id);
 				if (!(why & hook.triggers)) continue;
 			}
 			// A room the token cannot name too: this and what follows wait for the next call.
-			const roomId = message?.room_id ?? (hook.mode === "thin" && typeof item.membership?.room_id === "string" ? item.membership.room_id : undefined);
+			// A membership's room is listed in `rooms` in either mode (§4.9.4).
+			const roomId = message?.room_id ?? (typeof item.membership?.room_id === "string" ? item.membership.room_id : undefined);
 			if (roomId !== undefined && !callRooms.has(roomId) && callRooms.size >= MAX_WEBHOOK_TOKEN_ROOMS) {
 				queue.items.unshift(...items.slice(index));
 				items = items.slice(0, index);
@@ -8667,9 +8715,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * message it replies to (scope `replies`, one metered lookup), a private
 	 * room's members (scope `private`), and the moderators who kept `joined`
 	 * (Store.joinedWakers, one metered read; the claim wakes only those in
-	 * the room); guests' messages wake no one. The candidates, the replied-to
-	 * author first so mentions cannot crowd them out, then mentions in order,
-	 * private members, and `joined` last, so it crowds out nothing, deduplicated
+	 * the room); a guest's message (`pushes` false) wakes no one, and only
+	 * calls webhooks (webhookFor), as every new message does. The
+	 * candidates, the replied-to author first so mentions cannot crowd them
+	 * out, then mentions in order, private members, and `joined` last, so it
+	 * crowds out nothing, deduplicated
 	 * with their reasons combined, are users other than the sender (and not
 	 * guests) with no attended connection (see attended), at most
 	 * MAX_PUSH_CANDIDATES. Store.claimPushes then wakes up to
@@ -8684,7 +8734,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * transient notice (no `message_id`, such as a `~private` command reply)
 	 * is never pushed (§4.9), and never reaches here.
 	 */
-	private wakeFor(message: MessageSnapshot): void {
+	private wakeFor(message: MessageSnapshot, pushes = true): void {
 		// The replied-to author, looked up once for pushes and webhooks, and only when one needs it.
 		let author: string | null | undefined;
 		const replyAuthor = (): string | null => {
@@ -8701,7 +8751,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		};
 		this.webhookFor(message, replyAuthor);
 		const push = this.store.push;
-		if (!push || !PUSH_POLICY || !message.message_id || !message.log_id) return;
+		if (!pushes || !push || !PUSH_POLICY || !message.message_id || !message.log_id) return;
 		const now = nowMs();
 		const sender = message.from.user_id;
 		const reasons = new Map<string, number>();

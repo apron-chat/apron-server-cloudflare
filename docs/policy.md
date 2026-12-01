@@ -298,9 +298,10 @@ within it:
   register one, `push_register` `{kind: "webhook", url, triggers?, mode?}`, on
   any public `https` host, at most 2 a bot and 32 on the server. The server
   verifies the url (Standard Webhooks endpoint verification) before calling
-  it, then calls it, signed with Ed25519 (`v2a`), for each new message that
-  mentions the bot, replies to it, or is in its private room (the default;
-  `joined` adds every message in its rooms), and when it is added to or
+  it, then calls it, signed with Ed25519 (`v2a`), for each new message, a
+  guest's included, that mentions the bot, replies to it, or is in its
+  private room (the default; `joined` adds every message in its rooms),
+  and when it is added to or
   removed from a room, whether or not the bot has a connection open, and
   with no wait, coalescing or mute. Each call carries the messages, every
   trigger each matches, their rooms, the complete objects of their users,

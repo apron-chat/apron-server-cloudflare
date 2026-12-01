@@ -905,6 +905,8 @@ describe('membership calls', () => {
 			expect(join.memberships).toEqual([{ log_id: expect.any(String), room_id: roomId, members: [expect.objectContaining({ user: expect.objectContaining({ user_id: botId }), joined: true })] }]);
 			expect(join.first_log_id).toBe(join.memberships[0].log_id);
 			expect(join.last_log_id).toBe(join.memberships[0].log_id);
+			// The call lists the record's room in `rooms`, a full call as a thin one (§4.9.4).
+			expect(join.rooms).toEqual([expect.objectContaining({ room_id: roomId })]);
 			expect(join).not.toHaveProperty('messages');
 			// The same record as history's memberships.
 			const page = (await request(owner, 'history', 'history', { room_id: roomId })).result;
@@ -918,6 +920,7 @@ describe('membership calls', () => {
 			expect(leave.memberships).toEqual([{ log_id: expect.any(String), room_id: roomId, members: [expect.objectContaining({ user: expect.objectContaining({ user_id: botId }), joined: false })] }]);
 			expect(BigInt(leave.memberships[0].log_id)).toBeGreaterThan(BigInt(join.last_log_id));
 			expect([leave.first_log_id, leave.last_log_id]).toEqual([leave.memberships[0].log_id, leave.memberships[0].log_id]);
+			expect(leave.rooms).toEqual([expect.objectContaining({ room_id: roomId })]);
 
 			await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId}`, mentions: [botId] } });
 			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(3));
@@ -1402,4 +1405,75 @@ describe('webhook state in memory', () => {
 			expect(last).not.toHaveProperty('since');
 		} finally { owner.close(); }
 	});
+});
+
+describe('guest messages', () => {
+	const setGuestPosting = (value: boolean) => runInDurableObject(stub(), (instance) => {
+		const server = instance as unknown as { config: { guestPosting: boolean } };
+		server.config = { ...server.config, guestPosting: value };
+	});
+
+	it('calls a webhook for a guest\'s mention, which pushes to no one, and since chains through', async () => {
+		const owner = await signedIn(unique('guesthost'));
+		const { peer: bot, botId } = await botOf(owner);
+		const { hits } = await registered(bot, botId, `https://bot.example/guest/${crypto.randomUUID()}`);
+		bot.close();
+		await disconnected(botId);
+		const guest = await connect();
+		await setGuestPosting(true);
+		try {
+			await guest.next();
+			const guestId = (await request(guest, 'auth', 'auth', { scheme: 'guest' })).result.you.user_id as string;
+			await request(owner, 'first', 'message', { room_id: 'general', body: { text: `@${botId} first`, mentions: [botId] } });
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			const posted = await request(guest, 'guest-mention', 'message', { room_id: 'general', body: { text: `@${botId} hi`, mentions: [botId] } });
+			expect(posted.error).toBeUndefined();
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
+			const [first, second] = hits.filter(isCall).map((hit) => hit.json.params);
+			expect(second.since).toBe(first.last_log_id);
+			expect(second.matches).toEqual([{ message_id: posted.result.message_id, triggers: ['mentions', 'joined'] }]);
+			expect(second.messages[0].from.user_id).toBe(guestId);
+		} finally {
+			await setGuestPosting(false);
+			guest.close();
+			owner.close();
+		}
+	});
+});
+
+describe('membership while a call is out', () => {
+	it('keeps a private room the bot is not in out of what waits for the next call, so a mention behind it is not left out', async () => {
+		const owner = await signedIn(unique('outsider'));
+		const { peer: bot, botId } = await botOf(owner);
+		const answer = held();
+		// The default triggers, `private` among them.
+		const { hits } = await registered(bot, botId, `https://bot.example/outsider/${crypto.randomUUID()}`, {}, answer.respond);
+		bot.close();
+		await disconnected(botId);
+		// Several posters, to stay under each one's posting limit.
+		const insiders = [unique('insider'), unique('insider')];
+		const posters = [owner];
+		for (const userId of insiders) posters.push(await signedIn(userId));
+		let turn = 0;
+		try {
+			const roomId = (await request(owner, 'room', 'room_set', { private: true })).result.room_id as string;
+			for (const userId of insiders) expect((await request(owner, `add-${userId}`, 'room_join', { room_id: roomId, user_id: userId })).error).toBeUndefined();
+			await request(owner, 'in-flight', 'message', { room_id: 'general', body: { text: `@${botId} first`, mentions: [botId] } });
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			// More than the places that wait for the next call, in a private room the bot may not see.
+			for (let index = 0; index <= WEBHOOK_LIMITS.messagesPerCall; index++) {
+				const id = `private-${index}`;
+				expect((await request(posters[turn++ % posters.length], id, 'message', { room_id: roomId, body: { text: id } })).error, id).toBeUndefined();
+			}
+			const behind = await request(posters[1], 'behind', 'message', { room_id: 'general', body: { text: `@${botId} behind`, mentions: [botId] } });
+			expect(behind.error).toBeUndefined();
+			answer.release(202);
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
+			answer.release(202);
+			const [first, second] = hits.filter(isCall).map((hit) => hit.json.params);
+			expect(second.messages.map((message: { message_id: string }) => message.message_id)).toEqual([behind.result.message_id]);
+			expect(second.since).toBe(first.last_log_id);
+			expect(second).not.toHaveProperty('skipped');
+		} finally { for (const poster of posters) poster.close(); }
+	}, 20_000);
 });
