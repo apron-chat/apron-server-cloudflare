@@ -262,7 +262,8 @@ the server call its HTTPS URL instead of keeping a connection open (push kind
 Run `/webhook add <url>` to register one for your bot, optionally with its
 triggers (`mentions,replies,private,joined`) and `thin`. The notice gives its
 `endpoint_id`: give it to the bot, which answers the server's verification
-with it, then run the same command again if the first verification failed.
+with it. Until the bot has it, the verification fails, so then run
+`/webhook add <url>` again: it keeps the triggers and mode you gave.
 `/webhook` shows its state, and `/webhook pause`, `resume` and `remove`
 control it. A bot that keeps a connection can register its own with
 `push_register`.

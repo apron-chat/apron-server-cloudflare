@@ -8764,7 +8764,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * for the bot as its own `push_register` would (registerWebhook), for a
 	 * bot that cannot send one, such as one that runs only when called; the
 	 * notice gives its `endpoint_id`, which the bot needs to answer the
-	 * verification, and adding the same url again verifies it again. It
+	 * verification, and adding the same url again verifies it again,
+	 * keeping the triggers and mode that the add leaves out. It
 	 * counts against the bot's `registersPerUserMinute`. Shown in a
 	 * `~private` notice.
 	 */
@@ -8779,9 +8780,24 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			// The owner's own bot: only /invite-bot makes `bot_<owner>`, which holds the role `bot` (no other user_id starts `bot_`).
 			if (!this.store.accounts.get(botId)?.roles.includes("bot")) throw { name: "invalid_params", message: "You have no bot yet; /invite-bot creates it" } satisfies ProtocolError;
-			const params = { url: args.url, ...(args.triggers ? { triggers: args.triggers } : {}), ...(args.mode ? { mode: args.mode } : {}) };
+			// A url the bot already holds keeps the triggers and mode that the add leaves out, so adding it again only verifies it again.
+			let held: WebhookRecord | undefined;
+			try {
+				const href = new URL(args.url).href;
+				held = webhooks.of(botId, now).find((hook) => hook.url === href);
+			} catch {
+				// Not a URL: registerWebhook refuses it.
+			}
+			const triggers = args.triggers ?? (held ? scopeNames(held.triggers) : undefined);
+			const mode = args.mode ?? held?.mode;
+			const params = { url: args.url, ...(triggers ? { triggers } : {}), ...(mode ? { mode } : {}) };
 			const { hook, verify } = this.registerWebhook(webhooks, botId, params, attachment.endpoint ?? `wss://${this.config.serverHost}/`);
-			this.sendNotice(socket, roomId, `Registered ${hook.url} for your bot (\`${botId}\`): ${hook.state}, called for ${scopeNames(hook.triggers).join(", ")}, mode ${hook.mode}. Its \`endpoint_id\` is \`${hook.endpointId}\`: the bot answers the verification with it, so give it to the bot. ${verify ? "The url is verified now, and tried again after 5 and 30 seconds; if the bot is not ready by then, run this command again once it is." : "It is not verified again."}`);
+			const next = hook.state === "paused"
+				? "It stays paused: `/webhook resume` verifies it again."
+				: verify
+					? "The server verifies the url now. Until the bot answers with this endpoint_id, the verification fails, so once the bot has it, run this command again."
+					: "It is verified, so it is not verified again.";
+			this.sendNotice(socket, roomId, `Registered ${hook.url} for your bot (\`${botId}\`): ${hook.state}, called for ${scopeNames(hook.triggers).join(", ")}, mode ${hook.mode}. Its \`endpoint_id\` is \`${hook.endpointId}\`: the bot answers the verification with it, so give it to the bot. ${next}`);
 			this.reply(socket, request, {});
 			this.startWebhook(hook, verify);
 			return;

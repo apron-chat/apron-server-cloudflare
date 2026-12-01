@@ -1104,13 +1104,21 @@ describe('owner controls', () => {
 			// Its tries go unanswered, so it ends failing; adding it again, once the bot knows its endpoint_id, verifies it.
 			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('failing'));
 			endpointId = shown;
-			const again = await command(owner, 'again', `/webhook add ${url} thin mentions,private`);
+			// The url alone: the triggers and mode given before are kept.
+			const again = await command(owner, 'again', `/webhook add ${url}`);
 			expect(again.notice!.params.body.text).toContain(`\`${shown}\``);
+			expect(await hookOf(botId, url)).toMatchObject({ endpointId: shown, mode: 'thin' });
+			expect(again.notice!.params.body.text).toContain('called for mentions, private, mode thin');
 			await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('on'));
 			expect(hits.some((hit) => hit.headers.get('webhook-challenge') !== null)).toBe(true);
 			// It is called as one the bot registered: a mention, while the bot has no connection open.
 			await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId} hi`, mentions: [botId] } });
 			await vi.waitFor(() => expect(hits.filter(isCall).length).toBeGreaterThan(0));
+			// One its owner paused stays paused when added again, and the notice says how to resume it.
+			await command(owner, 'pause', '/webhook pause');
+			const paused = await command(owner, 'paused-add', `/webhook add ${url}`);
+			expect(paused.notice!.params.body.text).toContain('paused, called for mentions, private, mode thin');
+			expect(paused.notice!.params.body.text).toContain('`/webhook resume` verifies it again');
 			// Bad arguments are the push_register refusals, and the usage error.
 			expect((await command(owner, 'http', '/webhook add http://bot.example/plain')).frame.error).toBeDefined();
 			expect((await command(owner, 'none-supported', `/webhook add ${url} badge`)).frame.error).toMatchObject({ message: 'triggers selects no trigger this server supports for webhooks' });

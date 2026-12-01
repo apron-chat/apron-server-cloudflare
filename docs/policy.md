@@ -114,7 +114,8 @@ within it:
   sender may run. Registered users other than bots have `/invite-bot` (a bot
   token), `/invite-device add [<id>]`, `/invite-device list` and
   `/invite-device remove <id>` (tokens for other devices), `/passkeys`, and
-  with webhooks `/webhook [add|pause|resume|remove]` (their bot's webhooks),
+  with webhooks `/webhook [pause|resume|remove]` and `/webhook add <url>
+  [<triggers>] [full|thin]` (their bot's webhooks),
   and all registered users, bots included, have `/avatar` with uploads (all
   below); anyone who may post has, with live text, `/embed-terminal
   [<title>]` and `/embed-append [<markdown>]` (below); those with the role
