@@ -126,6 +126,9 @@ export class WebhooksModule {
   /** Whether this instance has made sure the table exists (WEBHOOKS_DDL). */
   private tableReady = false;
 
+  /** The day each call allowance was found spent on (chargeCall): `global`, and `user:<user_id>` for each bot. */
+  private readonly spentOn = new Map<string, string>();
+
   constructor(private readonly core: StoreCore) {
     // /purge and the idle prune make the table inside their transaction: if that
     // rolls back, so does the table, and the next read probes for it again.
@@ -291,9 +294,10 @@ export class WebhooksModule {
   }
 
   /**
-   * Charges one call to the server's `callsPerDay` and the bot's
-   * `callsPerUserDay` (WEBHOOK_LIMITS), as it is made, delivered or not:
-   * whether it may go. Two limiter rows, written only when it may.
+   * Charges one call or verification to the server's `callsPerDay` and the
+   * bot's `callsPerUserDay` (WEBHOOK_LIMITS), as it is made, delivered or
+   * not: whether it may go. Two limiter rows, written only when it may. An
+   * allowance found spent is remembered for the rest of its day (spent).
    */
   chargeCall(userId: string, now = this.core.clock.now()): boolean {
     this.core.ensureReady();
@@ -304,11 +308,25 @@ export class WebhooksModule {
       const bot = sql.limitRow(WEBHOOK_CALL_SCOPE, `user:${userId}`, effective);
       const sent = dayCount(server, "posts_day", day);
       const received = dayCount(bot, "posts_day", day);
+      if (sent >= WEBHOOK_LIMITS.callsPerDay) this.spentOn.set("global", day);
+      if (received >= WEBHOOK_LIMITS.callsPerUserDay) this.spentOn.set(`user:${userId}`, day);
       if (sent >= WEBHOOK_LIMITS.callsPerDay || received >= WEBHOOK_LIMITS.callsPerUserDay) return false;
       sql.updateLimitRow(server, { day, posts_day: sent + 1 }, effective);
       sql.updateLimitRow(bot, { day, posts_day: received + 1 }, effective);
       return true;
     }));
+  }
+
+  /**
+   * Whether the server's or the bot's call allowance is known spent for
+   * today: what chargeCall found, in memory, so a call past it is skipped
+   * before anything is read or signed for it. No SQL; after a restart, the
+   * first chargeCall refused finds it again.
+   */
+  spent(userId: string, now = this.core.clock.now()): boolean {
+    if (!this.spentOn.size) return false;
+    const day = dayFor(this.core.effectiveNow(now));
+    return this.spentOn.get("global") === day || this.spentOn.get(`user:${userId}`) === day;
   }
 
   /**

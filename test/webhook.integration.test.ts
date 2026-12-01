@@ -2,6 +2,8 @@ import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { connect as open, exchange, request, until, type Frame, type Peer } from './helpers/socket';
 import { base64Decode, importWebhookSigningKey, verificationResponse, verifyWebhookSignature, WEBHOOK_LIMITS } from '../src/webhook';
+import { dayFor } from '../src/store/rows';
+import { sqliteOf } from '../src/store/open';
 import { testBrowser } from './helpers/webpush';
 import type { Store } from '../src/store';
 
@@ -1260,5 +1262,95 @@ describe('call token message rooms', () => {
 			expect(stored).toEqual({ reactions: 0, room: elsewhere });
 		} finally { owner.close(); }
 	});
+});
+
+describe('call allowances', () => {
+	/** Sets the bot's count of calls today, as charging that many would (WebhooksModule.chargeCall); 0 also forgets it was spent, as a new day does. */
+	const setCallsToday = (botId: string, count: number) => runInDurableObject(stub(), (instance) => {
+		const module = (sqliteOf((instance as unknown as Runtime).store) as unknown as { webhooks: any }).webhooks;
+		const now = Date.now();
+		module.core.reserved('testCalls', { reads: 16, writes: 16 }, false, now, (sql: any) => sql.transaction(() => {
+			const effective = module.core.effectiveNow(now);
+			sql.updateLimitRow(sql.limitRow('webhook', `user:${botId}`, effective), { day: dayFor(effective), posts_day: count }, effective);
+		}));
+		if (count === 0) module.spentOn.clear();
+	});
+
+	it('skips calls past the bot\'s allowance before building them, counts them in skipped, and charges verifications', async () => {
+		const owner = await signedIn(unique('spender'));
+		const { peer: bot, botId, token } = await botOf(owner);
+		const url = `https://bot.example/spend/${crypto.randomUUID()}`;
+		const { hits } = await registered(bot, botId, url);
+		bot.close();
+		await disconnected(botId);
+		const mention = (id: string) => request(owner, id, 'message', { room_id: 'general', body: { text: `@${botId} ${id}`, mentions: [botId] } });
+		const built = () => runInDurableObject(stub(), (instance) => (instance as unknown as { webhookCallsBuilt?: number }).webhookCallsBuilt ?? 0);
+		await runInDurableObject(stub(), (instance) => {
+			const runtime = instance as unknown as { callWebhook: (...args: unknown[]) => Promise<void>; webhookCallsBuilt?: number };
+			const original = runtime.callWebhook.bind(runtime);
+			runtime.webhookCallsBuilt = 0;
+			runtime.callWebhook = (...args: unknown[]) => { runtime.webhookCallsBuilt! += 1; return original(...args); };
+		});
+		try {
+			await mention('first');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			await setCallsToday(botId, WEBHOOK_LIMITS.callsPerUserDay);
+			// The first past it is built and refused as it is charged; then the allowance is known spent,
+			// and each call after is skipped before it is built.
+			await mention('refused');
+			await vi.waitFor(async () => expect(await built()).toBe(2));
+			for (const id of ['skipped-1', 'skipped-2']) await mention(id);
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(await built()).toBe(2);
+			expect(hits.filter(isCall)).toHaveLength(1);
+			// A verification is charged as a call: past the allowance, none is sent.
+			const challenges = hits.filter((hit) => hit.headers.get('webhook-challenge') !== null).length;
+			const back = await again(token);
+			try {
+				const other = `https://bot.example/spend-other/${crypto.randomUUID()}`;
+				expect((await request(back, 'other', 'push_register', { kind: 'webhook', url: other })).result.state).toBe('verifying');
+				await vi.waitFor(async () => expect(await hookOf(botId, other)).toMatchObject({ state: 'failing', reason: "verification: the day's webhook calls are spent" }));
+				expect(hits.filter((hit) => hit.headers.get('webhook-challenge') !== null)).toHaveLength(challenges);
+				expect((await request(back, 'drop-other', 'push_unregister', { url: other })).error).toBeUndefined();
+			} finally { back.close(); }
+			await disconnected(botId);
+			// The next day: the three calls left out are counted, and since is left out.
+			await setCallsToday(botId, 0);
+			await mention('next-day');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
+			const params = hits.filter(isCall)[1].json.params;
+			expect(params.skipped).toBe(3);
+			expect(params).not.toHaveProperty('since');
+		} finally {
+			owner.close();
+			await runInDurableObject(stub(), (instance) => { delete (instance as unknown as { callWebhook?: unknown }).callWebhook; });
+		}
+	});
+
+	it('counts in skipped the calls that records left out past the 20 waiting would have taken, not the records', async () => {
+		const owner = await signedIn(unique('flood'));
+		const { peer: bot, botId } = await botOf(owner);
+		const answer = held();
+		const { hits } = await registered(bot, botId, `https://bot.example/flood/${crypto.randomUUID()}`, {}, answer.respond);
+		bot.close();
+		await disconnected(botId);
+		// Several posters, to stay under each one's posting limit.
+		const posters = [owner, await signedIn(unique('flooder')), await signedIn(unique('flooder')), await signedIn(unique('flooder')), await signedIn(unique('flooder'))];
+		let turn = 0;
+		const mention = async (id: string) => expect((await request(posters[turn++ % posters.length], id, 'message', { room_id: 'general', body: { text: `@${botId} ${id}`, mentions: [botId] } })).error, id).toBeUndefined();
+		try {
+			await mention('in-flight');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			// 20 wait for the next call; the 3 past them would have taken one more.
+			for (let index = 0; index < WEBHOOK_LIMITS.messagesPerCall + 3; index++) await mention(`burst-${index}`);
+			answer.release(202);
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(2));
+			answer.release(202);
+			const params = hits.filter(isCall)[1].json.params;
+			expect(params.messages).toHaveLength(WEBHOOK_LIMITS.messagesPerCall);
+			expect(params.skipped).toBe(1);
+			expect(params).not.toHaveProperty('since');
+		} finally { for (const poster of posters) poster.close(); }
+	}, 20_000);
 });
 

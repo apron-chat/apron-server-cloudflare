@@ -2091,8 +2091,9 @@ interface WebhookItem {
 
 /**
  * One webhook's calls in memory: what waits for the next call, whether one
- * is being made, where the last call ended (`since`), and how many were left
- * out for a limit since (`skipped`).
+ * is being made, where the last call ended (`since`), and what was left out
+ * for a limit since, which the next call's `skipped` counts as calls
+ * (webhookSkipped).
  */
 interface WebhookQueue {
 	items: WebhookItem[];
@@ -2104,7 +2105,20 @@ interface WebhookQueue {
 	 * next call leaves `since` out (§4.9.4).
 	 */
 	gap: boolean;
+	/** Calls not made since the last call because a day's call allowance was spent. */
 	skipped: number;
+	/** Records left out since the last call because WEBHOOK_LIMITS.messagesPerCall already waited. */
+	overflow: number;
+}
+
+/**
+ * A call's `skipped` (§4.9.4: calls left out for a limit since the
+ * previous call): those an allowance stopped, and the calls the records
+ * left out past WEBHOOK_LIMITS.messagesPerCall would have taken, at most
+ * that many records each.
+ */
+function webhookSkipped(queue: WebhookQueue): number {
+	return queue.skipped + Math.ceil(queue.overflow / WEBHOOK_LIMITS.messagesPerCall);
 }
 
 /** Whether decimal log ID `a` is after `b` (log IDs are decimal strings, §2.1). */
@@ -7894,7 +7908,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * (§4.9.1). It stops when a newer verification replaces it, or the
 	 * registration is removed, paused or `on` meanwhile; what it decides is
 	 * written only while the registration is still `verifying` or `failing`
-	 * (compare-and-set), so a pause that lands during a try stands.
+	 * (compare-and-set), so a pause that lands during a try stands. Each try
+	 * is charged to the day's call allowances as a call is (chargeCall): one
+	 * past them is not sent, and the registration is `failing` with why.
 	 * Never throws.
 	 */
 	private async verifyWebhook(hook: WebhookRecord): Promise<void> {
@@ -7914,6 +7930,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (!identity) return;
 			const body = JSON.stringify({ method: "webhook", params: { server: hook.server, you: webhookYou(identity) } });
 			for (let retry = 0; ; retry++) {
+				// Charged as a call, so registering again and again costs the bot's own allowance.
+				if (!webhooks.chargeCall(hook.userId, nowMs())) {
+					reason = "verification: the day's webhook calls are spent";
+					break;
+				}
 				const challenge = newChallenge();
 				const outcome = await postWebhook({ url: hook.url, endpointId: hook.endpointId, msgId: newWebhookId("msg_"), body, keys, nowMs: nowMs(), challenge });
 				recordMetric(this.runtimeEnv.METRICS, "webhook", ["verify", String(outcome.status)], 1);
@@ -8044,12 +8065,20 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Adds to a webhook's next call; makes it now unless one is being made,
 	 * whose end makes the next with all that came meanwhile (one call MAY
 	 * carry several records). At most WEBHOOK_LIMITS.messagesPerCall wait;
-	 * past that a record is left out and counted in the next call's `skipped`.
+	 * past that a record is left out, and the calls such records would have
+	 * taken are counted in the next call's `skipped` (webhookSkipped). Where
+	 * a day's call allowance is known spent (Webhooks.spent), the call this
+	 * would make is skipped at once, with no SQL, and counted.
 	 */
 	private queueWebhook(hook: WebhookRecord, item: WebhookItem): void {
 		const queue = this.webhookQueue(hook.endpointId);
-		if (queue.items.length >= WEBHOOK_LIMITS.messagesPerCall) {
+		if (!queue.running && this.store.webhooks?.spent(hook.userId)) {
 			queue.skipped += 1;
+			queue.gap = true;
+			return;
+		}
+		if (queue.items.length >= WEBHOOK_LIMITS.messagesPerCall) {
+			queue.overflow += 1;
 			queue.gap = true;
 			return;
 		}
@@ -8062,7 +8091,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/** A webhook's calls in memory, made on first use (a restart starts with no `since`). */
 	private webhookQueue(endpointId: string): WebhookQueue {
 		let queue = this.webhookQueues.get(endpointId);
-		if (!queue) this.webhookQueues.set(endpointId, queue = { items: [], running: false, gap: false, skipped: 0 });
+		if (!queue) this.webhookQueues.set(endpointId, queue = { items: [], running: false, gap: false, skipped: 0, overflow: 0 });
 		return queue;
 	}
 
@@ -8125,8 +8154,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * call lists in `rooms` (those of its messages), at most
 	 * MAX_WEBHOOK_TOKEN_ROOMS: records in rooms past that wait for the next
 	 * call. Charged to the day's allowances as it is made, delivered or not;
-	 * one past them is skipped, and counted in the next call's `skipped`. A
-	 * 2xx body's frames run as the bot (runWebhookFrames). A call given up makes it `failing`, and
+	 * one past them is skipped, and counted in the next call's `skipped`; once
+	 * an allowance is known spent (Webhooks.spent), a call is skipped before
+	 * anything is read, looked up or signed for it. A 2xx body's frames run
+	 * as the bot (runWebhookFrames). A call given up makes it `failing`, and
 	 * WEBHOOK_LIMITS.failingAfter in a row stop it (webhookStopped). What a
 	 * call's outcome decides is written only while the webhook is still `on`
 	 * or `failing` (compare-and-set), so a pause, removal or re-verification
@@ -8137,6 +8168,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const keys = this.webhookSigning;
 		if (!webhooks || !keys) return;
 		const now = nowMs();
+		if (webhooks.spent(hook.userId, now)) {
+			queue.skipped += 1;
+			queue.gap = true;
+			return;
+		}
 		const identity = this.store.accounts.get(hook.userId);
 		if (!identity || !webhookAccount(identity.userId, "registered", identity.roles)) return;
 		const rooms = new Set(this.liveRoomsOf(identity.userId) ?? identity.rooms);
@@ -8201,7 +8237,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const token = await signWebhookToken(keys[0], { userId: identity.userId, createdMs: identity.createdMs ?? 0, expiresMs: expires, roomIds: tokenRooms });
 		// Left out after records that matched were not sent (§4.9.4); taken from the queue once the call is charged.
 		const since = queue.gap ? undefined : queue.since;
-		const skipped = queue.skipped;
+		const skipped = webhookSkipped(queue);
 		// A full call's records in log_id order, and its bounds over all of them (§4.9.4).
 		const byLogId = (a: { log_id: string }, b: { log_id: string }) => laterLogId(a.log_id, b.log_id) ? 1 : laterLogId(b.log_id, a.log_id) ? -1 : 0;
 		const ownMemberships = [...memberships.values()].sort(byLogId);
@@ -8287,6 +8323,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		queue.gap = false;
 		queue.skipped = 0;
+		queue.overflow = 0;
 		// The next call says where this one ended, delivered or not, so a bot that missed it catches up:
 		// a full call's `last_log_id`, a thin call's `latest_log_id` (§4.9.4).
 		const marker = hook.mode === "thin" ? newest : latest;

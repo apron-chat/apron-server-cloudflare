@@ -1032,8 +1032,10 @@ export interface Webhooks {
    * nothing written, otherwise.
    */
   update(input: { userId: string; endpointId: string; state?: WebhookState; reason?: string | null; failures?: number | "increment"; from?: readonly WebhookState[]; now?: number }): WebhookRecord | undefined;
-  /** Charges one call to the day's allowances: whether it may go. */
+  /** Charges one call or verification to the day's allowances: whether it may go. */
   chargeCall(userId: string, now?: number): boolean;
+  /** Whether the server's or the bot's call allowance is known spent today (no SQL). */
+  spent(userId: string, now?: number): boolean;
   /** The room a retained message is in now, deleted or not, or null: one metered lookup. */
   messageRoom(messageId: string, now?: number): string | null;
   /** A message as it is now (not deleted), for a call's `reply_to`: one metered lookup. */

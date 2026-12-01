@@ -638,7 +638,7 @@ author's lookup is shared with the web push wake.
 
 A call reads the bot's identity row, each message's room row and, for a
 reply, the replied-to message (one metered read each), and writes the two
-call counters (`principal_limits` scope `webhook`, `global` and
+call counters (so does each verification try) (`principal_limits` scope `webhook`, `global` and
 `user:<bot>`). A thin call reads each listed room's row instead of the
 messages' replied-to messages, and a full call the identity row of each
 user in `users` with no connection open (at most two a message). The
@@ -648,7 +648,8 @@ first success after failures; never for a frame of an answer. The frames an
 answer holds cost what the same frames cost on a socket, and reserve a
 frame block of exactly their number. An error call after them is one more
 outbound request, at most one a call, and writes nothing. `callsPerDay` (5,000) bounds the
-counter writes at about 10,000 a day. A frame of a call
+counter writes at about 10,000 a day. Once an allowance is found spent, a
+call is skipped from memory, reading and writing nothing. A frame of a call
 token's connection that names a `message_id` (a reaction, a save) reads that
 message's room (one metered read). The calls are outbound requests; the
 object stays awake while one waits for an answer (up to 30 seconds) or a
