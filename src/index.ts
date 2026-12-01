@@ -7906,6 +7906,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const done = () => {
 				clearTimeout(timer);
 				waiting?.delete(done);
+				// The last wait of a webhook to end takes its entry with it.
+				if (waiting?.size === 0 && this.webhookRetryWaits.get(endpointId!) === waiting) this.webhookRetryWaits.delete(endpointId!);
 				resolve();
 			};
 			const timer = setTimeout(done, ms);
@@ -8561,15 +8563,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `webhook-id`; never retried, its response ignored, and no `since`
 	 * moved. At most WEBHOOK_LIMITS.errorsPerCall errors, fewer where they
 	 * would pass callBytes (it MAY leave some out). Not charged to the day's
-	 * call allowances: at most one follows each call. Not sent to a webhook
-	 * removed or paused meanwhile. Never throws.
+	 * call allowances: at most one follows each call. Sent only to a webhook
+	 * still called (webhookCallable): not one removed, paused, stopped or
+	 * sent to be verified again meanwhile. Never throws.
 	 */
 	private async sendWebhookErrors(hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; avatar?: string }, errors: readonly Record<string, unknown>[]): Promise<void> {
 		const keys = this.webhookSigning;
 		if (!keys || !errors.length) return;
 		try {
 			const current = this.store.webhooks?.all().find((entry) => entry.userId === hook.userId && entry.endpointId === hook.endpointId);
-			if (!current || current.state === "paused") return;
+			if (!current || !webhookCallable(current)) return;
 			let kept = errors.slice(0, WEBHOOK_LIMITS.errorsPerCall);
 			const bodyOf = () => JSON.stringify({ method: "webhook", params: { server: current.server, you: webhookYou(identity), errors: kept } });
 			let body = bodyOf();

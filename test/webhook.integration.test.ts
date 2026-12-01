@@ -754,8 +754,9 @@ describe('webhook calls', () => {
 			expect(retry.json.params.attempt).toBe(2);
 			expect(retry.headers.get('webhook-id')).toBe(first.headers.get('webhook-id'));
 			expect(retry.json.params.token).toBe(first.json.params.token);
-			// The 503 retried and then delivered left no reason.
+			// The 503 retried and then delivered left no reason, and its wait left nothing in memory.
 			expect((await hookOf(botId, url))?.reason).toBeUndefined();
+			expect(await runInDurableObject(stub(), (instance) => (instance as unknown as { webhookRetryWaits: Map<string, unknown> }).webhookRetryWaits.has(endpointId!))).toBe(false);
 			// A 404 is not retried, and is kept as why, `<subject>: <reason>` with no time in it (§4.9.1).
 			await request(owner, 'two', 'message', { room_id: 'general', body: { text: `@${botId} two`, mentions: [botId] } });
 			await vi.waitFor(() => expect(calls()).toHaveLength(3));
