@@ -1354,3 +1354,52 @@ describe('call allowances', () => {
 	}, 20_000);
 });
 
+describe('webhook state in memory', () => {
+	type Queues = { webhookQueues: Map<string, unknown> };
+
+	it('drops a webhook\'s calls in memory when it is removed', async () => {
+		const owner = await signedIn(unique('pruned'));
+		const { peer: bot, botId, token } = await botOf(owner);
+		const url = `https://bot.example/pruned/${crypto.randomUUID()}`;
+		const { endpointId, hits } = await registered(bot, botId, url);
+		bot.close();
+		await disconnected(botId);
+		const queued = () => runInDurableObject(stub(), (instance) => (instance as unknown as Queues).webhookQueues.has(endpointId));
+		try {
+			await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId} hi`, mentions: [botId] } });
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			expect(await queued()).toBe(true);
+			const back = await again(token);
+			try {
+				expect((await request(back, 'unregister', 'push_unregister', { url })).error).toBeUndefined();
+			} finally { back.close(); }
+			expect(await queued()).toBe(false);
+		} finally { owner.close(); }
+	});
+
+	it('leaves since out of the next call after records dropped while the account was no bot', async () => {
+		const owner = await signedIn(unique('unbotted'));
+		const { peer: bot, botId } = await roleBot();
+		const { hits } = await registered(bot, botId, `https://bot.example/unbotted/${crypto.randomUUID()}`);
+		bot.close();
+		await disconnected(botId);
+		const mention = (id: string) => request(owner, id, 'message', { room_id: 'general', body: { text: `@${botId} ${id}`, mentions: [botId] } });
+		const setBot = (on: boolean) => runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).store.accounts.setRole({ userId: botId, role: 'bot', on }); });
+		try {
+			await mention('one');
+			await mention('two');
+			await vi.waitFor(() => expect(hits.filter(isCall).length).toBeGreaterThanOrEqual(1));
+			await vi.waitFor(() => expect(hits.filter(isCall).flatMap((hit) => hit.json.params.messages)).toHaveLength(2));
+			await setBot(false);
+			await mention('dropped');
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			const before = hits.filter(isCall).length;
+			await setBot(true);
+			await mention('after');
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(before + 1));
+			const last = hits.filter(isCall).at(-1)!.json.params;
+			expect(last.messages.map((message: { body: { text: string } }) => message.body.text)).toEqual([`@${botId} after`]);
+			expect(last).not.toHaveProperty('since');
+		} finally { owner.close(); }
+	});
+});

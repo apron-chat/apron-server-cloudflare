@@ -3130,7 +3130,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/** Push kind `webhook`'s signing keys (WEBHOOK_SIGNING_KEY), current first, imported as the object starts; undefined without webhooks. */
 	private webhookSigning: WebhookSigningKey[] | undefined;
-	/** Each webhook's calls waiting and its place (`since`), by endpoint ID, in memory (queueWebhook); a restart starts over. */
+	/**
+	 * Each webhook's calls waiting and its place (`since`), by endpoint ID, in
+	 * memory (queueWebhook); a restart starts over. One goes with its webhook
+	 * (pruneWebhookQueues).
+	 */
 	private readonly webhookQueues = new Map<string, WebhookQueue>();
 	/** The newest verification of each webhook's url, by endpoint_id: a newer one replaces one still being retried (§4.9.4). */
 	private readonly webhookVerifications = new Map<string, symbol>();
@@ -7750,7 +7754,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const state = push.register({ userId: current.userId, url, p256dh: base64UrlEncode(p256dh), auth: base64UrlEncode(auth), ...(pushId !== undefined ? { pushId } : {}), ...(wake !== undefined ? { wake } : {}), now: nowMs() });
 		// One registration a user and url (§4.9.1): a webhook of the same url gives way (no SQL when there is none).
-		this.store.webhooks?.remove({ userId: current.userId, url, now: nowMs() });
+		if (this.store.webhooks?.remove({ userId: current.userId, url, now: nowMs() })) this.pruneWebhookQueues();
 		this.reply(socket, request, state);
 	}
 
@@ -7778,7 +7782,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/** Removes a user's registration of `url`, of either kind: the protocol keys both by user and url (§4.9.1). */
 	private removePushRegistrations(userId: string, url: string): void {
 		this.store.push?.remove({ userId, url, now: nowMs() });
-		this.store.webhooks?.remove({ userId, url, now: nowMs() });
+		if (this.store.webhooks?.remove({ userId, url, now: nowMs() })) this.pruneWebhookQueues();
 	}
 
 	// Push kind `webhook` (§4.9.4). A bot registers a public https URL with
@@ -7855,6 +7859,24 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		this.webhookVerificationsResumed = true;
 		for (const hook of stuck) this.ctx.waitUntil(this.verifyWebhook(hook));
+	}
+
+	/**
+	 * Drops the calls in memory (webhookQueues) of each webhook that is no
+	 * longer registered: removed (push_unregister, a 410, `/webhook remove`,
+	 * a web push registration of its url, /purge), so its endpoint_id is
+	 * never called again. A call being made stops at its own check. No SQL
+	 * where the registrations are in memory.
+	 */
+	private pruneWebhookQueues(): void {
+		if (!this.webhookQueues.size) return;
+		let held: Set<string>;
+		try {
+			held = new Set((this.store.webhooks?.all() ?? []).map((hook) => hook.endpointId));
+		} catch {
+			return;
+		}
+		for (const endpointId of this.webhookQueues.keys()) if (!held.has(endpointId)) this.webhookQueues.delete(endpointId);
 	}
 
 	/**
@@ -7947,7 +7969,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 					return;
 				}
 				if (outcome.status === 410) {
-					webhooks.forget({ userId: hook.userId, endpointId: hook.endpointId, now: nowMs() });
+					if (webhooks.forget({ userId: hook.userId, endpointId: hook.endpointId, now: nowMs() })) this.pruneWebhookQueues();
 					return;
 				}
 				// A wrong answer is tried again too: the first challenge can come before the
@@ -8088,10 +8110,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.ctx.waitUntil(this.drainWebhook(hook.userId, hook.endpointId, queue));
 	}
 
-	/** A webhook's calls in memory, made on first use (a restart starts with no `since`). */
+	/**
+	 * A webhook's calls in memory, made on first use (a restart starts with
+	 * no `since`); making one first drops those of webhooks removed since
+	 * (pruneWebhookQueues), so they never outnumber the registrations long.
+	 */
 	private webhookQueue(endpointId: string): WebhookQueue {
 		let queue = this.webhookQueues.get(endpointId);
-		if (!queue) this.webhookQueues.set(endpointId, queue = { items: [], running: false, gap: false, skipped: 0, overflow: 0 });
+		if (!queue) {
+			this.pruneWebhookQueues();
+			this.webhookQueues.set(endpointId, queue = { items: [], running: false, gap: false, skipped: 0, overflow: 0 });
+		}
 		return queue;
 	}
 
@@ -8104,6 +8133,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (!hook || !webhookCallable(hook)) {
 					queue.items.length = 0;
 					queue.gap = true;
+					// Removed: its calls go with it.
+					if (!hook && this.webhookQueues.get(endpointId) === queue) this.webhookQueues.delete(endpointId);
 					break;
 				}
 				await this.callWebhook(hook, items, queue);
@@ -8174,7 +8205,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return;
 		}
 		const identity = this.store.accounts.get(hook.userId);
-		if (!identity || !webhookAccount(identity.userId, "registered", identity.roles)) return;
+		// Gone, or no longer a bot: its records are dropped, so the next call has no `since`.
+		if (!identity || !webhookAccount(identity.userId, "registered", identity.roles)) {
+			queue.gap = true;
+			return;
+		}
 		const rooms = new Set(this.liveRoomsOf(identity.userId) ?? identity.rooms);
 		const records = new Map<string, RoomRecord | null>();
 		const roomOf = (roomId: string) => {
@@ -8342,7 +8377,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				return;
 			}
 			if (outcome.status === 410) {
-				webhooks.forget({ userId: hook.userId, endpointId: hook.endpointId, now: nowMs() });
+				if (webhooks.forget({ userId: hook.userId, endpointId: hook.endpointId, now: nowMs() })) this.pruneWebhookQueues();
 				return;
 			}
 			reason = describeOutcome(outcome, "delivery");
@@ -8605,6 +8640,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			if (action === "remove") webhooks.forget({ userId: botId, endpointId: hook.endpointId, now });
 		}
+		if (action === "remove") this.pruneWebhookQueues();
 		this.resumeWebhookVerifications();
 		if (action === "pause" || action === "remove") {
 			for (const peer of this.connectionsOf(botId)) {
