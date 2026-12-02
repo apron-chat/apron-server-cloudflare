@@ -180,6 +180,9 @@ export const FREE_PLAN: Plan = Object.freeze({
 		// latest count with each room's latest read cursor (four rooms a push
 		// at most, the rest a minute later).
 		unreadPushesPerRecipientDay: 50,
+		// All users' such pushes together: a fifth of the server's day, so
+		// mentions and replies always keep the rest.
+		unreadPushesPerDay: 200,
 		unreadCoalesceSeconds: 60,
 		// Each mute or status change costs a few written rows.
 		mutesPerUserMinute: 6,

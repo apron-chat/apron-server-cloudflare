@@ -203,7 +203,7 @@ and time to quote to an admin. Show it like any other `~private` message.
 | `status` mute and `me` status changes | 6 a minute per account, together | `retry_after` "Mute changes limited" / "Status changes limited". |
 | `push_register` | 10 a minute per account, both kinds together, and an owner's `/webhook add` for their bot | `retry_after` "Push registrations limited". |
 | `push_unregister` | `url`, or `kind` alone to remove all of the account's registrations of that kind (with both, `url` wins) | `invalid_params` "push_unregister needs url, or kind to remove all of that kind" with neither. An unknown `url`, or a kind the account holds none of, removes nothing and succeeds. |
-| Pushes for trigger `unread` (a read cursor moved, or the unread count zeroed) | 50 a UTC day per account, apart from its 100 message pushes, and within the server's 5,000; at most one a minute per account (the first at once), each with the latest read cursor of up to 4 rooms, one push a room | The latest count and each room's latest cursor wait for the next minute; once a daily allowance is spent, none are pushed until the next UTC day. |
+| Pushes for trigger `unread` (a read cursor moved in a joined room, or the unread count zeroed) | 50 a UTC day per account, apart from its 100 message pushes, and 1,000 a day for the server (Free: 200), within its 5,000; at most one a minute per account (the first at once), each with the latest read cursor of up to 4 rooms, one push a room | The latest count and each room's latest cursor wait for the next minute (at most as many rooms as can still go today, and 32); once a daily allowance is spent, none are pushed until the next UTC day. |
 
 ### Webhooks
 

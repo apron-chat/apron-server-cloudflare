@@ -314,7 +314,8 @@ export class PushModule {
         );
       }
       if (counters && woken) {
-        sql.updateLimitRow(counters.server, { day, posts_day: counters.sent }, effective);
+        // Its `registrations_day` counts the day's `unread` pushes that are not a message's (claimUnreadPushes).
+        sql.updateLimitRow(counters.server, { day, posts_day: counters.sent, registrations_day: dayCount(counters.server, "registrations_day", day) }, effective);
         // Untouched when only `joined` pushes went, which no sender is charged for.
         if (counters.charged !== counters.chargedBefore) sql.updateLimitRow(counters.sender, { day, posts_day: counters.charged }, effective);
       }
@@ -359,9 +360,11 @@ export class PushModule {
    * cursor it carries, or one with none), each charged, delivered or not,
    * to the user's `unreadPushesPerRecipientDay` (the `registrations_day` of
    * their recipient counter, PUSH_UNREAD_SCOPE, whose `uploads_day` is the
-   * count they carry) and the server's `pushesPerDay`, not to
-   * `pushesPerRecipientDay` or any sender; past either, fewer rounds (whole
-   * rounds only) are claimed. With `allowed`, a registration whose
+   * count they carry), the server's `unreadPushesPerDay` (the
+   * `registrations_day` of its `push` counter) and its `pushesPerDay` (that
+   * counter's `posts_day`), not to `pushesPerRecipientDay` or any sender;
+   * past any, fewer rounds (whole rounds only) are claimed. Returns the
+   * day charged and the whole rounds left on it. With `allowed`, a registration whose
    * endpoint it refuses (PUSH_HOSTS) is passed over. Reads the user's
    * registration range (at most `subscriptionsPerUser` rows) and, where one
    * has the trigger, the range again with its keys and the two counters;
@@ -405,17 +408,19 @@ export class PushModule {
     const unread = dayCount(recipient, "uploads_day", day);
     const spent = dayCount(recipient, "registrations_day", day);
     const sent = dayCount(server, "posts_day", day);
-    const rounds = Math.max(0, Math.min(
-      asked,
-      Math.floor((policy.unreadPushesPerRecipientDay - spent) / rows.length),
-      Math.floor((policy.pushesPerDay - sent) / rows.length),
-    ));
+    const sentUnread = dayCount(server, "registrations_day", day);
+    const available = Math.max(0, Math.floor(Math.min(
+      policy.unreadPushesPerRecipientDay - spent,
+      policy.unreadPushesPerDay - sentUnread,
+      policy.pushesPerDay - sent,
+    ) / rows.length));
+    const rounds = Math.min(asked, available);
     if (rounds) {
       const pushes = rounds * rows.length;
       sql.updateLimitRow(recipient, { day, posts_day: dayCount(recipient, "posts_day", day), uploads_day: unread, registrations_day: spent + pushes }, effective);
-      sql.updateLimitRow(server, { day, posts_day: sent + pushes }, effective);
+      sql.updateLimitRow(server, { day, posts_day: sent + pushes, registrations_day: sentUnread + pushes }, effective);
     }
-    return { subscriptions: rows.map((row) => pushRecord(row, userId)), holds: true, unread, rounds };
+    return { subscriptions: rows.map((row) => pushRecord(row, userId)), holds: true, unread, rounds, day, left: available - rounds };
   }
 
 

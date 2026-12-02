@@ -470,6 +470,12 @@ export interface PushPolicy {
 	 */
 	unreadPushesPerRecipientDay: number;
 	/**
+	 * Such pushes the whole server sends a UTC day, all users together: a
+	 * share of `pushesPerDay` (at most half), so relays reading all day can
+	 * never spend the pushes everyone's mentions and replies need.
+	 */
+	unreadPushesPerDay: number;
+	/**
 	 * After such a push, the user's next one waits until this long has
 	 * passed, and only the latest count goes then, with the latest read
 	 * cursor of each room read meanwhile (§4.9.2: servers MAY skip changes).

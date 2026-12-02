@@ -334,6 +334,7 @@ export const PAID_PLAN: Plan = Object.freeze({
 	push: Object.freeze({
 		...FREE_PLAN.push!,
 		pushesPerDay: 5_000,
+		unreadPushesPerDay: 1_000,
 		pushesPerSenderDay: 200,
 	}),
 	// Live text (embed:terminal, embed:append): the free plan's policy with

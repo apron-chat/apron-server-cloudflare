@@ -351,6 +351,10 @@ export interface UnreadPushClaim {
   holds: boolean;
   unread: number;
   rounds: number;
+  /** The UTC day (the store's, `YYYY-MM-DD`) the rounds were charged to, where it read the counters. */
+  day?: string;
+  /** Whole rounds to these registrations still claimable that day, after these (0: spent). */
+  left?: number;
 }
 
 /** What a room_set's total check saw (Store.takeRoomNotesCheck). */

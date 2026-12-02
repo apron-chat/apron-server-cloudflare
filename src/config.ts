@@ -950,7 +950,8 @@ export function validatePushPolicy(policy: PushPolicy): void {
 	if (policy.pushesPerSenderDay > policy.pushesPerDay) throw new ConfigError("push.pushesPerSenderDay must fit pushesPerDay");
 	if (policy.pushesPerRecipientDay > policy.pushesPerDay) throw new ConfigError("push.pushesPerRecipientDay must fit pushesPerDay");
 	if (policy.joinedPushesPerRecipientDay > policy.pushesPerDay) throw new ConfigError("push.joinedPushesPerRecipientDay must fit pushesPerDay");
-	if (policy.unreadPushesPerRecipientDay > policy.pushesPerDay) throw new ConfigError("push.unreadPushesPerRecipientDay must fit pushesPerDay");
+	if (policy.unreadPushesPerRecipientDay > policy.unreadPushesPerDay) throw new ConfigError("push.unreadPushesPerRecipientDay must fit unreadPushesPerDay");
+	if (policy.unreadPushesPerDay * 2 > policy.pushesPerDay) throw new ConfigError("push.unreadPushesPerDay must be at most half of pushesPerDay");
 	if (policy.mutesPerUserMinute > MAX_TYPE_THROTTLE_PER_MINUTE) throw new ConfigError(`push.mutesPerUserMinute must be at most ${MAX_TYPE_THROTTLE_PER_MINUTE}`);
 	if (policy.registersPerUserMinute > MAX_TYPE_THROTTLE_PER_MINUTE) throw new ConfigError(`push.registersPerUserMinute must be at most ${MAX_TYPE_THROTTLE_PER_MINUTE}`);
 	// The coalescing rows are deleted by cleanup once a day at the latest.

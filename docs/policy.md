@@ -310,10 +310,11 @@ within it:
   or not the user is attended, muted or `dnd`, and with no wait: the first
   at once, then at most one a minute per user, with the count as it is then
   and the latest cursor of every room moved meanwhile (one push a room, up
-  to four a minute, none skipped). They are charged to the server's 5,000
-  and to a daily 50 per user of their own, apart from the 100 their
-  messages use and charged to no sender; past either, they stop for the
-  day.
+  to four a minute, none skipped). Only rooms the user joined are pushed.
+  They are charged to a daily 50 per user of their own, apart from the 100
+  their messages use, and to 1,000 a day for all users together (a fifth
+  of the server's 5,000, which messages keep), charged to no sender; past
+  either, they stop for the day.
 - Webhooks (`server.push` kind `webhook`, where `WEBHOOK_SIGNING_KEY` is
   set): only bots (an owner's bot, or an account with the role `bot`)
   register one, `push_register` `{kind: "webhook", url, triggers?, mode?}`, on

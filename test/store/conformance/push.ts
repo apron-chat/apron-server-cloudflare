@@ -48,7 +48,7 @@ export function describePush(name: string, base: PushPolicy, withFixture: WithPu
 	/** The policy for a test: generous allowances, so only what a test sets limits it. */
 	const policy = (overrides: Partial<PushPolicy> = {}): PushPolicy => ({
 		...base, wakesPerMessage: 10, pushesPerDay: 1_000, pushesPerSenderDay: 1_000, pushesPerRecipientDay: 1_000, joinedPushesPerRecipientDay: 1_000,
-		unreadPushesPerRecipientDay: 1_000, subscriptionsPerUser: 4, coalesceSeconds: 60, joinedCoalesceSeconds: 600, ...overrides,
+		unreadPushesPerRecipientDay: 1_000, unreadPushesPerDay: 1_000, subscriptionsPerUser: 4, coalesceSeconds: 60, joinedCoalesceSeconds: 600, ...overrides,
 	});
 	const code = (fn: () => unknown) => {
 		try { fn(); } catch (error) { return error instanceof StoreError ? error.code : String(error); }
@@ -221,6 +221,8 @@ export function describePush(name: string, base: PushPolicy, withFixture: WithPu
 				claimed(fixture, "ada", mentions, "r1");
 				const first = fixture.push.claimUnread({ userId: "ada", rounds: 2, now: fixture.now() });
 				expect([first.subscriptions.map((row) => [row.url, row.pushId]), first.holds, first.unread, first.rounds]).toEqual([[["https://push.example.net/a2", "two"], ["https://push.example.net/a1", undefined]], true, 1, 2]);
+				// The day charged, and the whole rounds left on it.
+				expect([first.day, first.left]).toEqual([new Date(fixture.now()).toISOString().slice(0, 10), 0]);
 				// 4 of 5 spent: no whole round of two is left.
 				expect(fixture.push.claimUnread({ userId: "ada", rounds: 1, now: fixture.now() }).rounds).toBe(0);
 				// Its own allowance: the one the mention used (1, spent by it) did not stop these; the server counts all five.
@@ -230,6 +232,25 @@ export function describePush(name: string, base: PushPolicy, withFixture: WithPu
 				// Zeroing says whether there was a count.
 				expect(fixture.push.clearUnread("ada", fixture.now())).toBe(true);
 				expect(fixture.push.clearUnread("ada", fixture.now())).toBe(false);
+			});
+		});
+
+		it("caps all users' pushes for changes of the count at the server's unreadPushesPerDay, leaving the rest of pushesPerDay to messages", async () => {
+			await withFixture(policy({ unreadPushesPerDay: 3, pushesPerDay: 10 }), (fixture) => {
+				for (const userId of ["ada", "bob"]) {
+					fixture.user(userId);
+					fixture.push.register({ userId, url: `https://push.example.net/${userId}`, ...KEYS, wake: mentions | unread, now: fixture.now() });
+				}
+				const roundsLeft = (userId: string, rounds: number) => {
+					const claim = fixture.push.claimUnread({ userId, rounds, now: fixture.now() });
+					return [claim.rounds, claim.left];
+				};
+				expect(roundsLeft("ada", 2)).toEqual([2, 1]);
+				expect(roundsLeft("bob", 2)).toEqual([1, 0]);
+				expect(fixture.push.claimUnread({ userId: "ada", rounds: 1, now: fixture.now() }).rounds).toBe(0);
+				// Messages still have the server's other pushes.
+				expect(claimed(fixture, "ada", mentions, "r1").subscriptions.length).toBe(1);
+				expect(fixture.push.sentToday(fixture.now())).toBe(4);
 			});
 		});
 

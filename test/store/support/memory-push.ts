@@ -190,7 +190,7 @@ export class MemoryPush implements Push {
 			this.wakes.set(`${userId}\u0000${input.roomId}`, now);
 		}
 		if (woken) {
-			this.sent.set("global", { day, posts: sent, unread: 0 });
+			this.sent.set("global", { day, posts: sent, unread: 0, unreadPushes: dayCount(this.sent.get("global"), day, "unreadPushes") });
 			if (charged !== chargedBefore) this.sent.set(`user:${input.senderId}`, { day, posts: charged, unread: 0 });
 		}
 		return claim;
@@ -221,18 +221,20 @@ export class MemoryPush implements Push {
 		const unread = dayCount(recipient, day, "unread");
 		const spent = dayCount(recipient, day, "unreadPushes");
 		const sent = dayCount(this.sent.get("global"), day, "posts");
-		const rounds = Math.max(0, Math.min(
-			input.rounds,
-			Math.floor((this.policy.unreadPushesPerRecipientDay - spent) / rows.length),
-			Math.floor((this.policy.pushesPerDay - sent) / rows.length),
-		));
+		const sentUnread = dayCount(this.sent.get("global"), day, "unreadPushes");
+		const available = Math.max(0, Math.floor(Math.min(
+			this.policy.unreadPushesPerRecipientDay - spent,
+			this.policy.unreadPushesPerDay - sentUnread,
+			this.policy.pushesPerDay - sent,
+		) / rows.length));
+		const rounds = Math.min(input.rounds, available);
 		if (rounds) {
 			this.received.set(key, { day, posts: dayCount(recipient, day, "posts"), unread, unreadPushes: spent + rounds * rows.length });
-			this.sent.set("global", { day, posts: sent + rounds * rows.length, unread: 0 });
+			this.sent.set("global", { day, posts: sent + rounds * rows.length, unread: 0, unreadPushes: sentUnread + rounds * rows.length });
 		}
 		return {
 			subscriptions: rows.map((row) => ({ url: row.url, userId: input.userId, p256dh: row.p256dh, auth: row.auth, ...(row.pushId !== null ? { pushId: row.pushId } : {}), ...(row.failure ? { failure: row.failure } : {}) })),
-			holds: true, unread, rounds,
+			holds: true, unread, rounds, day, left: available - rounds,
 		};
 	}
 

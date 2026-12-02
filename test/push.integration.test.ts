@@ -1746,7 +1746,23 @@ describe('security review fixes', () => {
 });
 
 describe('push trigger unread and read cursors (§4.9.2, §4.9.3)', () => {
-	type Coalesce = { unreadCoalesceMs: number };
+	type Coalesce = { unreadCoalesceMs: number; unreadPushes: Map<string, unknown> };
+	/** The UnreadPushMark on each of a user's connections. */
+	const marksOf = (userId: string) => runInDurableObject(stub(), (_instance, state) => state.getWebSockets()
+		.map((socket) => socket.deserializeAttachment() as { userId?: string; closing?: boolean; unreadPush?: { next?: number; none?: true; day?: string; left?: number } })
+		.filter((attachment) => attachment.userId === userId && !attachment.closing).map((attachment) => attachment.unreadPush));
+	/** As hibernation does: forgets every `unread` push in memory (none is waiting when this is called). */
+	const forgetMemory = () => runInDurableObject(stub(), (instance) => { (instance as unknown as Coalesce).unreadPushes.clear(); });
+	/** Counts the claims of `unread` pushes the store is asked for, from now. */
+	const countClaims = () => runInDurableObject(stub(), (instance) => {
+		const push = (instance as unknown as Runtime).store.push! as { claimUnread: (...args: unknown[]) => unknown; claims?: number };
+		const original = push.claimUnread;
+		const counted = { calls: 0 };
+		(globalThis as { unreadClaims?: typeof counted }).unreadClaims = counted;
+		push.claimUnread = (...args: unknown[]) => { counted.calls += 1; return original.apply(push, args); };
+		return () => { push.claimUnread = original; };
+	});
+	const claimsCounted = () => (globalThis as { unreadClaims?: { calls: number } }).unreadClaims?.calls ?? 0;
 	const setCoalesce = (ms: number) => runInDurableObject(stub(), (instance) => { (instance as unknown as Coalesce).unreadCoalesceMs = ms; });
 	const setActivity = (on: boolean) => runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).config.activityEnabled = on; });
 	const payloadOf = async (push: Push, browser: TestBrowser) => JSON.parse((await decryptPush(push.body, browser)).plaintext);
@@ -1824,13 +1840,23 @@ describe('push trigger unread and read cursors (§4.9.2, §4.9.3)', () => {
 			const row = await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec(
 				"SELECT posts_day, registrations_day FROM principal_limits WHERE scope = 'push_recipient' AND principal_key = ?", `user:${bobId}`).one());
 			expect({ posts: Number(row.posts_day), unreadPushes: Number(row.registrations_day) }).toEqual({ posts: 2, unreadPushes: 2 });
-			// A user with no registration that has `unread` is found once, then costs a read cursor nothing.
+			// A user with no registration that has `unread` is found once, marked on their connections (so hibernation
+			// forgets nothing), and then costs a read cursor nothing, until they register one.
 			const carolId = unique('rcarol');
 			const carol = await signedIn(carolId);
 			try {
 				await subscribe(carol, 'rcarol', 'carol', ['mentions']);
 				carol.send({ method: 'activity', params: { room_id: 'general', read_message_id: read } });
-				await vi.waitFor(async () => expect(await runInDurableObject(stub(), (instance) => (instance as unknown as { unreadHolders: Map<string, boolean> }).unreadHolders.get(carolId))).toBe(false));
+				await vi.waitFor(async () => expect(await marksOf(carolId)).toEqual([{ none: true }]));
+				await forgetMemory();
+				const restore = await countClaims();
+				try {
+					carol.send({ method: 'activity', params: { room_id: 'general', read_message_id: later } });
+					await new Promise((resolve) => setTimeout(resolve, 200));
+					expect(claimsCounted()).toBe(0);
+					await subscribe(carol, 'rcarol-relay', 'carol-relay', ['unread']);
+					expect(await marksOf(carolId)).toEqual([undefined]);
+				} finally { await runInDurableObject(stub(), () => restore()); }
 			} finally { carol.close(); }
 			await new Promise((resolve) => setTimeout(resolve, 100));
 			expect(pushes).toHaveLength(2);
@@ -1847,6 +1873,7 @@ describe('push trigger unread and read cursors (§4.9.2, §4.9.3)', () => {
 			await setCoalesce(1_500);
 			const relay = await subscribe(bob, 'grelay', 'relay', ['unread']);
 			const thread = (await request(alice, 'thread', 'room_set', { parent_room_id: 'general', title: 'Grind' })).result.room_id as string;
+			expect((await request(bob, 'join', 'room_join', { room_id: thread })).error).toBeUndefined();
 			const ids: string[] = [];
 			for (let index = 0; index < 5; index++) ids.push((await post(alice, `m${index}`, { room_id: index === 3 ? thread : 'general', body: { text: `m${index}` } })).result.message_id);
 			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[0] } });
@@ -1893,10 +1920,72 @@ describe('push trigger unread and read cursors (§4.9.2, §4.9.3)', () => {
 			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[0] } });
 			await vi.waitFor(() => expect(pushes).toHaveLength(1), { timeout: 5_000 });
 			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[1] } });
-			await vi.waitFor(async () => expect(await runInDurableObject(stub(), (instance) => (instance as unknown as { unreadSpent: Map<string, string> }).unreadSpent.has(bobId))).toBe(true));
-			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[2] } });
-			await new Promise((resolve) => setTimeout(resolve, 200));
+			// Spent, marked on the connection with the store's day: hibernation forgets nothing, and no claim follows.
+			await vi.waitFor(async () => expect((await marksOf(bobId))[0]).toMatchObject({ left: 0, day: new Date().toISOString().slice(0, 10) }));
+			await forgetMemory();
+			const restore = await countClaims();
+			try {
+				bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[2] } });
+				await new Promise((resolve) => setTimeout(resolve, 200));
+				expect(claimsCounted()).toBe(0);
+			} finally { await runInDurableObject(stub(), () => restore()); }
 			expect(pushes).toHaveLength(1);
+		} finally { alice.close(); bob.close(); }
+	});
+
+	it('keeps the wait across hibernation: a read soon after a push waits out the window, not pushed at once', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('halice'), unique('hbob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			await setActivity(true);
+			await setCoalesce(1_500);
+			await subscribe(bob, 'hrelay', 'relay', ['unread']);
+			const ids: string[] = [];
+			for (let index = 0; index < 2; index++) ids.push((await post(alice, `h${index}`, { room_id: 'general', body: { text: `h${index}` } })).result.message_id);
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[0] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(1), { timeout: 5_000 });
+			// Nothing waits, so no timer: hibernation would forget memory. The connection keeps when the next may go.
+			const [mark] = await marksOf(bobId);
+			expect(mark?.next).toBeGreaterThan(Date.now());
+			await forgetMemory();
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[1] } });
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			expect(pushes).toHaveLength(1);
+			await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 5_000 });
+		} finally { alice.close(); bob.close(); }
+	}, 15_000);
+
+	it('pushes no cursor of a room the user has not joined, and sends a count alone with a Topic, a read without', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('talice'), unique('tbob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			await setActivity(true);
+			await setCoalesce(0);
+			const relay = await subscribe(bob, 'trelay', 'relay', ['unread']);
+			await setIdle(bob, true);
+			// A count up alone: Topic, so a later count replaces it at the push service.
+			await post(alice, 'mention', { room_id: 'general', body: { text: 'hi', mentions: [bobId] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(1), { timeout: 5_000 });
+			expect(pushes[0].headers.get('topic')).toBe('unread');
+			// A thread Bob has not joined: its cursor is not pushed (nor kept), only the count that came back to 0, with its Topic.
+			const thread = (await request(alice, 'thread', 'room_set', { parent_room_id: 'general', title: 'Unjoined' })).result.room_id as string;
+			const inThread = (await post(alice, 'in-thread', { room_id: thread, body: { text: 'x' } })).result.message_id;
+			bob.send({ method: 'activity', params: { room_id: thread, read_message_id: inThread } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 5_000 });
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(pushes).toHaveLength(2);
+			expect(await payloadOf(pushes[1], relay.browser)).toEqual({ push_id: 'relay', unread: 0 });
+			expect(pushes[1].headers.get('topic')).toBe('unread');
+			// A joined room's cursor: pushed with `read`, and no Topic, so each room's arrives.
+			const inGeneral = (await post(alice, 'in-general', { room_id: 'general', body: { text: 'y' } })).result.message_id;
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: inGeneral } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(3), { timeout: 5_000 });
+			expect((await payloadOf(pushes[2], relay.browser)).read).toEqual({ room_id: 'general', read_message_id: inGeneral });
+			expect(pushes[2].headers.get('topic')).toBeNull();
 		} finally { alice.close(); bob.close(); }
 	});
 });
