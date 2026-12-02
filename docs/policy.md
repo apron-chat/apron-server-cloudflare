@@ -254,11 +254,16 @@ within it:
   `keys` as `subscription_keys`, an optional `push_id` of 1 to 64 letters,
   digits, `_` or `-`, and an optional `triggers` list), at most 5 each;
   guests cannot. The triggers are `mentions` and `replies` (the default),
-  `private`, and `joined`, which is kept only for an `admin` or `mod` (not
-  an owner's bot) and listed in `server.push.webpush.triggers` only on their
-  connections; a sign-in or role change that changes that sends a new
-  `server` frame. `triggers` with none of these, `[]` included, is refused
-  (`invalid_params`). With `COMPAT_V10` (the default) the server also
+  `private`, `unread` (below), and `joined`, which is kept only for an
+  `admin` or `mod` (not an owner's bot) and listed in
+  `server.push.webpush.triggers` only on their connections; a sign-in or
+  role change that changes that sends a new `server` frame. `triggers` with
+  none of these, `[]` included, is refused (`invalid_params`).
+  `push_unregister` `{url}` removes that registration (any `kind` sent with
+  it is ignored); `{kind}` without `url` removes all of the user's
+  registrations of that kind (for a bot's `webhook`s, as removing each
+  does); with neither it is refused (`invalid_params`), so a forgotten
+  `url` never removes everything. With `COMPAT_V10` (the default) the server also
   speaks to version 10 clients: it takes `keys` and `wake` for
   `subscription_keys` and `triggers`, a `wake` with none of these removes
   that registration (version 10's "wake for nothing"), and `server.push`
@@ -291,9 +296,24 @@ within it:
 - Push payload: `{push_id, unread, message}`: the registration's `push_id`
   when it has one; `unread`, the pushes the user has been sent since they
   last came back (signed in, attended a connection, or moved a read
-  cursor), left out of a push only for `joined`; and the message without
-  `log_id`, its text cut to 200 characters, without format or embeds, in at
-  most 2048 bytes.
+  cursor), left out of a push only for `joined` unless the registration has
+  `unread`; and the message without `log_id`, its text cut to 200
+  characters, without format or embeds, in at most 2048 bytes.
+- Trigger `unread` (for an app's own relay, which takes a push without
+  showing a notification): a registration with it is pushed each change of
+  the user's unread count and each read cursor they move. A message that
+  counts the count up is pushed to it as to the others, and without
+  `message` (`{push_id, unread}`, at `normal` urgency) where none of its
+  other triggers selects the message. Coming back (the count going to 0),
+  and moving a read cursor on any device, are pushed as `{push_id, unread,
+  read?}`, `read` being `{room_id, read_message_id}` for a cursor, whether
+  or not the user is attended, muted or `dnd`, and with no wait: the first
+  at once, then at most one a minute per user, with the count as it is then
+  and the latest cursor of every room moved meanwhile (one push a room, up
+  to four a minute, none skipped). They are charged to the server's 5,000
+  and to a daily 50 per user of their own, apart from the 100 their
+  messages use and charged to no sender; past either, they stop for the
+  day.
 - Webhooks (`server.push` kind `webhook`, where `WEBHOOK_SIGNING_KEY` is
   set): only bots (an owner's bot, or an account with the role `bot`)
   register one, `push_register` `{kind: "webhook", url, triggers?, mode?}`, on

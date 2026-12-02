@@ -59,9 +59,10 @@ npm run cost:check            # compares a run with it, as a table
 node scripts/cost-profile.mjs --compare a.json b.json
 ```
 
-It does not cover live text, uploads, push, cleanup of expired data, or
-history paging into D1 or R2, nor Durable Object key-value, D1 or R2
-operations.
+It does not cover live text, uploads, push (but for a web push registration
+with the trigger `unread` and the read cursor pushed to it), cleanup of
+expired data, or history paging into D1 or R2, nor Durable Object
+key-value, D1 or R2 operations.
 
 ## Schema and write cost
 
@@ -599,6 +600,36 @@ their attachments). Unmarked, a return runs no SQL (measured), and the
 update runs only when the count is not 0 (2/1 otherwise). So a user who is
 never pushed pays one read a sign-in.
 
+**Trigger `unread` and read cursors.** A message's count up is pushed to a
+registration with `unread` inside the claim that counts it: it is one more
+registration of the range the claim reads anyway, charged as the others, so
+it adds no row; a push for `joined` alone to such a registration reads the
+user's `push_recipient` counter once more for the count it carries. A change
+that is not a message's (the count zeroed as the user comes back, or a moved
+read cursor) is coalesced in memory per user (`unreadCoalesceSeconds`, 60:
+the first at once, then one a minute with each room's latest cursor, at
+most four rooms a push), so a reader who moves cursors many times a second
+causes at most one claim a minute (`Push.claimUnread`). The claim reads the
+user's registration range with no column the probe for `failure` needs: a
+user who holds none with `unread` is remembered in memory (`unreadHolders`,
+at most 4,096 users) and costs no SQL again that instance, so each user pays
+it once an instance, on their first read cursor or zeroing: 2 reads and 1
+write more for the cost profile's first read cursor (4/3 from 2/2, the write
+being the reservation's own), 54/44 reserved and mostly credited back. A
+user who holds one pays the range again with its keys and the
+`push_recipient` and server counters, written once for the rounds it
+claims: the profile's "activity.read_cursor (an unread registration:
+pushed)" step, 15/11 with the read cursor's own write and the two counter
+rows created for the day. Each push is charged to the user's
+`unreadPushesPerRecipientDay` (50; the counter's `registrations_day`, so no
+new row) and the server's `pushesPerDay`, delivered or not; once either is
+spent, the user's rest of the day is skipped from memory (`unreadSpent`),
+with no SQL. So these pushes are at most 50 a user and `pushesPerDay` in
+all a day, and their claims at most 1,440 a user a day (one a minute),
+fewer in practice: they are paid by relay registrations only. The waiting
+change is a timer that keeps the object awake for at most a minute after a
+read; a user without such a registration sets none after their first.
+
 **Delivery state.** A push that fails (not 404, 410 or 403, which delete
 the registration) writes its registration's `failure` (one row by its
 primary key), and the first push that succeeds after it clears it; a push
@@ -608,6 +639,13 @@ On an object made before the column, the first query that names it adds it
 (`ALTER TABLE ... ADD COLUMN`, which rewrites no row); a probe that reads no
 row tells it is missing, once an instance. Not measured in the matrix: at
 most `pushesPerDay` such writes a day.
+
+**`push_unregister` by kind.** `{kind: "webpush"}` deletes the user's range
+of `push_subscriptions` in one statement (`Push.clearSubscriptions`, the
+matrix's "push registrations clear"; at most `subscriptionsPerUser` rows),
+as `{url}` deletes one; `{kind: "webhook"}` finds the bot's webhooks in
+memory and deletes each by its key (2/2 each, at most 2), and nothing for a
+user who holds none.
 
 **Read cursors drop pushes.** A read cursor that passes a message drops the
 user's waiting and held wakes for it with no SQL of its own; only when it
