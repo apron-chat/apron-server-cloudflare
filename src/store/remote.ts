@@ -17,7 +17,8 @@
  * - `remote_copies`: each copy a mirror wrote, by its `message_id`, with the
  *   server it was copied from and the original's `message_id` (a tombstone
  *   has no `ext`, so this is how a later snapshot finds its copy), and
- *   whether an admin or a moderator here hid it.
+ *   whether an admin or a moderator here hid it. A row goes with its copy's
+ *   current state when history retention discards it (forgetCopy).
  * - `remote_left`: the rooms another user removed a remote user from, which
  *   its link's next write does not join it to again.
  * - `_meta` `remote_links`: the link accounts, by `user_id`, each with the
@@ -342,6 +343,18 @@ export class RemoteModule {
   noteCopy(sql: Sql, messageId: string, server: string, originalId: string): void {
     this.ensureTables(sql);
     sql.exec("INSERT OR IGNORE INTO remote_copies (message_id, server, original_id) VALUES (?, ?, ?)", messageId, server, originalId);
+  }
+
+  /**
+   * Forgets a copy whose current state history retention discarded, within
+   * the cleanup's transaction (SqliteStore.runCleanup): one keyed delete,
+   * which finds no row for a message that is no copy. Like any message
+   * here, the copy can no longer be saved, deleted, reacted to or replied
+   * to; the owner's later snapshot of its original makes a new copy.
+   */
+  forgetCopy(sql: Sql, messageId: string): void {
+    this.ensureTables(sql);
+    sql.exec("DELETE FROM remote_copies WHERE message_id = ?", messageId);
   }
 
   /** Hides a copy here (an admin's or a moderator's delete): the owner's later snapshots leave it deleted. */

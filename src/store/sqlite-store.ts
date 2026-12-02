@@ -5308,6 +5308,8 @@ export class SqliteStore {
       // stored in both rooms, so the second finds the rows gone. Each state
       // row counts against the batch with its record: a record whose state
       // would not fit waits for the next batch, below the floor already.
+      // With ext:remote, a message's state takes a mirror's copy row with it
+      // (remote_copies), one more keyed delete.
       const records: typeof expiring = [];
       let messages = 0;
       let reactions = 0;
@@ -5315,14 +5317,18 @@ export class SqliteStore {
         const users = row.kind === "reactions" && row.message_id !== null && row.reactions_json !== null
           ? parseJson<ReactionsRecord>(row.reactions_json).reactions.map((set) => set.from.user_id)
           : [];
-        const state = row.message_id === null ? 0 : row.kind === "message" ? 1 : users.length;
+        const state = row.message_id === null ? 0 : row.kind === "message" ? (this.config.remote ? 2 : 1) : users.length;
         if (records.length > 0 && 1 + state > remaining) break;
         this.rawExec("DELETE FROM records WHERE room_id = ? AND log_id = ?", row.room_id, row.log_id);
         records.push(row);
         remaining -= 1 + state;
         if (row.message_id === null) continue;
         if (row.kind === "message") {
-          if (this.rawExec("DELETE FROM message_state WHERE message_id = ? AND latest_log_id = ?", row.message_id, row.log_id).rowsWritten) messages += 1;
+          if (this.rawExec("DELETE FROM message_state WHERE message_id = ? AND latest_log_id = ?", row.message_id, row.log_id).rowsWritten) {
+            messages += 1;
+            // A copy that retention discarded is forgotten with it (ext:remote, the recipe's Reading).
+            if (this.config.remote) this.remote.forgetCopy(this.sqlHandle, row.message_id);
+          }
         } else {
           for (const userId of users) {
             if (this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ? AND log_id = ?", row.message_id, userId, row.log_id).rowsWritten) reactions += 1;
