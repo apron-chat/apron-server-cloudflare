@@ -1,0 +1,393 @@
+/*
+ * Storage of extension `ext:remote` (recipes/trusted_federation.md; the
+ * code is src/remote/): what an owner keeps of its links and remote users,
+ * and what a mirror keeps of its copies and of what it mirrors. Present
+ * only where the deploy sets REMOTE_SELF (StoreConfig.remote).
+ *
+ * Additive, without a new schema version, so a rollback to code without
+ * it keeps everything else and ignores it: three tables, made on first use
+ * (REMOTE_DDL) in any object, and two `_meta` records, absent until used.
+ *
+ * - `remote_users`: each remote user by its server and exact ID (the
+ *   recipe's identity of a remote user), with its `user_id` here, the link
+ *   that wrote it (`via`, when it is not `server`), and, on a mirror, its
+ *   `user_id` on the server it was copied from (`peer_id`), to map requests
+ *   back. Its identity row holds its `ext.remote`, which its user objects
+ *   carry.
+ * - `remote_copies`: each copy a mirror wrote, by its `message_id`, with the
+ *   server it was copied from and the original's `message_id` (a tombstone
+ *   has no `ext`, so this is how a later snapshot finds its copy), and
+ *   whether an admin or a moderator here hid it.
+ * - `remote_left`: the rooms another user removed a remote user from, which
+ *   its link's next write does not join it to again.
+ * - `_meta` `remote_links`: the link accounts, by `user_id`, each with the
+ *   server it is bound to; at most MAX_LINKS.
+ * - `_meta` `remote_mirror`: what this server mirrors (MirrorState).
+ */
+
+import { StoreError } from "../store-error";
+import type { Sql, StoreCore } from "./core";
+import { clone, isPlainObject, parseJson } from "./rows";
+import { PUBLIC_ROOMS, roomKind } from "./schema";
+
+/** The most link accounts one server keeps. */
+export const MAX_LINKS = 32;
+/** `_meta` key of the link accounts. */
+export const META_REMOTE_LINKS = "remote_links";
+/** `_meta` key of what this server mirrors. */
+const META_REMOTE_MIRROR = "remote_mirror";
+
+export const REMOTE_DDL = `
+  CREATE TABLE IF NOT EXISTS remote_users (
+    server TEXT NOT NULL,
+    remote_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    via TEXT NOT NULL DEFAULT '',
+    peer_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (server, remote_id)
+  ) WITHOUT ROWID;
+  CREATE UNIQUE INDEX IF NOT EXISTS remote_users_user_idx ON remote_users (user_id);
+  CREATE INDEX IF NOT EXISTS remote_users_peer_idx ON remote_users (peer_id) WHERE peer_id != '';
+  CREATE TABLE IF NOT EXISTS remote_copies (
+    message_id TEXT PRIMARY KEY,
+    server TEXT NOT NULL,
+    original_id TEXT NOT NULL,
+    hidden INTEGER NOT NULL DEFAULT 0
+  ) WITHOUT ROWID;
+  CREATE UNIQUE INDEX IF NOT EXISTS remote_copies_original_idx ON remote_copies (server, original_id);
+  CREATE TABLE IF NOT EXISTS remote_left (
+    user_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    PRIMARY KEY (user_id, room_id)
+  ) WITHOUT ROWID;
+`;
+
+/** A link account's binding (`_meta` `remote_links`). */
+export interface RemoteLinkRecord {
+  server: string;
+}
+
+/** A remote user as `remote_users` keeps it. */
+export interface RemoteUserRecord {
+  server: string;
+  remoteId: string;
+  userId: string;
+  /** The link that wrote it, when it is not `server`. */
+  via?: string;
+  /** Its `user_id` on the server it was copied from (a mirror's), when known. */
+  peerId?: string;
+}
+
+/** One mirror room: a local room that shows `owner_room` of the owner `server`. */
+export interface MirrorRoom {
+  room_id: string;
+  server: string;
+  owner_room: string;
+  /** The owner's log ID when mirroring began: older records are not copied. */
+  start: number;
+  /** The owner's threads of the room that the link joined, each with its mirror thread here. */
+  threads: Record<string, string>;
+  /** Set once the link left the owner's room, or this server unshared it: it takes no more records or writes. */
+  unshared?: true;
+  /** Set once its first members were joined from the owner's member list. */
+  seeded?: true;
+  /** The owner's threads that the link left: their mirror threads take no more records or writes. */
+  stopped?: string[];
+}
+
+/** A join or leave of this server's user that the owner has not answered yet. */
+export interface QueuedMembership {
+  owner_room: string;
+  user_id: string;
+  joined: boolean;
+  /** The request `id`, fixed when queued, so a resend is the owner's duplicate. */
+  id: string;
+}
+
+/** What this server mirrors of one owner. */
+export interface MirrorServer {
+  /** The newest link token (from the latest `/remote connect`). */
+  token: string;
+  /** The owner's log ID this mirror has read through. */
+  cursor: number;
+  /** The owner's webhook for this mirror, once registered: its `endpoint_id`, and the owner's signature keys. */
+  endpoint_id?: string;
+  keys?: string[];
+  /** Joins and leaves not yet answered, sent on the next connection. */
+  memberships?: QueuedMembership[];
+  /** Users of this server whose new name the owner has not been sent yet. */
+  renames?: string[];
+}
+
+/** What this server mirrors (`_meta` `remote_mirror`). */
+export interface MirrorState {
+  rooms: MirrorRoom[];
+  servers: Record<string, MirrorServer>;
+}
+
+interface RawRemoteUserRow {
+  server: string;
+  remote_id: string;
+  user_id: string;
+  via: string;
+  peer_id: string;
+}
+
+function userRecord(row: RawRemoteUserRow): RemoteUserRecord {
+  return {
+    server: row.server, remoteId: row.remote_id, userId: row.user_id,
+    ...(row.via ? { via: row.via } : {}), ...(row.peer_id ? { peerId: row.peer_id } : {}),
+  };
+}
+
+/** The tables of ext:remote with a `user_id` column, which /purge and the idle prune clear of the users they remove. */
+export const REMOTE_USER_TABLES = ["remote_users", "remote_left"] as const;
+
+/** Extension `ext:remote`'s storage over the store's core (the Remote part's implementation). */
+export class RemoteModule {
+  /** Whether this instance has made sure the tables exist (REMOTE_DDL). */
+  private tablesReady = false;
+  /** `_meta` `remote_links`, once read. */
+  private linksCache: Record<string, RemoteLinkRecord> | undefined;
+  /** `_meta` `remote_mirror`, once read. */
+  private mirrorCache: MirrorState | undefined;
+
+  constructor(private readonly core: StoreCore) {
+    // Tables made in a transaction that rolls back are made again; so are the records read in one.
+    let ready = false;
+    let links: Record<string, RemoteLinkRecord> | undefined;
+    let mirror: MirrorState | undefined;
+    core.journal({
+      begin: () => { ready = this.tablesReady; links = this.linksCache; mirror = this.mirrorCache; },
+      commit: () => {},
+      rollback: () => { this.tablesReady = ready; this.linksCache = links; this.mirrorCache = mirror; },
+    });
+  }
+
+  /** Makes the tables where they are missing, once an instance (REMOTE_DDL is idempotent). */
+  ensureTables(sql: Sql): void {
+    if (this.tablesReady) return;
+    sql.exec(REMOTE_DDL);
+    this.tablesReady = true;
+  }
+
+  // ---- links ----
+
+  /** The link accounts by `user_id`, from memory once read (one `_meta` read). */
+  links(now = this.core.clock.now()): Readonly<Record<string, RemoteLinkRecord>> {
+    if (this.linksCache) return this.linksCache;
+    this.core.ensureReady();
+    return this.core.reserved("remoteLinks", { reads: 4 }, false, now, (sql) => this.readLinks(sql));
+  }
+
+  /** The links within a reservation the caller holds. */
+  readLinks(sql: Sql): Record<string, RemoteLinkRecord> {
+    this.linksCache ??= sql.metaJson(META_REMOTE_LINKS, (stored) => {
+      const links: Record<string, RemoteLinkRecord> = {};
+      for (const [userId, link] of Object.entries(stored as Record<string, unknown>)) {
+        if (isPlainObject(link) && typeof link.server === "string") links[userId] = { server: link.server };
+      }
+      return links;
+    }, {});
+    return this.linksCache;
+  }
+
+  /** Adds a link to `_meta` `remote_links`, within the caller's transaction. */
+  addLink(sql: Sql, userId: string, server: string): void {
+    const links = { ...this.readLinks(sql), [userId]: { server } };
+    if (Object.keys(links).length > MAX_LINKS) throw new StoreError("denied", `This server keeps at most ${MAX_LINKS} links; /remote revoke one first`);
+    sql.writeMeta(META_REMOTE_LINKS, JSON.stringify(links));
+    this.linksCache = links;
+  }
+
+  /** Forgets the links in memory, after a write elsewhere (a /purge of one). */
+  forgetLinks(sql: Sql, removed: readonly string[]): void {
+    const links = { ...this.readLinks(sql) };
+    let changed = false;
+    for (const userId of removed) {
+      if (Object.hasOwn(links, userId)) {
+        delete links[userId];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    sql.writeMeta(META_REMOTE_LINKS, Object.keys(links).length ? JSON.stringify(links) : null);
+    this.linksCache = links;
+  }
+
+  // ---- remote users ----
+
+  /** The remote user of `server`'s exact ID `remoteId`, or undefined: one indexed read. */
+  user(server: string, remoteId: string, now = this.core.clock.now()): RemoteUserRecord | undefined {
+    this.core.ensureReady();
+    return this.core.reserved("remoteUser", { reads: 4 }, false, now, (sql) => this.userIn(sql, server, remoteId));
+  }
+
+  /** user(), within a reservation the caller holds. */
+  userIn(sql: Sql, server: string, remoteId: string): RemoteUserRecord | undefined {
+    this.ensureTables(sql);
+    const row = sql.rows<RawRemoteUserRow>("SELECT server, remote_id, user_id, via, peer_id FROM remote_users WHERE server = ? AND remote_id = ? LIMIT 1", server, remoteId)[0];
+    return row ? userRecord(row) : undefined;
+  }
+
+  /** The remote user whose `user_id` here is `userId`, or undefined: one indexed read. */
+  userById(userId: string, now = this.core.clock.now()): RemoteUserRecord | undefined {
+    this.core.ensureReady();
+    return this.core.reserved("remoteUserById", { reads: 4 }, false, now, (sql) => {
+      this.ensureTables(sql);
+      const row = sql.rows<RawRemoteUserRow>("SELECT server, remote_id, user_id, via, peer_id FROM remote_users WHERE user_id = ? LIMIT 1", userId)[0];
+      return row ? userRecord(row) : undefined;
+    });
+  }
+
+  /** The remote user whose `user_id` on the server it was copied from is `peerId` (a mirror's), or undefined. */
+  userByPeer(server: string, peerId: string, now = this.core.clock.now()): RemoteUserRecord | undefined {
+    this.core.ensureReady();
+    return this.core.reserved("remoteUserByPeer", { reads: 8 }, false, now, (sql) => {
+      this.ensureTables(sql);
+      // By the partial index of peer IDs: few rows share one.
+      const row = sql.rows<RawRemoteUserRow>(
+        "SELECT server, remote_id, user_id, via, peer_id FROM remote_users WHERE peer_id = ? AND peer_id != '' AND (via = ? OR (via = '' AND server = ?)) LIMIT 1", peerId, server, server,
+      )[0];
+      return row ? userRecord(row) : undefined;
+    });
+  }
+
+  /** Inserts a remote user's row, within the caller's transaction (SqliteStore.ensureRemoteUser). */
+  insertUser(sql: Sql, user: RemoteUserRecord): void {
+    this.ensureTables(sql);
+    sql.exec("INSERT INTO remote_users (server, remote_id, user_id, via, peer_id) VALUES (?, ?, ?, ?, ?)", user.server, user.remoteId, user.userId, user.via ?? "", user.peerId ?? "");
+  }
+
+  /** Changes a remote user's `via` and `peer_id`, within the caller's transaction. */
+  updateUser(sql: Sql, user: RemoteUserRecord): void {
+    this.ensureTables(sql);
+    sql.exec("UPDATE remote_users SET via = ?, peer_id = ? WHERE server = ? AND remote_id = ?", user.via ?? "", user.peerId ?? "", user.server, user.remoteId);
+  }
+
+  /** Notes a remote user's `user_id` on the server it was copied from (a mirror's), when it changed. */
+  notePeer(user: RemoteUserRecord, peerId: string, now = this.core.clock.now()): void {
+    if (user.peerId === peerId) return;
+    this.core.reserved("remoteUserPeer", { reads: 4, writes: 4 }, false, now, (sql) => this.updateUser(sql, { ...user, peerId }));
+  }
+
+  // ---- removed remote users ----
+
+  /** Whether another user removed `userId` from `roomId`, so its link's writes do not join it again: one read. */
+  left(userId: string, roomId: string, now = this.core.clock.now()): boolean {
+    this.core.ensureReady();
+    return this.core.reserved("remoteLeft", { reads: 4 }, false, now, (sql) => {
+      this.ensureTables(sql);
+      return sql.rows("SELECT 1 FROM remote_left WHERE user_id = ? AND room_id = ? LIMIT 1", userId, roomId).length > 0;
+    });
+  }
+
+  /**
+   * A remote user's membership change, within the commit's transaction: a
+   * join forgets a removal; a leave that another user made, other than the
+   * server itself, is kept as one.
+   */
+  noteMembership(sql: Sql, input: { userId: string; roomId: string; join: boolean; removed: boolean }): void {
+    this.ensureTables(sql);
+    if (input.join) sql.exec("DELETE FROM remote_left WHERE user_id = ? AND room_id = ?", input.userId, input.roomId);
+    else if (input.removed) sql.exec("INSERT OR IGNORE INTO remote_left (user_id, room_id) VALUES (?, ?)", input.userId, input.roomId);
+  }
+
+  // ---- copies ----
+
+  /** The copy here of the original `originalId` copied from `server`, hidden or not, or undefined: one indexed read. */
+  copyOf(server: string, originalId: string, now = this.core.clock.now()): { messageId: string; hidden: boolean } | undefined {
+    this.core.ensureReady();
+    return this.core.reserved("remoteCopy", { reads: 4 }, false, now, (sql) => {
+      this.ensureTables(sql);
+      const row = sql.rows<{ message_id: string; hidden: number }>("SELECT message_id, hidden FROM remote_copies WHERE server = ? AND original_id = ? LIMIT 1", server, originalId)[0];
+      return row ? { messageId: row.message_id, hidden: row.hidden !== 0 } : undefined;
+    });
+  }
+
+  /** The original of a copy here, and whether it is hidden, or undefined for a message that is no copy: one read. */
+  originalOf(messageId: string, now = this.core.clock.now()): { server: string; originalId: string; hidden: boolean } | undefined {
+    this.core.ensureReady();
+    return this.core.reserved("remoteOriginal", { reads: 4 }, false, now, (sql) => {
+      this.ensureTables(sql);
+      const row = sql.rows<{ server: string; original_id: string; hidden: number }>("SELECT server, original_id, hidden FROM remote_copies WHERE message_id = ? LIMIT 1", messageId)[0];
+      return row ? { server: row.server, originalId: row.original_id, hidden: row.hidden !== 0 } : undefined;
+    });
+  }
+
+  /** Notes a new copy, within the commit's transaction. */
+  noteCopy(sql: Sql, messageId: string, server: string, originalId: string): void {
+    this.ensureTables(sql);
+    sql.exec("INSERT OR IGNORE INTO remote_copies (message_id, server, original_id) VALUES (?, ?, ?)", messageId, server, originalId);
+  }
+
+  /** Hides a copy here (an admin's or a moderator's delete): the owner's later snapshots leave it deleted. */
+  hide(messageId: string, now = this.core.clock.now()): void {
+    this.core.reserved("remoteHide", { reads: 4, writes: 4 }, false, now, (sql) => {
+      this.ensureTables(sql);
+      sql.exec("UPDATE remote_copies SET hidden = 1 WHERE message_id = ?", messageId);
+    });
+  }
+
+  /** A retained message's room now and whether it is deleted, whoever may see it, or undefined: one lookup. */
+  message(messageId: string, now = this.core.clock.now()): { roomId: string; deleted: boolean } | undefined {
+    this.core.ensureReady();
+    return this.core.reserved("remoteMessage", { reads: 8 }, false, now, (sql) => {
+      const row = sql.currentMessage(messageId, sql.logState().history_floor);
+      if (!row) return undefined;
+      return { roomId: row.room_id, deleted: parseJson<{ deleted?: unknown }>(row.snapshot_json, {}).deleted === true };
+    });
+  }
+
+  // ---- rooms ----
+
+  /** The threads of `parentId`: a scan of the threads, at most the thread cap. */
+  threadsOf(parentId: string, now = this.core.clock.now()): string[] {
+    this.core.ensureReady();
+    const cap = this.core.config.maxThreads + 1;
+    return this.core.reserved("remoteThreads", { reads: 8 + 2 * cap }, false, now, (sql) => sql.rows<{ room_id: string }>(
+      `SELECT room_id FROM rooms WHERE ${roomKind(1)} AND parent_room_id = ? LIMIT ?`, parentId, cap,
+    ).map((row) => row.room_id));
+  }
+
+  /** The live threads that remote users of `authority` made here (a link's thread cap): a scan of the threads. */
+  threadsMadeBy(authority: string, now = this.core.clock.now()): number {
+    this.core.ensureReady();
+    const cap = this.core.config.maxThreads + 1;
+    return this.core.reserved("remoteThreadCount", { reads: 8 + 2 * cap }, false, now, (sql) => sql.rows<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM rooms WHERE ${PUBLIC_ROOMS} AND ${roomKind(1)} AND substr(json_extract(fields_json, '$.creator_id'), -?) = ?`,
+      authority.length + 1, `@${authority}`,
+    )[0]?.count ?? 0);
+  }
+
+  // ---- what this server mirrors ----
+
+  /** What this server mirrors, from memory once read: a copy to change and pass to setMirror. */
+  mirror(now = this.core.clock.now()): MirrorState {
+    if (!this.mirrorCache) {
+      this.core.ensureReady();
+      this.mirrorCache = this.core.reserved("remoteMirror", { reads: 4 }, false, now, (sql) => sql.metaJson(META_REMOTE_MIRROR, (stored) => {
+        const value = stored as Partial<MirrorState>;
+        return Array.isArray(value.rooms) && isPlainObject(value.servers) ? value as MirrorState : undefined;
+      }, { rooms: [], servers: {} }));
+    }
+    return clone(this.mirrorCache);
+  }
+
+  /** Saves what this server mirrors: one `_meta` write. */
+  setMirror(state: MirrorState, now = this.core.clock.now()): void {
+    this.core.ensureReady();
+    this.core.reserved("remoteSetMirror", { reads: 4, writes: 4 }, false, now, (sql) => {
+      sql.writeMeta(META_REMOTE_MIRROR, JSON.stringify(state));
+      this.mirrorCache = clone(state);
+    });
+  }
+}
+
+/** A user's `ext.remote` from its identity row's `ext_json`, when it has one the server set. */
+export function storedRemote(extJson: string | null | undefined): Record<string, unknown> | undefined {
+  if (!extJson) return undefined;
+  const ext = parseJson<unknown>(extJson, null);
+  const remote = isPlainObject(ext) ? ext.remote : undefined;
+  return isPlainObject(remote) && typeof remote.server === "string" ? clone(remote) : undefined;
+}

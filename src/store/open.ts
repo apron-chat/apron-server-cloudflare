@@ -7,7 +7,7 @@ import type { StoreConfig } from "./config";
 import type { Store } from "./parts";
 import {
   sqliteAccounts, sqliteAdmission, sqliteCredentials, sqliteHistory, sqliteLifecycle, sqliteLiveText, sqliteMessages, sqliteMeter, sqliteOps,
-  sqlitePush, sqliteReads, sqliteRooms, sqliteServer, sqliteUploads, sqliteWebhooks,
+  sqlitePush, sqliteReads, sqliteRemote, sqliteRooms, sqliteServer, sqliteUploads, sqliteWebhooks,
 } from "./sqlite-parts";
 import { SqliteStore } from "./sqlite-store";
 import type { StoreClock } from "./types";
@@ -45,6 +45,7 @@ export function storeOver(sqlite: SqliteStore): Store {
     ...(sqlite.config.webhooks ? { webhooks: sqliteWebhooks(sqlite) } : {}),
     ...(sqlite.config.uploads ? { uploads: sqliteUploads(sqlite) } : {}),
     ...(sqlite.config.liveText ? { liveText: sqliteLiveText(sqlite) } : {}),
+    ...(sqlite.config.remote ? { remote: sqliteRemote(sqlite) } : {}),
   });
   UNDER.set(store, sqlite);
   return store;
