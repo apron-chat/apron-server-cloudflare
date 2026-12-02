@@ -461,6 +461,23 @@ export interface PushPolicy {
 	 */
 	joinedPushesPerRecipientDay: number;
 	/**
+	 * Pushes one user may receive a UTC day for changes of their unread
+	 * count that are not a message's (trigger `unread`, §4.9.2: a read
+	 * cursor moved, or the count zeroed as they came back), counted apart
+	 * from `pushesPerRecipientDay`, so reading all day cannot spend the
+	 * pushes their mentions and replies need, and charged to no sender: the
+	 * user chose them. They still count against `pushesPerDay`.
+	 */
+	unreadPushesPerRecipientDay: number;
+	/**
+	 * After such a push, the user's next one waits until this long has
+	 * passed, and only the latest count goes then, with the latest read
+	 * cursor of each room read meanwhile (§4.9.2: servers MAY skip changes).
+	 * The wait is in memory and keeps the object awake, so it is at most
+	 * MAX_STATUS_DELAY_SECONDS.
+	 */
+	unreadCoalesceSeconds: number;
+	/**
 	 * `status` `mute` and `me` `status` changes one user may make a minute,
 	 * together, across their connections and reconnects; past it, a `status`
 	 * request with `mute` and a `me` with a changed `status` are

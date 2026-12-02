@@ -174,6 +174,13 @@ export const FREE_PLAN: Plan = Object.freeze({
 		// allowance, apart from the 100 their mentions and replies use, and
 		// charged to no sender; at most one a room every 5 minutes.
 		joinedPushesPerRecipientDay: 20,
+		// Changes of a user's unread count that are not a message's (`unread`:
+		// a read cursor, a return), for an app's own relay: their own
+		// allowance too, charged to no sender, and at most one a minute, the
+		// latest count with each room's latest read cursor (four rooms a push
+		// at most, the rest a minute later).
+		unreadPushesPerRecipientDay: 50,
+		unreadCoalesceSeconds: 60,
 		// Each mute or status change costs a few written rows.
 		mutesPerUserMinute: 6,
 		// A busy conversation wakes an unattended user (no connection attended, §4.5) at most once a minute per room.

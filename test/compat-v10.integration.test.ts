@@ -100,7 +100,7 @@ function hookOf(botId: string, url: string) {
 	return runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId).find((hook) => hook.url === url));
 }
 
-const V11_WEBPUSH = { vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private'] };
+const V11_WEBPUSH = { vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private', 'unread'] };
 
 describe('COMPAT_V10 on (the default)', () => {
 	it('sends v10\'s webpush.key and the top-level wake beside the v11 fields', async () => {
@@ -113,8 +113,9 @@ describe('COMPAT_V10 on (the default)', () => {
 		// A moderator's top-level wake lists `joined` too, as webpush.triggers does.
 		const { peer: moderator, server } = await signedIn(unique('cmod'), 'mod');
 		try {
-			expect(server.params.push.webpush.triggers).toEqual(['mentions', 'replies', 'private', 'joined']);
-			expect(server.params.push.wake).toEqual(server.params.push.webpush.triggers);
+			expect(server.params.push.webpush.triggers).toEqual(['mentions', 'replies', 'private', 'joined', 'unread']);
+			// Version 10 had no `unread`: its wake lists the message triggers only.
+			expect(server.params.push.wake).toEqual(['mentions', 'replies', 'private', 'joined']);
 		} finally { moderator.close(); }
 	});
 
@@ -212,7 +213,7 @@ describe('COMPAT_V10=false', () => {
 		} finally { peer.close(); }
 		const { peer: moderator, server } = await signedIn(unique('cmod'), 'mod');
 		try {
-			expect(server.params.push.webpush).toEqual({ ...V11_WEBPUSH, triggers: ['mentions', 'replies', 'private', 'joined'] });
+			expect(server.params.push.webpush).toEqual({ ...V11_WEBPUSH, triggers: ['mentions', 'replies', 'private', 'joined', 'unread'] });
 			expect(server.params.push).not.toHaveProperty('wake');
 		} finally { moderator.close(); }
 	});

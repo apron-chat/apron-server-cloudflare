@@ -221,6 +221,8 @@ describe('push configuration', () => {
 		expect(() => validatePushPolicy({ ...PUSH_POLICY!, joinedCoalesceSeconds: PUSH_POLICY!.coalesceSeconds - 1 })).toThrow(ConfigError);
 		expect(() => validatePushPolicy({ ...PUSH_POLICY!, joinedCoalesceSeconds: 86_401 })).toThrow(ConfigError);
 		expect(() => validatePushPolicy({ ...PUSH_POLICY!, delaySeconds: 61 })).toThrow(ConfigError);
+		expect(() => validatePushPolicy({ ...PUSH_POLICY!, unreadPushesPerRecipientDay: PUSH_POLICY!.pushesPerDay + 1 })).toThrow(ConfigError);
+		expect(() => validatePushPolicy({ ...PUSH_POLICY!, unreadCoalesceSeconds: 61 })).toThrow(ConfigError);
 		expect(() => validatePushPolicy({ ...PUSH_POLICY!, pushExpiryDays: 1 })).toThrow(ConfigError);
 	});
 });

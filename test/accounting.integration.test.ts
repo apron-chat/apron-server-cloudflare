@@ -1075,8 +1075,12 @@ describe('measured storage accounting', () => {
 			measure('push unread clear, already zero', () => store.push!.clearUnread('matrix-user', clock.now()));
 			// A sign-in zeroes it in the reservation that reads the user's status and mutes.
 			store.push!.claim({ senderId: 'matrix-replier', roomId: 'matrix-unread-room', candidates: [{ userId: 'matrix-user', reasons: WAKE_SCOPES.mentions }], now: clock.now() });
-			expect(measure('status inputs at sign-in, zeroing unread', () => store.reads.statusInputs('matrix-user', clock.now()))).toEqual({ choice: 'online', roomMutes: [] });
+			expect(measure('status inputs at sign-in, zeroing unread', () => store.reads.statusInputs('matrix-user', clock.now()))).toEqual({ choice: 'online', roomMutes: [], unreadZeroed: true });
 			expect(state.storage.sql.exec("SELECT uploads_day FROM principal_limits WHERE scope = 'push_recipient' AND principal_key = 'user:matrix-user'").one().uploads_day).toBe(0);
+			// A change of the count that is not a message's (trigger `unread`): the user's registration range, then the two counters charged.
+			expect(measure('push unread claim, no registration with unread', () => store.push!.claimUnread({ userId: 'matrix-user', rounds: 1, now: clock.now() })).holds).toBe(false);
+			store.push!.register({ ...subscription, wake: WAKE_SCOPES.mentions | WAKE_SCOPES.unread, now: clock.now() });
+			expect(measure('push unread claim, four rounds', () => store.push!.claimUnread({ userId: 'matrix-user', rounds: 4, now: clock.now() })).rounds).toBe(4);
 			// A moderator who kept `joined`: the read each message makes for them, and their claim (role and membership checked).
 			store.accounts.register({
 				userId: 'matrix-mod', name: 'Matrix mod', userHandle: 'matrix-mod-handle', now: clock.now(), ipKey: 'matrix-mod-ip',
@@ -1190,7 +1194,7 @@ describe('measured storage accounting', () => {
 			await measureAsync('alarm scheduling', () => store.lifecycle.scheduleAlarm(clock.now() + 1_000, clock.now()));
 
 			expect(create.result.message_id).toBeTruthy();
-			expect(costs).toHaveLength(70);
+			expect(costs).toHaveLength(72);
 			expect(store.ops.accountingStatus().unsafe).toBe(false);
 			return { costs };
 		});

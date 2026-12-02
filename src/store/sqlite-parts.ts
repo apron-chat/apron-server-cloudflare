@@ -266,6 +266,7 @@ export function sqlitePush(sqlite: SqliteStore): Push {
     joinedWakers: (now) => sqlite.pushes.joinedWakers(now),
     claim: (input) => sqlite.pushes.claimPushes(input),
     clearUnread: (userId, now) => sqlite.pushes.clearPushUnread(userId, now),
+    claimUnread: (input) => sqlite.pushes.claimUnreadPushes(input),
     clearSubscriptions: (userId, now) => sqlite.pushes.clearPushSubscriptions(userId, now),
     forgetSubscriptions: (gone, now) => sqlite.pushes.forgetPushSubscriptions(gone, now),
     noteDeliveries: (input, now) => sqlite.pushes.notePushDeliveries(input, now),

@@ -178,7 +178,7 @@ export const PUSH_REFRESH_MS = 86_400_000;
 /** `mentions` and `replies`, the default for a registration without `wake` (§4.9.2). */
 export const DEFAULT_WAKE = WAKE_SCOPES.mentions | WAKE_SCOPES.replies;
 /** Every scope: a registration's `wake` names some of these. */
-export const ALL_WAKE = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined;
+export const ALL_WAKE = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined | WAKE_SCOPES.unread;
 
 /** Rows one guest-number block reservation may read and write, before control overhead. */
 export const GUEST_NUMBER_BLOCK_COST = { reads: 8, writes: 8 } as const;

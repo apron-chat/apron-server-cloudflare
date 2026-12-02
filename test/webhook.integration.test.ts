@@ -173,7 +173,7 @@ describe('server frame (v11)', () => {
 			expect(server.params.apron).toBe(11);
 			const push = server.params.push;
 			// COMPAT_V10 adds version 10's fields (test/compat-v10.integration.test.ts).
-			expect(push.webpush).toMatchObject({ vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private'] });
+			expect(push.webpush).toMatchObject({ vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private', 'unread'] });
 			const key = await importWebhookSigningKey(env.WEBHOOK_SIGNING_KEY!);
 			expect(push.webhook).toEqual({ signature_keys: [key.publicText], triggers: ['mentions', 'replies', 'private', 'joined'], modes: ['full', 'thin'] });
 			expect(push.webhook.signature_keys[0]).toMatch(/^whpk_[A-Za-z0-9+/]{43}=$/);

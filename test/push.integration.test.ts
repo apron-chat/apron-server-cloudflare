@@ -134,7 +134,7 @@ describe('push over the socket', () => {
 			const server = await peer.next();
 			// Before sign-in, without `joined`: only admins and mods push for it. Each kind
 			// carries its own triggers (v11; COMPAT_V10's fields are in test/compat-v10.integration.test.ts).
-			expect(server.params.push).toMatchObject({ webpush: { vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private'] } });
+			expect(server.params.push).toMatchObject({ webpush: { vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private', 'unread'] } });
 			expect(server.params.push.webpush).not.toHaveProperty('wake');
 		} finally { peer.close(); }
 	});
@@ -157,18 +157,18 @@ describe('push over the socket', () => {
 			// A regular user's sign-in sends no new server frame.
 			expect((await exchange(regular, 'me', 'me', {})).skipped.filter((frame) => frame.method === 'server')).toEqual([]);
 			// A moderator's sign-in sends one with `joined`, right after the result.
-			expect(wakeOf(await moderator.next())).toEqual(['mentions', 'replies', 'private']);
+			expect(wakeOf(await moderator.next())).toEqual(['mentions', 'replies', 'private', 'unread']);
 			expect((await request(moderator, 'auth', 'auth', { scheme: 'token', token })).result.you.user_id).toBe(moderatorId);
 			const signedInFrame = await until(moderator, (frame) => frame.method === 'server');
 			expect(signedInFrame.skipped.filter((frame) => frame.id !== undefined)).toEqual([]);
-			expect(wakeOf(signedInFrame.frame)).toEqual(['mentions', 'replies', 'private', 'joined']);
+			expect(wakeOf(signedInFrame.frame)).toEqual(['mentions', 'replies', 'private', 'joined', 'unread']);
 			// A role change sends `you`, then the server frame with the wake scopes it now has.
 			await changeRole(regularId, true);
 			const granted = await until(regular, (frame) => frame.method === 'server');
 			expect(granted.skipped.some((frame) => frame.method === 'user' && frame.params.you?.user_id === regularId)).toBe(true);
-			expect(wakeOf(granted.frame)).toEqual(['mentions', 'replies', 'private', 'joined']);
+			expect(wakeOf(granted.frame)).toEqual(['mentions', 'replies', 'private', 'joined', 'unread']);
 			await changeRole(regularId, false);
-			expect(wakeOf((await until(regular, (frame) => frame.method === 'server')).frame)).toEqual(['mentions', 'replies', 'private']);
+			expect(wakeOf((await until(regular, (frame) => frame.method === 'server')).frame)).toEqual(['mentions', 'replies', 'private', 'unread']);
 			// `ext.permissions` carries no server-specific key for it.
 			expect((await request(moderator, 'me-mod', 'me', {})).result.you.ext.permissions).not.toHaveProperty('push_joined');
 		} finally { regular.close(); moderator.close(); }
@@ -1742,6 +1742,162 @@ describe('security review fixes', () => {
 			expect((await request(peer, 'bot-again', 'command', { body: { text: '/invite-bot' } })).result).toEqual({});
 			expect(await subscriptionsOf(botId)).toEqual([]);
 		} finally { peer.close(); }
+	});
+});
+
+describe('push trigger unread and read cursors (§4.9.2, §4.9.3)', () => {
+	type Coalesce = { unreadCoalesceMs: number };
+	const setCoalesce = (ms: number) => runInDurableObject(stub(), (instance) => { (instance as unknown as Coalesce).unreadCoalesceMs = ms; });
+	const setActivity = (on: boolean) => runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).config.activityEnabled = on; });
+	const payloadOf = async (push: Push, browser: TestBrowser) => JSON.parse((await decryptPush(push.body, browser)).plaintext);
+	afterEach(async () => {
+		await setActivity(false);
+		await setCoalesce(POLICY.unreadCoalesceSeconds * 1_000);
+	});
+
+	it('advertises unread, and pushes a registration that only unread selects the count without the message, at Urgency normal', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('ualice'), unique('ubob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			const browser = await subscribe(bob, 'ubrowser', 'browser', ['mentions']);
+			const relay = await subscribe(bob, 'urelay', 'relay', ['unread']);
+			const both = await subscribe(bob, 'uboth', 'both', ['mentions', 'unread']);
+			expect((await subscriptionsOf(bobId)).map((row) => row.wake).sort()).toEqual([['mentions'], ['mentions', 'unread'], ['unread']]);
+			await setIdle(bob, true);
+			const posted = await post(alice, 'mention', { room_id: 'general', body: { text: 'hi', mentions: [bobId] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(3), { timeout: 5_000 });
+			const of = (url: string) => pushes.find((push) => push.url === url)!;
+			// The registration only `unread` selects: the count, no message, normal urgency.
+			expect(await payloadOf(of(relay.url), relay.browser)).toEqual({ push_id: 'relay', unread: 1 });
+			expect(of(relay.url).headers.get('urgency')).toBe('normal');
+			// The message's own triggers: the message with the count, high urgency, as before.
+			for (const [sub, pushId] of [[browser, 'browser'], [both, 'both']] as const) {
+				const payload = await payloadOf(of(sub.url), sub.browser);
+				expect(payload).toMatchObject({ push_id: pushId, unread: 1, message: { message_id: posted.result.message_id } });
+				expect(of(sub.url).headers.get('urgency')).toBe('high');
+			}
+			// Charged as the message's pushes: three to the recipient.
+			const received = await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec(
+				"SELECT posts_day FROM principal_limits WHERE scope = 'push_recipient' AND principal_key = ?", `user:${bobId}`).one().posts_day);
+			expect(received).toBe(3);
+			// Back: the count goes to 0, pushed to the registrations with `unread`, with no read cursor.
+			pushes.length = 0;
+			await setIdle(bob, false);
+			await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 5_000 });
+			expect(await payloadOf(of(relay.url), relay.browser)).toEqual({ push_id: 'relay', unread: 0 });
+			expect(await payloadOf(of(both.url), both.browser)).toEqual({ push_id: 'both', unread: 0 });
+		} finally { alice.close(); bob.close(); }
+	});
+
+	it('pushes a moved read cursor with read and the count to unread registrations only, attended or not', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('ralice'), unique('rbob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			await setActivity(true);
+			const browser = await subscribe(bob, 'rbrowser', 'browser', ['mentions', 'replies']);
+			const relay = await subscribe(bob, 'rrelay', 'relay', ['mentions', 'unread']);
+			await setIdle(bob, true);
+			await post(alice, 'mention', { room_id: 'general', body: { text: 'hi', mentions: [bobId] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 5_000 });
+			expect((await payloadOf(pushes.find((push) => push.url === relay.url)!, relay.browser)).unread).toBe(1);
+			pushes.length = 0;
+			await setCoalesce(300);
+			// A read cursor: the count goes to 0 with it, and the zeroing and the read go as one push, to the unread registration alone.
+			const read = (await post(alice, 'plain', { room_id: 'general', body: { text: 'plain' } })).result.message_id;
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: read } });
+			await vi.waitFor(() => expect(pushes.length).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			expect(pushes.map((push) => push.url)).toEqual([relay.url]);
+			expect(await payloadOf(pushes[0], relay.browser)).toEqual({ push_id: 'relay', unread: 0, read: { room_id: 'general', read_message_id: read } });
+			expect(pushes[0].headers.get('urgency')).toBe('normal');
+			// Attended, the count already 0: a read cursor that changes no count is pushed all the same (§4.9.2).
+			await setIdle(bob, false);
+			const later = (await post(alice, 'later', { room_id: 'general', body: { text: 'later' } })).result.message_id;
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: later } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 5_000 });
+			expect(await payloadOf(pushes[1], relay.browser)).toEqual({ push_id: 'relay', unread: 0, read: { room_id: 'general', read_message_id: later } });
+			// Charged to the user's own allowance for such pushes, not the one their mentions use.
+			const row = await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec(
+				"SELECT posts_day, registrations_day FROM principal_limits WHERE scope = 'push_recipient' AND principal_key = ?", `user:${bobId}`).one());
+			expect({ posts: Number(row.posts_day), unreadPushes: Number(row.registrations_day) }).toEqual({ posts: 2, unreadPushes: 2 });
+			// A user with no registration that has `unread` is found once, then costs a read cursor nothing.
+			const carolId = unique('rcarol');
+			const carol = await signedIn(carolId);
+			try {
+				await subscribe(carol, 'rcarol', 'carol', ['mentions']);
+				carol.send({ method: 'activity', params: { room_id: 'general', read_message_id: read } });
+				await vi.waitFor(async () => expect(await runInDurableObject(stub(), (instance) => (instance as unknown as { unreadHolders: Map<string, boolean> }).unreadHolders.get(carolId))).toBe(false));
+			} finally { carol.close(); }
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			expect(pushes).toHaveLength(2);
+		} finally { alice.close(); bob.close(); }
+	});
+
+	it('coalesces a grinding reader: one push at once, then after the wait the latest cursor of each room, none skipped', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('galice'), unique('gbob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			await setActivity(true);
+			await setCoalesce(1_500);
+			const relay = await subscribe(bob, 'grelay', 'relay', ['unread']);
+			const thread = (await request(alice, 'thread', 'room_set', { parent_room_id: 'general', title: 'Grind' })).result.room_id as string;
+			const ids: string[] = [];
+			for (let index = 0; index < 5; index++) ids.push((await post(alice, `m${index}`, { room_id: index === 3 ? thread : 'general', body: { text: `m${index}` } })).result.message_id);
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[0] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(1), { timeout: 5_000 });
+			const started = Date.now();
+			// Within the wait: three moves in general, one in the thread.
+			for (const [room, id] of [['general', ids[1]], ['general', ids[2]], [thread, ids[3]], ['general', ids[4]]] as const) {
+				bob.send({ method: 'activity', params: { room_id: room, read_message_id: id } });
+			}
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			expect(pushes).toHaveLength(1);
+			await vi.waitFor(() => expect(pushes).toHaveLength(3), { timeout: 5_000 });
+			expect(Date.now() - started).toBeGreaterThanOrEqual(800);
+			const reads = await Promise.all(pushes.map(async (push) => (await payloadOf(push, relay.browser)).read));
+			// The intermediate counts and cursors of a room are skipped; no room's latest is.
+			expect(reads).toEqual([
+				{ room_id: 'general', read_message_id: ids[0] },
+				{ room_id: thread, read_message_id: ids[3] },
+				{ room_id: 'general', read_message_id: ids[4] },
+			]);
+			await new Promise((resolve) => setTimeout(resolve, 1_800));
+			expect(pushes).toHaveLength(3);
+		} finally { alice.close(); bob.close(); }
+	}, 15_000);
+
+	it('stops pushing a user\'s read cursors once their allowance for them is spent, and costs no SQL for the rest of the day', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('salice'), unique('sbob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			await setActivity(true);
+			await setCoalesce(0);
+			await subscribe(bob, 'srelay', 'relay', ['unread']);
+			// One push left of the user's allowance.
+			await runInDurableObject(stub(), (_instance, state) => {
+				const day = new Date().toISOString().slice(0, 10);
+				state.storage.sql.exec(
+					"INSERT INTO principal_limits (scope, principal_key, level, level_ms, day, posts_day, registrations_day, uploads_day, updated_ms) VALUES ('push_recipient', ?, 0, 0, ?, 0, ?, 0, ?)",
+					`user:${bobId}`, day, POLICY.unreadPushesPerRecipientDay - 1, Date.now());
+			});
+			const ids: string[] = [];
+			for (let index = 0; index < 3; index++) ids.push((await post(alice, `s${index}`, { room_id: 'general', body: { text: `s${index}` } })).result.message_id);
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[0] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(1), { timeout: 5_000 });
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[1] } });
+			await vi.waitFor(async () => expect(await runInDurableObject(stub(), (instance) => (instance as unknown as { unreadSpent: Map<string, string> }).unreadSpent.has(bobId))).toBe(true));
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[2] } });
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(pushes).toHaveLength(1);
+		} finally { alice.close(); bob.close(); }
 	});
 });
 

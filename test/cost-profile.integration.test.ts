@@ -1,8 +1,9 @@
 import { env, runInDurableObject } from 'cloudflare:test';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { connect, greeting, request, until, type Frame, type Peer } from './helpers/socket';
 import { sqliteIn } from './helpers/store';
 import { softPasskey } from './helpers/webauthn';
+import { testBrowser } from './helpers/webpush';
 
 // A "typical usage" storage-cost profile: one realistic session driven
 // through the protocol (WebSocket frames into the real Durable Object), with
@@ -261,6 +262,26 @@ it('profiles the storage cost of a typical session', async () => {
 			alice.send({ method: 'activity', params: { room_id: 'general', typing: 5 } });
 			await awaitFrame(bob, (frame) => frame.method === 'activity' && frame.params?.typing !== undefined && frame.params?.from?.user_id === aliceId);
 		});
+
+		// Push trigger `unread` (§4.9.2): a relay registration, then a read cursor it is pushed (the stand-in push service answers).
+		const pushes: string[] = [];
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+			pushes.push(new Request(input as RequestInfo).url);
+			return new Response(null, { status: 201 });
+		});
+		try {
+			const browser = await testBrowser();
+			await step('push_register (webpush, unread)', async () => {
+				const reply = await request(bob, 'relay', 'push_register', { kind: 'webpush', url: 'https://push.example.net/send/profile-relay', subscription_keys: { p256dh: browser.p256dh, auth: browser.auth }, triggers: ['mentions', 'unread'] });
+				expect(reply.result).toEqual({ state: 'on' });
+			});
+			await step('activity.read_cursor (an unread registration: pushed)', async () => {
+				bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: last } });
+				await vi.waitFor(() => expect(pushes).toHaveLength(1));
+			});
+		} finally {
+			vi.restoreAllMocks();
+		}
 
 		// Status and profile.
 		await step('me.status (dnd)', async () => { expect((await request(alice, 'dnd', 'me', { status: 'dnd' })).error).toBeUndefined(); });

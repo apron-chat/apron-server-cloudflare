@@ -143,9 +143,13 @@ export const PUSH_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
  * the user), `replies` (replies to the user's messages), `private`
  * (messages in the private rooms the user is in; they have no threads) and
  * `joined` (messages in the rooms the user joined, and their threads; for
- * JOINED_WAKE_ROLES only).
+ * JOINED_WAKE_ROLES only), which select messages, and `unread` (each change
+ * of the user's unread count, protocol §4.9.2: a push it alone selects
+ * carries no message; push kind `webpush` only).
  */
-export const WAKE_SCOPES = { mentions: 1, replies: 2, private: 4, joined: 8 } as const;
+export const WAKE_SCOPES = { mentions: 1, replies: 2, private: 4, joined: 8, unread: 16 } as const;
+/** The wake scopes that select messages: all but `unread`, and all push kind `webhook` offers. */
+export const MESSAGE_WAKE = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined;
 /**
  * The roles that may wake for `joined` (§4.9.2), every message in a room
  * they joined: a registered user holding one keeps the scope when they

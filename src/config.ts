@@ -950,6 +950,7 @@ export function validatePushPolicy(policy: PushPolicy): void {
 	if (policy.pushesPerSenderDay > policy.pushesPerDay) throw new ConfigError("push.pushesPerSenderDay must fit pushesPerDay");
 	if (policy.pushesPerRecipientDay > policy.pushesPerDay) throw new ConfigError("push.pushesPerRecipientDay must fit pushesPerDay");
 	if (policy.joinedPushesPerRecipientDay > policy.pushesPerDay) throw new ConfigError("push.joinedPushesPerRecipientDay must fit pushesPerDay");
+	if (policy.unreadPushesPerRecipientDay > policy.pushesPerDay) throw new ConfigError("push.unreadPushesPerRecipientDay must fit pushesPerDay");
 	if (policy.mutesPerUserMinute > MAX_TYPE_THROTTLE_PER_MINUTE) throw new ConfigError(`push.mutesPerUserMinute must be at most ${MAX_TYPE_THROTTLE_PER_MINUTE}`);
 	if (policy.registersPerUserMinute > MAX_TYPE_THROTTLE_PER_MINUTE) throw new ConfigError(`push.registersPerUserMinute must be at most ${MAX_TYPE_THROTTLE_PER_MINUTE}`);
 	// The coalescing rows are deleted by cleanup once a day at the latest.
@@ -959,6 +960,7 @@ export function validatePushPolicy(policy: PushPolicy): void {
 	}
 	// The wait is an in-memory timer that keeps the object awake.
 	if (policy.delaySeconds > MAX_STATUS_DELAY_SECONDS) throw new ConfigError(`push.delaySeconds must be at most ${MAX_STATUS_DELAY_SECONDS}`);
+	if (policy.unreadCoalesceSeconds > MAX_STATUS_DELAY_SECONDS) throw new ConfigError(`push.unreadCoalesceSeconds must be at most ${MAX_STATUS_DELAY_SECONDS}`);
 	// Registrations refresh at most daily, so a subscription needs a day at least.
 	if (policy.pushExpiryDays < 2 || policy.pushExpiryDays > 90) throw new ConfigError("push.pushExpiryDays must be 2 to 90");
 }

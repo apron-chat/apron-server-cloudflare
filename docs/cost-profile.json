@@ -1,6 +1,6 @@
 {
-	"version": "7a16835-dirty",
-	"commit": "7a16835db50a6b3a3b55459d9bd4912b6efe8f3c",
+	"version": "56f4a88-dirty",
+	"commit": "56f4a88af65514b7df3e1a1e5566083176d7ce60",
 	"heldAlarms": 0,
 	"steps": [
 		{
@@ -203,10 +203,10 @@
 		},
 		{
 			"step": "activity.read_cursor (first: written)",
-			"reads": 2,
-			"writes": 2,
-			"reservedReads": 20,
-			"reservedWrites": 20
+			"reads": 4,
+			"writes": 3,
+			"reservedReads": 54,
+			"reservedWrites": 44
 		},
 		{
 			"step": "activity.read_cursor (again: held)",
@@ -221,6 +221,20 @@
 			"writes": 0,
 			"reservedReads": 0,
 			"reservedWrites": 0
+		},
+		{
+			"step": "push_register (webpush, unread)",
+			"reads": 8,
+			"writes": 4,
+			"reservedReads": 172,
+			"reservedWrites": 436
+		},
+		{
+			"step": "activity.read_cursor (an unread registration: pushed)",
+			"reads": 15,
+			"writes": 11,
+			"reservedReads": 54,
+			"reservedWrites": 44
 		},
 		{
 			"step": "me.status (dnd)",
