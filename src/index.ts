@@ -13144,6 +13144,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private removeIfEmpty(roomId: string): void {
 		if (roomId === ROOM_ID) return;
+		// ext:remote hook: a mirror thread stays while its owner's thread goes on, whoever is in it here.
+		if (this.remote?.mirrorOf(roomId)) return;
 		if (this.ctx.getWebSockets().some((ws) => {
 			const state = connectionAttachment(ws as WebSocketConnection);
 			return !!state && !state.closing && !!state.rooms?.includes(roomId);

@@ -431,6 +431,8 @@ export class Federation {
 		void _links;
 		const next: Record<string, unknown> = { ...rest, ...(links.length ? { links } : {}) };
 		await this.host.runMutation(async () => {
+			// A thread that emptied meanwhile (the link was its last member) is gone, links and all.
+			if (!this.store.rooms.get(roomId, this.now())) return;
 			const result = this.store.messages.mutate({
 				userId: "~room", ipKey: FEDERATION_IP_KEY, method: "room_set", now: this.now(), system: true,
 				params: { room_id: roomId }, identity: { user_id: "~room" },
@@ -507,7 +509,9 @@ export class Federation {
 				const threads = room && room.parent_room_id === undefined ? this.remote.threadsOf(roomId, this.now()) : [];
 				for (const thread of threads) {
 					if (!this.isMember(thread, linkId)) continue;
-					await this.host.runMutation(async () => { this.host.changeMemberNow({ userId: linkId, roomId: thread, join: false, ipKey: FEDERATION_IP_KEY, system: true }); });
+					await this.host.runMutation(async () => {
+						if (this.store.rooms.get(thread, this.now())) this.host.changeMemberNow({ userId: linkId, roomId: thread, join: false, ipKey: FEDERATION_IP_KEY, system: true });
+					});
 				}
 				const suffix = `@${addressAuthority(server)}`;
 				for (const target of [roomId, ...threads]) {
@@ -516,7 +520,9 @@ export class Federation {
 						const remote = remoteOf(user);
 						const owner = typeof remote?.via === "string" ? remote.via : remote?.server;
 						if (owner !== undefined ? !sameAddress(owner, server) : !user.user_id.endsWith(suffix)) continue;
-						await this.host.runMutation(async () => { this.host.changeMemberNow({ userId: user.user_id, roomId: target, join: false, ipKey: FEDERATION_IP_KEY, system: true }); });
+						await this.host.runMutation(async () => {
+							if (this.store.rooms.get(target, this.now())) this.host.changeMemberNow({ userId: user.user_id, roomId: target, join: false, ipKey: FEDERATION_IP_KEY, system: true });
+						});
 					}
 				}
 				for (const target of [roomId, ...threads]) await this.syncLinks(target);
