@@ -12063,18 +12063,20 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 		}
 		const remote: Record<string, unknown> = { server: origin, user_id: target.userId, ...(via ? { via } : {}) };
-		// A resend of a request this remote user made already (§1.2), kept in SQL across restarts: its result, and nothing new.
 		const store = this.store.remote!;
-		const known = store.user(origin, target.userId);
-		const mine = known && (known.via ?? known.server) === server ? known : undefined;
 		const operation = { method, params: request.params };
-		const accepted = mine && request.id !== undefined && method !== "me" ? store.accepted(mine.userId, request.id, operation) : undefined;
-		if (accepted && (method === "room_join" || method === "room_leave")) {
+		// A resend of a request this remote user made already (§1.2), kept in SQL across restarts: its result, and nothing new.
+		const resent = (userId: string) => request.id !== undefined && method !== "me" ? store.accepted(userId, request.id, operation) : undefined;
+		const replayed = (accepted: ReturnType<typeof resent>) => {
+			if (!accepted) return false;
 			if (!accepted.same) throw { name: "invalid_params", message: "request ID was already used for a different operation" } satisfies ProtocolError;
 			this.reply(socket, request, accepted.result);
 			return true;
-		}
+		};
 		if (method === "room_leave") {
+			const known = store.user(origin, target.userId);
+			const mine = known && (known.via ?? known.server) === server ? known : undefined;
+			if (mine && replayed(resent(mine.userId))) return true;
 			const roomId = requiredString(request.params, "room_id");
 			this.assertLinkIn(socket, attachment, roomId);
 			await this.runMutation(async () => {
@@ -12094,6 +12096,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		});
 		const userId = ensured.user.userId;
 		if (ensured.changed) this.announceUser(null, this.userOf(userId, "complete")?.user ?? null, this.store.accounts.get(userId)?.rooms ?? []);
+		const accepted = ensured.created ? undefined : resent(userId);
+		if (method === "room_join" && replayed(accepted)) return true;
 		const actor: ActAs = { identity: { user_id: userId, ...(ensured.name ? { name: ensured.name } : {}), tier: "registered" }, link, remote, ...(accepted ? { replay: true } : {}) };
 		if (method === "message") await this.handleMessage(socket, attachment, request, actor);
 		else if (method === "reactions") await this.handleReactions(socket, attachment, request, actor);
