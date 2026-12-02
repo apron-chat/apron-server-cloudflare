@@ -439,6 +439,12 @@ it('a mirror writes as its own users only what it sent, and a delete or restore 
 			// A record read again changes nothing, and is no forgery.
 			await forged({ message_id: 'sent-1', from: BOB_THERE, body: { text: 'edited by Bob' } });
 			expect(leftOut()).toHaveLength(4);
+			// Bob's own delete and restore, sent through the link.
+			await mirror.forward({}, bob, { id: 'delete', method: 'message', params: { room_id: 'general', message_id: copy, deleted: true } }, () => true);
+			expect(text(copy)).toBe('deleted');
+			await mirror.forward({}, bob, { id: 'restore', method: 'message', params: { room_id: 'general', message_id: copy, body: { text: 'back again' } } }, () => true);
+			expect(text(copy)).toBe('back again');
+			expect(leftOut()).toHaveLength(4);
 			expect(store.remote!.mirror().servers[OWNER].sent).toBeUndefined();
 		} finally {
 			(mirror.sessions.get(OWNER) as { connection?: LinkConnection } | undefined)?.connection?.close();

@@ -1245,10 +1245,10 @@ export class Federation {
 		const body = await this.mapIn(server, snapshot.body);
 		let sent: SentRequest | undefined;
 		// This server's own user: a new message or a save needs the write this mirror sent; a restore (a save onto a deletion) does not.
-		if (author.remote === undefined && !current?.deleted) {
+		if (author.remote === undefined) {
 			sent = this.findSent(server, (entry) => entry.method === "message" && entry.user_id === author.userId &&
 				(copy ? entry.message_id === snapshot.message_id : entry.message_id === undefined && entry.owner_room === snapshot.room_id));
-			if (!sent && !(copy && current && current.text === body.text)) {
+			if (!sent && !current?.deleted && !(copy && current && current.text === body.text)) {
 				console.warn(JSON.stringify({ event: "remote_unsent_left_out", server, kind: copy ? "save" : "message", user_id: author.userId, owner_room: snapshot.room_id, message_id: snapshot.message_id, log_id: snapshot.log_id }));
 				return;
 			}
