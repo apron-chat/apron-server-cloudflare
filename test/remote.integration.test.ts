@@ -637,3 +637,25 @@ it('takes a link\'s remote users out of the room and its threads when the link l
 	} finally { admin.close(); link.close(); }
 });
 
+
+it('keeps a mirror thread whose last member here leaves: its owner\'s thread goes on', async () => {
+	await runInDurableObject(stub(), (instance) => {
+		type Change = { userId: string; roomId: string; join: boolean; ipKey: string; system?: boolean };
+		const server = instance as unknown as { store: ReturnType<typeof openStore>; changeMemberNow(change: Change): boolean };
+		const store = server.store;
+		const owner = 'ws://127.0.0.1:8093/ws';
+		const made = store.messages.mutate({
+			userId: '~room', ipKey: 'ip', method: 'room_set', now: Date.now(), system: true,
+			params: { parent_room_id: 'general', title: 'Mirrored' }, identity: { user_id: '~room' }, remote: { room: { server: owner, room_id: '7000' } },
+		});
+		const thread = made.room!.room_id;
+		const before = store.remote!.mirror();
+		store.remote!.setMirror({ rooms: [...before.rooms, { room_id: unique('mirror'), server: owner, owner_room: '6999', start: 0, threads: { '7000': thread } }], servers: before.servers });
+		try {
+			const carol = store.remote!.ensureUser({ server: owner, remoteId: 'carol', name: 'Carol', now: Date.now(), ipKey: 'ip', candidate: (n) => `carol${n > 1 ? `-${n}` : ''}@127.0.0.1:8093` });
+			expect(server.changeMemberNow({ userId: carol.user.userId, roomId: thread, join: true, ipKey: 'ip', system: true })).toBe(true);
+			expect(server.changeMemberNow({ userId: carol.user.userId, roomId: thread, join: false, ipKey: 'ip', system: true })).toBe(true);
+			expect(store.rooms.get(thread)).not.toBeNull();
+		} finally { store.remote!.setMirror(before); }
+	});
+});
