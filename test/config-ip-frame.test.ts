@@ -73,6 +73,9 @@ describe('trusted IP boundaries', () => {
 		}
 		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '2a06:98c0:3600::103', 'CF-Worker': 'chat' }), 'server.apron.chat')).toBeNull();
 		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '2a06:98c0:3600::103', 'CF-Worker': 'notapron.chat' }), 'server.apron.chat')?.key).toBe('worker:notapron.chat');
+		// In local development a Worker's subrequest comes from a loopback address, with Wrangler's zone.
+		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '127.0.0.1', 'CF-Worker': 'apron-dev.example.com' }), '127.0.0.1')?.key).toBe('worker:apron-dev.example.com');
+		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '::1', 'CF-Worker': 'apron-dev.example.com' }), 'localhost')?.key).toBe('worker:apron-dev.example.com');
 	});
 });
 
