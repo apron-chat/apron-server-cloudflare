@@ -3833,6 +3833,15 @@ export class SqliteStore {
     return { user, name: input.name, created: true, changed: false };
   }
 
+  /** A user's current reaction set on a retained message (extension `ext:remote`, a mirror's check of an owner's set): one indexed read. */
+  remoteReactionSet(messageId: string, userId: string, now = this.clock.now()): string[] {
+    this.ensureReady();
+    return this.reserved("remoteReactionSet", { reads: 4 }, false, now, () => {
+      const row = this.rawRows<{ log_id: number; emojis_json: string }>("SELECT log_id, emojis_json FROM reaction_state WHERE message_id = ? AND user_id = ? LIMIT 1", messageId, userId)[0];
+      return row && row.log_id >= this.logState().history_floor ? parseJson<string[]>(row.emojis_json, []) : [];
+    });
+  }
+
   /**
    * The admin user that `APRON_ADMIN_TOKEN` signs in as: a registered identity with
    * no credential, created on first use like a bot, against the same caps.
