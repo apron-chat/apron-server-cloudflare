@@ -3843,6 +3843,33 @@ export class SqliteStore {
   }
 
   /**
+   * A link's remote user's accepted request (extension `ext:remote`, §1.2),
+   * unexpired, as `accepted_requests` keeps it across restarts: its result,
+   * and whether `operation` is the one it was (by the digest commitMutation
+   * keeps). Undefined for none: one indexed read.
+   */
+  remoteAcceptedRequest(userId: string, requestId: string, operation: { method: string; params: unknown }, now = this.clock.now()): { result: Record<string, unknown>; same: boolean } | undefined {
+    this.ensureReady();
+    return this.reserved("remoteAcceptedRequest", { reads: 4 }, false, now, () => {
+      const row = this.dedupRow(userId, requestId, this.effectiveNow(now));
+      return row ? { result: parseJson<Record<string, unknown>>(row.result_json, {}), same: row.digest === digestOperation(operation.method, operation.params) } : undefined;
+    });
+  }
+
+  /**
+   * Keeps a link's remote user's accepted `room_join` or `room_leave`
+   * (extension `ext:remote`) for its resends, as commitMutation keeps a
+   * mutation's (§1.2): a row of `accepted_requests` for the dedup window,
+   * which cleanup deletes like any.
+   */
+  remoteAcceptRequest(userId: string, requestId: string, operation: { method: string; params: unknown }, result: Record<string, unknown>, now = this.clock.now()): void {
+    this.ensureReady();
+    this.reserved("remoteAcceptRequest", { reads: 4, writes: 8 }, false, now, () => {
+      this.commitStoredResult(userId, requestId, digestOperation(operation.method, operation.params), result, this.effectiveNow(now) + this.config.dedupTtlMs);
+    });
+  }
+
+  /**
    * The admin user that `APRON_ADMIN_TOKEN` signs in as: a registered identity with
    * no credential, created on first use like a bot, against the same caps.
    * `created` is false when it already exists.

@@ -1101,6 +1101,10 @@ export interface Remote {
   message(messageId: string, now?: number): { roomId: string; deleted: boolean; text?: string } | undefined;
   /** A user's current reaction set on a retained message ([] for none). */
   reactionSet(messageId: string, userId: string, now?: number): string[];
+  /** A link's remote user's accepted request (§1.2), kept across restarts: its result, and whether `operation` is the same one; undefined for none. */
+  accepted(userId: string, requestId: string, operation: { method: string; params: unknown }, now?: number): { result: Record<string, unknown>; same: boolean } | undefined;
+  /** Keeps a link's remote user's accepted `room_join` or `room_leave` for its resends, as a mutation's is kept. */
+  accept(userId: string, requestId: string, operation: { method: string; params: unknown }, result: Record<string, unknown>, now?: number): void;
   /** Hides a copy here: the owner's later snapshots leave it deleted. */
   hide(messageId: string, now?: number): void;
   /** The threads of a room. */
