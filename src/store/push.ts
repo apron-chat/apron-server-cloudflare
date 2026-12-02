@@ -5,7 +5,7 @@
  * limiter rows). The Push part (sqlite-parts.ts) delegates here.
  */
 
-import { MAX_PUSHES_PER_MESSAGE, MAX_PUSH_CANDIDATES } from "../budget";
+import { MAX_PUSHES_PER_MESSAGE, MAX_PUSH_CANDIDATES, type PushPolicy } from "../budget";
 import { JOINED_WAKE_ROLES, MAX_PUSH_URL_BYTES, PUSH_ID_PATTERN, WAKE_SCOPES, isPrivateRoomId } from "../domain";
 import type { RawLimitRow } from "../limiter-cache";
 import { StoreError } from "../store-error";
@@ -13,7 +13,7 @@ import { ALL_WAKE, DEFAULT_WAKE, MAX_PUSH_SUBSCRIPTIONS_PER_USER, PUSH_REFRESH_M
 import { PUSH_UNREAD_SCOPE } from "./meta";
 import { type RawPushRow, dayCount, dayFor, integerColumn, parseJson, parseRoles, pushRecord, utf8Bytes } from "./rows";
 import { JOINED_WAKE_CONDITION } from "./schema";
-import type { MessageSnapshot, PushCandidate, PushClaim, PushRegistrationState } from "./types";
+import type { MessageSnapshot, PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim } from "./types";
 import type { Sql, StoreCore } from "./core";
 import { PUSH_FAILURE_COLUMN_DDL, PUSH_FAILURE_COLUMN_PROBE } from "./schema";
 
@@ -173,7 +173,13 @@ export class PushModule {
    * Each user woken for anything but `joined` alone has their `unread`
    * (PUSH_UNREAD_SCOPE) counted up by one in the recipient counter the claim
    * reads and writes anyway, and every registration claimed for them carries
-   * it; a push for `joined` alone, or an operator alert, carries none.
+   * it; a push for `joined` alone, or an operator alert, counts none, and
+   * carries it only to a registration with the trigger `unread` (protocol
+   * §4.9.3: such a push always carries it), which reads the count. A count
+   * up is a change the trigger `unread` selects (§4.9.2): a registration
+   * with it is claimed too, charged as the others, with `reasons` 0 where
+   * none of its other triggers selects the message (pushed the count
+   * without the message).
    * A sender is charged for a push that
    * fails too, so registrations that always fail cannot let one sender
    * spend the server's day. With
@@ -213,6 +219,11 @@ export class PushModule {
       const roomScopes = () => scopes ??= [input.roomId, ...sql.rows<{ parent_room_id: string | null }>("SELECT parent_room_id FROM rooms WHERE room_id = ? LIMIT 1", input.roomId)
         .flatMap((row) => row.parent_room_id === null ? [] : [row.parent_room_id])];
       let woken = 0;
+      // Whether a registration's `wake` selects this push for `why`: the message by one
+      // of its triggers, or, by `unread`, the count up that a push for more than
+      // `joined` alone makes (never an operator alert's, which counts none).
+      const counts = (why: number) => !input.alert && (why & ~WAKE_SCOPES.joined) !== 0;
+      const selects = (wake: number, why: number) => (wake & why) !== 0 || (counts(why) && (wake & WAKE_SCOPES.unread) !== 0);
       for (const userId of candidates) {
         if (woken >= policy.wakesPerMessage) break;
         // A private room's message wakes only who is in it when it goes, however they were chosen.
@@ -233,7 +244,7 @@ export class PushModule {
           `SELECT url, p256dh, auth, push_id, wake, failure FROM push_subscriptions
            WHERE user_id = ? AND wake != 0 AND updated_ms >= ? ORDER BY updated_ms DESC LIMIT ?`,
           userId, live, policy.subscriptionsPerUser,
-        ).filter((row) => (integerColumn(row.wake) & why) !== 0 && (input.allowed?.(row.url) ?? true));
+        ).filter((row) => selects(integerColumn(row.wake), why) && (input.allowed?.(row.url) ?? true));
         if (!rows.length) continue;
         const rooms = roomScopes();
         const roomMuted = sql.rows<{ mute_until_ms: number }>(
@@ -243,11 +254,11 @@ export class PushModule {
         // A room's mute lets a mention through, as in other chat apps, and nothing else.
         if (roomMuted.length) {
           why &= WAKE_SCOPES.mentions;
-          rows = rows.filter((row) => (integerColumn(row.wake) & why) !== 0);
+          rows = rows.filter((row) => selects(integerColumn(row.wake), why));
           if (!rows.length) continue;
         }
         // Pushed only for `joined`: its own window and recipient allowance, and no sender's.
-        const joinedOnly = rows.every((row) => (integerColumn(row.wake) & why) === WAKE_SCOPES.joined);
+        const joinedOnly = rows.every((row) => (integerColumn(row.wake) & why) === WAKE_SCOPES.joined && !(counts(why) && integerColumn(row.wake) & WAKE_SCOPES.unread));
         const last = sql.rows<{ woken_ms: number }>("SELECT woken_ms FROM push_wakes WHERE user_id = ? AND room_id = ? LIMIT 1", userId, input.roomId)[0];
         const window = joinedOnly ? policy.joinedCoalesceSeconds : policy.coalesceSeconds;
         // An operator alert is never held back by the window or the allowances below.
@@ -262,13 +273,21 @@ export class PushModule {
           counters = { server, sender, sent: dayCount(server, "posts_day", day), charged, chargedBefore: charged };
         }
         const recipientScope = joinedOnly ? "push_joined_recipient" : PUSH_UNREAD_SCOPE;
-        const recipient = sql.rows<{ day: string; posts_day: number; uploads_day: number }>(
-          "SELECT day, posts_day, uploads_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1", recipientScope, `user:${userId}`,
+        const recipient = sql.rows<{ day: string; posts_day: number; uploads_day: number; registrations_day: number }>(
+          "SELECT day, posts_day, uploads_day, registrations_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1", recipientScope, `user:${userId}`,
         )[0];
         const received = dayCount(recipient, "posts_day", day);
         // The same row's `uploads_day` is the user's `unread` (PUSH_UNREAD_SCOPE). A push for `joined` alone
         // counts none, nor does an operator alert, which goes to admins attended or not.
         const unread = !joinedOnly && !input.alert ? dayCount(recipient, "uploads_day", day) + 1 : undefined;
+        // The count as it stands, for a registration with `unread` that this push does not count
+        // up (`joined` alone, read from the user's other counter; an alert, from this one).
+        let standing: number | undefined;
+        const standingCount = () => standing ??= recipientScope === PUSH_UNREAD_SCOPE
+          ? dayCount(recipient, "uploads_day", day)
+          : dayCount(sql.rows<{ day: string; uploads_day: number }>(
+            "SELECT day, uploads_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1", PUSH_UNREAD_SCOPE, `user:${userId}`,
+          )[0], "uploads_day", day);
         const allowed = input.alert ? rows.length : Math.max(0, Math.min(
           rows.length,
           policy.pushesPerDay - counters.sent,
@@ -277,18 +296,26 @@ export class PushModule {
         ));
         claim.skipped += rows.length - allowed;
         if (!allowed) continue;
-        for (const row of rows.slice(0, allowed)) claim.subscriptions.push({ ...pushRecord(row, userId), reasons: integerColumn(row.wake) & why, ...(unread !== undefined ? { unread } : {}) });
+        for (const row of rows.slice(0, allowed)) {
+          const wake = integerColumn(row.wake);
+          const carried = unread ?? (wake & WAKE_SCOPES.unread ? standingCount() : undefined);
+          claim.subscriptions.push({ ...pushRecord(row, userId), reasons: wake & why, ...(carried !== undefined ? { unread: carried } : {}), ...(unread !== undefined ? { counted: true as const } : {}) });
+        }
         counters.sent += allowed;
         if (!joinedOnly) counters.charged += allowed;
         woken += 1;
-        sql.updateLimitRow(sql.limitRow(recipientScope, `user:${userId}`, effective), { day, posts_day: received + allowed, ...(unread !== undefined ? { uploads_day: unread } : {}) }, effective);
+        // Every day column as of `day`, so a count from an earlier day never carries into it.
+        sql.updateLimitRow(sql.limitRow(recipientScope, `user:${userId}`, effective), {
+          day, posts_day: received + allowed, uploads_day: unread ?? dayCount(recipient, "uploads_day", day), registrations_day: dayCount(recipient, "registrations_day", day),
+        }, effective);
         sql.exec(
           "INSERT INTO push_wakes (user_id, room_id, woken_ms) VALUES (?, ?, ?) ON CONFLICT (user_id, room_id) DO UPDATE SET woken_ms = excluded.woken_ms",
           userId, input.roomId, effective,
         );
       }
       if (counters && woken) {
-        sql.updateLimitRow(counters.server, { day, posts_day: counters.sent }, effective);
+        // Its `registrations_day` counts the day's `unread` pushes that are not a message's (claimUnreadPushes).
+        sql.updateLimitRow(counters.server, { day, posts_day: counters.sent, registrations_day: dayCount(counters.server, "registrations_day", day) }, effective);
         // Untouched when only `joined` pushes went, which no sender is charged for.
         if (counters.charged !== counters.chargedBefore) sql.updateLimitRow(counters.sender, { day, posts_day: counters.charged }, effective);
       }
@@ -304,22 +331,98 @@ export class PushModule {
    * held a count; the caller runs it only when a push counted it up since
    * the user was last back, so it seldom runs.
    */
-  clearPushUnread(userId: string, now = this.core.clock.now()): void {
+  clearPushUnread(userId: string, now = this.core.clock.now()): boolean {
     this.core.ensureReady();
-    if (!this.core.config.push) return;
-    this.core.reserved("clearPushUnread", { reads: 8, writes: 8 }, false, now, (sql) => this.zeroPushUnread(sql, userId));
+    if (!this.core.config.push) return false;
+    return this.core.reserved("clearPushUnread", { reads: 8, writes: 8 }, false, now, (sql) => this.zeroPushUnread(sql, userId));
   }
 
-  /** Read first: an update is charged a write even when it changes nothing (rawExec), and most find none. */
-  zeroPushUnread(sql: Sql, userId: string): void {
+  /**
+   * Read first: an update is charged a write even when it changes nothing
+   * (rawExec), and most find none. Whether it held a count, so zeroing it
+   * is a change of the count (protocol §4.9.2, trigger `unread`).
+   */
+  zeroPushUnread(sql: Sql, userId: string): boolean {
     const key = `user:${userId}`;
     const row = sql.rows<{ uploads_day: number }>(
       "SELECT uploads_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1", PUSH_UNREAD_SCOPE, key,
     )[0];
-    if (row && integerColumn(row.uploads_day) !== 0) {
-      sql.exec("UPDATE principal_limits SET uploads_day = 0 WHERE scope = ? AND principal_key = ?", PUSH_UNREAD_SCOPE, key);
-    }
+    if (!row || integerColumn(row.uploads_day) === 0) return false;
+    sql.exec("UPDATE principal_limits SET uploads_day = 0 WHERE scope = ? AND principal_key = ?", PUSH_UNREAD_SCOPE, key);
+    return true;
   }
+
+  /**
+   * Claims the pushes for a change of a user's unread count that is not a
+   * message's (protocol §4.9.2, trigger `unread`): a moved read cursor, or
+   * the count zeroed as they came back. `rounds` pushes go to each of their
+   * live registrations with the trigger (one for each room whose read
+   * cursor it carries, or one with none), each charged, delivered or not,
+   * to the user's `unreadPushesPerRecipientDay` (the `registrations_day` of
+   * their recipient counter, PUSH_UNREAD_SCOPE, whose `uploads_day` is the
+   * count they carry), the server's `unreadPushesPerDay` (the
+   * `registrations_day` of its `push` counter) and its `pushesPerDay` (that
+   * counter's `posts_day`), not to `pushesPerRecipientDay` or any sender;
+   * past any, fewer rounds (whole rounds only) are claimed. Returns the
+   * day charged and the whole rounds left on it. With `allowed`, a registration whose
+   * endpoint it refuses (PUSH_HOSTS) is passed over. Reads the user's
+   * registration range (at most `subscriptionsPerUser` rows) and, where one
+   * has the trigger, the range again with its keys and the two counters;
+   * writes the two counters when a round is claimed. The caller asks only
+   * for users not known to hold none, so most users pay the first read
+   * once an instance. A mute or `dnd` does not hold such a push back: it
+   * carries no message (§4.9.3).
+   */
+  claimUnreadPushes(input: { userId: string; rounds: number; allowed?: (url: string) => boolean; now?: number }): UnreadPushClaim {
+    this.core.ensureReady();
+    const policy = this.core.config.push;
+    const none: UnreadPushClaim = { subscriptions: [], holds: false, unread: 0, rounds: 0 };
+    if (!policy || input.rounds < 1) return none;
+    const now = input.now ?? this.core.clock.now();
+    const cost = { reads: 16 + 2 * policy.subscriptionsPerUser, writes: 16 };
+    return this.core.reserved("claimUnreadPushes", cost, false, now, (sql): UnreadPushClaim => {
+      const effective = this.core.effectiveNow(now);
+      const live = effective - policy.pushExpiryDays * 86_400_000;
+      const range = (columns: string) => sql.rows<RawPushRow>(
+        `SELECT ${columns} FROM push_subscriptions
+         WHERE user_id = ? AND wake != 0 AND updated_ms >= ? ORDER BY updated_ms DESC LIMIT ?`,
+        input.userId, live, policy.subscriptionsPerUser,
+      ).filter((row) => (integerColumn(row.wake) & WAKE_SCOPES.unread) !== 0);
+      // Most users hold none: found without the `failure` column, so they never probe for it.
+      if (!range("wake").length) return none;
+      return sql.transaction(() => {
+        this.ensureFailureColumn(sql);
+        const held = range("url, p256dh, auth, push_id, wake, failure");
+        const rows = held.filter((row) => input.allowed?.(row.url) ?? true);
+        if (!rows.length) return { ...none, holds: held.length > 0 };
+        return this.chargeUnreadPushes(sql, input.userId, rows, input.rounds, policy, effective);
+      });
+    });
+  }
+
+  /** The counters of claimUnreadPushes, for `rows`, the user's registrations with `unread`: within its transaction. */
+  private chargeUnreadPushes(sql: Sql, userId: string, rows: RawPushRow[], asked: number, policy: PushPolicy, effective: number): UnreadPushClaim {
+    const day = dayFor(effective);
+    const recipient = sql.limitRow(PUSH_UNREAD_SCOPE, `user:${userId}`, effective);
+    const server = sql.limitRow("push", "global", effective);
+    const unread = dayCount(recipient, "uploads_day", day);
+    const spent = dayCount(recipient, "registrations_day", day);
+    const sent = dayCount(server, "posts_day", day);
+    const sentUnread = dayCount(server, "registrations_day", day);
+    const available = Math.max(0, Math.floor(Math.min(
+      policy.unreadPushesPerRecipientDay - spent,
+      policy.unreadPushesPerDay - sentUnread,
+      policy.pushesPerDay - sent,
+    ) / rows.length));
+    const rounds = Math.min(asked, available);
+    if (rounds) {
+      const pushes = rounds * rows.length;
+      sql.updateLimitRow(recipient, { day, posts_day: dayCount(recipient, "posts_day", day), uploads_day: unread, registrations_day: spent + pushes }, effective);
+      sql.updateLimitRow(server, { day, posts_day: sent + pushes, registrations_day: sentUnread + pushes }, effective);
+    }
+    return { subscriptions: rows.map((row) => pushRecord(row, userId)), holds: true, unread, rounds, day, left: available - rounds };
+  }
+
 
   /**
    * Removes all of a user's push registrations, when what they signed in

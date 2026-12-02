@@ -134,7 +134,7 @@ describe('push over the socket', () => {
 			const server = await peer.next();
 			// Before sign-in, without `joined`: only admins and mods push for it. Each kind
 			// carries its own triggers (v11; COMPAT_V10's fields are in test/compat-v10.integration.test.ts).
-			expect(server.params.push).toMatchObject({ webpush: { vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private'] } });
+			expect(server.params.push).toMatchObject({ webpush: { vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private', 'unread'] } });
 			expect(server.params.push.webpush).not.toHaveProperty('wake');
 		} finally { peer.close(); }
 	});
@@ -157,18 +157,18 @@ describe('push over the socket', () => {
 			// A regular user's sign-in sends no new server frame.
 			expect((await exchange(regular, 'me', 'me', {})).skipped.filter((frame) => frame.method === 'server')).toEqual([]);
 			// A moderator's sign-in sends one with `joined`, right after the result.
-			expect(wakeOf(await moderator.next())).toEqual(['mentions', 'replies', 'private']);
+			expect(wakeOf(await moderator.next())).toEqual(['mentions', 'replies', 'private', 'unread']);
 			expect((await request(moderator, 'auth', 'auth', { scheme: 'token', token })).result.you.user_id).toBe(moderatorId);
 			const signedInFrame = await until(moderator, (frame) => frame.method === 'server');
 			expect(signedInFrame.skipped.filter((frame) => frame.id !== undefined)).toEqual([]);
-			expect(wakeOf(signedInFrame.frame)).toEqual(['mentions', 'replies', 'private', 'joined']);
+			expect(wakeOf(signedInFrame.frame)).toEqual(['mentions', 'replies', 'private', 'joined', 'unread']);
 			// A role change sends `you`, then the server frame with the wake scopes it now has.
 			await changeRole(regularId, true);
 			const granted = await until(regular, (frame) => frame.method === 'server');
 			expect(granted.skipped.some((frame) => frame.method === 'user' && frame.params.you?.user_id === regularId)).toBe(true);
-			expect(wakeOf(granted.frame)).toEqual(['mentions', 'replies', 'private', 'joined']);
+			expect(wakeOf(granted.frame)).toEqual(['mentions', 'replies', 'private', 'joined', 'unread']);
 			await changeRole(regularId, false);
-			expect(wakeOf((await until(regular, (frame) => frame.method === 'server')).frame)).toEqual(['mentions', 'replies', 'private']);
+			expect(wakeOf((await until(regular, (frame) => frame.method === 'server')).frame)).toEqual(['mentions', 'replies', 'private', 'unread']);
 			// `ext.permissions` carries no server-specific key for it.
 			expect((await request(moderator, 'me-mod', 'me', {})).result.you.ext.permissions).not.toHaveProperty('push_joined');
 		} finally { regular.close(); moderator.close(); }
@@ -1741,6 +1741,282 @@ describe('security review fixes', () => {
 			expect(await subscriptionsOf(botId)).toHaveLength(1);
 			expect((await request(peer, 'bot-again', 'command', { body: { text: '/invite-bot' } })).result).toEqual({});
 			expect(await subscriptionsOf(botId)).toEqual([]);
+		} finally { peer.close(); }
+	});
+});
+
+describe('push trigger unread and read cursors (§4.9.2, §4.9.3)', () => {
+	type Coalesce = { unreadCoalesceMs: number; unreadPushes: Map<string, unknown> };
+	/** The UnreadPushMark on each of a user's connections. */
+	const marksOf = (userId: string) => runInDurableObject(stub(), (_instance, state) => state.getWebSockets()
+		.map((socket) => socket.deserializeAttachment() as { userId?: string; closing?: boolean; unreadPush?: { next?: number; none?: true; day?: string; left?: number } })
+		.filter((attachment) => attachment.userId === userId && !attachment.closing).map((attachment) => attachment.unreadPush));
+	/** As hibernation does: forgets every `unread` push in memory (none is waiting when this is called). */
+	const forgetMemory = () => runInDurableObject(stub(), (instance) => { (instance as unknown as Coalesce).unreadPushes.clear(); });
+	/** Counts the claims of `unread` pushes the store is asked for, from now. */
+	const countClaims = () => runInDurableObject(stub(), (instance) => {
+		const push = (instance as unknown as Runtime).store.push! as { claimUnread: (...args: unknown[]) => unknown; claims?: number };
+		const original = push.claimUnread;
+		const counted = { calls: 0 };
+		(globalThis as { unreadClaims?: typeof counted }).unreadClaims = counted;
+		push.claimUnread = (...args: unknown[]) => { counted.calls += 1; return original.apply(push, args); };
+		return () => { push.claimUnread = original; };
+	});
+	const claimsCounted = () => (globalThis as { unreadClaims?: { calls: number } }).unreadClaims?.calls ?? 0;
+	const setCoalesce = (ms: number) => runInDurableObject(stub(), (instance) => { (instance as unknown as Coalesce).unreadCoalesceMs = ms; });
+	const setActivity = (on: boolean) => runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).config.activityEnabled = on; });
+	const payloadOf = async (push: Push, browser: TestBrowser) => JSON.parse((await decryptPush(push.body, browser)).plaintext);
+	afterEach(async () => {
+		await setActivity(false);
+		await setCoalesce(POLICY.unreadCoalesceSeconds * 1_000);
+	});
+
+	it('advertises unread, and pushes a registration that only unread selects the count without the message, at Urgency normal', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('ualice'), unique('ubob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			const browser = await subscribe(bob, 'ubrowser', 'browser', ['mentions']);
+			const relay = await subscribe(bob, 'urelay', 'relay', ['unread']);
+			const both = await subscribe(bob, 'uboth', 'both', ['mentions', 'unread']);
+			expect((await subscriptionsOf(bobId)).map((row) => row.wake).sort()).toEqual([['mentions'], ['mentions', 'unread'], ['unread']]);
+			await setIdle(bob, true);
+			const posted = await post(alice, 'mention', { room_id: 'general', body: { text: 'hi', mentions: [bobId] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(3), { timeout: 5_000 });
+			const of = (url: string) => pushes.find((push) => push.url === url)!;
+			// The registration only `unread` selects: the count, no message, normal urgency.
+			expect(await payloadOf(of(relay.url), relay.browser)).toEqual({ push_id: 'relay', unread: 1 });
+			expect(of(relay.url).headers.get('urgency')).toBe('normal');
+			// The message's own triggers: the message with the count, high urgency, as before.
+			for (const [sub, pushId] of [[browser, 'browser'], [both, 'both']] as const) {
+				const payload = await payloadOf(of(sub.url), sub.browser);
+				expect(payload).toMatchObject({ push_id: pushId, unread: 1, message: { message_id: posted.result.message_id } });
+				expect(of(sub.url).headers.get('urgency')).toBe('high');
+			}
+			// Charged as the message's pushes: three to the recipient.
+			const received = await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec(
+				"SELECT posts_day FROM principal_limits WHERE scope = 'push_recipient' AND principal_key = ?", `user:${bobId}`).one().posts_day);
+			expect(received).toBe(3);
+			// Back: the count goes to 0, pushed to the registrations with `unread`, with no read cursor.
+			pushes.length = 0;
+			await setIdle(bob, false);
+			await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 5_000 });
+			expect(await payloadOf(of(relay.url), relay.browser)).toEqual({ push_id: 'relay', unread: 0 });
+			expect(await payloadOf(of(both.url), both.browser)).toEqual({ push_id: 'both', unread: 0 });
+		} finally { alice.close(); bob.close(); }
+	});
+
+	it('pushes a moved read cursor with read and the count to unread registrations only, attended or not', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('ralice'), unique('rbob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			await setActivity(true);
+			const browser = await subscribe(bob, 'rbrowser', 'browser', ['mentions', 'replies']);
+			const relay = await subscribe(bob, 'rrelay', 'relay', ['mentions', 'unread']);
+			await setIdle(bob, true);
+			await post(alice, 'mention', { room_id: 'general', body: { text: 'hi', mentions: [bobId] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 5_000 });
+			expect((await payloadOf(pushes.find((push) => push.url === relay.url)!, relay.browser)).unread).toBe(1);
+			pushes.length = 0;
+			await setCoalesce(300);
+			// A read cursor: the count goes to 0 with it, and the zeroing and the read go as one push, to the unread registration alone.
+			const read = (await post(alice, 'plain', { room_id: 'general', body: { text: 'plain' } })).result.message_id;
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: read } });
+			await vi.waitFor(() => expect(pushes.length).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			expect(pushes.map((push) => push.url)).toEqual([relay.url]);
+			expect(await payloadOf(pushes[0], relay.browser)).toEqual({ push_id: 'relay', unread: 0, read: { room_id: 'general', read_message_id: read } });
+			expect(pushes[0].headers.get('urgency')).toBe('normal');
+			// Attended, the count already 0: a read cursor that changes no count is pushed all the same (§4.9.2).
+			await setIdle(bob, false);
+			const later = (await post(alice, 'later', { room_id: 'general', body: { text: 'later' } })).result.message_id;
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: later } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 5_000 });
+			expect(await payloadOf(pushes[1], relay.browser)).toEqual({ push_id: 'relay', unread: 0, read: { room_id: 'general', read_message_id: later } });
+			// Charged to the user's own allowance for such pushes, not the one their mentions use.
+			const row = await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec(
+				"SELECT posts_day, registrations_day FROM principal_limits WHERE scope = 'push_recipient' AND principal_key = ?", `user:${bobId}`).one());
+			expect({ posts: Number(row.posts_day), unreadPushes: Number(row.registrations_day) }).toEqual({ posts: 2, unreadPushes: 2 });
+			// A user with no registration that has `unread` is found once, marked on their connections (so hibernation
+			// forgets nothing), and then costs a read cursor nothing, until they register one.
+			const carolId = unique('rcarol');
+			const carol = await signedIn(carolId);
+			try {
+				await subscribe(carol, 'rcarol', 'carol', ['mentions']);
+				carol.send({ method: 'activity', params: { room_id: 'general', read_message_id: read } });
+				await vi.waitFor(async () => expect(await marksOf(carolId)).toEqual([{ none: true }]));
+				await forgetMemory();
+				const restore = await countClaims();
+				try {
+					carol.send({ method: 'activity', params: { room_id: 'general', read_message_id: later } });
+					await new Promise((resolve) => setTimeout(resolve, 200));
+					expect(claimsCounted()).toBe(0);
+					await subscribe(carol, 'rcarol-relay', 'carol-relay', ['unread']);
+					expect(await marksOf(carolId)).toEqual([undefined]);
+				} finally { await runInDurableObject(stub(), () => restore()); }
+			} finally { carol.close(); }
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			expect(pushes).toHaveLength(2);
+		} finally { alice.close(); bob.close(); }
+	});
+
+	it('coalesces a grinding reader: one push at once, then after the wait the latest cursor of each room, none skipped', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('galice'), unique('gbob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			await setActivity(true);
+			await setCoalesce(1_500);
+			const relay = await subscribe(bob, 'grelay', 'relay', ['unread']);
+			const thread = (await request(alice, 'thread', 'room_set', { parent_room_id: 'general', title: 'Grind' })).result.room_id as string;
+			expect((await request(bob, 'join', 'room_join', { room_id: thread })).error).toBeUndefined();
+			const ids: string[] = [];
+			for (let index = 0; index < 5; index++) ids.push((await post(alice, `m${index}`, { room_id: index === 3 ? thread : 'general', body: { text: `m${index}` } })).result.message_id);
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[0] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(1), { timeout: 5_000 });
+			const started = Date.now();
+			// Within the wait: three moves in general, one in the thread.
+			for (const [room, id] of [['general', ids[1]], ['general', ids[2]], [thread, ids[3]], ['general', ids[4]]] as const) {
+				bob.send({ method: 'activity', params: { room_id: room, read_message_id: id } });
+			}
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			expect(pushes).toHaveLength(1);
+			await vi.waitFor(() => expect(pushes).toHaveLength(3), { timeout: 5_000 });
+			expect(Date.now() - started).toBeGreaterThanOrEqual(800);
+			const reads = await Promise.all(pushes.map(async (push) => (await payloadOf(push, relay.browser)).read));
+			// The intermediate counts and cursors of a room are skipped; no room's latest is.
+			expect(reads).toEqual([
+				{ room_id: 'general', read_message_id: ids[0] },
+				{ room_id: thread, read_message_id: ids[3] },
+				{ room_id: 'general', read_message_id: ids[4] },
+			]);
+			await new Promise((resolve) => setTimeout(resolve, 1_800));
+			expect(pushes).toHaveLength(3);
+		} finally { alice.close(); bob.close(); }
+	}, 15_000);
+
+	it('stops pushing a user\'s read cursors once their allowance for them is spent, and costs no SQL for the rest of the day', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('salice'), unique('sbob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			await setActivity(true);
+			await setCoalesce(0);
+			await subscribe(bob, 'srelay', 'relay', ['unread']);
+			// One push left of the user's allowance.
+			await runInDurableObject(stub(), (_instance, state) => {
+				const day = new Date().toISOString().slice(0, 10);
+				state.storage.sql.exec(
+					"INSERT INTO principal_limits (scope, principal_key, level, level_ms, day, posts_day, registrations_day, uploads_day, updated_ms) VALUES ('push_recipient', ?, 0, 0, ?, 0, ?, 0, ?)",
+					`user:${bobId}`, day, POLICY.unreadPushesPerRecipientDay - 1, Date.now());
+			});
+			const ids: string[] = [];
+			for (let index = 0; index < 3; index++) ids.push((await post(alice, `s${index}`, { room_id: 'general', body: { text: `s${index}` } })).result.message_id);
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[0] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(1), { timeout: 5_000 });
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[1] } });
+			// Spent, marked on the connection with the store's day: hibernation forgets nothing, and no claim follows.
+			await vi.waitFor(async () => expect((await marksOf(bobId))[0]).toMatchObject({ left: 0, day: new Date().toISOString().slice(0, 10) }));
+			await forgetMemory();
+			const restore = await countClaims();
+			try {
+				bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[2] } });
+				await new Promise((resolve) => setTimeout(resolve, 200));
+				expect(claimsCounted()).toBe(0);
+			} finally { await runInDurableObject(stub(), () => restore()); }
+			expect(pushes).toHaveLength(1);
+		} finally { alice.close(); bob.close(); }
+	});
+
+	it('keeps the wait across hibernation: a read soon after a push waits out the window, not pushed at once', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('halice'), unique('hbob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			await setActivity(true);
+			await setCoalesce(1_500);
+			await subscribe(bob, 'hrelay', 'relay', ['unread']);
+			const ids: string[] = [];
+			for (let index = 0; index < 2; index++) ids.push((await post(alice, `h${index}`, { room_id: 'general', body: { text: `h${index}` } })).result.message_id);
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[0] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(1), { timeout: 5_000 });
+			// Nothing waits, so no timer: hibernation would forget memory. The connection keeps when the next may go.
+			const [mark] = await marksOf(bobId);
+			expect(mark?.next).toBeGreaterThan(Date.now());
+			await forgetMemory();
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: ids[1] } });
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			expect(pushes).toHaveLength(1);
+			await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 5_000 });
+		} finally { alice.close(); bob.close(); }
+	}, 15_000);
+
+	it('pushes no cursor of a room the user has not joined, and sends a count alone with a Topic, a read without', async () => {
+		const pushes = capturePushes();
+		const [aliceId, bobId] = [unique('talice'), unique('tbob')];
+		const alice = await signedIn(aliceId);
+		const bob = await signedIn(bobId);
+		try {
+			await setActivity(true);
+			await setCoalesce(0);
+			const relay = await subscribe(bob, 'trelay', 'relay', ['unread']);
+			await setIdle(bob, true);
+			// A count up alone: Topic, so a later count replaces it at the push service.
+			await post(alice, 'mention', { room_id: 'general', body: { text: 'hi', mentions: [bobId] } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(1), { timeout: 5_000 });
+			expect(pushes[0].headers.get('topic')).toBe('unread');
+			// A thread Bob has not joined: its cursor is not pushed (nor kept), only the count that came back to 0, with its Topic.
+			const thread = (await request(alice, 'thread', 'room_set', { parent_room_id: 'general', title: 'Unjoined' })).result.room_id as string;
+			const inThread = (await post(alice, 'in-thread', { room_id: thread, body: { text: 'x' } })).result.message_id;
+			bob.send({ method: 'activity', params: { room_id: thread, read_message_id: inThread } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 5_000 });
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(pushes).toHaveLength(2);
+			expect(await payloadOf(pushes[1], relay.browser)).toEqual({ push_id: 'relay', unread: 0 });
+			expect(pushes[1].headers.get('topic')).toBe('unread');
+			// A joined room's cursor: pushed with `read`, and no Topic, so each room's arrives.
+			const inGeneral = (await post(alice, 'in-general', { room_id: 'general', body: { text: 'y' } })).result.message_id;
+			bob.send({ method: 'activity', params: { room_id: 'general', read_message_id: inGeneral } });
+			await vi.waitFor(() => expect(pushes).toHaveLength(3), { timeout: 5_000 });
+			expect((await payloadOf(pushes[2], relay.browser)).read).toEqual({ room_id: 'general', read_message_id: inGeneral });
+			expect(pushes[2].headers.get('topic')).toBeNull();
+		} finally { alice.close(); bob.close(); }
+	});
+});
+
+describe('push_unregister by kind (§4.9.1)', () => {
+	it('removes all of the user\'s web push registrations by kind; with url, kind is ignored; neither is invalid_params', async () => {
+		const userId = unique('unkind');
+		const peer = await signedIn(userId);
+		try {
+			const [first, second, third] = [await subscribe(peer, 'k1'), await subscribe(peer, 'k2'), await subscribe(peer, 'k3')];
+			// With url, the one registration goes, whatever kind says.
+			expect((await request(peer, 'url-wins', 'push_unregister', { url: first.url, kind: 'webhook' })).result).toEqual({});
+			expect((await subscriptionsOf(userId)).map((row) => row.url).sort()).toEqual([second.url, third.url].sort());
+			// Neither: invalid_params, nothing removed.
+			const neither = await request(peer, 'neither', 'push_unregister', {});
+			expect(neither.error.code).toBe(-32602);
+			expect(neither.error.message).toBe('push_unregister needs url, or kind to remove all of that kind');
+			expect(await subscriptionsOf(userId)).toHaveLength(2);
+			// A kind the user holds none of (or this server does not offer) removes nothing.
+			expect((await request(peer, 'no-webhooks', 'push_unregister', { kind: 'webhook' })).result).toEqual({});
+			expect((await request(peer, 'relay', 'push_unregister', { kind: 'relay' })).result).toEqual({});
+			expect(await subscriptionsOf(userId)).toHaveLength(2);
+			// The kind: all of the user's web push registrations, and only theirs.
+			const otherId = unique('unkindother');
+			const other = await signedIn(otherId);
+			try {
+				await subscribe(other, 'kother');
+				expect((await request(peer, 'by-kind', 'push_unregister', { kind: 'webpush' })).result).toEqual({});
+				expect(await subscriptionsOf(userId)).toEqual([]);
+				expect(await subscriptionsOf(otherId)).toHaveLength(1);
+			} finally { other.close(); }
 		} finally { peer.close(); }
 	});
 });

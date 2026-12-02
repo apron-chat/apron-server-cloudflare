@@ -221,11 +221,12 @@ export class ReadsModule {
   statusInputs(userId: string, now = this.core.clock.now()): StatusInputRecord {
     this.core.ensureReady();
     return this.core.reserved("statusInputs", { reads: 16 + 2 * MAX_ROOM_MUTES_PER_USER, writes: 8 }, false, now, (sql) => {
-      if (this.core.config.push) this.pushes.zeroPushUnread(sql, userId);
+      const zeroed = !!this.core.config.push && this.pushes.zeroPushUnread(sql, userId);
       const effective = this.core.effectiveNow(now);
       const row = this.userStatusRow(sql, userId);
       const until = row?.mute_until_ms ?? 0;
       return {
+        ...(zeroed ? { unreadZeroed: true as const } : {}),
         choice: row?.status ?? "online",
         ...(until > effective ? { muteUntil: until } : {}),
         roomMutes: this.roomMuteRows(sql, userId).filter((mute) => mute.untilMs > effective),

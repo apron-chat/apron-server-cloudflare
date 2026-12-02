@@ -83,11 +83,13 @@ import {
 	type LiveEntry,
 	type MessageSnapshot,
 	type PushCandidate,
+	type PushSubscriptionRecord,
 	type RoomRecord,
 	type StatusInputRecord,
 	type StoreConfig,
 	type StoreMutationInput,
 	type StoreMutationResult,
+	type UnreadPushClaim,
 	type StoreHistoryResult,
 	type StoredServerMetadata,
 	type UploadFinish,
@@ -125,6 +127,7 @@ import {
 	seenStands,
 	type StoredCredential,
 	type StoredIdentity,
+	MESSAGE_WAKE,
 	WAKE_SCOPES,
 } from "./domain";
 import { arity, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, requiredUserId, roomIdArgs, stripMention, userIdArg, usageError, type InviteUses, type IssuableUserId, type PasskeyNumber, type RoomIdArg, type UserIdArg } from "./commands/args";
@@ -395,6 +398,13 @@ interface ConnectionAttachment {
 	 */
 	unreadOwed?: true;
 	/**
+	 * What its user's `unread` pushes that are not a message's
+	 * (noteUnreadChange) need to remember across hibernation, the same on
+	 * all their connections (setUnreadMark): no timer is left once nothing
+	 * waits, so memory would forget it.
+	 */
+	unreadPush?: UnreadPushMark;
+	/**
 	 * Read cursors (§4.6) this connection sent for rooms its registered user
 	 * joined and has not yet written (Store.saveReadCursors): room to
 	 * `read_message_id`, at most MAX_ATTACHED_ROOMS. Kept here, so they
@@ -518,6 +528,46 @@ function stillMentioned(message: MessageSnapshot, userId: string, reasons: numbe
 
 /** A held wake standing by in a release (PendingWake.others): its message, room, and the user's reasons for it. */
 type HeldOther = [messageId: string, roomId: string, reasons: number];
+
+/**
+ * A user's pushes for changes of their unread count that are not a
+ * message's (§4.9.2, trigger `unread`), coalesced (noteUnreadChange).
+ */
+interface UnreadPushes {
+	/** Until then a change waits: the last push went less than `unreadCoalesceSeconds` before. */
+	next: number;
+	/** The latest read cursor (§4.6) still to push of each room, the longest waiting first: a room's latest is not skipped. */
+	reads: Map<string, string>;
+	/** Most rooms `reads` keeps: the whole rounds still claimable today, at most MAX_UNREAD_READS; past it, the oldest goes. */
+	cap: number;
+	timer?: ReturnType<typeof setTimeout>;
+}
+/**
+ * What a user's `unread` pushes keep on each of their connections
+ * (ConnectionAttachment.unreadPush), so it survives hibernation: `next`,
+ * until when a change waits; `none`, they were found to hold no live
+ * registration with the trigger; `day` and `left`, the store's UTC day the
+ * last claim charged and the whole rounds still claimable on it (0: spent).
+ */
+interface UnreadPushMark {
+	next?: number;
+	none?: true;
+	day?: string;
+	left?: number;
+}
+/** Users whose `unread` pushes wait in memory at once (unreadPushes); past it, the oldest waiting are dropped. */
+const MAX_UNREAD_USERS = 4_096;
+/** Rooms' read cursors one `unread` push takes at most, one push round each; the rest go after the next wait. */
+const UNREAD_READS_PER_PUSH = 4;
+/** Rooms' read cursors that wait for a user at most (UnreadPushes.cap). */
+const MAX_UNREAD_READS = 32;
+/**
+ * The `Topic` (RFC 8030 section 5.4) of a push that carries only a count
+ * (no `message`, no `read`): the push service keeps one such push per
+ * registration while undelivered, the newest, so counts never land out of
+ * order. A push with `read` has none: each room's must arrive.
+ */
+const UNREAD_TOPIC = "unread";
 
 /** A message's wake waiting `pushDelaySeconds` to push: the users still to consider, with their wake reasons. */
 interface PendingWake {
@@ -1453,6 +1503,7 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 			...throttleState(attachment),
 			...(attachment.wakeJoined === true ? { wakeJoined: true } : {}),
 			...(attachment.unreadOwed === true ? { unreadOwed: true } : {}),
+			...(unreadPushMark(attachment.unreadPush) ?? {}),
 			...(attachment.closing ? { closing: true } : {}),
 		};
 	} catch {
@@ -1569,6 +1620,18 @@ const ATTACHMENT_OVERFLOW_REASON = "Connection state too large; reconnect";
  * close every connection on the server. One connection's state is that
  * connection's problem alone.
  */
+/** An attachment's `unreadPush` as written (setUnreadMark), or undefined where it holds none or something else. */
+function unreadPushMark(value: unknown): { unreadPush: UnreadPushMark } | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const held = value as Record<string, unknown>;
+	const mark: UnreadPushMark = {
+		...(Number.isSafeInteger(held.next) ? { next: held.next as number } : {}),
+		...(held.none === true ? { none: true as const } : {}),
+		...(typeof held.day === "string" && DAY_PATTERN.test(held.day) && Number.isSafeInteger(held.left) ? { day: held.day, left: held.left as number } : {}),
+	};
+	return Object.keys(mark).length ? { unreadPush: mark } : undefined;
+}
+
 function writeAttachment(socket: WebSocketConnection, attachment: ConnectionAttachment): boolean {
 	const bytes = utf8Bytes(JSON.stringify(attachment));
 	if (bytes <= ATTACHMENT_SAFETY_BYTES || attachment.closing) {
@@ -2209,6 +2272,8 @@ function triggersParam(params: Record<string, unknown>, compatV10: boolean): { m
 	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: `a trigger name in ${field} is at most 64 characters` } satisfies ProtocolError;
 	let mask = 0;
 	for (const entry of value as string[]) if (Object.hasOwn(WAKE_SCOPES, entry)) mask |= WAKE_SCOPES[entry as keyof typeof WAKE_SCOPES];
+	// compat_v10: version 10 had no `unread`, so its `wake` keeps version 10's meaning without it.
+	if (field === "wake") mask &= MESSAGE_WAKE;
 	return { mask, field };
 }
 
@@ -2256,6 +2321,16 @@ export function pushPayload(message: MessageSnapshot, pushId?: string, unread?: 
 	const minimal = envelope({ message_id: message.message_id, room_id: message.room_id, from: { user_id: message.from.user_id } });
 	if (utf8Bytes(minimal) > MAX_PUSH_PAYLOAD_BYTES) throw new Error("push payload exceeds MAX_PUSH_PAYLOAD_BYTES");
 	return minimal;
+}
+
+/**
+ * What a push carries that only the trigger `unread` selects (§4.9.3): the
+ * envelope `{push_id?, unread, read?}`, with no `message`, and `read`, the
+ * read cursor, when it is for one moved (§4.6). Its IDs are bounded, so it
+ * always fits MAX_PUSH_PAYLOAD_BYTES.
+ */
+export function unreadPayload(pushId: string | undefined, unread: number, read?: { room_id: string; read_message_id: string }): string {
+	return jsonString({ ...(pushId !== undefined ? { push_id: pushId } : {}), unread, ...(read ? { read } : {}) });
 }
 
 // Browsers hide failed WebSocket handshake responses. An explicit, read-only
@@ -3148,6 +3223,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private readonly pendingWakes = new Set<PendingWake>();
 	/** Pushes claimed with an `unread` by this instance, so a sign-in can tell whether one came while it read (afterSignIn). */
 	private unreadClaims = 0;
+	/**
+	 * Each user's pushes for changes of their unread count that are not a
+	 * message's (trigger `unread`, §4.9.2), waiting out
+	 * `unreadCoalesceSeconds` (noteUnreadChange), in memory, only while
+	 * their timer is pending (what must outlast it is on the connections,
+	 * UnreadPushMark): one lost with the instance is not pushed. At most
+	 * MAX_UNREAD_USERS.
+	 */
+	private readonly unreadPushes = new Map<string, UnreadPushes>();
+	/** The wait between a user's `unread` pushes: `unreadCoalesceSeconds`, shortened by tests. */
+	private unreadCoalesceMs = (PUSH_POLICY?.unreadCoalesceSeconds ?? 60) * 1_000;
 	/** The earliest alarm time asked for (askPresenceAlarm), rounded, kept for a sign-in to ask again. */
 	private presenceAlarmDue = Number.POSITIVE_INFINITY;
 	/** While the alarm handler runs, which sets the next alarm itself when done. */
@@ -3828,9 +3914,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const webpush: Record<string, unknown> = { vapid_key: this.config.push.publicKey, triggers };
 			push.webpush = webpush;
 			// compat_v10: version 10's names, `webpush.key` and the top-level `wake`, for clients that still read them.
+			// Version 10 had no `unread`, so its `wake` lists the message triggers only.
 			if (this.config.compatV10) {
 				webpush.key = this.config.push.publicKey;
-				push.wake = triggers;
+				push.wake = triggers.filter((trigger) => trigger !== "unread");
 			}
 		}
 		if (this.webhookSigning) {
@@ -6513,6 +6600,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const latest = connectionAttachment(socket) ?? attachment;
 		if (!latest.rooms?.includes(roomId)) return;
+		// Pushed with the read cursor to their registrations with `unread` (§4.9.3), so their other devices close what it read:
+		// only a room they joined, whose cursor the store keeps, so the rooms that wait are bounded by their memberships.
+		this.noteUnreadChange(identity.user_id, { roomId, messageId: read });
 		const holding = !latest.reads;
 		latest.reads = { ...latest.reads, [roomId]: read };
 		if (now - (latest.readsAt ?? 0) >= READ_CURSOR_FLUSH_MS || Object.keys(latest.reads).length > MAX_ATTACHED_READS) this.flushReads(latest, now, socket);
@@ -6784,7 +6874,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private prepareStatus(socket: WebSocketConnection, stored?: SignInStatus): void {
 		const state = connectionAttachment(socket);
 		if (!state) return;
-		for (const key of ["choice", "muteUntil", "roomMuteNext", "seen", "pres", "held", "unreadOwed"] as const) delete state[key];
+		for (const key of ["choice", "muteUntil", "roomMuteNext", "seen", "pres", "held", "unreadOwed", "unreadPush"] as const) delete state[key];
 		if (state.tier === "registered" && stored) {
 			applyStatusInputs(state, stored);
 			const kept = keptSeen([{ state }, ...this.liveStatesOf(state.userId!).filter((peer) => peer.socket !== socket)]);
@@ -6817,6 +6907,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			writeAttachment(socket, signedIn);
 			if (active) this.recordActive(active);
 		}
+		// The sign-in zeroed a count (readStatusInputs): a change the trigger `unread` selects (§4.9.2).
+		if (stored?.unreadZeroed && signedIn?.userId) this.noteUnreadChange(signedIn.userId);
 		this.syncServer(socket);
 		this.sendMutesInEffect(socket, stored);
 		this.presenceSignedIn(socket);
@@ -7798,19 +7890,34 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return;
 		}
 		const state = push.register({ userId: current.userId, url, p256dh: base64UrlEncode(p256dh), auth: base64UrlEncode(auth), ...(pushId !== undefined ? { pushId } : {}), ...(wake !== undefined ? { wake } : {}), now: nowMs() });
+		// They hold one with `unread` now: no longer marked as holding none (noteUnreadChange).
+		if (wake !== undefined && wake & WAKE_SCOPES.unread) {
+			const { none: _none, ...mark } = this.unreadMark(current.userId);
+			this.setUnreadMark(current.userId, mark);
+		}
 		// One registration a user and url (§4.9.1): a webhook of the same url gives way (no SQL when there is none).
 		if (this.store.webhooks?.remove({ userId: current.userId, url, now: nowMs() })) this.webhookRemoved(current.userId);
 		this.reply(socket, request, state);
 	}
 
 	/**
-	 * `push_unregister` (§4.9): removes the user's own registration of `url`;
-	 * an unknown one is already gone, as is one too long to have been
-	 * registered, which is answered without SQL.
+	 * `push_unregister` (§4.9.1): with `url`, removes the user's own
+	 * registration of it, whatever `kind` says; an unknown one is already
+	 * gone, as is one too long to have been registered, which is answered
+	 * without SQL. Without `url`, `kind` removes all of the user's
+	 * registrations of that kind (removePushRegistrationsOfKind); a kind
+	 * this server does not offer has none, so nothing goes. Neither is
+	 * `invalid_params`, so a forgotten `url` never removes everything.
 	 */
 	private handlePushUnregister(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): void {
 		if (!identityOf(attachment)) throw { name: "denied", message: "Authenticate first" } satisfies ProtocolError;
 		if (attachment.tier !== "registered") throw { name: "denied", message: "Sign in to receive push notifications" } satisfies ProtocolError;
+		if (request.params.url === undefined) {
+			if (request.params.kind === undefined) throw { name: "invalid_params", message: "push_unregister needs url, or kind to remove all of that kind" } satisfies ProtocolError;
+			this.removePushRegistrationsOfKind(attachment.userId!, requiredString(request.params, "kind"));
+			this.reply(socket, request, {});
+			return;
+		}
 		const sent = requiredString(request.params, "url");
 		// A url longer than registration takes was never registered: unregistering an unknown url succeeds (§4.9).
 		if (utf8Bytes(sent) > MAX_PUSH_URL_BYTES) {
@@ -7828,6 +7935,30 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private removePushRegistrations(userId: string, url: string): void {
 		this.store.push?.remove({ userId, url, now: nowMs() });
 		if (this.store.webhooks?.remove({ userId, url, now: nowMs() })) this.webhookRemoved(userId);
+	}
+
+	/**
+	 * `push_unregister` with `kind` and no `url` (§4.9.1): removes all of the
+	 * user's registrations of that kind. `webpush`: one delete of the user's
+	 * range (Push.clearSubscriptions). `webhook`: each of theirs, read from
+	 * memory (no SQL when they hold none), as removing one does: their calls
+	 * waiting in memory are dropped, a verification still being tried stops
+	 * at its next check (it finds the registration gone), and connections
+	 * signed in with a call's token are closed (webhookRemoved). Any other
+	 * kind removes nothing.
+	 */
+	private removePushRegistrationsOfKind(userId: string, kind: string): void {
+		const now = nowMs();
+		if (kind === "webpush" && this.store.push) {
+			this.store.push.clearSubscriptions(userId, now);
+			this.setUnreadMark(userId, { ...this.unreadMark(userId), none: true });
+			return;
+		}
+		const webhooks = this.store.webhooks;
+		if (kind !== "webhook" || !webhooks) return;
+		let removed = false;
+		for (const hook of webhooks.of(userId, now)) removed = webhooks.forget({ userId, endpointId: hook.endpointId, now }) || removed;
+		if (removed) this.webhookRemoved(userId);
 	}
 
 	// Push kind `webhook` (§4.9.4). A bot registers a public https URL with
@@ -7874,7 +8005,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private registerWebhook(webhooks: Webhooks, userId: string, params: Record<string, unknown>, server: string): { hook: WebhookRecord; verify: boolean } {
 		const sent = requiredString(params, "url");
 		const requested = triggersParam(params, this.config.compatV10);
-		const triggers = requested?.mask ?? DEFAULT_WEBHOOK_TRIGGERS;
+		// `unread` is web push's (§4.9.2): ignored here, as triggers the kind does not offer are.
+		const triggers = requested ? requested.mask & MESSAGE_WAKE : DEFAULT_WEBHOOK_TRIGGERS;
 		if (triggers === 0) throw { name: "invalid_params", message: `${requested!.field} selects no trigger this server supports for webhooks` } satisfies ProtocolError;
 		const mode = optionalString(params, "mode") ?? "full";
 		if (!WEBHOOK_MODES.includes(mode as WebhookMode)) throw { name: "invalid_params", message: `mode must be one of ${WEBHOOK_MODES.join(", ")}` } satisfies ProtocolError;
@@ -9070,8 +9202,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const push = this.store.push;
 		if (!push || state.tier !== "registered" || !userId) return;
 		if (!state.unreadOwed && !this.connectionsOf(userId).some((peer) => connectionAttachment(peer)?.unreadOwed)) return;
+		let zeroed: boolean;
 		try {
-			push.clearUnread(userId, nowMs());
+			zeroed = push.clearUnread(userId, nowMs());
 		} catch (error) {
 			console.warn(JSON.stringify({ event: "push_unread_clear_failed", reason: errorToProtocol(error).message }));
 			return;
@@ -9079,6 +9212,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// The caller's copy too, so writing it back does not owe it again.
 		delete state.unreadOwed;
 		this.markUnreadOwed(userId, false);
+		// The count went to 0: a change the trigger `unread` selects (§4.9.2).
+		if (zeroed) this.noteUnreadChange(userId);
 	}
 
 	/** Sets or clears `unreadOwed` on all of a user's connections: attachments only. */
@@ -9492,39 +9627,206 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		if (claimed.skipped) console.warn(JSON.stringify({ event: "push_allowance_reached", skipped: claimed.skipped }));
 		// Their `unread` counted up: the next time they come back zeroes it again.
-		const counted = new Set(claimed.subscriptions.filter((subscription) => subscription.unread !== undefined).map((subscription) => subscription.userId));
+		const counted = new Set(claimed.subscriptions.filter((subscription) => subscription.counted).map((subscription) => subscription.userId));
 		for (const userId of counted) this.markUnreadOwed(userId, true);
 		this.unreadClaims += counted.size;
-		if (claimed.subscriptions.length) this.ctx.waitUntil(this.deliverPushes(push, claimed.subscriptions, message, vapid, policy.ttlSeconds));
+		if (claimed.subscriptions.length) {
+			const payloads = new Map<string, string>();
+			const payloadFor = (subscription: ClaimedPush): string => {
+				// A registration only its trigger `unread` selects gets the count without the message (§4.9.3).
+				const countOnly = subscription.reasons === 0;
+				const key = JSON.stringify([subscription.pushId ?? null, subscription.unread ?? null, countOnly]);
+				let payload = payloads.get(key);
+				if (payload === undefined) payloads.set(key, payload = countOnly ? unreadPayload(subscription.pushId, subscription.unread ?? 0) : pushPayload(message, subscription.pushId, subscription.unread));
+				return payload;
+			};
+			// Mentions, replies and private rooms are messages for this user, so
+			// `high`; one pushed only for `joined`, or with no message, is `normal` (§4.9.3).
+			const sends = claimed.subscriptions.map((subscription) => ({
+				subscription, payload: payloadFor(subscription), urgency: subscription.reasons === 0 || subscription.reasons === WAKE_SCOPES.joined ? "normal" as const : "high" as const,
+				// A count alone replaces one not yet delivered (RFC 8030 Topic), so an older count never lands after it.
+				...(subscription.reasons === 0 ? { topic: UNREAD_TOPIC } : {}),
+			}));
+			this.ctx.waitUntil(this.deliverPushes(push, sends, vapid, policy.ttlSeconds));
+		}
 		return claimed.subscriptions.length > 0 || claimed.skipped > 0;
 	}
 
 	/**
-	 * Pushes a message to each registration at once, each payload carrying
-	 * that registration's `push_id` and its user's `unread` (the sender was
-	 * charged for each when it was claimed), and forgets those whose push service says they are gone
-	 * (404 or 410) or refuses this server's key (403). Any other failure is
-	 * logged, and the push is lost, not retried: given up at once, so the
-	 * registration is `failing` with why (§4.9.1) until a push to it
-	 * succeeds (Push.noteDeliveries, written only on a change).
+	 * Notes a change of a user's unread count that is not a message's
+	 * (§4.9.2, trigger `unread`): the count zeroed as they came back, or,
+	 * with `read`, their read cursor in a room they joined moved (§4.6),
+	 * which the push carries (§4.9.3). Pushed to their registrations with
+	 * the trigger whatever their attendance, mute or `dnd` (such a push
+	 * carries no message; the read itself shows them back), and without the
+	 * message wakes' wait. Coalesced per user: the first goes at once (after
+	 * the frame that made it, so a read and the zeroing it caused go as
+	 * one), and each next only once `unreadCoalesceSeconds` has passed since
+	 * the last (`next`, kept on their connections, so hibernation does not
+	 * reset it), with the count as it is then (servers MAY skip changes) and
+	 * the latest read cursor of each room moved meanwhile: one push round a
+	 * room, at most UNREAD_READS_PER_PUSH a time, the rest after the next
+	 * wait; at most as many rooms wait as rounds are left today (and
+	 * MAX_UNREAD_READS), the oldest going past that. Memory and attachments
+	 * only, so a moved cursor costs no SQL; a user marked as holding no such
+	 * registration, or whose pushes are spent for the day, is not even kept.
 	 */
-	private async deliverPushes(push: Push, subscriptions: readonly ClaimedPush[], message: MessageSnapshot, vapid: VapidKeys, ttlSeconds: number): Promise<void> {
-		const payloads = new Map<string, string>();
-		const payloadFor = (pushId: string | undefined, unread: number | undefined): string => {
-			const key = JSON.stringify([pushId ?? null, unread ?? null]);
-			let payload = payloads.get(key);
-			if (payload === undefined) payloads.set(key, payload = pushPayload(message, pushId, unread));
-			return payload;
+	private noteUnreadChange(userId: string, read?: { roomId: string; messageId: string }): void {
+		const policy = PUSH_POLICY;
+		if (!policy || !this.config.push || !this.store.push) return;
+		const now = nowMs();
+		let entry = this.unreadPushes.get(userId);
+		if (!entry) {
+			const mark = this.unreadMark(userId);
+			if (mark.none) return;
+			// The store's day can be ahead of this clock (Store effectiveNow), never behind: a spent day not past yet still stands.
+			const today = mark.day !== undefined && mark.day >= utcDay(now);
+			if (today && mark.left === 0) return;
+			if (this.unreadPushes.size >= MAX_UNREAD_USERS) {
+				// The longest waiting goes, its changes skipped: every entry here has a timer.
+				const [oldest, dropped] = this.unreadPushes.entries().next().value!;
+				clearTimeout(dropped.timer);
+				this.unreadPushes.delete(oldest);
+			}
+			const cap = Math.min(MAX_UNREAD_READS, today && mark.left !== undefined ? mark.left : MAX_UNREAD_READS);
+			this.unreadPushes.set(userId, entry = { next: mark.next ?? 0, reads: new Map(), cap });
+		}
+		if (read) {
+			const waiting = entry.reads.get(read.roomId);
+			// A cursor never goes back: another device's older one leaves the newer waiting.
+			if (waiting === undefined || Number(read.messageId) > Number(waiting)) {
+				entry.reads.delete(read.roomId);
+				// Past what can still go today, the room waiting longest gives way.
+				if (entry.reads.size >= Math.max(1, entry.cap)) entry.reads.delete(entry.reads.keys().next().value!);
+				entry.reads.set(read.roomId, read.messageId);
+			}
+		}
+		if (entry.timer === undefined) entry.timer = setTimeout(() => this.flushUnreadPushes(userId), Math.max(0, entry.next - now));
+	}
+
+	/**
+	 * Pushes what waits for a user's `unread` registrations (noteUnreadChange):
+	 * one round for each room whose read cursor waits, at most
+	 * UNREAD_READS_PER_PUSH, each carrying `read`, or one round without it
+	 * for a change of the count alone; each round goes to every registration
+	 * with the trigger, with the count as it is now. Claimed and charged by
+	 * Push.claimUnread (one reservation). Marks the user's connections
+	 * (setUnreadMark) with when the next may go, the day's rounds left, or
+	 * that they hold no such registration, so none of these costs SQL again
+	 * until it changes. Never throws.
+	 */
+	private flushUnreadPushes(userId: string): void {
+		const entry = this.unreadPushes.get(userId);
+		if (!entry) return;
+		entry.timer = undefined;
+		const now = nowMs();
+		const vapid = this.config.push;
+		const push = this.store.push;
+		const policy = PUSH_POLICY;
+		if (!vapid || !push || !policy) {
+			this.unreadPushes.delete(userId);
+			return;
+		}
+		const rooms: Array<[string, string]> = [];
+		for (const room of entry.reads) {
+			if (rooms.length >= UNREAD_READS_PER_PUSH) break;
+			rooms.push(room);
+		}
+		const asked = Math.max(1, rooms.length);
+		let claim: UnreadPushClaim;
+		try {
+			const hosts = this.config.pushHosts;
+			claim = push.claimUnread({ userId, rounds: asked, allowed: (url) => pushEndpointError(url, hosts) === null, now });
+		} catch (error) {
+			// Dropped, not retried: the next change pushes the count as it is then.
+			console.warn(JSON.stringify({ event: "push_unread_claim_failed", reason: errorToProtocol(error).message }));
+			this.unreadPushes.delete(userId);
+			return;
+		}
+		if (!claim.holds) {
+			this.setUnreadMark(userId, { ...this.unreadMark(userId), none: true });
+			this.unreadPushes.delete(userId);
+			return;
+		}
+		if (!claim.subscriptions.length) {
+			this.unreadPushes.delete(userId);
+			return;
+		}
+		const rounds = rooms.length ? rooms.slice(0, claim.rounds) : claim.rounds ? [undefined] : [];
+		for (const room of rounds) if (room) entry.reads.delete(room[0]);
+		const next = now + this.unreadCoalesceMs;
+		this.setUnreadMark(userId, { next, ...(claim.day !== undefined ? { day: claim.day, left: claim.left ?? 0 } : {}) });
+		entry.cap = claim.left ?? 0;
+		if (claim.rounds < asked || (entry.reads.size && !claim.left)) {
+			// An allowance is spent: what waits cannot go today.
+			console.warn(JSON.stringify({ event: "push_unread_allowance_reached", rooms: entry.reads.size }));
+			this.unreadPushes.delete(userId);
+		} else if (entry.reads.size) {
+			entry.next = next;
+			entry.timer = setTimeout(() => this.flushUnreadPushes(userId), this.unreadCoalesceMs);
+		} else this.unreadPushes.delete(userId);
+		if (!rounds.length) return;
+		// A count alone takes the place of one not yet delivered (RFC 8030 Topic), so a late older count never lands after a newer one.
+		const sends = rounds.flatMap((room) => claim.subscriptions.map((subscription) => ({
+			subscription, payload: unreadPayload(subscription.pushId, claim.unread, room && { room_id: room[0], read_message_id: room[1] }), urgency: "normal" as const,
+			...(room ? {} : { topic: UNREAD_TOPIC }),
+		})));
+		this.ctx.waitUntil(this.deliverPushes(push, sends, vapid, policy.ttlSeconds));
+	}
+
+	/** A user's UnreadPushMark, from all their connections: the latest `next` and day, `none` if any says so. Attachments only. */
+	private unreadMark(userId: string): UnreadPushMark {
+		const mark: UnreadPushMark = {};
+		for (const peer of this.connectionsOf(userId)) {
+			const held = connectionAttachment(peer)?.unreadPush;
+			if (!held) continue;
+			if (held.next !== undefined) mark.next = Math.max(mark.next ?? 0, held.next);
+			if (held.none) mark.none = true;
+			if (held.day !== undefined && (mark.day === undefined || held.day > mark.day)) {
+				mark.day = held.day;
+				mark.left = held.left;
+			} else if (held.day !== undefined && held.day === mark.day && held.left !== undefined) mark.left = Math.min(mark.left ?? held.left, held.left);
+		}
+		return mark;
+	}
+
+	/** Keeps `mark` on all of a user's connections (ConnectionAttachment.unreadPush), writing only those it changes. */
+	private setUnreadMark(userId: string, mark: UnreadPushMark): void {
+		const kept: UnreadPushMark = {
+			...(mark.next !== undefined ? { next: mark.next } : {}), ...(mark.none ? { none: true as const } : {}),
+			...(mark.day !== undefined ? { day: mark.day, left: mark.left ?? 0 } : {}),
 		};
-		// Mentions, replies and private rooms are messages for this user, so
-		// `high`; one pushed only for `joined` is `normal` (§4.9).
-		const outcomes = await this.stalls.track("push", "", Promise.allSettled(subscriptions.map((subscription) =>
-			sendWebPush(subscription, payloadFor(subscription.pushId, subscription.unread), vapid, { ttlSeconds, urgency: subscription.reasons === WAKE_SCOPES.joined ? "normal" : "high", nowMs: nowMs() }))));
+		const text = JSON.stringify(kept);
+		for (const peer of this.connectionsOf(userId)) {
+			const state = connectionAttachment(peer);
+			if (!state || JSON.stringify(state.unreadPush ?? {}) === text) continue;
+			if (text === "{}") delete state.unreadPush;
+			else state.unreadPush = kept;
+			writeAttachment(peer, state);
+		}
+	}
+
+	/**
+	 * Sends each push at once, its payload built and charged when it was
+	 * claimed, and forgets the registrations whose push service says they
+	 * are gone (404 or 410) or refuses this server's key (403). Any other
+	 * failure is logged, and the push is lost, not retried: given up at
+	 * once, so the registration is `failing` with why (§4.9.1) until a push
+	 * to it succeeds (Push.noteDeliveries, written only on a change). A
+	 * registration sent several pushes (`unread` rounds) is noted once, by
+	 * the last.
+	 */
+	private async deliverPushes(push: Push, sends: ReadonlyArray<{ subscription: PushSubscriptionRecord; payload: string; urgency: "normal" | "high"; topic?: string }>, vapid: VapidKeys, ttlSeconds: number): Promise<void> {
+		const subscriptions = sends.map((send) => send.subscription);
+		const outcomes = await this.stalls.track("push", "", Promise.allSettled(sends.map(({ subscription, payload, urgency, topic }) =>
+			sendWebPush(subscription, payload, vapid, { ttlSeconds, urgency, nowMs: nowMs(), ...(topic ? { topic } : {}) }))));
 		const gone: Array<{ userId: string; url: string; p256dh: string }> = [];
 		const failing: Array<{ userId: string; url: string; p256dh: string; reason: string }> = [];
 		const recovered: Array<{ userId: string; url: string; p256dh: string }> = [];
 		outcomes.forEach((outcome, index) => {
 			const { userId, url, p256dh, failure } = subscriptions[index];
+			// Noted by the last push to it.
+			if (subscriptions.some((other, at) => at > index && other.userId === userId && other.url === url)) return;
 			const status = outcome.status === "fulfilled" ? outcome.value.status : 0;
 			if (status >= 200 && status < 300) {
 				if (failure) recovered.push({ userId, url, p256dh });
@@ -9542,10 +9844,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (reason !== failure) failing.push({ userId, url, p256dh, reason });
 			}
 		});
-		const failed = outcomes.length - gone.length - outcomes.filter((outcome) => outcome.status === "fulfilled" && outcome.value.status >= 200 && outcome.value.status < 300).length;
+		const sent = outcomes.filter((outcome) => outcome.status === "fulfilled" && outcome.value.status >= 200 && outcome.value.status < 300).length;
+		const refused = outcomes.filter((outcome) => outcome.status === "fulfilled" && (outcome.value.gone || outcome.value.status === 403)).length;
+		const failed = outcomes.length - sent - refused;
 		if (failed) console.warn(JSON.stringify({ event: "push_delivery_failed", failed, sent: subscriptions.length }));
-		const sent = subscriptions.length - failed - gone.length;
-		for (const [outcome, count] of [["sent", sent], ["failed", failed], ["gone", gone.length]] as const) {
+		for (const [outcome, count] of [["sent", sent], ["failed", failed], ["gone", refused]] as const) {
 			if (count) recordMetric(this.runtimeEnv.METRICS, "push", [outcome], count);
 		}
 		try {

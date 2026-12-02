@@ -215,7 +215,7 @@ export async function sendWebPush(
 	subscription: WebPushSubscription,
 	payload: string,
 	vapid: VapidKeys,
-	options: { ttlSeconds: number; urgency: "very-low" | "low" | "normal" | "high"; nowMs: number; timeoutMs?: number },
+	options: { ttlSeconds: number; urgency: "very-low" | "low" | "normal" | "high"; nowMs: number; timeoutMs?: number; topic?: string },
 ): Promise<PushOutcome> {
 	const p256dh = base64UrlDecode(subscription.p256dh);
 	const auth = base64UrlDecode(subscription.auth);
@@ -234,6 +234,8 @@ export async function sendWebPush(
 				"Content-Type": "application/octet-stream",
 				TTL: String(options.ttlSeconds),
 				Urgency: options.urgency,
+				// RFC 8030 section 5.4: a later push with the same topic replaces one not yet delivered.
+				...(options.topic !== undefined ? { Topic: options.topic } : {}),
 			},
 			body,
 			// A push service answers directly; following a redirect could reach a

@@ -15,7 +15,7 @@
 
 import { MAX_PUSH_CANDIDATES, MAX_PUSHES_PER_MESSAGE, type PushPolicy } from "../../../src/budget";
 import { isPrivateRoomId, JOINED_WAKE_ROLES, MAX_PUSH_URL_BYTES, PUSH_ID_PATTERN, WAKE_SCOPES } from "../../../src/domain";
-import { type MessageSnapshot, type Push, type PushCandidate, type PushClaim, type PushRegistrationState, StoreError } from "../../../src/store";
+import { type MessageSnapshot, type Push, type PushCandidate, type PushClaim, type PushRegistrationState, StoreError, type UnreadPushClaim } from "../../../src/store";
 
 /** What the store holds besides push state, as a claim reads it. */
 export interface PushWorld {
@@ -51,16 +51,18 @@ interface DayRow {
 	posts: number;
 	/** The recipient's `unread` (PUSH_UNREAD_SCOPE's `uploads_day`). */
 	unread: number;
+	/** The recipient's pushes today for changes of `unread` that are not a message's (PUSH_UNREAD_SCOPE's `registrations_day`). */
+	unreadPushes?: number;
 }
 
 const DEFAULT_WAKE = WAKE_SCOPES.mentions | WAKE_SCOPES.replies;
-const ALL_WAKE = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined;
+const ALL_WAKE = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined | WAKE_SCOPES.unread;
 /** How old an unchanged registration gets before registering it again rewrites it (the store's PUSH_REFRESH_MS). */
 const REFRESH_MS = 86_400_000;
 const DAY_MS = 86_400_000;
 
 const dayFor = (ms: number) => new Date(ms).toISOString().slice(0, 10);
-const dayCount = (row: DayRow | undefined, day: string, column: "posts" | "unread") => row && row.day === day ? row[column] : 0;
+const dayCount = (row: DayRow | undefined, day: string, column: "posts" | "unread" | "unreadPushes") => row && row.day === day ? row[column] ?? 0 : 0;
 
 export class MemoryPush implements Push {
 	/** Each user's registrations, by endpoint. */
@@ -130,6 +132,8 @@ export class MemoryPush implements Push {
 		let charged = dayCount(this.sent.get(`user:${input.senderId}`), day, "posts");
 		const chargedBefore = charged;
 		let woken = 0;
+		const counts = (why: number) => !input.alert && (why & ~WAKE_SCOPES.joined) !== 0;
+		const selects = (wake: number, why: number) => (wake & why) !== 0 || (counts(why) && (wake & WAKE_SCOPES.unread) !== 0);
 		for (const userId of candidates) {
 			if (woken >= policy.wakesPerMessage) break;
 			if (isPrivateRoomId(input.roomId) && !this.world.isMember(input.roomId, userId)) continue;
@@ -146,14 +150,14 @@ export class MemoryPush implements Push {
 				.filter((row) => row.wake !== 0 && row.updatedMs >= live)
 				.sort((a, b) => b.updatedMs - a.updatedMs)
 				.slice(0, policy.subscriptionsPerUser)
-				.filter((row) => (row.wake & why) !== 0 && (input.allowed?.(row.url) ?? true));
+				.filter((row) => selects(row.wake, why) && (input.allowed?.(row.url) ?? true));
 			if (!rows.length) continue;
 			if (this.world.roomMuted(userId, rooms, now)) {
 				why &= WAKE_SCOPES.mentions;
-				rows = rows.filter((row) => (row.wake & why) !== 0);
+				rows = rows.filter((row) => selects(row.wake, why));
 				if (!rows.length) continue;
 			}
-			const joinedOnly = rows.every((row) => (row.wake & why) === WAKE_SCOPES.joined);
+			const joinedOnly = rows.every((row) => (row.wake & why) === WAKE_SCOPES.joined && !(counts(why) && row.wake & WAKE_SCOPES.unread));
 			const last = this.wakes.get(`${userId}\u0000${input.roomId}`);
 			const window = joinedOnly ? policy.joinedCoalesceSeconds : policy.coalesceSeconds;
 			if (!input.alert && last !== undefined && now - last < window * 1_000) continue;
@@ -169,29 +173,69 @@ export class MemoryPush implements Push {
 			));
 			claim.skipped += rows.length - allowed;
 			if (!allowed) continue;
+			const standing = dayCount(this.received.get(`push_recipient\u0000${userId}`), day, "unread");
 			for (const row of rows.slice(0, allowed)) {
+				const carried = unread ?? (row.wake & WAKE_SCOPES.unread ? standing : undefined);
 				claim.subscriptions.push({
 					url: row.url, userId, p256dh: row.p256dh, auth: row.auth, ...(row.pushId !== null ? { pushId: row.pushId } : {}),
-					...(row.failure ? { failure: row.failure } : {}), reasons: row.wake & why, ...(unread !== undefined ? { unread } : {}),
+					...(row.failure ? { failure: row.failure } : {}), reasons: row.wake & why, ...(carried !== undefined ? { unread: carried } : {}),
+					...(unread !== undefined ? { counted: true as const } : {}),
 				});
 			}
 			sent += allowed;
 			if (!joinedOnly) charged += allowed;
 			woken += 1;
 			// As the store's row: the day's count, and `unread` written only when counted (else kept as it was).
-			this.received.set(`${scope}\u0000${userId}`, { day, posts: received + allowed, unread: unread ?? recipient?.unread ?? 0 });
+			this.received.set(`${scope}\u0000${userId}`, { day, posts: received + allowed, unread: unread ?? dayCount(recipient, day, "unread"), unreadPushes: dayCount(recipient, day, "unreadPushes") });
 			this.wakes.set(`${userId}\u0000${input.roomId}`, now);
 		}
 		if (woken) {
-			this.sent.set("global", { day, posts: sent, unread: 0 });
+			this.sent.set("global", { day, posts: sent, unread: 0, unreadPushes: dayCount(this.sent.get("global"), day, "unreadPushes") });
 			if (charged !== chargedBefore) this.sent.set(`user:${input.senderId}`, { day, posts: charged, unread: 0 });
 		}
 		return claim;
 	}
 
-	clearUnread(userId: string): void {
+	clearUnread(userId: string): boolean {
 		const row = this.received.get(`push_recipient\u0000${userId}`);
-		if (row) row.unread = 0;
+		if (!row?.unread) return false;
+		row.unread = 0;
+		return true;
+	}
+
+	claimUnread(input: { userId: string; rounds: number; allowed?: (url: string) => boolean; now?: number }): UnreadPushClaim {
+		const none: UnreadPushClaim = { subscriptions: [], holds: false, unread: 0, rounds: 0 };
+		if (input.rounds < 1) return none;
+		const now = input.now ?? this.clock.now();
+		const day = dayFor(now);
+		const live = now - this.policy.pushExpiryDays * DAY_MS;
+		const held = [...(this.registrations.get(input.userId)?.values() ?? [])]
+			.filter((row) => row.wake !== 0 && row.updatedMs >= live)
+			.sort((a, b) => b.updatedMs - a.updatedMs)
+			.slice(0, this.policy.subscriptionsPerUser)
+			.filter((row) => (row.wake & WAKE_SCOPES.unread) !== 0);
+		const rows = held.filter((row) => input.allowed?.(row.url) ?? true);
+		if (!rows.length) return { ...none, holds: held.length > 0 };
+		const key = `push_recipient\u0000${input.userId}`;
+		const recipient = this.received.get(key);
+		const unread = dayCount(recipient, day, "unread");
+		const spent = dayCount(recipient, day, "unreadPushes");
+		const sent = dayCount(this.sent.get("global"), day, "posts");
+		const sentUnread = dayCount(this.sent.get("global"), day, "unreadPushes");
+		const available = Math.max(0, Math.floor(Math.min(
+			this.policy.unreadPushesPerRecipientDay - spent,
+			this.policy.unreadPushesPerDay - sentUnread,
+			this.policy.pushesPerDay - sent,
+		) / rows.length));
+		const rounds = Math.min(input.rounds, available);
+		if (rounds) {
+			this.received.set(key, { day, posts: dayCount(recipient, day, "posts"), unread, unreadPushes: spent + rounds * rows.length });
+			this.sent.set("global", { day, posts: sent + rounds * rows.length, unread: 0, unreadPushes: sentUnread + rounds * rows.length });
+		}
+		return {
+			subscriptions: rows.map((row) => ({ url: row.url, userId: input.userId, p256dh: row.p256dh, auth: row.auth, ...(row.pushId !== null ? { pushId: row.pushId } : {}), ...(row.failure ? { failure: row.failure } : {}) })),
+			holds: true, unread, rounds, day, left: available - rounds,
+		};
 	}
 
 	clearSubscriptions(userId: string): void {

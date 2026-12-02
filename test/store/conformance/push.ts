@@ -42,13 +42,13 @@ export interface Runner {
 }
 
 const KEYS = { p256dh: "p".repeat(87), auth: "a".repeat(22) };
-const { mentions, replies, joined } = WAKE_SCOPES;
+const { mentions, replies, joined, unread } = WAKE_SCOPES;
 
 export function describePush(name: string, base: PushPolicy, withFixture: WithPushFixture, { describe, it, expect }: Runner): void {
 	/** The policy for a test: generous allowances, so only what a test sets limits it. */
 	const policy = (overrides: Partial<PushPolicy> = {}): PushPolicy => ({
 		...base, wakesPerMessage: 10, pushesPerDay: 1_000, pushesPerSenderDay: 1_000, pushesPerRecipientDay: 1_000, joinedPushesPerRecipientDay: 1_000,
-		subscriptionsPerUser: 4, coalesceSeconds: 60, joinedCoalesceSeconds: 600, ...overrides,
+		unreadPushesPerRecipientDay: 1_000, unreadPushesPerDay: 1_000, subscriptionsPerUser: 4, coalesceSeconds: 60, joinedCoalesceSeconds: 600, ...overrides,
 	});
 	const code = (fn: () => unknown) => {
 		try { fn(); } catch (error) { return error instanceof StoreError ? error.code : String(error); }
@@ -64,7 +64,7 @@ export function describePush(name: string, base: PushPolicy, withFixture: WithPu
 				fixture.user("ada");
 				fixture.push.register({ userId: "ada", url: "https://push.example.net/a", ...KEYS, pushId: "phone", now: fixture.now() });
 				expect(claimed(fixture, "ada", mentions)).toEqual({
-					subscriptions: [{ url: "https://push.example.net/a", userId: "ada", ...KEYS, pushId: "phone", reasons: mentions, unread: 1 }],
+					subscriptions: [{ url: "https://push.example.net/a", userId: "ada", ...KEYS, pushId: "phone", reasons: mentions, unread: 1, counted: true }],
 					skipped: 0,
 				});
 				expect(fixture.push.sentToday(fixture.now())).toBe(1);
@@ -187,6 +187,70 @@ export function describePush(name: string, base: PushPolicy, withFixture: WithPu
 				expect(claimed(fixture, "mod", joined).subscriptions.map((row) => [row.reasons, row.unread])).toEqual([[joined, undefined]]);
 				expect(claimed(fixture, "mod", joined, "not-joined").subscriptions).toEqual([]);
 				expect(claimed(fixture, "plain", joined).subscriptions).toEqual([]);
+			});
+		});
+
+		it("claims a registration only `unread` selects for a count up, without the message, and carries the count to every registration with it", async () => {
+			await withFixture(policy(), (fixture) => {
+				fixture.user("mod", ["mod"]);
+				fixture.push.register({ userId: "mod", url: "https://push.example.net/relay", ...KEYS, wake: unread, now: fixture.now() });
+				fixture.advance(1_000);
+				fixture.push.register({ userId: "mod", url: "https://push.example.net/joined", ...KEYS, wake: joined | unread, now: fixture.now() });
+				fixture.advance(1_000);
+				fixture.push.register({ userId: "mod", url: "https://push.example.net/mentions", ...KEYS, wake: mentions, now: fixture.now() });
+				const rows = (why: number, roomId = "general", extra: { alert?: boolean } = {}) =>
+					claimed(fixture, "mod", why, roomId, extra).subscriptions.map((row) => [row.url.split("/").pop(), row.reasons, row.unread, row.counted ?? false]);
+				// A mention counts the count up: the relay gets it with reasons 0 (no message); `joined` does not select it.
+				expect(rows(mentions, "r1").sort()).toEqual([["joined", 0, 1, true], ["mentions", mentions, 1, true], ["relay", 0, 1, true]]);
+				// `joined` alone counts nothing: only the registration it selects, carrying the standing count, as it has `unread`.
+				expect(rows(joined, "general")).toEqual([["joined", joined, 1, false]]);
+				// An alert counts nothing either: only `mentions`, which has no `unread`, so no count.
+				expect(rows(mentions, "r2", { alert: true })).toEqual([["mentions", mentions, undefined, false]]);
+			});
+		});
+
+		it("claims pushes for a change of the count that is not a message's, charged to their own allowance, whole rounds only", async () => {
+			await withFixture(policy({ unreadPushesPerRecipientDay: 5, pushesPerRecipientDay: 1 }), (fixture) => {
+				fixture.user("ada");
+				fixture.user("bob");
+				fixture.push.register({ userId: "bob", url: "https://push.example.net/b", ...KEYS, wake: mentions, now: fixture.now() });
+				expect(fixture.push.claimUnread({ userId: "bob", rounds: 1, now: fixture.now() })).toEqual({ subscriptions: [], holds: false, unread: 0, rounds: 0 });
+				fixture.push.register({ userId: "ada", url: "https://push.example.net/a1", ...KEYS, wake: unread, now: fixture.now() });
+				fixture.advance(1_000);
+				fixture.push.register({ userId: "ada", url: "https://push.example.net/a2", ...KEYS, wake: mentions | unread, pushId: "two", now: fixture.now() });
+				claimed(fixture, "ada", mentions, "r1");
+				const first = fixture.push.claimUnread({ userId: "ada", rounds: 2, now: fixture.now() });
+				expect([first.subscriptions.map((row) => [row.url, row.pushId]), first.holds, first.unread, first.rounds]).toEqual([[["https://push.example.net/a2", "two"], ["https://push.example.net/a1", undefined]], true, 1, 2]);
+				// The day charged, and the whole rounds left on it.
+				expect([first.day, first.left]).toEqual([new Date(fixture.now()).toISOString().slice(0, 10), 0]);
+				// 4 of 5 spent: no whole round of two is left.
+				expect(fixture.push.claimUnread({ userId: "ada", rounds: 1, now: fixture.now() }).rounds).toBe(0);
+				// Its own allowance: the one the mention used (1, spent by it) did not stop these; the server counts all five.
+				expect(fixture.push.sentToday(fixture.now())).toBe(5);
+				// A registration PUSH_HOSTS refuses is passed over, but still held.
+				expect(fixture.push.claimUnread({ userId: "ada", rounds: 1, allowed: () => false, now: fixture.now() })).toEqual({ subscriptions: [], holds: true, unread: 0, rounds: 0 });
+				// Zeroing says whether there was a count.
+				expect(fixture.push.clearUnread("ada", fixture.now())).toBe(true);
+				expect(fixture.push.clearUnread("ada", fixture.now())).toBe(false);
+			});
+		});
+
+		it("caps all users' pushes for changes of the count at the server's unreadPushesPerDay, leaving the rest of pushesPerDay to messages", async () => {
+			await withFixture(policy({ unreadPushesPerDay: 3, pushesPerDay: 10 }), (fixture) => {
+				for (const userId of ["ada", "bob"]) {
+					fixture.user(userId);
+					fixture.push.register({ userId, url: `https://push.example.net/${userId}`, ...KEYS, wake: mentions | unread, now: fixture.now() });
+				}
+				const roundsLeft = (userId: string, rounds: number) => {
+					const claim = fixture.push.claimUnread({ userId, rounds, now: fixture.now() });
+					return [claim.rounds, claim.left];
+				};
+				expect(roundsLeft("ada", 2)).toEqual([2, 1]);
+				expect(roundsLeft("bob", 2)).toEqual([1, 0]);
+				expect(fixture.push.claimUnread({ userId: "ada", rounds: 1, now: fixture.now() }).rounds).toBe(0);
+				// Messages still have the server's other pushes.
+				expect(claimed(fixture, "ada", mentions, "r1").subscriptions.length).toBe(1);
+				expect(fixture.push.sentToday(fixture.now())).toBe(4);
 			});
 		});
 

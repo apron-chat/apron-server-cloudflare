@@ -300,6 +300,8 @@ export interface StatusInputRecord {
   choice: StatusChoice;
   muteUntil?: number;
   roomMutes: RoomMute[];
+  /** The read zeroed the user's `unread` (protocol §4.9.3), which held a count: a change the trigger `unread` selects. */
+  unreadZeroed?: true;
 }
 
 /** A user a message may wake, and why: a bitmask of WAKE_SCOPES. */
@@ -329,10 +331,31 @@ export type PushRegistrationState = { state: "on" } | { state: "failing"; reason
 
 /**
  * A registration a wake claimed, with the scopes it is pushed for: what it
- * wakes for among why its user qualified, and its user's `unread` count
- * (protocol §4.9.3) when the push carries one.
+ * wakes for among why its user qualified (0 for a registration only its
+ * trigger `unread` selects, which is pushed the count without the message,
+ * protocol §4.9.3), its user's `unread` count when the push carries one,
+ * and `counted` when the claim counted that up.
  */
-export type ClaimedPush = PushSubscriptionRecord & { reasons: number; unread?: number };
+export type ClaimedPush = PushSubscriptionRecord & { reasons: number; unread?: number; counted?: true };
+
+/**
+ * What a claim of pushes for a change of a user's unread count that is not
+ * a message's took (Store.claimUnreadPushes): the registrations with the
+ * trigger `unread` (protocol §4.9.2), whether the user holds any (`holds`,
+ * whatever PUSH_HOSTS allows), the count they carry, and how many of the
+ * rounds asked for are charged (each a push to every one of them; fewer
+ * once an allowance is spent).
+ */
+export interface UnreadPushClaim {
+  subscriptions: PushSubscriptionRecord[];
+  holds: boolean;
+  unread: number;
+  rounds: number;
+  /** The UTC day (the store's, `YYYY-MM-DD`) the rounds were charged to, where it read the counters. */
+  day?: string;
+  /** Whole rounds to these registrations still claimable that day, after these (0: spent). */
+  left?: number;
+}
 
 /** What a room_set's total check saw (Store.takeRoomNotesCheck). */
 export interface RoomNotesCheck {

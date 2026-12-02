@@ -614,6 +614,9 @@ in `src/plans/free.ts` with Paid's daily and per-sender caps raised in
 | `joinedPushesPerRecipientDay` (pushes one moderator may receive only for `joined`, apart from `pushesPerRecipientDay` and charged to no sender) | 20 | 20 |
 | `coalesceSeconds` (a user is woken for a room at most once in this window) | 60 | 60 |
 | `joinedCoalesceSeconds` (the same for a push only for `joined`) | 300 | 300 |
+| `unreadPushesPerRecipientDay` (pushes one user may receive for trigger `unread` that are not a message's, a moved read cursor or the count zeroed; apart from `pushesPerRecipientDay`, charged to no sender) | 50 | 50 |
+| `unreadPushesPerDay` (all users' such pushes together, at most half of `pushesPerDay`) | 1,000 | 200 |
+| `unreadCoalesceSeconds` (after such a push, the user's next waits this long, with the latest count and each room's latest read cursor) | 60 | 60 |
 | `delaySeconds` (how long a message's wake waits before it pushes, so a user who comes back meanwhile is not pushed; `PUSH_DELAY_SECONDS` overrides it) | 30 | 30 |
 | `subscriptionsPerUser` | 5 | 5 |
 | `pushExpiryDays` (a registration not renewed this long is skipped, then deleted) | 7 | 7 |
@@ -627,12 +630,15 @@ The configuration check fails unless:
   send, is at most 64, and `wakesPerMessage` is at most 32, the mentioned
   users one message looks up;
 - `pushesPerSenderDay`, `pushesPerRecipientDay` and
-  `joinedPushesPerRecipientDay` each fit `pushesPerDay`;
+  `joinedPushesPerRecipientDay` each fit `pushesPerDay`,
+  `unreadPushesPerRecipientDay` fits `unreadPushesPerDay`, and
+  `unreadPushesPerDay` is at most half of `pushesPerDay`;
 - `coalesceSeconds` is at most a day, and `joinedCoalesceSeconds` is
   `coalesceSeconds` to a day;
 - `registersPerUserMinute` and `mutesPerUserMinute` are at most 60, the
   per-type throttle bound;
-- `delaySeconds` is at most 60, since its wait keeps the object awake;
+- `delaySeconds` and `unreadCoalesceSeconds` are each at most 60, since
+  their waits keep the object awake;
 - `pushExpiryDays` is 2 to 90, and `ttlSeconds` at most four weeks.
 
 **Allowed push services.** `PUSH_HOSTS` lists the hosts a registration's

@@ -20,7 +20,7 @@ import type { StatusChoice } from "../presence";
 import type { StoreConfig } from "./config";
 import type {
   Broadcast, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, OverrunNotice, PendingHistory, PendingUpload,
-  PushCandidate, PushClaim, PushRegistrationState, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
+  PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
   StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored, UploadFinish, UploadWrite,
 } from "./types";
 
@@ -866,9 +866,17 @@ export interface Push {
    * sign-in zeroes it with statusInputs).
    * One primary-key probe of their recipient counter, written only when it
    * held a count; the caller runs it only when a push counted it up since
-   * the user was last back, so it seldom runs.
+   * the user was last back, so it seldom runs. Whether it held a count.
    */
-  clearUnread(userId: string, now?: number): void;
+  clearUnread(userId: string, now?: number): boolean;
+  /**
+   * Claims the pushes for a change of a user's unread count that is not a
+   * message's (protocol §4.9.2, trigger `unread`): `rounds` pushes to each
+   * of their live registrations with the trigger, charged to their
+   * `unreadPushesPerRecipientDay` and the server's `pushesPerDay`, fewer
+   * once either is spent (PushModule.claimUnreadPushes).
+   */
+  claimUnread(input: { userId: string; rounds: number; allowed?: (url: string) => boolean; now?: number }): UnreadPushClaim;
   /**
    * Removes all of a user's push registrations, when what they signed in
    * with is revoked (`/passkeys remove`, a bot's new token): a device that
