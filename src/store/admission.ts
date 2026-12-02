@@ -97,10 +97,13 @@ export class AdmissionModule {
    * `write` category (extension `ext:limits`), unless `uncategorized`: a
    * `me` request, which the `write` row does not list.
    */
-  chargePosting(sql: Sql, input: { userId: string; tier: Tier; ipKey: string; now: number; weight?: number; uncategorized?: boolean }): void {
+  chargePosting(sql: Sql, input: { userId: string; tier: Tier; ipKey: string; now: number; weight?: number; uncategorized?: boolean; link?: string }): void {
     const { userId, tier, ipKey, now } = input;
     const weight = Math.max(1, input.weight ?? 1);
-    const trusted = tier === "registered" && sql.holdsAnyRole(userId);
+    // A link's remote user (extension `ext:remote`) posts at the trusted
+    // limits, and the link's own bucket, which all its remote users share,
+    // stands for the IP's: one connection carries every remote user's writes.
+    const trusted = input.link !== undefined || (tier === "registered" && sql.holdsAnyRole(userId));
     const perUser = trusted
       ? { minute: this.core.config.trustedPostsPerMinute, day: this.core.config.trustedPostsPerDay }
       : tier === "registered"
@@ -112,7 +115,7 @@ export class AdmissionModule {
     const principal = tier === "registered" ? `user:${userId}` : `anonymous:${ipKey}`;
     const rows = [
       sql.limitRow("post", principal, now),
-      sql.limitRow("post", `ip:${ipKey}`, now),
+      sql.limitRow("post", input.link !== undefined ? `link:${input.link}` : `ip:${ipKey}`, now),
       sql.limitRow("post", "global", now),
     ];
     const daily = dayFor(now);
@@ -202,7 +205,11 @@ export class AdmissionModule {
     }));
   }
 
-  reserveFrames(input: { ipKey: string; now: number; count?: number }): void {
+  /**
+   * Reserves `count` frames of a connection: its IP's minute limit, or with
+   * `link` (extension `ext:remote`) the link's own, and the server's day.
+   */
+  reserveFrames(input: { ipKey: string; now: number; count?: number; link?: { id: string; perMinute: number } }): void {
     this.core.ensureReady();
     const count = Math.max(1, Math.floor(input.count ?? 1));
     if (count > this.core.config.framesPerIpMinute || count > this.core.config.processedFramesPerDay) {
@@ -211,8 +218,8 @@ export class AdmissionModule {
     this.core.reserved("reserveFrames", { reads: 16 + count * 4, writes: 16, frames: count }, false, input.now, (sql) => {
       const effective = this.core.effectiveNow(input.now);
       sql.transaction(() => {
-        const row = sql.limitRow("frames", `ip:${input.ipKey}`, effective);
-        const charged = chargeBucket(bucketOf(row), effective, { perMinute: this.core.config.framesPerIpMinute }, count);
+        const row = sql.limitRow("frames", input.link ? `link:${input.link.id}` : `ip:${input.ipKey}`, effective);
+        const charged = chargeBucket(bucketOf(row), effective, { perMinute: input.link?.perMinute ?? this.core.config.framesPerIpMinute }, count);
         if ("retryAfterMs" in charged) {
           throw new StoreError("retry_after", "Frame rate limit reached", { retryAfterMs: Math.max(1000, charged.retryAfterMs) });
         }

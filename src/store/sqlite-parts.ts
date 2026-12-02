@@ -10,7 +10,7 @@ import { newTerminalOutputKey } from "./rows";
 import { type HeadStore, type RestoreStore, storeExport, storeHead, storeRestore } from "./history";
 import type { SqliteStore } from "./sqlite-store";
 import type {
-  Accounts, Admission, Credentials, History, Lifecycle, LiveText, Messages, Meter, Ops, Push, Reads, Rooms, Server, Uploads, Webhooks,
+  Accounts, Admission, Credentials, History, Lifecycle, LiveText, Messages, Meter, Ops, Push, Reads, Remote, Rooms, Server, Uploads, Webhooks,
 } from "./parts";
 
 /** Accounts over SqliteStore. */
@@ -256,6 +256,29 @@ export function sqliteWebhooks(sqlite: SqliteStore): Webhooks {
     messageRoom: (messageId, now) => hooks.messageRoom(messageId, now),
     message: (messageId, now) => hooks.message(messageId, now),
     callsToday: (now) => hooks.callsToday(now),
+  };
+}
+
+/** Extension `ext:remote` over SqliteStore. */
+export function sqliteRemote(sqlite: SqliteStore): Remote {
+  const remote = sqlite.remote;
+  return {
+    links: (now) => remote.links(now),
+    createLink: (input) => sqlite.createRemoteLink(input),
+    ensureUser: (input) => sqlite.ensureRemoteUser(input),
+    user: (server, remoteId, now) => remote.user(server, remoteId, now),
+    userById: (userId, now) => remote.userById(userId, now),
+    userByPeer: (server, peerId, now) => remote.userByPeer(server, peerId, now),
+    notePeer: (user, peerId, now) => remote.notePeer(user, peerId, now),
+    left: (userId, roomId, now) => remote.left(userId, roomId, now),
+    copyOf: (server, originalId, now) => remote.copyOf(server, originalId, now),
+    originalOf: (messageId, now) => remote.originalOf(messageId, now),
+    message: (messageId, now) => remote.message(messageId, now),
+    hide: (messageId, now) => remote.hide(messageId, now),
+    threadsOf: (parentId, now) => remote.threadsOf(parentId, now),
+    threadsMadeBy: (authority, now) => remote.threadsMadeBy(authority, now),
+    mirror: (now) => remote.mirror(now),
+    setMirror: (state, now) => remote.setMirror(state, now),
   };
 }
 
