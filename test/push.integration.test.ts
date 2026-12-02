@@ -1745,6 +1745,37 @@ describe('security review fixes', () => {
 	});
 });
 
+describe('push_unregister by kind (§4.9.1)', () => {
+	it('removes all of the user\'s web push registrations by kind; with url, kind is ignored; neither is invalid_params', async () => {
+		const userId = unique('unkind');
+		const peer = await signedIn(userId);
+		try {
+			const [first, second, third] = [await subscribe(peer, 'k1'), await subscribe(peer, 'k2'), await subscribe(peer, 'k3')];
+			// With url, the one registration goes, whatever kind says.
+			expect((await request(peer, 'url-wins', 'push_unregister', { url: first.url, kind: 'webhook' })).result).toEqual({});
+			expect((await subscriptionsOf(userId)).map((row) => row.url).sort()).toEqual([second.url, third.url].sort());
+			// Neither: invalid_params, nothing removed.
+			const neither = await request(peer, 'neither', 'push_unregister', {});
+			expect(neither.error.code).toBe(-32602);
+			expect(neither.error.message).toBe('push_unregister needs url, or kind to remove all of that kind');
+			expect(await subscriptionsOf(userId)).toHaveLength(2);
+			// A kind the user holds none of (or this server does not offer) removes nothing.
+			expect((await request(peer, 'no-webhooks', 'push_unregister', { kind: 'webhook' })).result).toEqual({});
+			expect((await request(peer, 'relay', 'push_unregister', { kind: 'relay' })).result).toEqual({});
+			expect(await subscriptionsOf(userId)).toHaveLength(2);
+			// The kind: all of the user's web push registrations, and only theirs.
+			const otherId = unique('unkindother');
+			const other = await signedIn(otherId);
+			try {
+				await subscribe(other, 'kother');
+				expect((await request(peer, 'by-kind', 'push_unregister', { kind: 'webpush' })).result).toEqual({});
+				expect(await subscriptionsOf(userId)).toEqual([]);
+				expect(await subscriptionsOf(otherId)).toHaveLength(1);
+			} finally { other.close(); }
+		} finally { peer.close(); }
+	});
+});
+
 describe('push limits over the socket', () => {
 	it('limits push_register to registersPerUserMinute a user', async () => {
 		const userId = unique('reg');

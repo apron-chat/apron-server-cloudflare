@@ -1481,6 +1481,46 @@ describe('webhook state in memory', () => {
 		} finally { owner.close(); }
 	});
 
+	it('removes all of a bot\'s webhooks with push_unregister by kind, as removing one does, and leaves its web push registration', async () => {
+		const owner = await signedIn(unique('bykind'));
+		const { peer: bot, botId, token } = await botOf(owner);
+		const url = `https://bot.example/bykind/${crypto.randomUUID()}`;
+		const { endpointId, hits } = await registered(bot, botId, url);
+		const browser = await testBrowser();
+		const pushUrl = `https://push.example.net/send/bykind-${crypto.randomUUID()}`;
+		expect((await request(bot, 'webpush', 'push_register', { kind: 'webpush', url: pushUrl, subscription_keys: { p256dh: browser.p256dh, auth: browser.auth } })).result).toEqual({ state: 'on' });
+		bot.close();
+		await disconnected(botId);
+		const queued = () => runInDurableObject(stub(), (instance) => (instance as unknown as { webhookQueues: Map<string, unknown> }).webhookQueues.has(endpointId));
+		try {
+			await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId} hi`, mentions: [botId] } });
+			await vi.waitFor(() => expect(hits.filter(isCall)).toHaveLength(1));
+			expect(await queued()).toBe(true);
+			const tokened = await connect(null);
+			await tokened.next();
+			expect((await request(tokened, 'auth', 'auth', { scheme: 'token', token: hits.find(isCall)!.json.params.token })).result.you.user_id).toBe(botId);
+			const back = await again(token);
+			try {
+				// A second webhook whose verification is still being tried (its answer is wrong): it stops too.
+				await runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).webhookRetryDelaysMs = [300, 300]; });
+				const slow = `https://bot.example/bykind-slow/${crypto.randomUUID()}`;
+				expect((await request(back, 'slow', 'push_register', { kind: 'webhook', url: slow })).result.state).toBe('verifying');
+				await vi.waitFor(() => expect(hits.filter((hit) => hit.url === slow)).toHaveLength(1));
+				expect((await request(back, 'by-kind', 'push_unregister', { kind: 'webhook' })).result).toEqual({});
+				await vi.waitFor(() => expect(tokened.closed()).toEqual({ code: 1008, reason: 'Webhook removed' }));
+				expect(back.closed()).toBeUndefined();
+				expect(await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId))).toEqual([]);
+				expect(await queued()).toBe(false);
+				// Past both retries: the removed one's verification was not tried again.
+				await new Promise((resolve) => setTimeout(resolve, 800));
+				expect(hits.filter((hit) => hit.url === slow)).toHaveLength(1);
+				// Only webhooks went: the web push registration of the same user stays.
+				const pushes = await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec('SELECT url FROM push_subscriptions WHERE user_id = ?', botId).toArray().map((row) => row.url));
+				expect(pushes).toEqual([pushUrl]);
+			} finally { back.close(); }
+		} finally { owner.close(); }
+	});
+
 	it('leaves since out of the next call after records dropped while the account was no bot', async () => {
 		const owner = await signedIn(unique('unbotted'));
 		const { peer: bot, botId } = await roleBot();

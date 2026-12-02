@@ -7804,13 +7804,23 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * `push_unregister` (§4.9): removes the user's own registration of `url`;
-	 * an unknown one is already gone, as is one too long to have been
-	 * registered, which is answered without SQL.
+	 * `push_unregister` (§4.9.1): with `url`, removes the user's own
+	 * registration of it, whatever `kind` says; an unknown one is already
+	 * gone, as is one too long to have been registered, which is answered
+	 * without SQL. Without `url`, `kind` removes all of the user's
+	 * registrations of that kind (removePushRegistrationsOfKind); a kind
+	 * this server does not offer has none, so nothing goes. Neither is
+	 * `invalid_params`, so a forgotten `url` never removes everything.
 	 */
 	private handlePushUnregister(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): void {
 		if (!identityOf(attachment)) throw { name: "denied", message: "Authenticate first" } satisfies ProtocolError;
 		if (attachment.tier !== "registered") throw { name: "denied", message: "Sign in to receive push notifications" } satisfies ProtocolError;
+		if (request.params.url === undefined) {
+			if (request.params.kind === undefined) throw { name: "invalid_params", message: "push_unregister needs url, or kind to remove all of that kind" } satisfies ProtocolError;
+			this.removePushRegistrationsOfKind(attachment.userId!, requiredString(request.params, "kind"));
+			this.reply(socket, request, {});
+			return;
+		}
 		const sent = requiredString(request.params, "url");
 		// A url longer than registration takes was never registered: unregistering an unknown url succeeds (§4.9).
 		if (utf8Bytes(sent) > MAX_PUSH_URL_BYTES) {
@@ -7828,6 +7838,29 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private removePushRegistrations(userId: string, url: string): void {
 		this.store.push?.remove({ userId, url, now: nowMs() });
 		if (this.store.webhooks?.remove({ userId, url, now: nowMs() })) this.webhookRemoved(userId);
+	}
+
+	/**
+	 * `push_unregister` with `kind` and no `url` (§4.9.1): removes all of the
+	 * user's registrations of that kind. `webpush`: one delete of the user's
+	 * range (Push.clearSubscriptions). `webhook`: each of theirs, read from
+	 * memory (no SQL when they hold none), as removing one does: their calls
+	 * waiting in memory are dropped, a verification still being tried stops
+	 * at its next check (it finds the registration gone), and connections
+	 * signed in with a call's token are closed (webhookRemoved). Any other
+	 * kind removes nothing.
+	 */
+	private removePushRegistrationsOfKind(userId: string, kind: string): void {
+		const now = nowMs();
+		if (kind === "webpush" && this.store.push) {
+			this.store.push.clearSubscriptions(userId, now);
+			return;
+		}
+		const webhooks = this.store.webhooks;
+		if (kind !== "webhook" || !webhooks) return;
+		let removed = false;
+		for (const hook of webhooks.of(userId, now)) removed = webhooks.forget({ userId, endpointId: hook.endpointId, now }) || removed;
+		if (removed) this.webhookRemoved(userId);
 	}
 
 	// Push kind `webhook` (§4.9.4). A bot registers a public https URL with
