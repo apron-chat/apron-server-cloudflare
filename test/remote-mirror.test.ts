@@ -1,6 +1,6 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { expect, it, vi } from 'vitest';
-import { openStore, type MessageSnapshot, type Store } from '../src/store';
+import { openStore, type MessageSnapshot, type Store, type StoreConfig } from '../src/store';
 import { Federation, type FederationHost } from '../src/remote/federation';
 import { LinkConnection } from '../src/remote/link-connection';
 import { wakeKey } from '../src/remote/address';
@@ -33,11 +33,11 @@ type Internals = {
 async function mirrorOf<T>(
 	name: string,
 	fn: (mirror: Internals, store: Store, state: DurableObjectState, restart: () => { mirror: Internals; store: Store }) => Promise<T>,
-	host: Partial<FederationHost> = {}, cursor = 0, start = 0,
+	host: Partial<FederationHost> = {}, cursor = 0, start = 0, config: Partial<StoreConfig> = {},
 ): Promise<T> {
 	return runInDurableObject(env.DEMO.getByName(`${name}-${crypto.randomUUID()}`), async (_instance, state) => {
 		const make = () => {
-			const store = openStore(state, { remote: true });
+			const store = openStore(state, { ...config, remote: true });
 			const full: FederationHost = {
 				store, self: SELF, lingerMs: 60_000, storage: state.storage,
 				runMutation: (fn) => fn(), broadcastRecord: () => undefined, roomChanged: () => undefined, roomCreated: () => undefined,
@@ -474,4 +474,34 @@ it('a mirror keeps the writes it sent until their records arrive, also across a 
 		await after.mirror.apply(OWNER, { method: 'message', params: { ...record, message_id: 'sent-2', log_id: '102' } });
 		expect(after.store.remote!.copyOf(OWNER, 'sent-2')).toBeUndefined();
 	});
+});
+
+it('a mirror forgets a copy that history retention discards', async () => {
+	await mirrorOf('mirror-retention', async (mirror, store, state) => {
+		let logId = 7_000;
+		const owner = (messageId: string, fields: Record<string, unknown>) => mirror.copyMessage(OWNER, {
+			message_id: messageId, log_id: String(++logId), room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, ...fields,
+		} as unknown as MessageSnapshot);
+		const copies = () => state.storage.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM remote_copies').one().n;
+		await owner('old-1', { body: { text: 'old one' } });
+		await owner('old-2', { body: { text: 'old two' } });
+		const first = store.remote!.copyOf(OWNER, 'old-1')!.messageId;
+		expect(copies()).toBe(2);
+		// Past retention (30 days here): the copies leave history, and their rows go with them.
+		const later = Date.now() + 31 * 86_400_000;
+		for (let runs = 0; runs < 10 && store.lifecycle.runCleanup(later).did_work; runs += 1);
+		expect(snapshotOf(state, first)).toBeUndefined();
+		expect(copies()).toBe(0);
+		expect(store.remote!.copyOf(OWNER, 'old-1')).toBeUndefined();
+		// A reply to a discarded original is copied without its reply_to (which could name no copy here).
+		await owner('new-1', { body: { text: 'about that' }, reply_to: { message_id: 'old-2' } });
+		const reply = snapshotOf(state, store.remote!.copyOf(OWNER, 'new-1')!.messageId)!;
+		expect(reply.body?.text).toBe('about that');
+		expect(reply.reply_to).toBeUndefined();
+		// The owner's later save of a discarded original makes a new copy.
+		await owner('old-1', { body: { text: 'old one, edited' } });
+		const again = store.remote!.copyOf(OWNER, 'old-1')!.messageId;
+		expect(again).not.toBe(first);
+		expect(snapshotOf(state, again)?.body?.text).toBe('old one, edited');
+	}, {}, 0, 0, { historyHotRecords: 0, retentionMs: 30 * 86_400_000 });
 });
