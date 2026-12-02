@@ -968,6 +968,8 @@ interface ActAs {
 	identity: { user_id: string; name?: string; tier: "registered" };
 	link: string;
 	remote: Record<string, unknown>;
+	/** A resend of a request the remote user made already (§1.2): the store answers it, and nothing runs before it (no join). */
+	replay?: boolean;
 }
 
 /** Bot tokens start with this, so `auth` tells them from passkey session tokens without a storage read. */
@@ -6417,8 +6419,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const messageId = optionalString(request.params, "message_id");
 		if (messageId === undefined && request.params.body === undefined) throw { name: "invalid_params", message: "Missing body" } satisfies ProtocolError;
 		if (request.params.body !== undefined) objectParam(request.params, "body");
-		// A link's remote user first joins the room it writes in, if its link is in it (ext:remote).
-		if (actor) await this.remoteJoins(socket, attachment, actor, optionalString(request.params, "room_id") ?? ROOM_ID);
+		// A link's remote user first joins the room it writes in, if its link is in it (ext:remote); a resend's result is the store's alone.
+		if (actor && !actor.replay) await this.remoteJoins(socket, attachment, actor, optionalString(request.params, "room_id") ?? ROOM_ID);
 		try {
 			await this.commitAndBroadcast(socket, attachment, request, "message", "posting", actor);
 		} catch (error) {
@@ -6433,7 +6435,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (identityOf(attachment)) this.assertMayWrite(attachment);
 		// A link's remote user first joins the message's room, if its link is in it (ext:remote).
 		const messageId = request.params.message_id;
-		if (actor && typeof messageId === "string" && messageId !== "") {
+		if (actor && !actor.replay && typeof messageId === "string" && messageId !== "") {
 			const roomId = this.store.remote?.message(messageId)?.roomId;
 			if (roomId !== undefined) {
 				// A message in a private room the link is not in is unknown, as it is to anyone else (§5.3).
@@ -12061,16 +12063,28 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 		}
 		const remote: Record<string, unknown> = { server: origin, user_id: target.userId, ...(via ? { via } : {}) };
+		// A resend of a request this remote user made already (§1.2), kept in SQL across restarts: its result, and nothing new.
+		const store = this.store.remote!;
+		const known = store.user(origin, target.userId);
+		const mine = known && (known.via ?? known.server) === server ? known : undefined;
+		const operation = { method, params: request.params };
+		const accepted = mine && request.id !== undefined && method !== "me" ? store.accepted(mine.userId, request.id, operation) : undefined;
+		if (accepted && (method === "room_join" || method === "room_leave")) {
+			if (!accepted.same) throw { name: "invalid_params", message: "request ID was already used for a different operation" } satisfies ProtocolError;
+			this.reply(socket, request, accepted.result);
+			return true;
+		}
 		if (method === "room_leave") {
 			const roomId = requiredString(request.params, "room_id");
 			this.assertLinkIn(socket, attachment, roomId);
-			const known = this.store.remote!.user(origin, target.userId);
-			if (known && (known.via ?? known.server) === server) {
-				await this.runMutation(async () => {
-					this.changeMemberNow({ userId: known.userId, roomId, join: false, ipKey: attachment.ipKey, link });
-					this.reply(socket, request, {});
-				});
-			} else this.reply(socket, request, {});
+			await this.runMutation(async () => {
+				if (mine) {
+					this.changeMemberNow({ userId: mine.userId, roomId, join: false, ipKey: attachment.ipKey, link });
+					// Kept, as a mutation's is, so that a resend after a later join does not leave again.
+					if (request.id !== undefined) store.accept(mine.userId, request.id, operation, {});
+				}
+				this.reply(socket, request, {});
+			});
 			return true;
 		}
 		if (!authorityFitsRemote(origin)) throw { name: "invalid_params", message: `The host of ${origin} cannot end a user_id` } satisfies ProtocolError;
@@ -12080,12 +12094,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 		});
 		const userId = ensured.user.userId;
 		if (ensured.changed) this.announceUser(null, this.userOf(userId, "complete")?.user ?? null, this.store.accounts.get(userId)?.rooms ?? []);
-		const actor: ActAs = { identity: { user_id: userId, ...(ensured.name ? { name: ensured.name } : {}), tier: "registered" }, link, remote };
+		const actor: ActAs = { identity: { user_id: userId, ...(ensured.name ? { name: ensured.name } : {}), tier: "registered" }, link, remote, ...(accepted ? { replay: true } : {}) };
 		if (method === "message") await this.handleMessage(socket, attachment, request, actor);
 		else if (method === "reactions") await this.handleReactions(socket, attachment, request, actor);
 		else if (method === "room_set") await this.remoteRoomSet(socket, attachment, request, actor);
 		else if (method === "room_join") {
 			await this.remoteJoins(socket, attachment, actor, requiredString(request.params, "room_id"));
+			// Kept, as a mutation's is, so that a resend after a later leave does not join again.
+			if (request.id !== undefined) store.accept(userId, request.id, operation, {});
 			this.reply(socket, request, {});
 		} else await this.remoteMe(socket, attachment, request, actor);
 		return true;
@@ -12132,28 +12148,32 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const params = Object.fromEntries(Object.entries(request.params).filter(([key]) => key !== "private" && key !== "ext"));
 		const roomId = optionalString(params, "room_id");
 		const parentId = roomId === undefined ? optionalString(params, "parent_room_id") : this.store.rooms.get(roomId, nowMs())?.parent_room_id;
-		if (roomId !== undefined && !this.roomExists(roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
-		if (parentId === undefined) throw { name: "denied", message: "A link's remote users create and save threads only" } satisfies ProtocolError;
-		this.assertLinkIn(socket, attachment, parentId);
-		if (roomId !== undefined) this.assertLinkIn(socket, attachment, roomId);
-		if (roomId === undefined) {
-			const authority = addressAuthority(String(actor.remote.server));
-			if (this.store.remote!.threadsMadeBy(authority) >= MAX_REMOTE_THREADS) throw { name: "denied", message: `The remote users of ${authority} make at most ${MAX_REMOTE_THREADS} threads here at once` } satisfies ProtocolError;
-			await this.remoteJoins(socket, attachment, actor, parentId);
+		// A resend's result is the store's alone (§1.2): none of the checks or the join before it.
+		if (!actor.replay) {
+			if (roomId !== undefined && !this.roomExists(roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+			if (parentId === undefined) throw { name: "denied", message: "A link's remote users create and save threads only" } satisfies ProtocolError;
+			this.assertLinkIn(socket, attachment, parentId);
+			if (roomId !== undefined) this.assertLinkIn(socket, attachment, roomId);
+			if (roomId === undefined) {
+				const authority = addressAuthority(String(actor.remote.server));
+				if (this.store.remote!.threadsMadeBy(authority) >= MAX_REMOTE_THREADS) throw { name: "denied", message: `The remote users of ${authority} make at most ${MAX_REMOTE_THREADS} threads here at once` } satisfies ProtocolError;
+				await this.remoteJoins(socket, attachment, actor, parentId);
+			}
 		}
 		await this.runMutation(async () => {
-			const threadRemote = roomId === undefined ? this.remote!.threadRemote(parentId) : undefined;
+			const threadRemote = roomId === undefined && parentId !== undefined && !actor.replay ? this.remote!.threadRemote(parentId) : undefined;
 			const result = this.store.messages.mutate({
 				userId: actor.identity.user_id, tier: "registered", ipKey: attachment.ipKey, requestId: request.id, method: "room_set", now: nowMs(),
 				params, identity: actor.identity, remote: { user: actor.remote, link: actor.link, ...(threadRemote ? { room: threadRemote } : {}) },
 			});
 			const room = result.room;
-			if (room && !result.deduplicated) {
+			const parent = parentId ?? room?.parent_room_id;
+			if (room && !result.deduplicated && parent !== undefined) {
 				this.noteRoom(room.room_id, true);
-				this.deliver(roomUpdate("updated", room), [room.room_id, parentId]);
+				this.deliver(roomUpdate("updated", room), [room.room_id, parent]);
 				if (result.membership) this.broadcastRecord(result.membership);
 				// The links in the room join its new thread before the result, so its records reach them from the first.
-				if (result.created) this.remote!.threadCreated(room.room_id, parentId);
+				if (result.created) this.remote!.threadCreated(room.room_id, parent);
 			}
 			this.reply(socket, request, result.result);
 		});
