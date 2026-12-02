@@ -175,7 +175,8 @@ describe('server frame (v11)', () => {
 			// COMPAT_V10 adds version 10's fields (test/compat-v10.integration.test.ts).
 			expect(push.webpush).toMatchObject({ vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private', 'unread'] });
 			const key = await importWebhookSigningKey(env.WEBHOOK_SIGNING_KEY!);
-			expect(push.webhook).toEqual({ signature_keys: [key.publicText], triggers: ['mentions', 'replies', 'private', 'joined'], modes: ['full', 'thin'] });
+			// `records` with ext:remote (REMOTE_SELF, which vitest.config.ts sets): only a link registers it.
+			expect(push.webhook).toEqual({ signature_keys: [key.publicText], triggers: ['mentions', 'replies', 'private', 'joined', 'records'], modes: ['full', 'thin'] });
 			expect(push.webhook.signature_keys[0]).toMatch(/^whpk_[A-Za-z0-9+/]{43}=$/);
 		} finally { peer.close(); }
 	});
