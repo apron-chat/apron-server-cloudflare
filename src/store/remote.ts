@@ -104,6 +104,27 @@ export interface QueuedMembership {
   id: string;
 }
 
+/**
+ * A write this mirror sent the owner for one of its users, kept until the
+ * owner's record of it arrives (the recipe's Users row): only such a record,
+ * or one that deletes or restores a copy of the user's message, writes as
+ * this server's own user. Its fields name what the record will be of.
+ */
+export interface SentRequest {
+  /** The request `id` sent: a resend replaces it. */
+  id: string;
+  /** The local user it was sent for. */
+  user_id: string;
+  /** `message` (a new message or a save), `reactions`, or `room_set` (a new thread). */
+  method: "message" | "reactions" | "room_set";
+  /** A new message's owner room, or a new thread's parent there. */
+  owner_room?: string;
+  /** The owner's message that a save or a reactions set is of. */
+  message_id?: string;
+  /** When it was sent (ms): kept for a day at most (the owner's dedup window). */
+  at: number;
+}
+
 /** What this server mirrors of one owner. */
 export interface MirrorServer {
   /** The newest link token (from the latest `/remote connect`). */
@@ -117,6 +138,8 @@ export interface MirrorServer {
   memberships?: QueuedMembership[];
   /** Users of this server whose new name the owner has not been sent yet. */
   renames?: string[];
+  /** Writes sent for this server's users whose records have not arrived yet (SentRequest). */
+  sent?: SentRequest[];
 }
 
 /** What this server mirrors (`_meta` `remote_mirror`). */
@@ -329,13 +352,14 @@ export class RemoteModule {
     });
   }
 
-  /** A retained message's room now and whether it is deleted, whoever may see it, or undefined: one lookup. */
-  message(messageId: string, now = this.core.clock.now()): { roomId: string; deleted: boolean } | undefined {
+  /** A retained message's room now, whether it is deleted, and its text, whoever may see it, or undefined: one lookup. */
+  message(messageId: string, now = this.core.clock.now()): { roomId: string; deleted: boolean; text?: string } | undefined {
     this.core.ensureReady();
     return this.core.reserved("remoteMessage", { reads: 8 }, false, now, (sql) => {
       const row = sql.currentMessage(messageId, sql.logState().history_floor);
       if (!row) return undefined;
-      return { roomId: row.room_id, deleted: parseJson<{ deleted?: unknown }>(row.snapshot_json, {}).deleted === true };
+      const snapshot = parseJson<{ deleted?: unknown; body?: { text?: unknown } }>(row.snapshot_json, {});
+      return { roomId: row.room_id, deleted: snapshot.deleted === true, ...(typeof snapshot.body?.text === "string" ? { text: snapshot.body.text } : {}) };
     });
   }
 

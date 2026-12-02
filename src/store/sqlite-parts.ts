@@ -273,6 +273,7 @@ export function sqliteRemote(sqlite: SqliteStore): Remote {
     copyOf: (server, originalId, now) => remote.copyOf(server, originalId, now),
     originalOf: (messageId, now) => remote.originalOf(messageId, now),
     message: (messageId, now) => remote.message(messageId, now),
+    reactionSet: (messageId, userId, now) => sqlite.remoteReactionSet(messageId, userId, now),
     hide: (messageId, now) => remote.hide(messageId, now),
     threadsOf: (parentId, now) => remote.threadsOf(parentId, now),
     threadsMadeBy: (authority, now) => remote.threadsMadeBy(authority, now),

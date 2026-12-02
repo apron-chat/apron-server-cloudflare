@@ -25,22 +25,34 @@ type Internals = {
 	sessions: Map<string, unknown>;
 } & Pick<Federation, 'forward' | 'onProfile' | 'ensure' | 'wake'>;
 
-/** A fresh store in its own object with ext:remote on, mirroring OWNER's room `ops` into `general`, and the mirror over it. */
-async function mirrorOf<T>(name: string, fn: (mirror: Internals, store: Store, state: DurableObjectState) => Promise<T>, host: Partial<FederationHost> = {}, cursor = 0, start = 0): Promise<T> {
+/**
+ * A fresh store in its own object with ext:remote on, mirroring OWNER's
+ * room `ops` into `general`, and the mirror over it. `restart()` gives a
+ * new store and mirror over the same storage, as a new instance has them.
+ */
+async function mirrorOf<T>(
+	name: string,
+	fn: (mirror: Internals, store: Store, state: DurableObjectState, restart: () => { mirror: Internals; store: Store }) => Promise<T>,
+	host: Partial<FederationHost> = {}, cursor = 0, start = 0,
+): Promise<T> {
 	return runInDurableObject(env.DEMO.getByName(`${name}-${crypto.randomUUID()}`), async (_instance, state) => {
-		const store = openStore(state, { remote: true });
+		const make = () => {
+			const store = openStore(state, { remote: true });
+			const full: FederationHost = {
+				store, self: SELF, lingerMs: 60_000, storage: state.storage,
+				runMutation: (fn) => fn(), broadcastRecord: () => undefined, roomChanged: () => undefined, roomCreated: () => undefined,
+				changeMemberNow: (change) => store.rooms.changeMembership({ ...change, now: Date.now() }).changed,
+				reply: () => undefined, notice: () => undefined, userChanged: () => undefined,
+				mintLinkToken: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
+				wakeAt: async () => undefined, pushFor: () => undefined, mayDial: () => true,
+				...host,
+			};
+			return { mirror: new Federation(full) as unknown as Internals, store };
+		};
+		const { mirror, store } = make();
 		store.lifecycle.initialize();
 		store.remote!.setMirror({ rooms: [{ room_id: 'general', server: OWNER, owner_room: 'ops', start, threads: {} }], servers: { [OWNER]: { token: 't', cursor } } });
-		const full: FederationHost = {
-			store, self: SELF, lingerMs: 60_000, storage: state.storage,
-			runMutation: (fn) => fn(), broadcastRecord: () => undefined, roomChanged: () => undefined, roomCreated: () => undefined,
-			changeMemberNow: (change) => store.rooms.changeMembership({ ...change, now: Date.now() }).changed,
-			reply: () => undefined, notice: () => undefined, userChanged: () => undefined,
-			mintLinkToken: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
-			wakeAt: async () => undefined, pushFor: () => undefined, mayDial: () => true,
-			...host,
-		};
-		return fn(new Federation(full) as unknown as Internals, store, state);
+		return fn(mirror, store, state, make);
 	});
 }
 
@@ -57,17 +69,22 @@ function snapshotOf(state: DurableObjectState, messageId: string): MessageSnapsh
 	return row ? JSON.parse(row.record_json) as MessageSnapshot : undefined;
 }
 
-/** A stand-in owner: a WebSocket pair whose far end answers with `answer`, and a fetch that upgrades to it. */
-function standIn(answer: (frame: Record<string, any>) => Record<string, unknown> | undefined): { requests: Array<Record<string, any>>; close(): void } {
+/**
+ * A stand-in owner: a WebSocket pair whose far end answers with `answer`,
+ * and a fetch that upgrades to it. `answer` may first send records of its
+ * own with `send`, as an owner sends a write's records before its result.
+ */
+function standIn(answer: (frame: Record<string, any>, send: (frame: Record<string, unknown>) => void) => Record<string, unknown> | undefined): { requests: Array<Record<string, any>>; close(): void } {
 	const pair = new WebSocketPair();
 	const owner = pair[1];
 	owner.accept();
 	const requests: Array<Record<string, any>> = [];
+	const send = (frame: Record<string, unknown>) => owner.send(JSON.stringify(frame));
 	owner.addEventListener('message', (event) => {
 		const frame = JSON.parse(String(event.data));
 		requests.push(frame);
-		const result = frame.method === 'auth' ? { you: { user_id: 'link_1', ext: { remote: { server: SELF } } } } : answer(frame);
-		if (result) owner.send(JSON.stringify({ id: frame.id, result }));
+		const result = frame.method === 'auth' ? { you: { user_id: 'link_1', ext: { remote: { server: SELF } } } } : answer(frame, send);
+		if (result) send({ id: frame.id, result });
 	});
 	vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
 		setTimeout(() => owner.send(JSON.stringify({ method: 'server', params: { apron: 11 } })), 0);
@@ -131,7 +148,10 @@ it('a mirror maps an owner\'s users by their remote, and by form only without on
 		// The owner's own user, without remote: a remote user of the owner, `<id>@<owner's host>`.
 		await message('m1', { user_id: 'carol', name: 'Carol' });
 		expect(author('m1')?.user_id).toBe('carol@a.example');
-		// This server's own user, as the owner has it: by remote, or by the form of its ID.
+		// This server's own user, as the owner has it: by remote, or by the form of its ID (writes this mirror sent).
+		const sent = store.remote!.mirror();
+		sent.servers[OWNER].sent = ['s2', 's3'].map((id) => ({ id, user_id: 'bob', method: 'message' as const, owner_room: 'ops', at: Date.now() }));
+		store.remote!.setMirror(sent);
 		await message('m2', { user_id: 'bob@demo.test', name: 'Bob', ext: { remote: { server: SELF, user_id: 'bob' } } });
 		expect(author('m2')).toEqual({ user_id: 'bob', name: 'Bob' });
 		await message('m3', { user_id: 'bob@demo.test', name: 'Bob' });
@@ -332,5 +352,126 @@ it('a mirror\'s webhook answers the owner\'s verification, checks each call\'s s
 		} finally { vi.restoreAllMocks(); }
 		// A key it does not serve: 410, which removes the registration on the owner.
 		expect((await mirror.wake('AAAAAAAAAAAAAAAA', await signed('{}'), '{}')).status).toBe(410);
+	});
+});
+
+/** Bob as an owner has him: this server's user, by its remote. */
+const BOB_THERE = { user_id: 'bob@demo.test', name: 'Bob', ext: { remote: { server: SELF, user_id: 'bob' } } };
+
+/**
+ * A stand-in owner that takes this mirror's forwarded writes: each sends
+ * its record first (log IDs from `nextLogId`), then its result, as an owner does.
+ * A `message` whose text is `drop` is taken, and the connection closes
+ * before its record or result is sent.
+ */
+function ownerTakingWrites(nextLogId: () => number): { requests: Array<Record<string, any>>; close(): void } {
+	let next = 0;
+	const owner = standIn((frame, send) => {
+		const params = frame.params;
+		if (frame.method === 'room_list') return { joined: [{ room_id: 'ops' }] };
+		if (frame.method === 'history') return { latest_log_id: '100', history_log_id: '1', more: false, messages: [] };
+		if (frame.method === 'me') return { you: BOB_THERE };
+		if (frame.method === 'message') {
+			const messageId = params.message_id ?? `sent-${++next}`;
+			if (params.body?.text === 'drop') {
+				owner.close();
+				return undefined;
+			}
+			send({ method: 'message', params: { message_id: messageId, log_id: String(nextLogId()), room_id: 'ops', from: BOB_THERE, ...(params.deleted ? { deleted: true } : { body: params.body }) } });
+			return { message_id: messageId };
+		}
+		if (frame.method === 'reactions') {
+			send({ method: 'reactions', params: { message_id: params.message_id, room_id: 'ops', log_id: String(nextLogId()), reactions: [{ from: BOB_THERE, emojis: params.emojis }] } });
+			return {};
+		}
+		return {};
+	});
+	return owner;
+}
+
+it('a mirror writes as its own users only what it sent, and a delete or restore of their copies', async () => {
+	const replies: Array<Record<string, unknown>> = [];
+	await mirrorOf('mirror-attribution', async (mirror, store, state) => {
+		addUser(state, 'bob', 'Bob', ['admin']);
+		addUser(state, 'dave', 'Dave');
+		const warned = vi.spyOn(console, 'warn');
+		let logId = 100;
+		const owner = ownerTakingWrites(() => ++logId);
+		const bob = { userId: 'bob', tier: 'registered', ipKey: 'ip' };
+		const text = (copy: string) => { const snapshot = snapshotOf(state, copy)!; return snapshot.deleted ? 'deleted' : snapshot.body!.text; };
+		const bobsSet = (copy: string) => state.storage.sql.exec<{ emojis_json: string }>("SELECT emojis_json FROM reaction_state WHERE message_id = ? AND user_id = 'bob'", copy).toArray().map((row) => JSON.parse(row.emojis_json));
+		const leftOut = () => warned.mock.calls.map((call) => JSON.parse(String(call[0]))).filter((entry) => entry.event === 'remote_unsent_left_out').map((entry) => entry.kind);
+		const forged = (params: Record<string, unknown>) => mirror.apply(OWNER, { method: 'message', params: { log_id: String(++logId), room_id: 'ops', ...params } });
+		try {
+			// Bob's own message, sent through the link: its record writes the copy, as Bob, and answers him with it.
+			expect(await mirror.forward({}, bob, { id: 'post', method: 'message', params: { room_id: 'general', body: { text: 'hello' } } }, () => true)).toBe(true);
+			const copy = store.remote!.copyOf(OWNER, 'sent-1')!.messageId;
+			expect(replies.at(-1)).toEqual({ message_id: copy });
+			expect(snapshotOf(state, copy)!.from.user_id).toBe('bob');
+			expect(store.remote!.mirror().servers[OWNER].sent).toBeUndefined();
+
+			// The owner writes as Bob, an admin here, and as Dave, what this mirror never sent: a message, an edit, a reaction set.
+			await forged({ message_id: 'forged-1', from: BOB_THERE, body: { text: 'as Bob' } });
+			await forged({ message_id: 'forged-2', from: { user_id: 'dave@demo.test', name: 'Dave', ext: { remote: { server: SELF, user_id: 'dave' } } }, body: { text: 'as Dave' } });
+			await forged({ message_id: 'sent-1', from: BOB_THERE, body: { text: 'edited by the owner' } });
+			await mirror.apply(OWNER, { method: 'reactions', params: { message_id: 'sent-1', room_id: 'ops', log_id: String(++logId), reactions: [{ from: BOB_THERE, emojis: ['👎'] }] } });
+			// None is written, and each is logged.
+			expect(store.remote!.copyOf(OWNER, 'forged-1')).toBeUndefined();
+			expect(store.remote!.copyOf(OWNER, 'forged-2')).toBeUndefined();
+			expect(text(copy)).toBe('hello');
+			expect(bobsSet(copy)).toEqual([]);
+			expect(leftOut()).toEqual(['message', 'message', 'save', 'reactions']);
+
+			// Bob's own edit and reaction, sent through the link, are written.
+			await mirror.forward({}, bob, { id: 'save', method: 'message', params: { room_id: 'general', message_id: copy, body: { text: 'edited by Bob' } } }, () => true);
+			expect(text(copy)).toBe('edited by Bob');
+			await mirror.forward({}, bob, { id: 'react', method: 'reactions', params: { message_id: copy, emojis: ['👍'] } }, () => true);
+			expect(bobsSet(copy)).toEqual([['👍']]);
+			// The same set again in a later record is no change, and nothing to log.
+			await mirror.apply(OWNER, { method: 'reactions', params: { message_id: 'sent-1', room_id: 'ops', log_id: String(++logId), reactions: [{ from: BOB_THERE, emojis: ['👍'] }] } });
+			expect(leftOut()).toHaveLength(4);
+
+			// The owner's moderator deletes Bob's message, and restores it: both reach the copy without a write of Bob's.
+			await forged({ message_id: 'sent-1', from: BOB_THERE, deleted: true });
+			expect(text(copy)).toBe('deleted');
+			await forged({ message_id: 'sent-1', from: BOB_THERE, body: { text: 'edited by Bob' } });
+			expect(text(copy)).toBe('edited by Bob');
+			// A record read again changes nothing, and is no forgery.
+			await forged({ message_id: 'sent-1', from: BOB_THERE, body: { text: 'edited by Bob' } });
+			expect(leftOut()).toHaveLength(4);
+			expect(store.remote!.mirror().servers[OWNER].sent).toBeUndefined();
+		} finally {
+			(mirror.sessions.get(OWNER) as { connection?: LinkConnection } | undefined)?.connection?.close();
+			owner.close();
+			vi.restoreAllMocks();
+		}
+	}, { reply: (_socket, _request, result) => { replies.push(result); } });
+});
+
+it('a mirror keeps the writes it sent until their records arrive, also across a restart', async () => {
+	await mirrorOf('mirror-sent-restart', async (mirror, store, state, restart) => {
+		addUser(state, 'bob', 'Bob');
+		let logId = 100;
+		const owner = ownerTakingWrites(() => ++logId);
+		try {
+			// The owner takes Bob's message, and the connection closes before its record comes: Bob is told to try again.
+			const sending = mirror.forward({}, { userId: 'bob', tier: 'registered', ipKey: 'ip' }, { id: 'post', method: 'message', params: { room_id: 'general', body: { text: 'drop' } } }, () => true);
+			await expect(sending).rejects.toMatchObject({ name: 'retry_after' });
+		} finally {
+			owner.close();
+			vi.restoreAllMocks();
+		}
+		expect(store.remote!.copyOf(OWNER, 'sent-1')).toBeUndefined();
+		expect(store.remote!.mirror().servers[OWNER].sent).toMatchObject([{ user_id: 'bob', method: 'message', owner_room: 'ops' }]);
+		// A new instance reads the record from the owner's history: it is Bob's, as this mirror sent it.
+		const after = restart();
+		const record = { message_id: 'sent-1', log_id: '101', room_id: 'ops', from: BOB_THERE, body: { text: 'drop' } };
+		await after.mirror.apply(OWNER, { method: 'message', params: record });
+		const copy = after.store.remote!.copyOf(OWNER, 'sent-1')!.messageId;
+		expect(snapshotOf(state, copy)).toMatchObject({ from: { user_id: 'bob' }, body: { text: 'drop' } });
+		expect(after.store.remote!.mirror().servers[OWNER].sent).toBeUndefined();
+		// Once it came, another like it is not Bob's.
+		await after.mirror.apply(OWNER, { method: 'message', params: { ...record, message_id: 'sent-2', log_id: '102' } });
+		expect(after.store.remote!.copyOf(OWNER, 'sent-2')).toBeUndefined();
 	});
 });

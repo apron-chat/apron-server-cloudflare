@@ -21,11 +21,12 @@
  * index.ts calls in through a few marked hooks; FederationHost is what
  * this module needs of it.
  */
-import type { Broadcast, MessageSnapshot, MirrorRoom, MirrorServer, MirrorState, Remote as RemoteStore, RemoteUserRecord, RoomRecord, Store, StoreMutationInput } from "../store";
+import type { Broadcast, MessageSnapshot, MirrorRoom, MirrorServer, MirrorState, Remote as RemoteStore, RemoteUserRecord, RoomRecord, SentRequest, Store, StoreMutationInput } from "../store";
 import { StoreError } from "../store";
 import type { ProtocolError, RequestFrame } from "../protocol";
 import { apronLink } from "../protocol";
 import { base64Decode, verificationResponse, verifyWebhookSignature, WEBHOOK_PUBLIC_KEY_PREFIX } from "../webhook";
+import { isEmojiKey } from "../content/emoji";
 import {
 	addressAuthority, authorityFitsId, isLinkUser, isRemoteForm, normalizeAddress, normalizeServerAddress, parseInvite, type Remote, remoteIdError, remoteOf,
 	remoteUserIdCandidate, requestId, sameAddress, wakeKey, wakeOrigin,
@@ -101,6 +102,10 @@ const COPY_WAIT_MS = 30_000;
 const REMOTE_MEMBERS_LIMIT = 1_000;
 /** Local joins and leaves the queue of one owner keeps while it cannot be reached (the oldest go first). */
 const MAX_QUEUED_MEMBERSHIPS = 200;
+/** Writes sent to one owner whose records this mirror waits for (SentRequest; the oldest go first). */
+const MAX_SENT = 200;
+/** How long a sent write waits for its record: the owner's dedup window, past which a resend is a new write there. */
+const SENT_TTL_MS = 86_400_000;
 /** While anything is mirrored, the alarm reads every owner this often, in case a webhook call was lost. */
 const MIRROR_CHECK_MS = 5 * 60_000;
 /** History pages a catch-up reads at a time. */
@@ -558,6 +563,28 @@ export class Federation {
 	private owners(): string[] {
 		const state = this.remote.mirror(this.now());
 		return [...new Set(state.rooms.filter((room) => !room.unshared && state.servers[room.server]?.token).map((room) => room.server))];
+	}
+
+	/** Keeps a write sent for this server's user until its record arrives (a resend of the same `id` replaces it). */
+	private noteSent(server: string, sent: SentRequest): void {
+		this.updateServer(server, (entry) => {
+			entry.sent = [...(entry.sent ?? []).filter((other) => other.id !== sent.id && sent.at - other.at < SENT_TTL_MS), sent].slice(-MAX_SENT);
+		});
+	}
+
+	/** The oldest sent write of `server` that `match` takes, from memory. */
+	private findSent(server: string, match: (sent: SentRequest) => boolean): SentRequest | undefined {
+		const now = this.now();
+		return this.remote.mirror(now).servers[server]?.sent?.find((sent) => now - sent.at < SENT_TTL_MS && match(sent));
+	}
+
+	/** Forgets a sent write, once its record came or it was refused: a write only when it is kept. */
+	private dropSent(server: string, id: string): void {
+		if (!this.remote.mirror(this.now()).servers[server]?.sent?.some((sent) => sent.id === id)) return;
+		this.updateServer(server, (entry) => {
+			entry.sent = (entry.sent ?? []).filter((sent) => sent.id !== id);
+			if (!entry.sent.length) delete entry.sent;
+		});
 	}
 
 	private updateServer(server: string, change: (entry: MirrorServer) => void): void {
@@ -1194,7 +1221,11 @@ export class Federation {
 	 * the first), as its author here, with `ext.remote` the original's. A
 	 * move out of the mirrored rooms deletes the copy, and a later snapshot
 	 * restores it; a copy hidden here takes nothing more, nor does a remote
-	 * user removed from the room here.
+	 * user removed from the room here. One by this server's own user is
+	 * written only when this mirror sent the write that made it (its
+	 * SentRequest), or when it deletes or restores the user's copy, or keeps
+	 * its text (a move, or a record read again): the owner does not write as
+	 * this server's users (the recipe's Users row).
 	 */
 	private async copyMessage(server: string, snapshot: MessageSnapshot): Promise<void> {
 		if (typeof snapshot.message_id !== "string") return;
@@ -1211,13 +1242,25 @@ export class Federation {
 			return;
 		}
 		if (!copy && this.remote.left(author.userId, target.roomId, this.now())) return;
+		const body = await this.mapIn(server, snapshot.body);
+		let sent: SentRequest | undefined;
+		// This server's own user: a new message or a save needs the write this mirror sent; a restore (a save onto a deletion) does not.
+		if (author.remote === undefined && !current?.deleted) {
+			sent = this.findSent(server, (entry) => entry.method === "message" && entry.user_id === author.userId &&
+				(copy ? entry.message_id === snapshot.message_id : entry.message_id === undefined && entry.owner_room === snapshot.room_id));
+			if (!sent && !(copy && current && current.text === body.text)) {
+				console.warn(JSON.stringify({ event: "remote_unsent_left_out", server, kind: copy ? "save" : "message", user_id: author.userId, owner_room: snapshot.room_id, message_id: snapshot.message_id, log_id: snapshot.log_id }));
+				return;
+			}
+		}
 		const replyTo = snapshot.reply_to?.message_id ? this.remote.copyOf(server, snapshot.reply_to.message_id, this.now())?.messageId : undefined;
 		await this.write(author, {
 			...(copy ? { message_id: copy.messageId } : {}),
 			room_id: target.roomId,
-			body: await this.mapIn(server, snapshot.body),
+			body,
 			...(replyTo && replyTo !== copy?.messageId ? { reply_to: { message_id: replyTo } } : {}),
 		}, server, snapshot);
+		if (sent) this.dropSent(server, sent.id);
 	}
 
 	private async write(author: { userId: string; remote?: Remote }, params: Record<string, unknown>, server: string, original: MessageSnapshot): Promise<void> {
@@ -1240,7 +1283,11 @@ export class Federation {
 		});
 	}
 
-	/** The owner's reactions record: each user's set on the copy, as that user here. */
+	/**
+	 * The owner's reactions record: each user's set on the copy, as that
+	 * user here. A set of this server's own user is written only when this
+	 * mirror sent it (its SentRequest); any other changes nothing.
+	 */
 	private async copyReactions(server: string, record: Record<string, unknown>): Promise<void> {
 		if (typeof record.message_id !== "string") return;
 		const copy = this.remote.copyOf(server, record.message_id, this.now());
@@ -1249,6 +1296,18 @@ export class Federation {
 		for (const set of (record.reactions as Array<Record<string, unknown>> | undefined) ?? []) {
 			const user = await this.localUser(server, set.from as Record<string, unknown> | undefined);
 			if (!user || (room && this.remote.left(user.userId, room, this.now()))) continue;
+			let sent: SentRequest | undefined;
+			if (user.remote === undefined) {
+				sent = this.findSent(server, (entry) => entry.method === "reactions" && entry.user_id === user.userId && entry.message_id === record.message_id);
+				if (!sent) {
+					// The set as it is here again (a record that carries every set, or one read again) is no change.
+					const emojis = (Array.isArray(set.emojis) ? set.emojis : []).filter((emoji): emoji is string => typeof emoji === "string");
+					if (!sameSet(this.remote.reactionSet(copy.messageId, user.userId, this.now()), emojis)) {
+						console.warn(JSON.stringify({ event: "remote_unsent_left_out", server, kind: "reactions", user_id: user.userId, message_id: record.message_id, log_id: record.log_id }));
+					}
+					continue;
+				}
+			}
 			await this.host.runMutation(async () => {
 				try {
 					const result = this.store.messages.mutate({
@@ -1263,6 +1322,7 @@ export class Federation {
 					if (!(error instanceof StoreError)) throw error;
 				}
 			});
+			if (sent) this.dropSent(server, sent.id);
 		}
 	}
 
@@ -1348,10 +1408,21 @@ export class Federation {
 			// The user's remote user has its name on the owner before their first write.
 			if (!await this.sendProfile(connection, server, userId)) throw unreachable(server);
 			const params = await this.mapOut(server, request, mirror.ownerRoom, userId);
-			const answer = await connection.call(request.method, params, await requestId(`${userId}:${request.id ?? this.now()}`), FORWARD_TIMEOUT_MS);
+			const id = await requestId(`${userId}:${request.id ?? this.now()}`);
+			// Kept before it goes, so its record writes as the user however soon it comes, also after a restart.
+			const sent = sentRequest(request.method, params, userId, id, this.now());
+			if (sent) this.noteSent(server, sent);
+			const answer = await connection.call(request.method, params, id, FORWARD_TIMEOUT_MS);
 			await connection.settled();
-			if (answer.error) throw this.ownerError(server, mirror.ownerRoom, answer.error, connection);
-			this.host.reply(socket, request, await this.mapResult(server, request, answer.result ?? {}, Date.now() + COPY_WAIT_MS));
+			if (answer.error) {
+				// A refusal makes no record; a write that got no answer may have made one, which a later read brings.
+				if (sent && !unanswered(connection, answer)) this.dropSent(server, id);
+				throw this.ownerError(server, mirror.ownerRoom, answer.error, connection);
+			}
+			const result = await this.mapResult(server, request, answer.result ?? {}, Date.now() + COPY_WAIT_MS);
+			// The new message's copy is here: its record came, or this was a resend the owner had made already.
+			if (sent?.owner_room !== undefined) this.dropSent(server, id);
+			this.host.reply(socket, request, result);
 			return true;
 		} finally {
 			session.inflight -= 1;
@@ -1546,6 +1617,28 @@ export class Federation {
 		}
 		await this.host.wakeAt(now + MIRROR_CHECK_MS);
 	}
+}
+
+/**
+ * What a forwarded write's record will be of, to know it when it comes
+ * (SentRequest): a new message (by its owner room), a save (by the owner's
+ * message), or a reactions set. Undefined for the rest, whose records need
+ * none: a delete, and a thread's `room_set`, whose room record has no author.
+ */
+function sentRequest(method: string, params: Record<string, unknown>, userId: string, id: string, at: number): SentRequest | undefined {
+	const base = { id, user_id: userId, at };
+	if (method === "message" && params.deleted !== true) {
+		if (typeof params.message_id === "string") return { ...base, method, message_id: params.message_id };
+		if (typeof params.room_id === "string") return { ...base, method, owner_room: params.room_id };
+	}
+	if (method === "reactions" && typeof params.message_id === "string") return { ...base, method, message_id: params.message_id };
+	return undefined;
+}
+
+/** Whether two reaction sets hold the same keys, but the custom ones (which a copy may leave out). */
+function sameSet(here: readonly string[], there: readonly string[]): boolean {
+	const plain = (set: readonly string[]) => [...new Set(set.filter((emoji) => !isEmojiKey(emoji)))].sort().join("\n");
+	return plain(here) === plain(there);
 }
 
 /** A usage error of `/remote`, answered without counting as a policy violation. */

@@ -53,7 +53,7 @@ export { openStore } from "./open";
 export type {
   Accounts, Admission, Credentials, History, Lifecycle, LiveText, Messages, Meter, Ops, Push, Reads, Remote, Rooms, Server, Store, Uploads, Webhooks,
 } from "./parts";
-export type { MirrorRoom, MirrorServer, MirrorState, QueuedMembership, RemoteLinkRecord, RemoteUserRecord } from "./remote";
+export type { MirrorRoom, MirrorServer, MirrorState, QueuedMembership, RemoteLinkRecord, RemoteUserRecord, SentRequest } from "./remote";
 export { MAX_LINKS } from "./remote";
 export type { WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
 export { RECORDS_TRIGGER, webhookAccount, webhookStopped } from "./webhooks";
