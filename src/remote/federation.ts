@@ -1237,7 +1237,11 @@ export class Federation {
 
 	/**
 	 * A message snapshot of the owner: a new snapshot of its copy (made on
-	 * the first), as its author here, with `ext.remote` the original's. A
+	 * the first), as its author here, with `ext.remote` the original's; one
+	 * whose author is not its copy's changes nothing (left out, and logged).
+	 * Nothing marks a snapshot seen but the copy it makes or changes, so one
+	 * left out keeps no later record out (as Go's mirror does not take it as
+	 * seen): only the place in the owner's log moves past it, as Go's does. A
 	 * move out of the mirrored rooms deletes the copy, and a later snapshot
 	 * restores it; a copy hidden here takes nothing more, nor does a remote
 	 * user removed from the room here. One by this server's own user is
@@ -1255,6 +1259,12 @@ export class Federation {
 		const author = await this.localUser(server, snapshot.from as unknown as Record<string, unknown>);
 		if (!author) return;
 		const current = copy ? this.remote.message(copy.messageId, this.now()) : undefined;
+		// A copy changes only as its author here (Go's changeCopy): an owner's snapshot of it from anyone else, even a moderator
+		// here, is left out. The owner's moderator's delete keeps its author's `from`, so it passes.
+		if (current && current.authorId !== author.userId) {
+			console.warn(JSON.stringify({ event: "remote_not_author_left_out", server, message_id: snapshot.message_id, log_id: snapshot.log_id, user_id: author.userId, author_id: current.authorId }));
+			return;
+		}
 		if (!target || snapshot.deleted) {
 			if (!copy || !current || current.deleted) return;
 			await this.write(author, { message_id: copy.messageId, room_id: current.roomId, deleted: true }, server, snapshot);

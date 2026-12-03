@@ -365,14 +365,14 @@ export class RemoteModule {
     });
   }
 
-  /** A retained message's room now, whether it is deleted, and its text, whoever may see it, or undefined: one lookup. */
-  message(messageId: string, now = this.core.clock.now()): { roomId: string; deleted: boolean; text?: string } | undefined {
+  /** A retained message's room now, its author, whether it is deleted, and its text, whoever may see it, or undefined: one lookup. */
+  message(messageId: string, now = this.core.clock.now()): { roomId: string; authorId: string; deleted: boolean; text?: string } | undefined {
     this.core.ensureReady();
     return this.core.reserved("remoteMessage", { reads: 8 }, false, now, (sql) => {
       const row = sql.currentMessage(messageId, sql.logState().history_floor);
       if (!row) return undefined;
       const snapshot = parseJson<{ deleted?: unknown; body?: { text?: unknown } }>(row.snapshot_json, {});
-      return { roomId: row.room_id, deleted: snapshot.deleted === true, ...(typeof snapshot.body?.text === "string" ? { text: snapshot.body.text } : {}) };
+      return { roomId: row.room_id, authorId: row.author_id, deleted: snapshot.deleted === true, ...(typeof snapshot.body?.text === "string" ? { text: snapshot.body.text } : {}) };
     });
   }
 

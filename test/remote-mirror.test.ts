@@ -532,6 +532,37 @@ it('a mirror keeps a write it sent for a week, as Go keeps its grants, and at mo
 	});
 });
 
+it('a mirror changes a copy only as its author, and a snapshot it leaves out keeps no later one out', async () => {
+	await mirrorOf('mirror-author', async (mirror, store, state) => {
+		addUser(state, 'boss', 'Boss', ['admin']);
+		const warned = vi.spyOn(console, 'warn');
+		try {
+			const snapshot = (logId: number, from: Record<string, unknown>, fields: Record<string, unknown>) => mirror.apply(OWNER, { method: 'message', params: {
+				message_id: '900', log_id: String(logId), room_id: 'ops', from, ...fields,
+			} });
+			const text = () => { const copy = snapshotOf(state, store.remote!.copyOf(OWNER, '900')!.messageId)!; return copy.deleted ? 'deleted' : copy.body!.text; };
+			const leftOut = () => warned.mock.calls.map((call) => JSON.parse(String(call[0]))).filter((entry) => entry.event === 'remote_not_author_left_out');
+			await snapshot(5_001, { user_id: 'carol', name: 'Carol' }, { body: { text: 'by Carol' } });
+			expect(text()).toBe('by Carol');
+			// The owner's snapshots of Carol's message from another of its users, and from this server's admin (a delete): neither is Carol's copy's.
+			await snapshot(5_002, { user_id: 'dave', name: 'Dave' }, { body: { text: 'by Dave' } });
+			await snapshot(5_003, { user_id: 'boss@demo.test', name: 'Boss', ext: { remote: { server: SELF, user_id: 'boss' } } }, { deleted: true });
+			expect(text()).toBe('by Carol');
+			expect(leftOut().map((entry) => [entry.user_id, entry.author_id])).toEqual([['dave@a.example', 'carol@a.example'], ['boss', 'carol@a.example']]);
+			// Left out, a snapshot is not seen: Carol's, even one older than it read after it (as a room's records read again are), still changes her copy.
+			await snapshot(5_005, { user_id: 'dave', name: 'Dave' }, { body: { text: 'by Dave again' } });
+			await mirror.copyMessage(OWNER, { message_id: '900', log_id: '5004', room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, body: { text: 'edited by Carol' } } as unknown as MessageSnapshot);
+			expect(text()).toBe('edited by Carol');
+			// The owner's moderator's delete keeps Carol's `from`: it reaches her copy.
+			await snapshot(5_006, { user_id: 'carol', name: 'Carol' }, { deleted: true });
+			expect(text()).toBe('deleted');
+			expect(leftOut()).toHaveLength(3);
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+});
+
 it('a mirror forgets a copy that history retention discards', async () => {
 	await mirrorOf('mirror-retention', async (mirror, store, state) => {
 		let logId = 7_000;
