@@ -1489,6 +1489,7 @@ export function asStoreConfig(config: RuntimeConfig): Partial<StoreConfig> {
 		webhooks: !!config.webhook,
 		// ext:remote: on with REMOTE_SELF (src/remote/).
 		remote: config.remoteSelf !== undefined,
+		remoteMirrorMessagesPerMinute: config.remoteMirrorMessages,
 		liveText: config.liveText ? { ...config.liveText.policy, publicOrigin: config.liveText.publicOrigin, enabled: config.liveTextEnabled } : null,
 		// A member listing is reused until anything it read is written, and
 		// never longer than a status change may wait.

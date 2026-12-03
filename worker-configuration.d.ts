@@ -66,6 +66,7 @@ declare global {
 		APRON_ADMIN_TOKEN?: string;
 		REMOTE_SELF?: string;
 		REMOTE_LINGER_MS?: string;
+		REMOTE_MIRROR_MESSAGES?: string;
 		ENVIRONMENT?: string;
 		NODE_ENV?: string;
 	}
@@ -128,6 +129,7 @@ declare global {
 			APRON_ADMIN_TOKEN?: string;
 			REMOTE_SELF?: string;
 			REMOTE_LINGER_MS?: string;
+			REMOTE_MIRROR_MESSAGES?: string;
 			ENVIRONMENT?: string;
 			NODE_ENV?: string;
 		}

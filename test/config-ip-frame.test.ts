@@ -152,6 +152,14 @@ describe('configuration policy boundaries', () => {
 		expect(config({ SIGNAL_UNKNOWN_PASSKEYS: 'true' }).signalUnknownPasskeys).toBe(true);
 	});
 
+	it('bounds each mirror\'s new messages at 600 a minute unless REMOTE_MIRROR_MESSAGES says otherwise, 0 for none', () => {
+		expect(config().remoteMirrorMessages).toBe(600);
+		expect(config({ REMOTE_MIRROR_MESSAGES: '' }).remoteMirrorMessages).toBe(600);
+		expect(config({ REMOTE_MIRROR_MESSAGES: '0' }).remoteMirrorMessages).toBe(0);
+		expect(config({ REMOTE_MIRROR_MESSAGES: '120' }).remoteMirrorMessages).toBe(120);
+		for (const bad of ['-1', '1.5', 'lots', '1000001']) expect(() => config({ REMOTE_MIRROR_MESSAGES: bad })).toThrow('REMOTE_MIRROR_MESSAGES must be 0 to 1000000');
+	});
+
 	it('keeps history by count, by age or both, but not by neither, and only the retention bounds take 0', () => {
 		expect(config().limits).toMatchObject({ historyHotRecords: 5_000, historyMaxAgeSeconds: 0, historyD1Records: 100_000, historyColdRecords: 0 });
 		expect(config({ LIMIT_HISTORY_D1_RECORDS: '0' }).limits.historyD1Records).toBe(0);
