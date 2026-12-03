@@ -104,8 +104,14 @@ const REMOTE_MEMBERS_LIMIT = 1_000;
 const MAX_QUEUED_MEMBERSHIPS = 200;
 /** Writes sent to one owner whose records this mirror waits for (SentRequest; the oldest go first). */
 const MAX_SENT = 200;
-/** How long a sent write waits for its record: the owner's dedup window, past which a resend is a new write there. */
-const SENT_TTL_MS = 86_400_000;
+/** Of those, the most of one user's, so one user's writes never push another's out (Go's maxUserGrants). */
+const MAX_SENT_PER_USER = 64;
+/**
+ * How long a sent write waits for its record: a week, as Go's aprond keeps
+ * its grants (grantLifetime), so a mirror away for days still writes what
+ * its users sent meanwhile when it reads the owner's log again.
+ */
+const SENT_TTL_MS = 7 * 86_400_000;
 /** While anything is mirrored, the alarm reads every owner this often, in case a webhook call was lost. */
 const MIRROR_CHECK_MS = 5 * 60_000;
 /** History pages a catch-up reads at a time. */
@@ -565,10 +571,17 @@ export class Federation {
 		return [...new Set(state.rooms.filter((room) => !room.unshared && state.servers[room.server]?.token).map((room) => room.server))];
 	}
 
-	/** Keeps a write sent for this server's user until its record arrives (a resend of the same `id` replaces it). */
+	/**
+	 * Keeps a write sent for this server's user until its record arrives (a
+	 * resend of the same `id` replaces it): at most MAX_SENT_PER_USER of one
+	 * user's and MAX_SENT in all, the oldest going first.
+	 */
 	private noteSent(server: string, sent: SentRequest): void {
 		this.updateServer(server, (entry) => {
-			entry.sent = [...(entry.sent ?? []).filter((other) => other.id !== sent.id && sent.at - other.at < SENT_TTL_MS), sent].slice(-MAX_SENT);
+			const kept = (entry.sent ?? []).filter((other) => other.id !== sent.id && sent.at - other.at < SENT_TTL_MS);
+			const users = kept.filter((other) => other.user_id === sent.user_id);
+			const dropped = new Set(users.slice(0, Math.max(0, users.length - MAX_SENT_PER_USER + 1)));
+			entry.sent = [...kept.filter((other) => !dropped.has(other)), sent].slice(-MAX_SENT);
 		});
 	}
 
