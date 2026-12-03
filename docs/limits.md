@@ -149,7 +149,7 @@ offering a guest or a new account.
 | `denied` "Messages cannot be moved into or out of the lobby"; `denied` "reply_to names a message outside the lobby; reply there instead" | A move across the lobby's edge, either way, or a reply in the lobby to a message elsewhere. |
 | `denied` "This bot's owner is waiting to be welcomed in; it signs in once they are" | A bot whose owner is a waiting account, in `lobby` or `private`, signing in with its token or a webhook call's. Its webhooks are not called meanwhile. |
 | `denied` "Wait to be welcomed in before managing your bot's webhooks" | `/webhook` from a waiting account, which is not offered it. |
-| `invalid_params` "The role waiting is the server's own; it is never given" (or `welcomed`) | `/role` with a computed role. |
+| `invalid_params` "The role waiting is the server's own; it is never given" (or `guest`, `welcomed`) | `/role` with a computed role. |
 | `denied` "Only members start or change rooms and threads here; an admin or mod can welcome you in" | A guest or waiting account creating or editing a room or thread, or adding someone to a room. |
 | `denied` "<user> is waiting in the Public Lobby; /welcome them first" | Adding a waiting account to a room other than the lobby or its threads. |
 | `invalid_params` "Usage: /welcome <user_id>, or /welcome in reply to their message" | `/welcome` with no `user_id`, no single mention, and no `reply_to` naming a message the sender can see. Not a policy violation. |
