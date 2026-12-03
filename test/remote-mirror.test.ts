@@ -22,6 +22,7 @@ type Internals = {
 	mapOut(server: string, request: Record<string, unknown>, ownerRoom: string, userId: string): Promise<Record<string, any>>;
 	catchUp(session: unknown, connection: LinkConnection): Promise<void>;
 	reread(server: string, ownerRoom: string, start: number, readTo: number): Promise<void>;
+	noteSent(server: string, sent: { id: string; user_id: string; method: 'message' | 'reactions'; owner_room?: string; message_id?: string; at: number }): void;
 	sessions: Map<string, unknown>;
 } & Pick<Federation, 'forward' | 'onProfile' | 'ensure' | 'wake'>;
 
@@ -500,6 +501,34 @@ it('a mirror keeps the writes it sent until their records arrive, also across a 
 		// Once it came, another like it is not Bob's.
 		await after.mirror.apply(OWNER, { method: 'message', params: { ...record, message_id: 'sent-2', log_id: '102' } });
 		expect(after.store.remote!.copyOf(OWNER, 'sent-2')).toBeUndefined();
+	});
+});
+
+it('a mirror keeps a write it sent for a week, as Go keeps its grants, and at most 64 of one user\'s', async () => {
+	await mirrorOf('mirror-sent-week', async (mirror, store, state, restart) => {
+		addUser(state, 'bob', 'Bob');
+		addUser(state, 'dave', 'Dave');
+		const day = 86_400_000;
+		const sent = (id: string, at: number) => ({ id, user_id: 'bob', method: 'message' as const, owner_room: 'ops', at });
+		// Two of Bob's messages: one sent three days ago (this mirror was away since), one eight days ago.
+		const state0 = store.remote!.mirror();
+		state0.servers[OWNER].sent = [sent('old', Date.now() - 8 * day), sent('away', Date.now() - 3 * day)];
+		store.remote!.setMirror(state0);
+		// A new instance reads the owner's log: the record of the one sent three days ago is Bob's.
+		const after = restart();
+		const record = (messageId: string, logId: string) => ({ method: 'message', params: { message_id: messageId, log_id: logId, room_id: 'ops', from: BOB_THERE, body: { text: messageId } } });
+		await after.mirror.apply(OWNER, record('m-away', '201'));
+		expect(snapshotOf(state, after.store.remote!.copyOf(OWNER, 'm-away')!.messageId)?.from.user_id).toBe('bob');
+		// Past a week, the other is not: another record like it is left out.
+		await after.mirror.apply(OWNER, record('m-old', '202'));
+		expect(after.store.remote!.copyOf(OWNER, 'm-old')).toBeUndefined();
+
+		// Dave's one write, then 70 of Bob's: Bob keeps his newest 64, and Dave's stays.
+		after.mirror.noteSent(OWNER, { id: 'dave-1', user_id: 'dave', method: 'message', owner_room: 'ops', at: Date.now() });
+		for (let n = 0; n < 70; n += 1) after.mirror.noteSent(OWNER, sent(`bob-${n}`, Date.now()));
+		const kept = after.store.remote!.mirror().servers[OWNER].sent!;
+		expect(kept.filter((entry) => entry.user_id === 'bob').map((entry) => entry.id)).toEqual(Array.from({ length: 64 }, (_, n) => `bob-${n + 6}`));
+		expect(kept.map((entry) => entry.id)).toContain('dave-1');
 	});
 });
 

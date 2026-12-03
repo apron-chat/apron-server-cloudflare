@@ -122,7 +122,7 @@ export interface SentRequest {
   owner_room?: string;
   /** The owner's message that a save or a reactions set is of. */
   message_id?: string;
-  /** When it was sent (ms): kept for a day at most (the owner's dedup window). */
+  /** When it was sent (ms): kept for a week at most, as Go's aprond keeps its grants. */
   at: number;
 }
 
