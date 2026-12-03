@@ -176,6 +176,27 @@ it('a mirror maps an owner\'s users by their remote, and by form only without on
 	});
 });
 
+it('a mirror writes no user the owner says it relays from this server: its own users are no one\'s to relay', async () => {
+	await mirrorOf('mirror-self-relayed', async (mirror, store, state) => {
+		addUser(state, 'bob', 'Bob', ['admin']);
+		const warned = vi.spyOn(console, 'warn');
+		try {
+			// Bob of this server, as if the owner relayed him from here through another server.
+			const relayed = { user_id: 'bob@demo.test', name: 'Bob', ext: { remote: { server: 'WSS://demo.test/ws', user_id: 'bob', via: 'wss://c.example/ws' } } };
+			await mirror.apply(OWNER, { method: 'message', params: { message_id: 'r1', log_id: '3001', room_id: 'ops', from: relayed, body: { text: 'as Bob' } } });
+			await mirror.apply(OWNER, { method: 'room_update', params: { memberships: [{ room_id: 'ops', log_id: '3002', members: [{ user: relayed, joined: true }] }] } });
+			// No copy, no remote user of this server's address, no join, and Bob here is not written as.
+			expect(store.remote!.copyOf(OWNER, 'r1')).toBeUndefined();
+			expect(store.remote!.user('wss://demo.test/ws', 'bob')).toBeUndefined();
+			expect(store.accounts.exists('bob@demo.test')).toBe(false);
+			expect(store.rooms.member('general', 'bob', Date.now())).toBeNull();
+			expect(warned.mock.calls.map((call) => JSON.parse(String(call[0])).event)).toContain('remote_self_relayed_left_out');
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+});
+
 it('a mirror maps mentions both ways, through the users\' IDs on the owner', async () => {
 	await mirrorOf('mirror-mention', async (mirror, store, state) => {
 		for (const [id, name] of [['bob', 'Bob'], ['dave', 'Dave']]) addUser(state, id, name);

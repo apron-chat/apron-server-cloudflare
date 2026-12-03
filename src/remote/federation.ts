@@ -866,8 +866,9 @@ export class Federation {
 	/**
 	 * Where a user object of the owner `server` lives here (the recipe's
 	 * Users row): by its `ext.remote`, this server's own user (`server` is
-	 * this server), or a remote user of where it is from: the owner, or a
-	 * server the owner relays (with `via` the owner, unless this server
+	 * this server, without `via`: one the owner says it relays from this
+	 * server is left out), or a remote user of where it is from: the owner,
+	 * or a server the owner relays (with `via` the owner, unless this server
 	 * reads that server itself). Without `ext.remote`, by the form of its
 	 * `user_id`: one ending in `@` and this server's host is that user here,
 	 * one with another `@` is left out (as Go's server does: its origin is
@@ -881,7 +882,12 @@ export class Federation {
 		const remote = remoteOf(user);
 		if (remote) {
 			if (typeof remote.user_id !== "string" || typeof remote.server !== "string") return undefined;
-			if (sameAddress(remote.server, this.host.self) && remote.via === undefined) return { own: remote.user_id };
+			if (sameAddress(remote.server, this.host.self)) {
+				if (remote.via === undefined) return { own: remote.user_id };
+				// A user the owner says it relays from this server is someone here, not a remote user to write as (as Go's link refuses one, NotRelayed).
+				console.warn(JSON.stringify({ event: "remote_self_relayed_left_out", server, user_id: userId, via: remote.via }));
+				return undefined;
+			}
 			const origin = normalizeAddress(remote.server);
 			if (!origin || remoteIdError(remote.user_id)) return undefined;
 			const direct = sameAddress(origin, server) || this.owners().includes(origin);
