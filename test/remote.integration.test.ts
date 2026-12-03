@@ -659,3 +659,42 @@ it('keeps a mirror thread whose last member here leaves: its owner\'s thread goe
 		} finally { store.remote!.setMirror(before); }
 	});
 });
+
+/** Sets the running object's bound on each link's new messages a minute (REMOTE_MIRROR_MESSAGES), returning the one it replaces. */
+async function mirrorMessages(value: number): Promise<number> {
+	return runInDurableObject(stub(), (instance) => {
+		const store = (instance as unknown as { store: { ops: { config: { remoteMirrorMessagesPerMinute: number } } } }).store.ops;
+		const previous = store.config.remoteMirrorMessagesPerMinute;
+		store.config.remoteMirrorMessagesPerMinute = value;
+		return previous;
+	});
+}
+
+it('holds a link\'s new messages as all its remote users to REMOTE_MIRROR_MESSAGES a minute, beyond each user\'s own', async () => {
+	const { admin, link, roomId } = await linked('ws://127.0.0.1:8071/ws');
+	const previous = await mirrorMessages(2);
+	const post = (userId: string | undefined, text: string) => request(link, unique('post'), 'message', { room_id: roomId, body: { text }, ...(userId ? { ext: { remote: { user_id: userId } } } : {}) });
+	try {
+		expect(previous).toBe(600);
+		// Two new messages, each as a remote user of its own: the bound is the link's, not theirs.
+		const first = await post(unique('u1'), 'one');
+		const second = await post(unique('u2'), 'two');
+		expect(first.result.message_id).toBeDefined();
+		expect(second.result.message_id).toBeDefined();
+		// A third new remote user is held back, as Go's aprond answers: retry_after, its wait in seconds, no limit category.
+		const held = await post(unique('u3'), 'three');
+		expect(held.error).toMatchObject({ code: -32002, message: 'The link posts too many messages; slow down' });
+		expect(held.error.data.retry_after).toBeGreaterThanOrEqual(1);
+		expect(held.error.data.ext).toBeUndefined();
+		// Its message is not written (its join, as Go's, comes before).
+		const messages = (await request(admin, unique('history'), 'history', { room_id: roomId, limit: 10 })).result.messages as Array<{ message_id: string; body?: { text?: string }; from: { ext: { remote: { user_id: string } } } }>;
+		expect(messages.map((message) => message.body?.text)).not.toContain('three');
+		// A save is no new message, and the link's own post is not its remote users'.
+		const remoteId = messages.find((message) => message.message_id === first.result.message_id)!.from.ext.remote.user_id;
+		expect((await request(link, unique('save'), 'message', { room_id: roomId, message_id: first.result.message_id, body: { text: 'one, edited' }, ext: { remote: { user_id: remoteId } } })).result).toEqual({ message_id: first.result.message_id });
+		expect((await post(undefined, 'the link itself')).result.message_id).toBeDefined();
+		// 0 is no bound.
+		await mirrorMessages(0);
+		expect((await post(unique('u4'), 'four')).result.message_id).toBeDefined();
+	} finally { await mirrorMessages(previous); admin.close(); link.close(); }
+});

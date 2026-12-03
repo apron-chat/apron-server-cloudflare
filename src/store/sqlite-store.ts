@@ -5104,6 +5104,8 @@ export class SqliteStore {
         const tier: Tier = this.identityRow(input.userId) ? "registered" : "anonymous";
         const link = input.remote?.link !== undefined ? { link: input.remote.link } : {};
         if (!input.system) this.admission.chargePosting(this.sqlHandle, { userId: input.userId, tier, ipKey: input.ipKey, now: effective, uncategorized: method === "me", ...link });
+        // A link's new message as a remote user also counts toward its bound on them (ext:remote).
+        if (!input.system && input.remote?.link !== undefined && method === "message" && input.params.message_id === undefined) this.admission.chargeLinkMessage(this.sqlHandle, input.remote.link, effective);
         let committed: StoreMutationResult;
         if (method === "me") {
           committed = this.commitMeMutation(input, effective);

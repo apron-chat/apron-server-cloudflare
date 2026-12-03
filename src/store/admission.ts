@@ -154,6 +154,21 @@ export class AdmissionModule {
   }
 
   /**
+   * Charges a new message that a link posts as one of its remote users
+   * (extension `ext:remote`) to the link's bound on new messages
+   * (`remoteMirrorMessagesPerMinute`, `post` `link-messages:<link>`), which
+   * all its remote users share, beyond their own limits and the link's
+   * bucket: so a mirror that makes a new remote user for each message is
+   * held to it. Nothing with the bound 0. A refusal is `retry_after` with
+   * no limit category, as Go's aprond answers it.
+   */
+  chargeLinkMessage(sql: Sql, link: string, now: number): void {
+    const perMinute = this.core.config.remoteMirrorMessagesPerMinute;
+    if (!(perMinute > 0)) return;
+    this.chargeEvent(sql, "post", `link-messages:${link}`, now, { perMinute }, "The link posts too many messages; slow down");
+  }
+
+  /**
    * Charges one event to a principal's `scope` limiter at `rate`, and, with
    * `perDay`, to its count for the UTC day (kept in `posts_day`; the scope
    * separates it from posts), or neither when either is full. A refusal
