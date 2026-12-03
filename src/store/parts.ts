@@ -1087,8 +1087,8 @@ export interface Remote {
   copyOf(server: string, originalId: string, now?: number): { messageId: string; hidden: boolean } | undefined;
   /** The original of a copy here, or undefined. */
   originalOf(messageId: string, now?: number): { server: string; originalId: string; hidden: boolean } | undefined;
-  /** A retained message's room now, whether it is deleted, and its text, whoever may see it, or undefined. */
-  message(messageId: string, now?: number): { roomId: string; deleted: boolean; text?: string } | undefined;
+  /** A retained message's room now, its author, whether it is deleted, and its text, whoever may see it, or undefined. */
+  message(messageId: string, now?: number): { roomId: string; authorId: string; deleted: boolean; text?: string } | undefined;
   /** A user's current reaction set on a retained message ([] for none). */
   reactionSet(messageId: string, userId: string, now?: number): string[];
   /** A link's remote user's accepted request (§1.2), kept across restarts: its result, and whether `operation` is the same one; undefined for none. */
