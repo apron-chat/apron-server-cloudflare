@@ -162,6 +162,8 @@ export interface Identity {
   user_id: string;
   name?: string;
   tier?: Tier;
+  /** A recorded remote user's or link's `ext.remote` (extension `ext:remote`), which the server sets. */
+  ext?: Record<string, unknown>;
 }
 
 /** A flat, self-describing message snapshot (protocol §3.5). */
@@ -221,6 +223,30 @@ export interface StoreMutationInput {
   digest?: string;
   /** An operator alert the server posts itself (Store.alert): no posting limits or storage high-water apply. */
   system?: boolean;
+  /** What extension `ext:remote` sets (src/remote/), which the server alone writes; StoreRemoteInput. */
+  remote?: StoreRemoteInput;
+}
+
+/**
+ * What a write of extension `ext:remote` (src/remote/) has the store set:
+ * the server's `ext.remote` on the user objects it records, on a message,
+ * and on a room, whatever a request's `ext` says.
+ */
+export interface StoreRemoteInput {
+  /** The author's `ext.remote` (a remote user's or a link's), which its recorded user objects carry. */
+  user?: Record<string, unknown>;
+  /** The message's `ext.remote`, on each snapshot the write makes. */
+  message?: Record<string, unknown>;
+  /** A room_set: the room's `ext.remote`, in place of the stored one; null removes it. */
+  room?: Record<string, unknown> | null;
+  /** A link's act as a remote user: the link's `user_id`, whose own bucket stands for the IP's, at the trusted limits. */
+  link?: string;
+  /**
+   * A mirror's copy (with `system`): written where its room is, whoever may
+   * see it; a reactions set leaves out the custom emoji this server lacks;
+   * and a new copy notes its original (`server`, `message_id`).
+   */
+  copy?: { server: string; message_id: string };
 }
 
 export interface StoreMutationResult {

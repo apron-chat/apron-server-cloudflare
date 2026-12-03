@@ -21,6 +21,9 @@ import { ReadsModule } from "./reads";
 import { AdmissionModule } from "./admission";
 import { PushModule } from "./push";
 import { WebhooksModule } from "./webhooks";
+import { MAX_LINKS, RemoteModule, REMOTE_USER_TABLES, storedRemote, type RemoteUserRecord } from "./remote";
+/** The `user_id`s a new remote user tries, past its own, before it is refused (SqliteStore.ensureRemoteUser). */
+const MAX_REMOTE_ID_CANDIDATES = 16;
 import type {
   AccountingGuard, Broadcast, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
   MessageSnapshot, MutationMethod, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
@@ -79,7 +82,7 @@ import type { ChatRecord } from "../history/records";
 import {
   type ArchivedRoom, type ArchivedUser, parseLogId, type ReplayedMembership, replayRecords, roomClientFields, type RoomListing,
 } from "@apron/archive";
-import { clientUserExt, MAX_USER_EXT_BYTES, mergeExt, recordedUser, userExtFits } from "../content/user";
+import { clientUserExt, MAX_USER_EXT_BYTES, mergeExt, recordedUser, userExtFits, withoutRemoteExt } from "../content/user";
 import { isEmptyBody, type MessageBody } from "../content/body";
 import { hasAppend, messageContent, sharesText, withEditedBy } from "../content/snapshot";
 import { liveResultEmbed, terminalOg, uploadResultEmbed, uploadTitle } from "../content/embeds";
@@ -270,6 +273,8 @@ export class SqliteStore {
   readonly pushes: PushModule;
   /** Webhook registrations and their call counters (webhooks.ts). */
   readonly webhooks: WebhooksModule;
+  /** Extension `ext:remote`'s storage (remote.ts), used only where it is configured (config.remote). */
+  readonly remote: RemoteModule;
 
   private makeCore(): StoreCore {
     // The getters read the store's config and clock as they are now (a test may replace them).
@@ -324,6 +329,7 @@ export class SqliteStore {
     }, this.config);
     this.pushes = new PushModule(this.core);
     this.webhooks = new WebhooksModule(this.core);
+    this.remote = new RemoteModule(this.core);
     this.admission = new AdmissionModule(this.core);
     this.readState = new ReadsModule(this.core, this.pushes);
     this.uploads = new UploadsModule(this.core);
@@ -2620,9 +2626,12 @@ export class SqliteStore {
       );
       this.rawExec(`UPDATE rooms SET fields_json = json_remove(fields_json, '$.creator_id') WHERE json_extract(fields_json, '$.creator_id') IN (${marks})`, ...ids);
       this.webhooks.ensureTable(this.sqlHandle);
-      for (const table of ["memberships", "read_cursors", "credentials", "push_subscriptions", "push_wakes", "webhooks", "user_status", "room_mutes", "accepted_requests", "identities"]) {
+      // ext:remote's rows of the users (a remote user's identity, a removal), and a purged link's binding.
+      if (this.config.remote) this.remote.ensureTables(this.sqlHandle);
+      for (const table of ["memberships", "read_cursors", "credentials", "push_subscriptions", "push_wakes", "webhooks", "user_status", "room_mutes", "accepted_requests", "identities", ...(this.config.remote ? REMOTE_USER_TABLES : [])]) {
         this.rawExec(`DELETE FROM ${table} WHERE user_id IN (${marks})`, ...ids);
       }
+      if (this.config.remote) this.remote.forgetLinks(this.sqlHandle, ids);
       this.webhooks.invalidate();
       // Their limiter rows, by primary key, and the count the cap reads lowered by as many.
       const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (${marks})`;
@@ -2718,6 +2727,7 @@ export class SqliteStore {
       const candidates = this.rawRows<{ user_id: string }>(
         `SELECT i.user_id FROM identities i
          WHERE i.roles_json = '[]' AND i.user_id != ? AND ${lastActiveSql("i")} < ?
+           AND instr(i.user_id, '@') = 0
            AND NOT EXISTS (SELECT 1 FROM uploads u INDEXED BY uploads_owner_idx WHERE u.owner_id = i.user_id)
            AND NOT EXISTS (SELECT 1 FROM identities b WHERE b.user_id = '${BOT_PREFIX}' || i.user_id AND b.roles_json != '["bot"]')
            AND i.user_id NOT IN (SELECT k.user_id FROM identities k WHERE k.roles_json = '[]' ORDER BY ${lastActiveSql("k")} DESC LIMIT ?)
@@ -3599,7 +3609,7 @@ export class SqliteStore {
 
   private identityForMessage(input: StoreMutationInput): Identity {
     const name = typeof input.identity.name === "string" ? input.identity.name : undefined;
-    return { user_id: input.identity.user_id, ...(name ? { name } : {}) };
+    return recordedUser(input.identity.user_id, name, input.remote?.user);
   }
 
   /** A new message with no text and no embeds, which is `invalid_params` (§3.5.1). */
@@ -3729,11 +3739,133 @@ export class SqliteStore {
     return this.reserved("idleBots", { reads: 16 + 2 * identities, writes: 4 }, true, input.now, () => {
       const effective = this.effectiveNow(input.now);
       const idle = due === "" ? [] : this.rawRows<{ user_id: string }>(
-        `SELECT user_id FROM identities WHERE roles_json = '["bot"]' AND updated_ms > 0 AND updated_ms < ? ORDER BY updated_ms LIMIT ?`, input.before, input.limit,
+        // A link (extension `ext:remote`, its `ext.remote` with no user) is never idle: its mirror may be quiet for weeks.
+        `SELECT user_id FROM identities WHERE roles_json = '["bot"]' AND updated_ms > 0 AND updated_ms < ? AND instr(ext_json, '"remote"') = 0 ORDER BY updated_ms LIMIT ?`, input.before, input.limit,
       ).map((row) => row.user_id);
       const next = due === "" ? effective + input.graceMs : idle.length >= input.limit ? effective : effective + input.intervalMs;
       this.writeMeta(META_BOT_SWEEP, String(next));
       return idle;
+    });
+  }
+
+  /**
+   * `/remote invite` (extension `ext:remote`): a link account bound to
+   * `server`, the first free `link_<n>`: a registered user with the role
+   * `bot` and no passkey, which signs in with tokens the caller mints,
+   * whose `ext.remote` is `{server}`, charged as a registration like
+   * `/invite-token`. It starts in `roomId` alone, a private one included,
+   * with a logged membership in `broadcasts`. At most MAX_LINKS.
+   */
+  createRemoteLink(input: { server: string; name: string; roomId: string; now: number; ipKey: string }): { userId: string; broadcasts: Broadcast[] } {
+    this.ensureReady();
+    const userId = this.reserved("createRemoteLink", { reads: 16 + 8 * MAX_LINKS }, false, input.now, () => {
+      const links = this.remote.readLinks(this.sqlHandle);
+      for (let n = Object.keys(links).length + 1; n <= 4 * MAX_LINKS; n += 1) {
+        const candidate = `link_${n}`;
+        if (!Object.hasOwn(links, candidate) && !this.idTaken(candidate)) return candidate;
+      }
+      throw new StoreError("denied", "No link user_id is free");
+    });
+    const created = this.createKeylessIdentity({
+      userId, name: input.name, tier: "registered", roles: ["bot"], now: input.now, ipKey: input.ipKey, rooms: [input.roomId],
+      ext: { remote: { server: input.server } },
+      onCreate: () => this.remote.addLink(this.sqlHandle, userId, input.server),
+    });
+    return { userId, broadcasts: created.broadcasts };
+  }
+
+  /**
+   * The remote user of `server`'s user `remoteId` (its exact ID; extension
+   * `ext:remote`), made on first use: a registered user with no role,
+   * passkey or token, `<local part>@<host[:port]>` (the first of it, `-2`,
+   * `-3`… that is free), whose `ext.remote` is `{server, user_id, via?}`.
+   * Its making is no registration and joins no room, but counts against the
+   * accounts cap. `via` is the link that writes it, when it is not
+   * `server`; a remote user belongs to the link that made it: another
+   * link's is `denied`, but the direct link to `server` takes over one that
+   * another relayed (it loses `via`). `peerId` notes its ID on the server
+   * it was copied from (a mirror's). `candidate(n)` gives the `user_id`s.
+   */
+  ensureRemoteUser(input: {
+    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidate: (n: number) => string;
+  }): { user: RemoteUserRecord; name: string; created: boolean; changed: boolean } {
+    this.ensureReady();
+    const found = this.reserved("ensureRemoteUser", { reads: 32 + 8 * MAX_REMOTE_ID_CANDIDATES }, false, input.now, () => {
+      const user = this.remote.userIn(this.sqlHandle, input.server, input.remoteId);
+      if (user) return { user, row: this.identityRow(user.userId) };
+      for (let n = 1; n <= MAX_REMOTE_ID_CANDIDATES; n += 1) {
+        const userId = input.candidate(n);
+        if (!this.idTaken(userId)) return { userId };
+      }
+      throw new StoreError("denied", "No user_id is free for that remote user");
+    });
+    if ("user" in found && found.user) {
+      const user = found.user;
+      const owner = user.via ?? user.server;
+      const linkOf = input.via ?? input.server;
+      if (owner !== linkOf) {
+        // The direct path wins: the link to the user's own server takes over one another relayed.
+        if (!(input.via === undefined && user.via !== undefined)) throw new StoreError("denied", `${user.userId} belongs to another link`.slice(0, 200));
+      }
+      if (!found.row) throw new StoreError("denied", `${user.userId} was removed here`.slice(0, 200));
+      const next: RemoteUserRecord = { ...user, ...(input.via === undefined ? { via: undefined } : {}), ...(input.peerId !== undefined ? { peerId: input.peerId } : {}) };
+      if (input.via === undefined) delete next.via;
+      const changed = next.via !== user.via || next.peerId !== user.peerId;
+      if (changed) {
+        this.reserved("ensureRemoteUser", { reads: 8, writes: 8 }, false, input.now, () => this.transaction(() => {
+          this.remote.updateUser(this.sqlHandle, next);
+          if (next.via !== user.via) {
+            const remote = { server: next.server, user_id: next.remoteId, ...(next.via ? { via: next.via } : {}) };
+            const ext = mergeExt(parseUserExt(found.row!.ext_json), { remote });
+            this.rawExec("UPDATE identities SET ext_json = ? WHERE user_id = ?", ext ? JSON.stringify(ext) : "", next.userId);
+          }
+        }));
+      }
+      return { user: next, name: found.row.name, created: false, changed: changed && next.via !== user.via };
+    }
+    const userId = (found as { userId: string }).userId;
+    const user: RemoteUserRecord = { server: input.server, remoteId: input.remoteId, userId, ...(input.via ? { via: input.via } : {}), ...(input.peerId ? { peerId: input.peerId } : {}) };
+    this.createKeylessIdentity({
+      userId, name: input.name, tier: "registered", now: input.now, ipKey: input.ipKey, rooms: [], uncharged: true,
+      ext: { remote: { server: input.server, user_id: input.remoteId, ...(input.via ? { via: input.via } : {}) } },
+      onCreate: () => this.remote.insertUser(this.sqlHandle, user),
+    });
+    return { user, name: input.name, created: true, changed: false };
+  }
+
+  /** A user's current reaction set on a retained message (extension `ext:remote`, a mirror's check of an owner's set): one indexed read. */
+  remoteReactionSet(messageId: string, userId: string, now = this.clock.now()): string[] {
+    this.ensureReady();
+    return this.reserved("remoteReactionSet", { reads: 4 }, false, now, () => {
+      const row = this.rawRows<{ log_id: number; emojis_json: string }>("SELECT log_id, emojis_json FROM reaction_state WHERE message_id = ? AND user_id = ? LIMIT 1", messageId, userId)[0];
+      return row && row.log_id >= this.logState().history_floor ? parseJson<string[]>(row.emojis_json, []) : [];
+    });
+  }
+
+  /**
+   * A link's remote user's accepted request (extension `ext:remote`, §1.2),
+   * unexpired, as `accepted_requests` keeps it across restarts: its result,
+   * and whether `operation` is the one it was (by the digest commitMutation
+   * keeps). Undefined for none: one indexed read.
+   */
+  remoteAcceptedRequest(userId: string, requestId: string, operation: { method: string; params: unknown }, now = this.clock.now()): { result: Record<string, unknown>; same: boolean } | undefined {
+    this.ensureReady();
+    return this.reserved("remoteAcceptedRequest", { reads: 4 }, false, now, () => {
+      const row = this.dedupRow(userId, requestId, this.effectiveNow(now));
+      return row ? { result: parseJson<Record<string, unknown>>(row.result_json, {}), same: row.digest === digestOperation(operation.method, operation.params) } : undefined;
+    });
+  }
+
+  /**
+   * Keeps a link's remote user's accepted `room_join` or `room_leave`
+   * (extension `ext:remote`) for its resends, as commitMutation keeps a
+   * mutation's (§1.2): a row of `accepted_requests` for the dedup window,
+   * which cleanup deletes like any.
+   */
+  remoteAcceptRequest(userId: string, requestId: string, operation: { method: string; params: unknown }, result: Record<string, unknown>, now = this.clock.now()): void {
+    this.ensureReady();
+    this.reserved("remoteAcceptRequest", { reads: 4, writes: 8 }, false, now, () => {
+      this.commitStoredResult(userId, requestId, digestOperation(operation.method, operation.params), result, this.effectiveNow(now) + this.config.dedupTtlMs);
     });
   }
 
@@ -3769,9 +3901,16 @@ export class SqliteStore {
   /**
    * Inserts an identity that signs in by bearer token rather than a
    * credential, charged as a registration, and starts it in `general` with a
-   * logged membership (§4.2.2) returned in `broadcasts`.
+   * logged membership (§4.2.2) returned in `broadcasts`. Extension
+   * `ext:remote` makes its links and remote users here too: with `rooms`,
+   * it starts in those that exist instead (a private one included); with
+   * `ext`, that is its stored `ext`; `uncharged`, it is no registration (a
+   * remote user); `onCreate` runs in the same transaction.
    */
-  private createKeylessIdentity(input: { userId: string; name: string; tier: "bot" | "registered"; roles?: string[]; now: number; ipKey: string }): { broadcasts: Broadcast[] } {
+  private createKeylessIdentity(input: {
+    userId: string; name: string; tier: "bot" | "registered"; roles?: string[]; now: number; ipKey: string;
+    rooms?: readonly string[]; ext?: Record<string, unknown>; uncharged?: boolean; onCreate?: () => void;
+  }): { broadcasts: Broadcast[] } {
     ensureText(input.name, "name", this.config.maxNameBytes);
     if ([...input.name].length > this.config.maxNameCodePoints) throw new StoreError("too_large", "name is too long");
     this.assertAccounting();
@@ -3779,7 +3918,7 @@ export class SqliteStore {
     const beforeWrites = this.observed.writes;
     // The limiter and meta rows, the identity row, and one membership row and
     // logged record in `general`.
-    const reservation = this.reserveCost("createKeylessIdentity", { reads: 128, writes: 72, registrations: 1 }, false, input.now);
+    const reservation = this.reserveCost("createKeylessIdentity", { reads: 128, writes: 72, registrations: input.uncharged ? 0 : 1 }, false, input.now);
     // An operator alert creating the admin user it posts as (alert) is not
     // held to the registration cap, limits, or storage high-water.
     const alerting = this.alerting;
@@ -3790,21 +3929,23 @@ export class SqliteStore {
       return this.transaction(() => {
         if (this.identityRow(input.userId)) throw new StoreError("invalid_params", "identity already exists");
         if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "registration_closed");
-        if (!alerting) this.admission.chargeRegistration(this.sqlHandle, input.ipKey, effective);
+        if (!alerting && !input.uncharged) this.admission.chargeRegistration(this.sqlHandle, input.ipKey, effective);
+        const extJson = input.ext ? JSON.stringify(input.ext) : "";
         this.rawExec(
-          "INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES (?, '', ?, ?, ?, ?, ?)",
-          input.userId, input.name, input.tier, effective, effective, JSON.stringify(input.roles ?? []),
+          "INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json, ext_json) VALUES (?, '', ?, ?, ?, ?, ?, ?)",
+          input.userId, input.name, input.tier, effective, effective, JSON.stringify(input.roles ?? []), extJson,
         );
         this.adjustCount("identity_count", 1);
+        input.onCreate?.();
         const broadcasts: Broadcast[] = [];
-        const joined = this.existingRooms(DEFAULT_JOINED_ROOMS);
+        const joined = input.rooms ? input.rooms.filter((roomId) => this.roomRow(roomId) !== null) : this.existingRooms(DEFAULT_JOINED_ROOMS);
         if (joined.length) {
           const state = this.logState();
           const startLogId = state.last_log_id;
           const context: CommitContext = { state, commitMs: Math.max(effective, state.last_commit_ms), touched: new Map() };
           for (const roomId of joined) {
             this.rawExec("INSERT OR IGNORE INTO memberships (room_id, user_id) VALUES (?, ?)", roomId, input.userId);
-            broadcasts.push(this.logMembership(context, roomId, recordedUser(input.userId, input.name), true));
+            broadcasts.push(this.logMembership(context, roomId, recordedUser(input.userId, input.name, storedRemote(extJson)), true));
           }
           this.finishCommit(context, startLogId);
         }
@@ -3859,7 +4000,7 @@ export class SqliteStore {
    * are the user's own, or `actorId`'s when someone else makes the change
    * (an admin's `/kick`); `ipKey` is the requesting connection's.
    */
-  changeMembership(input: { userId: string; ipKey: string; roomId: string; join: boolean; now?: number; actorId?: string }): {
+  changeMembership(input: { userId: string; ipKey: string; roomId: string; join: boolean; now?: number; actorId?: string; link?: string; system?: boolean }): {
     rooms: string[]; changed: boolean; membership?: Broadcast; room?: RoomRecord;
   } {
     this.ensureReady();
@@ -3881,7 +4022,8 @@ export class SqliteStore {
         if (!identity) throw new StoreError("denied", "Only registered identities keep rooms");
         // Only a private room's members see it, and only they add others to
         // it: nobody joins one by themselves (PRIVATE_ROOM_PREFIX).
-        const room = privateJoin ? this.visibleRoomRow(input.roomId, input.actorId ?? input.userId) : this.roomRow(input.roomId);
+        // The server's own change (ext:remote: a mirror's copy of an owner's membership) needs no one's view of the room.
+        const room = privateJoin && !input.system ? this.visibleRoomRow(input.roomId, input.actorId ?? input.userId) : this.roomRow(input.roomId);
         if (!room) throw new StoreError("invalid_params", "Unknown room");
         const member = this.rawRows("SELECT user_id FROM memberships WHERE room_id = ? AND user_id = ? LIMIT 1", input.roomId, input.userId).length > 0;
         if (member === input.join) return { rooms: this.userRooms(input.userId, input.join ? input.roomId : undefined), changed: false };
@@ -3889,7 +4031,8 @@ export class SqliteStore {
           throw new StoreError("denied", `${input.userId} is in as many private rooms as anyone may be, so cannot be added to another`.slice(0, 200));
         }
         if (input.join && this.caps.membershipCount(this.sqlHandle, input.userId) >= MAX_MEMBERSHIPS_PER_USER) throw new StoreError("denied", MEMBERSHIP_LIMIT_MESSAGE);
-        this.admission.chargePosting(this.sqlHandle, { userId: input.actorId ?? input.userId, tier: "registered", ipKey: input.ipKey, now: effective });
+        // A link's remote user pays for its own join or leave, at its link's limits (ext:remote); the server's own change, nobody.
+        if (!input.system) this.admission.chargePosting(this.sqlHandle, { userId: input.link !== undefined ? input.userId : input.actorId ?? input.userId, tier: "registered", ipKey: input.ipKey, now: effective, ...(input.link !== undefined ? { link: input.link } : {}) });
         if (input.join) this.rawExec("INSERT INTO memberships (room_id, user_id) VALUES (?, ?)", input.roomId, input.userId);
         else {
           this.rawExec("DELETE FROM memberships WHERE room_id = ? AND user_id = ?", input.roomId, input.userId);
@@ -3898,7 +4041,12 @@ export class SqliteStore {
         const state = this.logState();
         const startLogId = state.last_log_id;
         const context: CommitContext = { state, commitMs: Math.max(effective, state.last_commit_ms), touched: new Map() };
-        const membership = this.logMembership(context, input.roomId, recordedUser(input.userId, identity.name), input.join);
+        // A remote user (ext:remote) another user removes is not joined again by its link's writes until someone adds it back.
+        const remote = storedRemote(identity.ext_json);
+        if (remote && typeof remote.user_id === "string" && this.config.remote) {
+          this.remote.noteMembership(this.sqlHandle, { userId: input.userId, roomId: input.roomId, join: input.join, removed: !input.system && input.actorId !== undefined && input.actorId !== input.userId });
+        }
+        const membership = this.logMembership(context, input.roomId, recordedUser(input.userId, identity.name, remote), input.join);
         this.finishCommit(context, startLogId);
         const updated = { ...room, latest_log_id: Math.max(room.latest_log_id, context.state.last_log_id) };
         const record = this.roomRecord(updated, this.publishedFloor());
@@ -3968,7 +4116,7 @@ export class SqliteStore {
    * editable. A message in a private room is answered only in that room
    * (`roomId`), so a reply elsewhere never points into it.
    */
-  private messageReference(value: unknown, field: string, floor: number, options: { viewer: string; roomId: string; self?: string; unchanged?: string }): string | undefined {
+  private messageReference(value: unknown, field: string, floor: number, options: { viewer: string; roomId: string; self?: string; unchanged?: string; anyRoom?: boolean }): string | undefined {
     if (value === undefined) return undefined;
     if (!isPlainObject(value) || typeof value.message_id !== "string" || value.message_id.length === 0) {
       throw new StoreError("invalid_params", `${field}.message_id must be a non-empty string`);
@@ -3976,7 +4124,8 @@ export class SqliteStore {
     const messageId = ensureText(value.message_id, `${field}.message_id`, 256);
     if (options.self !== undefined && messageId === options.self) throw new StoreError("invalid_params", `${field} cannot name the message itself`);
     if (messageId !== options.unchanged) {
-      const target = this.visibleMessage(messageId, options.viewer, floor);
+      // A mirror's copy (anyRoom) replies to a copy wherever it is, as its original does.
+      const target = options.anyRoom ? this.currentMessage(messageId, floor) : this.visibleMessage(messageId, options.viewer, floor);
       if (!target) throw new StoreError("invalid_params", `${field} names an unknown or expired message`);
       if (isPrivateRoomId(target.room_id) && target.room_id !== options.roomId) throw new StoreError("denied", `${field} names a message in a private room; reply there instead`);
     }
@@ -4045,7 +4194,11 @@ export class SqliteStore {
     if (typeof roomId !== "string" || roomId.length === 0) throw new StoreError("invalid_params", "room_id must be a non-empty string");
     const messageIdParam = params.message_id;
     if (messageIdParam !== undefined && typeof messageIdParam !== "string") throw new StoreError("invalid_params", "message_id must be a string");
-    const current = messageIdParam === undefined ? null : this.visibleMessage(ensureText(messageIdParam, "message_id", 256), input.userId, floor);
+    // A mirror's copy (ext:remote) is the server's to write wherever its room is.
+    const copy = input.system && input.remote?.copy !== undefined;
+    const current = messageIdParam === undefined ? null : copy
+      ? this.currentMessage(ensureText(messageIdParam, "message_id", 256), floor)
+      : this.visibleMessage(ensureText(messageIdParam, "message_id", 256), input.userId, floor);
     if (messageIdParam !== undefined && !current) throw new StoreError("invalid_params", "unknown or expired message");
     const previous = current ? parseJson<MessageSnapshot>(current.snapshot_json) : null;
     // A save of someone else's message in its own room may change only the
@@ -4056,11 +4209,14 @@ export class SqliteStore {
       // Live text is still writing into body.text (§4.8.5).
       if (hasAppend(previous!)) throw new StoreError("denied", "The message's text is still being written");
     }
+    // An admin or mod deletes anyone's message they can see, in its own room: a tombstone, as its sender's delete is.
+    const moderatorDelete = current !== null && current.author_id !== input.userId && !editor && params.deleted === true &&
+      current.room_id === roomId && this.holdsRole(input.userId, ROOM_CREATOR_ROLES);
     // Someone else's message may otherwise only be moved, and only by a moderator (MODERATOR_ROLES, BOT_MODERATOR_ROLES).
-    const moving = current !== null && current.author_id !== input.userId && !editor;
+    const moving = current !== null && current.author_id !== input.userId && !editor && !moderatorDelete;
     if (moving && (current.room_id === roomId || !this.isModerator(input.userId))) throw new StoreError("denied", "Only the original author may edit this message");
-    // Posting needs no join, except in a private room, which only its members see.
-    if (!this.visibleRoomRow(roomId, input.userId)) throw new StoreError("invalid_params", "unknown room");
+    // Posting needs no join, except in a private room, which only its members see. A copy goes where its room is.
+    if (!(copy ? this.roomRow(roomId) : this.visibleRoomRow(roomId, input.userId))) throw new StoreError("invalid_params", "unknown room");
     // A private room's messages stay in it, and no other room's come in.
     if (current !== null && current.room_id !== roomId && (isPrivateRoomId(current.room_id) || isPrivateRoomId(roomId))) {
       throw new StoreError("denied", "Messages cannot be moved into or out of a private room");
@@ -4072,6 +4228,7 @@ export class SqliteStore {
     const replyId = editor ? previous!.reply_to?.message_id : this.messageReference(params.reply_to, "reply_to", floor, {
       viewer: input.userId,
       roomId,
+      ...(copy ? { anyRoom: true } : {}),
       ...(typeof messageIdParam === "string" ? { self: messageIdParam } : {}),
       ...(previous?.reply_to ? { unchanged: previous.reply_to.message_id } : {}),
     });
@@ -4089,7 +4246,9 @@ export class SqliteStore {
     // An editor's save keeps ext too, and edited_by names who saved a
     // snapshot when not its sender (ext:editors); requests do not set it.
     // A moderator's move changes no content, so it keeps the edited_by of the text it moves.
-    const write = editor ? undefined : this.optionalExt(params.ext);
+    // `ext.remote` is the server's (ext:remote): a request's is ignored, and the write's own set.
+    const clientWrite = editor ? undefined : withoutRemoteExt(this.optionalExt(params.ext));
+    const write = !editor && input.remote?.message ? { ...clientWrite, remote: clone(input.remote.message) } : clientWrite;
     const merged = deleted ? undefined : mergeExt(previous?.ext, write);
     const ext = moving ? merged : withEditedBy(merged, editor ? input.userId : undefined);
     const from = previous ? previous.from : this.identityForMessage(input);
@@ -4143,6 +4302,8 @@ export class SqliteStore {
          latest_log_id = excluded.latest_log_id`,
       messageId, roomId, logId, from.user_id,
     );
+    // A mirror's new copy notes its original (ext:remote), so the owner's later records find it.
+    if (copy && !previous && this.config.remote) this.remote.noteCopy(this.sqlHandle, messageId, input.remote!.copy!.server, input.remote!.copy!.message_id);
     const broadcasts: Broadcast[] = [{
       method: "message", params: clone(snapshot) as unknown as Record<string, unknown>, rooms: moved ? [current.room_id, roomId] : [roomId],
     }];
@@ -4383,8 +4544,10 @@ export class SqliteStore {
     const params = input.params;
     const messageIdParam = params.message_id;
     if (typeof messageIdParam !== "string" || messageIdParam.length === 0) throw new StoreError("invalid_params", "message_id must be a non-empty string");
-    const emojis = must(this.content.emojis(params.emojis));
-    const message = this.visibleMessage(ensureText(messageIdParam, "message_id", 256), input.userId, floor);
+    let emojis = must(this.content.emojis(params.emojis));
+    // A mirror's copy of an owner's set (ext:remote) is the server's to write wherever the message is.
+    const copy = input.system && input.remote?.copy !== undefined;
+    const message = copy ? this.currentMessage(ensureText(messageIdParam, "message_id", 256), floor) : this.visibleMessage(ensureText(messageIdParam, "message_id", 256), input.userId, floor);
     if (!message) throw new StoreError("invalid_params", "unknown or expired message");
     const snapshot = parseJson<MessageSnapshot>(message.snapshot_json);
     // Clients hide a tombstone's reactions; the demo stores no new ones.
@@ -4394,6 +4557,8 @@ export class SqliteStore {
       message.message_id, input.userId,
     )[0];
     const currentSet = existing && existing.log_id >= floor ? parseJson<string[]>(existing.emojis_json, []) : [];
+    // A copy of the owner's set leaves out only the custom keys this server lacks (the recipe).
+    if (copy) emojis = emojis.filter((emoji) => !isEmojiKey(emoji) || currentSet.includes(emoji) || this.uploads.loadEmojiCatalog(this.sqlHandle).keys.has(emoji));
     // A custom emoji key (extension `ext:emoji`) must be in the catalog, or
     // already in the user's current set on this message: a request carries
     // the whole set, so a removed emoji must not stop the user from changing
@@ -4470,9 +4635,13 @@ export class SqliteStore {
     if (titleParam !== undefined && typeof titleParam !== "string") throw new StoreError("invalid_params", "title must be a string");
     const descriptionParam = params.description;
     if (descriptionParam !== undefined && typeof descriptionParam !== "string") throw new StoreError("invalid_params", "description must be a string");
-    const write = this.optionalExt(params.ext);
+    // `remote` is the server's (ext:remote): a request's is ignored; a write of
+    // ext:remote's own sets it (a mirror room's origin, the links that share a room) or, null, removes it.
+    const clientWrite = withoutRemoteExt(this.optionalExt(params.ext));
+    const remoteRoom = input.remote?.room;
+    const write = remoteRoom === undefined ? clientWrite : { ...clientWrite, remote: remoteRoom === null ? {} : clone(remoteRoom) };
     // A private room someone is not in is unknown to them, as one that does not exist.
-    const existing = roomIdParam === undefined ? undefined : this.visibleRoomRow(roomIdParam, input.userId);
+    const existing = roomIdParam === undefined ? undefined : input.system && remoteRoom !== undefined ? this.roomRow(roomIdParam) ?? undefined : this.visibleRoomRow(roomIdParam, input.userId);
     const isPrivate = makePrivate || (existing ? isPrivateRoomId(existing.room_id) : false);
     // Threads always carry a title so clients that ignore parent_room_id
     // still render them (§4.2), and so do public top-level rooms. A private
@@ -4555,9 +4724,11 @@ export class SqliteStore {
       };
     } else {
       if (!existing) throw new StoreError("invalid_params", "unknown room");
-      if (existing.room_id === ROOM_ID) {
+      // ext:remote's own saves (a room's links, a mirror thread following its owner's) are the server's.
+      const serverSave = input.system === true && remoteRoom !== undefined;
+      if (!serverSave && existing.room_id === ROOM_ID) {
         if (!registered || !this.holdsRole(input.userId, ["admin"])) throw new StoreError("denied", "Only an admin may edit the general room");
-      } else if (existing.parent_room_id === null && !isPrivate && (!registered || !this.holdsRole(input.userId, ROOM_CREATOR_ROLES))) {
+      } else if (!serverSave && existing.parent_room_id === null && !isPrivate && (!registered || !this.holdsRole(input.userId, ROOM_CREATOR_ROLES))) {
         throw new StoreError("denied", "Only an admin or mod may edit a room; anyone may edit a thread");
       }
       // parent_room_id is fixed at creation; a submitted value is ignored.
@@ -4588,7 +4759,7 @@ export class SqliteStore {
     let membership: Broadcast | undefined;
     if (created && registered) {
       this.rawExec("INSERT OR IGNORE INTO memberships (room_id, user_id) VALUES (?, ?)", row.room_id, input.userId);
-      membership = this.logMembership(context, row.room_id, recordedUser(input.userId, input.identity.name), true);
+      membership = this.logMembership(context, row.room_id, recordedUser(input.userId, input.identity.name, input.remote?.user), true);
       row = { ...row, latest_log_id: Number(membership.params.log_id) };
       // The new room's head is the membership; finishCommit writes it.
       context.touched.set(row.room_id, row.latest_log_id);
@@ -4673,7 +4844,8 @@ export class SqliteStore {
       ensureText(name, "name", this.config.maxNameBytes);
       if ([...name].length > this.config.maxNameCodePoints) throw new StoreError("too_large", "name is too long");
     }
-    const write = clientUserExt(this.optionalExt(input.params.ext));
+    // `remote` is the server's too (ext:remote): a write of it is ignored, and a stored one kept.
+    const write = withoutRemoteExt(clientUserExt(this.optionalExt(input.params.ext)));
     const existing = this.identityRow(input.userId);
     if (!existing) throw new StoreError("denied", "Only registered users may change their profile");
     const bot = existing.tier === "bot" || parseRoles(existing.roles_json).includes("bot");
@@ -4842,7 +5014,10 @@ export class SqliteStore {
           return value;
         };
         const tier: Tier = this.identityRow(input.userId) ? "registered" : "anonymous";
-        if (!input.system) this.admission.chargePosting(this.sqlHandle, { userId: input.userId, tier, ipKey: input.ipKey, now: effective, uncategorized: method === "me" });
+        const link = input.remote?.link !== undefined ? { link: input.remote.link } : {};
+        if (!input.system) this.admission.chargePosting(this.sqlHandle, { userId: input.userId, tier, ipKey: input.ipKey, now: effective, uncategorized: method === "me", ...link });
+        // A link's new message as a remote user also counts toward its bound on them (ext:remote).
+        if (!input.system && input.remote?.link !== undefined && method === "message" && input.params.message_id === undefined) this.admission.chargeLinkMessage(this.sqlHandle, input.remote.link, effective);
         let committed: StoreMutationResult;
         if (method === "me") {
           committed = this.commitMeMutation(input, effective);
@@ -4856,7 +5031,7 @@ export class SqliteStore {
             : method === "room_set" ? this.commitRoom(input, context, this.publishedFloor(), tier === "registered")
             : this.commitReactions(input, context, floor);
           // Within the transaction: a move its sender cannot pay for is refused whole.
-          if (context.extraPosts && !input.system) this.admission.chargePosting(this.sqlHandle, { userId: input.userId, tier, ipKey: input.ipKey, now: effective, weight: context.extraPosts });
+          if (context.extraPosts && !input.system) this.admission.chargePosting(this.sqlHandle, { userId: input.userId, tier, ipKey: input.ipKey, now: effective, weight: context.extraPosts, ...link });
           this.finishCommit(context, startLogId);
         }
         this.commitStoredResult(input.userId, input.requestId, digest, committed.result, effective + this.config.dedupTtlMs);
@@ -5135,6 +5310,8 @@ export class SqliteStore {
       // stored in both rooms, so the second finds the rows gone. Each state
       // row counts against the batch with its record: a record whose state
       // would not fit waits for the next batch, below the floor already.
+      // With ext:remote, a message's state takes a mirror's copy row with it
+      // (remote_copies), one more keyed delete.
       const records: typeof expiring = [];
       let messages = 0;
       let reactions = 0;
@@ -5142,14 +5319,18 @@ export class SqliteStore {
         const users = row.kind === "reactions" && row.message_id !== null && row.reactions_json !== null
           ? parseJson<ReactionsRecord>(row.reactions_json).reactions.map((set) => set.from.user_id)
           : [];
-        const state = row.message_id === null ? 0 : row.kind === "message" ? 1 : users.length;
+        const state = row.message_id === null ? 0 : row.kind === "message" ? (this.config.remote ? 2 : 1) : users.length;
         if (records.length > 0 && 1 + state > remaining) break;
         this.rawExec("DELETE FROM records WHERE room_id = ? AND log_id = ?", row.room_id, row.log_id);
         records.push(row);
         remaining -= 1 + state;
         if (row.message_id === null) continue;
         if (row.kind === "message") {
-          if (this.rawExec("DELETE FROM message_state WHERE message_id = ? AND latest_log_id = ?", row.message_id, row.log_id).rowsWritten) messages += 1;
+          if (this.rawExec("DELETE FROM message_state WHERE message_id = ? AND latest_log_id = ?", row.message_id, row.log_id).rowsWritten) {
+            messages += 1;
+            // A copy that retention discarded is forgotten with it (ext:remote, the recipe's Reading).
+            if (this.config.remote) this.remote.forgetCopy(this.sqlHandle, row.message_id);
+          }
         } else {
           for (const userId of users) {
             if (this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ? AND log_id = ?", row.message_id, userId, row.log_id).rowsWritten) reactions += 1;

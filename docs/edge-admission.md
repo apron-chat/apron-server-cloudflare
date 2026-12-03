@@ -43,7 +43,9 @@ During an authorized deployment:
    /passkey`, and `POST` of `/passkey/begin` and `/passkey/finish`. With
    `EXTERNAL_SIGN_IN` it also lets through `GET /oauth/authorize`, `POST` and
    `OPTIONS` of `/oauth/token`, and `GET`, `HEAD` and `OPTIONS` of
-   `/.well-known/oauth-authorization-server`. With Previews, the same rule
+   `/.well-known/oauth-authorization-server`. With `REMOTE_SELF` (extension
+   `ext:remote`), it lets through `POST` of `/remote/wake/<key>`, an owner's
+   webhook call for this server's mirror rooms. With Previews, the same rule
    covers the Preview hosts, each host with what its own configuration
    serves: production's `EXTERNAL_SIGN_IN` is off and the Previews' on, so
    only the Preview hosts let the `external` paths through, and the Preview

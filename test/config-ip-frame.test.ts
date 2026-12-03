@@ -73,6 +73,9 @@ describe('trusted IP boundaries', () => {
 		}
 		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '2a06:98c0:3600::103', 'CF-Worker': 'chat' }), 'server.apron.chat')).toBeNull();
 		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '2a06:98c0:3600::103', 'CF-Worker': 'notapron.chat' }), 'server.apron.chat')?.key).toBe('worker:notapron.chat');
+		// In local development a Worker's subrequest comes from a loopback address, with Wrangler's zone.
+		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '127.0.0.1', 'CF-Worker': 'apron-dev.example.com' }), '127.0.0.1')?.key).toBe('worker:apron-dev.example.com');
+		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '::1', 'CF-Worker': 'apron-dev.example.com' }), 'localhost')?.key).toBe('worker:apron-dev.example.com');
 	});
 });
 
@@ -147,6 +150,14 @@ describe('configuration policy boundaries', () => {
 	it('keeps the passkey page from signalling unknown passkeys unless SIGNAL_UNKNOWN_PASSKEYS is true', () => {
 		expect(config().signalUnknownPasskeys).toBe(false);
 		expect(config({ SIGNAL_UNKNOWN_PASSKEYS: 'true' }).signalUnknownPasskeys).toBe(true);
+	});
+
+	it('bounds each mirror\'s new messages at 600 a minute unless REMOTE_MIRROR_MESSAGES says otherwise, 0 for none', () => {
+		expect(config().remoteMirrorMessages).toBe(600);
+		expect(config({ REMOTE_MIRROR_MESSAGES: '' }).remoteMirrorMessages).toBe(600);
+		expect(config({ REMOTE_MIRROR_MESSAGES: '0' }).remoteMirrorMessages).toBe(0);
+		expect(config({ REMOTE_MIRROR_MESSAGES: '120' }).remoteMirrorMessages).toBe(120);
+		for (const bad of ['-1', '1.5', 'lots', '1000001']) expect(() => config({ REMOTE_MIRROR_MESSAGES: bad })).toThrow('REMOTE_MIRROR_MESSAGES must be 0 to 1000000');
 	});
 
 	it('keeps history by count, by age or both, but not by neither, and only the retention bounds take 0', () => {

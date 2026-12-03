@@ -36,9 +36,21 @@ export function userExtFits(ext: Record<string, unknown> | undefined): boolean {
 	return ext === undefined || utf8Bytes(JSON.stringify(ext)) <= MAX_USER_EXT_BYTES;
 }
 
-/** A recorded user (§3.3): `user_id`, and `name` when it has a non-empty one. */
-export function recordedUser(userId: string, name: string | null | undefined): { user_id: string; name?: string } {
-	return { user_id: userId, ...(name ? { name } : {}) };
+/**
+ * A recorded user (§3.3): `user_id`, and `name` when it has a non-empty
+ * one; with `remote`, a remote user's or a link's `ext.remote`
+ * (extension `ext:remote`: the server sets it on every user object of
+ * theirs, recorded ones included).
+ */
+export function recordedUser(userId: string, name: string | null | undefined, remote?: Record<string, unknown>): { user_id: string; name?: string; ext?: { remote: Record<string, unknown> } } {
+	return { user_id: userId, ...(name ? { name } : {}), ...(remote ? { ext: { remote: cloneJson(remote) } } : {}) };
+}
+
+/** `ext` without `remote` (extension `ext:remote`), which only the server writes: a request's is ignored. */
+export function withoutRemoteExt(ext: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+	if (!ext || !Object.hasOwn(ext, "remote")) return ext;
+	const kept = Object.fromEntries(Object.entries(ext).filter(([key]) => key !== "remote"));
+	return Object.keys(kept).length ? kept : undefined;
 }
 
 /** An empty value (`""`, `[]`, `{}`), which clears a key in a merge (protocol §3.3, §4.13). */

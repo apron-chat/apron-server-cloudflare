@@ -135,6 +135,15 @@ export interface StoreConfig {
   push: PushPolicy | null;
   /** Push kind `webhook` (protocol §4.9.4): whether the deployment signs webhook calls (WEBHOOK_SIGNING_KEY). */
   webhooks: boolean;
+  /** Extension `ext:remote` (src/remote/): on where the deployment sets REMOTE_SELF; its tables are made on first use. */
+  remote: boolean;
+  /**
+   * The new messages each link may post a minute as its remote users, all
+   * together (`REMOTE_MIRROR_MESSAGES`, ext:remote), beyond each user's own
+   * limits and its link's bucket: so a mirror that makes a new remote user
+   * for each message is held to it. 0 for no such bound.
+   */
+  remoteMirrorMessagesPerMinute: number;
   /**
    * Live text (protocol §4.8.3, `embed:terminal` and `embed:append`), or
    * null without it: the plan's policy, the origin live `url`s are served
@@ -225,6 +234,8 @@ const DEFAULT_CONFIG: StoreConfig = {
   uploads: null,
   push: null,
   webhooks: false,
+  remote: false,
+  remoteMirrorMessagesPerMinute: 600,
   // These bounds include the reservation row and worst-case indexed control
   // updates for one accepted operation; calibrated workloads may lower them
   // only after observing cursor counts.
