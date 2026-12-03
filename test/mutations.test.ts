@@ -731,6 +731,10 @@ it("lets an admin or a mod move someone else's message into a thread and back, b
 		store.accounts.setRole({ userId: "mia", role: "mod", on: true, now: clock.value });
 		store.accounts.setRole({ userId: "ada", role: "admin", on: true, now: clock.value });
 		store.accounts.setRole({ userId: "rob", role: "helper", on: true, now: clock.value });
+		// The roles the server shows (a guest's guest, the lobby's waiting and welcomed) are never given.
+		for (const role of ["guest", "waiting", "welcomed"]) {
+			expect(() => store.accounts.setRole({ userId: "rob", role, on: true, now: clock.value })).toThrow(/server's own/);
+		}
 		const first = post(store, clock, "alice", "first", { body: { text: "start" }, ext: { irc: { nick: "ada_" } } });
 		const firstId = String(first.result.message_id);
 		const reply = post(store, clock, "alice", "reply", { body: { text: "more", format: "markdown" }, reply_to: { message_id: firstId } });
