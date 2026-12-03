@@ -287,7 +287,7 @@ describe('lobby mode', () => {
 		try {
 			// ext:permissions as in public mode: a guest here may write (in the lobby).
 			expect(auth.result.you.ext).toEqual({ permissions: {} });
-			expect(auth.result.you.roles).toBeUndefined();
+			expect(auth.result.you.roles).toEqual(['guest']);
 			const messageId = await generalMessage(member);
 			const thread = await request(member, 'thread', 'room_set', { parent_room_id: 'lobby', title: 'Intros' });
 			const threadId = thread.result.room_id;
@@ -359,7 +359,7 @@ describe('lobby mode', () => {
 		} finally { peer.close(); member.close(); }
 	});
 
-	it('/welcome by a mod lets a waiting account in at once, telling it of the rooms it now sees', async () => {
+	it('/welcome by a mod lets a waiting account in at once, and its next listing shows the rooms it now sees', async () => {
 		await setAccess('lobby');
 		const admin = await signedInAdmin();
 		const mod = await signedInMod(admin);
@@ -381,50 +381,22 @@ describe('lobby mode', () => {
 			expect(you.frame.params.you.ext.permissions).not.toHaveProperty('lobby');
 			const joined = await until(peer, (frame) => frame.method === 'room_update' && frame.params.joined?.[0]?.room_id === 'general');
 			expect(joined.frame.params.memberships).toHaveLength(1);
-			// The rooms it sees now and has not joined, as an unfiltered room_list's not_joined.
-			const updated = await until(peer, (frame) => frame.method === 'room_update' && frame.params.updated !== undefined);
-			const ids = updated.frame.params.updated.map((room: { room_id: string }) => room.room_id);
-			expect(ids).toContain(roomId);
-			expect(ids).not.toContain('general');
-			expect(ids).not.toContain('lobby');
 			const notice = (await until(peer, (frame) => frame.method === 'message' && frame.params.from.user_id === '~private')).frame;
 			expect(notice.params.body.text).toBe(`@${mod.userId} welcomed you in.`);
 			// Where it was: the lobby.
 			expect(notice.params.room_id).toBe('lobby');
+			// The rooms it sees now and has not joined: no `updated` is pushed;
+			// clients list them once `general` arrives, as on any join.
 			const listed = await request(peer, 'list', 'room_list', { filter: 'not_joined' });
-			expect([...ids].sort()).toEqual(listed.result.not_joined.map((room: { room_id: string }) => room.room_id).sort());
-			expect(updated.frame.params.updated.find((room: { room_id: string }) => room.room_id === roomId)).toEqual(listed.result.not_joined.find((room: { room_id: string }) => room.room_id === roomId));
+			const ids = listed.result.not_joined.map((room: { room_id: string }) => room.room_id);
+			expect(ids).toContain(roomId);
+			expect(ids).not.toContain('general');
+			expect(ids).not.toContain('lobby');
 			expect((await request(peer, 'history', 'history', { room_id: 'general' })).result).toBeDefined();
 			// Again: a member already.
 			expect((await command(mod.peer, 'again', `/welcome ${waitingId}`)).notice!.params.body.text).toContain('already a member');
 			unknownRoom((await command(mod.peer, 'nobody', '/welcome nobody_at_all')).frame);
 		} finally { peer.close(); mod.peer.close(); admin.close(); }
-	});
-
-	it('splits the rooms a welcomed account now sees into frames within the response cap', async () => {
-		await setAccess('lobby');
-		const admin = await signedInAdmin();
-		try {
-			for (let n = 0; n < 3; n += 1) expect((await request(admin, `room-${n}`, 'room_set', { title: unique('Room'), description: 'x'.repeat(300) })).result.room_id).toBeDefined();
-		} finally { admin.close(); }
-		await runInDurableObject(stub(), (instance) => {
-			const server = instance as unknown as Runtime & { newlyVisibleRooms(joined: string[]): Frame[] };
-			const limits = server.config.limits as Record<string, number>;
-			const all = server.newlyVisibleRooms(['lobby']);
-			const rooms = all.flatMap((frame) => frame.params.updated);
-			expect(rooms.map((room: { room_id: string }) => room.room_id)).toContain('general');
-			expect(rooms.every((room: { parent_room_id?: string; private?: boolean }) => room.parent_room_id === undefined && !room.private)).toBe(true);
-			const saved = limits.historyMaxResponseBytes;
-			server.config = { ...server.config, limits: { ...limits, historyMaxResponseBytes: 1_024 + 700 } };
-			try {
-				const split = server.newlyVisibleRooms(['lobby']);
-				expect(split.length).toBeGreaterThan(1);
-				expect(split.flatMap((frame) => frame.params.updated)).toEqual(rooms);
-				for (const frame of split) if (frame.params.updated.length > 1) expect(JSON.stringify(frame).length).toBeLessThanOrEqual(1_024 + 700);
-			} finally {
-				server.config = { ...server.config, limits: { ...limits, historyMaxResponseBytes: saved } };
-			}
-		});
 	});
 
 	it('/welcome finds its target as the typed user_id (with @, trailing spaces), the one mention, or the author of the message it replies to', async () => {
@@ -433,7 +405,7 @@ describe('lobby mode', () => {
 		const welcome = (peer: Peer, id: string, params: Record<string, unknown>) => exchange(peer, id, 'command', { room_id: 'lobby', ...params });
 		const welcomedBy = async (guestPeer: Peer) => {
 			const you = await until(guestPeer, (frame) => frame.method === 'user' && frame.params.you !== undefined);
-			expect(you.frame.params.you.roles).toEqual(['welcomed']);
+			expect(you.frame.params.you.roles).toEqual(['guest', 'welcomed']);
 		};
 		try {
 			// In reply to a guest's introduction in the lobby.
@@ -491,13 +463,13 @@ describe('lobby mode', () => {
 			} finally { plain.close(); }
 			expect((await command(admin, 'welcome', `/welcome ${guestId}`)).frame.result).toEqual({});
 			const you = await until(peer, (frame) => frame.method === 'user' && frame.params.you !== undefined);
-			expect(you.frame.params.you.roles).toEqual(['welcomed']);
+			expect(you.frame.params.you.roles).toEqual(['guest', 'welcomed']);
 			expect(you.frame.params.you.ext.permissions).toEqual({});
 			const notice = await until(peer, (frame) => frame.method === 'message' && frame.params.from.user_id === '~private');
 			expect(notice.frame.params.body.text).toBe('@admin welcomed you. Add a passkey to finish joining; until you do, closing this page ends your visit.');
 			// Who shares the lobby sees the role.
 			const seen = await until(watcher.peer, (frame) => frame.method === 'user' && frame.params.new?.user_id === guestId);
-			expect(seen.frame.params.new.roles).toEqual(['welcomed']);
+			expect(seen.frame.params.new.roles).toEqual(['guest', 'welcomed']);
 			const { finished } = await registerPasskey(peer, 'register');
 			expect(finished.result.you.roles).toEqual([]);
 			expect(finished.result.you.ext.permissions).not.toHaveProperty('lobby');

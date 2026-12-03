@@ -149,11 +149,16 @@ export const MAX_LISTED_USER_ROOMS = MAX_USER_ROOMS + MAX_TOP_LEVEL_ROOMS + 1;
  */
 export const WAITING_TIER = "waiting";
 /**
- * Roles the server computes for display in lobby mode (a waiting account's
- * `waiting`, a welcomed guest's `welcomed`): never stored or given with
- * `/role`, so they select no limits.
+ * The role every guest shows (§3.3.4), so a guest that takes a member's
+ * name does not pass for the member.
  */
-export const COMPUTED_ROLES: readonly string[] = ["waiting", "welcomed"];
+export const GUEST_ROLE = "guest";
+/**
+ * Roles the server computes for display (a guest's `guest`, and in lobby
+ * mode a waiting account's `waiting`, a welcomed guest's `welcomed`): never
+ * stored or given with `/role`, so they select no limits.
+ */
+export const COMPUTED_ROLES: readonly string[] = [GUEST_ROLE, "waiting", "welcomed"];
 /** The lobby room's title, as made (ensureLobbyRoom); admins and mods may change it. */
 export const LOBBY_TITLE = "Public Lobby";
 /** The refusal of a room creation or save by a guest or waiting account in the lobby. */

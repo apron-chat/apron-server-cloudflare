@@ -125,6 +125,7 @@ import {
 	nextRoomMuteEnd,
 	PUSH_ID_PATTERN,
 	ROLE_PATTERN,
+	GUEST_ROLE,
 	ROOM_ID,
 	seenStands,
 	type StoredCredential,
@@ -1995,7 +1996,7 @@ function publicIdentity(attachment: ConnectionAttachment): { user_id: string; na
  */
 type UserDetail = "recorded" | "current" | "complete";
 
-/** What is known of a user, from a connection or an identity row: `roles` only for a registered user. */
+/** What is known of a user, from a connection or an identity row: a guest's `roles` are `["guest"]` (GUEST_ROLE). */
 interface UserFacts {
 	user_id: string;
 	name?: string;
@@ -2020,7 +2021,7 @@ function attachmentFacts(attachment: ConnectionAttachment): UserFacts | null {
 	if (!identity) return null;
 	return {
 		user_id: identity.user_id, ...(identity.name ? { name: identity.name } : {}), ...(attachment.avatar ? { avatar: attachment.avatar } : {}),
-		...(attachment.tier === "registered" ? { roles: attachment.roles ?? [] } : {}), ...(attachment.ext ? { ext: attachment.ext } : {}),
+		roles: attachment.tier === "registered" ? attachment.roles ?? [] : [GUEST_ROLE], ...(attachment.ext ? { ext: attachment.ext } : {}),
 	};
 }
 
@@ -10872,10 +10873,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Lets a waiting account in (`/welcome`): its mark is cleared in one
 	 * write, then every connection of it gets `user` `you` (its roles without
 	 * `waiting`), `room_update` `joined` for `general` with its logged
-	 * membership (charged to the welcomer), `room_update` `updated` with the
-	 * rooms it now sees and has not joined (newlyVisibleRooms), which
-	 * clients take for unjoined rooms, and a `~private` notice; those who
-	 * share a room with it get `user` `new`. Nothing reconnects.
+	 * membership (charged to the welcomer), and a `~private` notice; those
+	 * who share a room with it get `user` `new`. Nothing reconnects: clients
+	 * list the rooms it now sees when `general` arrives, as on any join.
 	 */
 	private async admitWaiting(welcomerState: ConnectionAttachment, userId: string, welcomer: string): Promise<void> {
 		const general = this.store.rooms.get(ROOM_ID, nowMs());
@@ -10913,12 +10913,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (joiner) this.sendToUser(userId, this.joinedUpdate(change?.room ?? general, before.get(ROOM_ID), joiner, totals.get(ROOM_ID), change?.membership));
 			if (change?.changed) this.announceJoiner(userId, ROOM_ID);
 		}
-		// The rooms it sees now and has not joined, as an unfiltered `room_list`
-		// would put them in `not_joined`: clients install unknown rooms from `updated`.
-		if (peers.length) {
-			const joinedNow = connectionAttachment(peers[0])?.rooms ?? [];
-			for (const frame of this.newlyVisibleRooms(joinedNow)) for (const peer of peers) this.deliverTo(peer, frame);
-		}
 		for (const peer of peers) {
 			// In the lobby, where it was (`general` where there is none: `private`).
 			this.deliverTo(peer, { method: "message", params: { room_id: this.lobbyId() ?? ROOM_ID, from: { ...PRIVATE_IDENTITY }, body: { text: `${welcomer} welcomed you in.`, format: "markdown" } } });
@@ -10937,46 +10931,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		// Its `server` frame becomes a member's.
 		for (const peer of peers) this.syncServer(peer);
-	}
-
-	/**
-	 * For a waiting account just let in: `room_update` `updated` frames with
-	 * the public top-level rooms it has not joined (what `room_list` without
-	 * `filter` or `parent_room_id` puts in `not_joined`), most recently active
-	 * first, split so each frame stays within historyMaxResponseBytes (as
-	 * boundedListing keeps a listing; at most MAX_TOP_LEVEL_ROOMS rooms of at
-	 * most roomMetadataBytes each). One listing read, reserved and charged as
-	 * a `room_list`'s (Store.listRooms); when it cannot be afforded, nothing
-	 * is sent and the client's next listing finds them.
-	 */
-	private newlyVisibleRooms(joined: readonly string[]): Array<Record<string, unknown>> {
-		let rooms: RoomRecord[];
-		try {
-			rooms = this.store.rooms.list(nowMs());
-		} catch (error) {
-			console.warn(JSON.stringify({ event: "welcome_rooms_unlisted", reason: errorToProtocol(error).message }));
-			return [];
-		}
-		const have = new Set(joined);
-		const unjoined = rooms.filter((room) => room.parent_room_id === undefined && !room.private && !have.has(room.room_id))
-			.sort((a, b) => Number(b.latest_log_id) - Number(a.latest_log_id) || Number(b.log_id) - Number(a.log_id));
-		const limit = this.config.limits.historyMaxResponseBytes - 1_024;
-		const frames: Array<Record<string, unknown>> = [];
-		let batch: RoomRecord[] = [];
-		let bytes = 0;
-		for (const room of unjoined) {
-			this.noteRoom(room.room_id, true);
-			const size = utf8Bytes(jsonString(room)) + 1;
-			if (batch.length && bytes + size > limit) {
-				frames.push(roomUpdate("updated", ...batch));
-				batch = [];
-				bytes = 0;
-			}
-			batch.push(room);
-			bytes += size;
-		}
-		if (batch.length) frames.push(roomUpdate("updated", ...batch));
-		return frames;
 	}
 
 	/**
@@ -11990,7 +11944,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `users`. A registered user's carries `roles`, `[]` when the user has none
 	 * (§3.3: an empty value means cleared), so any current object clears a
 	 * role the user lost, even for a client that missed the `user`
-	 * notification. Guests carry no `roles`.
+	 * notification. Guests carry `roles` `["guest"]` (GUEST_ROLE).
 	 */
 	private current(attachment: ConnectionAttachment): PublicUser | null {
 		const facts = this.factsOf(attachment);
@@ -12011,13 +11965,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/**
 	 * A connection's user as UserFacts (attachmentFacts), with the lobby's
 	 * computed roles, never stored nor granted: `waiting` on a waiting
-	 * account, `welcomed` on a guest an admin or mod welcomed.
+	 * account, `welcomed` beside `guest` on a guest an admin or mod welcomed.
 	 */
 	private factsOf(attachment: ConnectionAttachment): UserFacts | null {
 		const facts = attachmentFacts(attachment);
 		if (!facts) return facts;
 		if (attachment.tier === "registered") return this.restricted(attachment) ? { ...facts, roles: [...(attachment.roles ?? []), "waiting"] } : facts;
-		return attachment.lobby === "welcomed" && this.config.access === "lobby" ? { ...facts, roles: ["welcomed"] } : facts;
+		return attachment.lobby === "welcomed" && this.config.access === "lobby" ? { ...facts, roles: [GUEST_ROLE, "welcomed"] } : facts;
 	}
 
 	/**

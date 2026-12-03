@@ -107,7 +107,9 @@ within it:
   in `user_id` order, with `member_count` when that leaves some out; with
   `user_id`, only that member) and their current objects in `users`, whose
   `roles` list each registered user's roles (`[]` for none), so a lost role
-  clears everywhere. It ignores `latest_log_id` and always returns a full
+  clears everywhere, and `["guest"]` for a guest, so a guest that takes a
+  member's name does not pass for the member (`guest` is never given with
+  `/role`). It ignores `latest_log_id` and always returns a full
   listing, since guest memberships are not logged. A connection quiet for
   150 seconds after its last `{"method":"ping"}`, or for 15 minutes if it
   never pinged, is closed as stale, so a peer that vanished without closing
@@ -612,16 +614,14 @@ work in every mode, as the way in from outside.
     the command mentions, else the `user_id` typed after it (a leading `@`
     is allowed), else the author of the message it replies to, so
     `/welcome` sent in reply to a guest's introduction welcomes them. A connected guest becomes **welcomed**: it gets `user`
-    `you` with the role `welcomed`, and a `~private` notice ("@<welcomer>
+    `you` with the roles `guest` and `welcomed`, and a `~private` notice ("@<welcomer>
     welcomed you. Add a passkey to finish joining; until you do, closing
     this page ends your visit."); adding a passkey on that connection then
     makes a member, who starts in `general` and keeps the lobby. The mark
     lives on the connection only. A waiting account is let in at once: it
     gets `user` `you` without `waiting`, `room_update` `joined` for
-    `general` with its logged membership, `room_update` `updated` with the
-    rooms it now sees and has not joined (as an unfiltered `room_list`'s
-    `not_joined`), and a `~private` notice ("@<welcomer> welcomed you
-    in."). Welcoming a member says so and changes nothing; an unknown or
+    `general` with its logged membership, and a `~private` notice ("@<welcomer> welcomed you
+    in."); clients list the rooms it now sees, as on any join. Welcoming a member says so and changes nothing; an unknown or
     departed user is `invalid_params`. The welcomer gets a `~private`
     notice.
   - `/lobby` (admins and mods) says whether the lobby is open;
