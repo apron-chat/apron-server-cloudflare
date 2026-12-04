@@ -262,35 +262,75 @@ it("loses nothing when SQLite copies straight into the cold tier, and pages ever
 it("lets a post reply to a message that left SQLite for D1, as history serves it, and still refuses what history doesn't", async () => {
 	await inObject("older-reply", 100, async (object) => {
 		const { runtime } = object;
-		const older = runtime as unknown as { olderReference(params: Record<string, unknown>): Promise<OlderReference | undefined> };
+		const sqlite = sqliteOf(runtime.store) as unknown as { config: Record<string, unknown> };
+		type Older = { olderReference(attachment: Record<string, unknown>, request: Record<string, unknown>): Promise<OlderReference | undefined> };
+		const older = (userId: string, params: Record<string, unknown>, tier = "registered") =>
+			(runtime as unknown as Older).olderReference({ userId, ipKey: `ip-${userId}`, tier }, { method: "message", id: crypto.randomUUID(), params });
 		const post = (userId: string, params: Record<string, unknown>, olderReference?: OlderReference) => runtime.store.messages.mutate({
 			userId, ipKey: "ip", requestId: crypto.randomUUID(), method: "message", now: Date.now(),
 			params: { room_id: "general", body: { format: "plain", text: "re" }, ...params }, identity: { user_id: userId, name: userId },
 			...(olderReference ? { olderReference } : {}),
 		});
+		const needs = (userId: string, messageId: string, extra: Record<string, unknown> = {}) =>
+			runtime.store.messages.needsOlderReference({ messageId, userId, ipKey: `ip-${userId}`, guest: false, ...extra });
+		runtime.store.accounts.createInvited({ userId: "mia", name: "mia", now: Date.now(), ipKey: "ip" });
+		const secret = String(runtime.store.messages.mutate({
+			userId: "mia", ipKey: "ip", requestId: crypto.randomUUID(), method: "room_set", now: Date.now(), identity: { user_id: "mia" }, params: { private: true },
+		}).result.room_id);
+		const hidden = String(post("mia", { room_id: secret }).message!.log_id);
 		const victim = Number(post("victim", {}).message!.log_id);
 		await sleep(2);
 		const [first] = await object.post(6);
 		await object.cycles(4);
 		expect(object.hotLogs()).not.toContain(first);
+		expect(object.hotLogs()).not.toContain(Number(hidden));
 		const reply = { reply_to: { message_id: String(first) } };
 
 		// The head alone refuses it, as before; the runtime finds it below, as history does.
 		expect(() => post("p", reply)).toThrow(/unknown or expired/);
-		expect(runtime.store.messages.needsOlderReference(String(first))).toBe(true);
-		const found = await older.olderReference(reply);
+		expect(needs("p", String(first))).toBe(true);
+		const found = await older("p", reply);
 		expect(found).toEqual({ message_id: String(first), room_id: "general", author_id: "p" });
-		expect(post("p", reply, found).message?.reply_to).toEqual({ message_id: String(first) });
+		const answer = post("p", reply, found).message!;
+		expect(answer.reply_to).toEqual({ message_id: String(first) });
 
 		// A message the head holds needs nothing from below; a log ID no message was made at finds nothing.
 		const newest = Number(post("p", {}).message!.log_id);
-		expect(runtime.store.messages.needsOlderReference(String(newest))).toBe(false);
-		expect(await older.olderReference({ reply_to: { message_id: String(first + 1) } })).toBeUndefined();
+		expect(needs("p", String(newest))).toBe(false);
+		expect(await older("p", { reply_to: { message_id: String(first + 1) } })).toBeUndefined();
+
+		// Nor does a guest, whose history stops far above, nor an edit that keeps its reply, nor a retry of a post accepted.
+		expect(runtime.store.messages.needsOlderReference({ messageId: String(first), userId: "g", ipKey: "ip-g", guest: true })).toBe(false);
+		expect(await older("g", reply, "anonymous")).toBeUndefined();
+		expect(needs("p", String(first), { editing: answer.message_id })).toBe(false);
+		expect(needs("p", String(first), { editing: String(newest) })).toBe(true);
+		const retried = crypto.randomUUID();
+		runtime.store.messages.mutate({
+			userId: "p", ipKey: "ip", requestId: retried, method: "message", now: Date.now(), params: { room_id: "general", body: { format: "plain", text: "re" }, ...reply },
+			identity: { user_id: "p", name: "p" }, olderReference: found,
+		});
+		expect(needs("p", String(first), { requestId: retried })).toBe(false);
+
+		// A private room's message is found by its room, and answered only there, by its members.
+		const hiddenReply = { reply_to: { message_id: hidden } };
+		const inSecret = await older("mia", { ...hiddenReply, room_id: secret });
+		expect(inSecret).toEqual({ message_id: hidden, room_id: secret, author_id: "mia" });
+		expect(() => post("p", hiddenReply, inSecret)).toThrow(/unknown or expired/);
+		expect(() => post("mia", hiddenReply, inSecret)).toThrow(/private room/);
+		expect(post("mia", { ...hiddenReply, room_id: secret }, inSecret).message?.reply_to).toEqual({ message_id: hidden });
 
 		// A /purge on its way to D1 drops the message from history at once, and so from what a reply may name.
-		expect(await older.olderReference({ reply_to: { message_id: String(victim) } })).toBeDefined();
+		expect(await older("p", { reply_to: { message_id: String(victim) } })).toBeDefined();
 		runtime.store.accounts.purge({ userIds: ["victim"] });
-		expect(await older.olderReference({ reply_to: { message_id: String(victim) } })).toBeUndefined();
+		expect(await older("p", { reply_to: { message_id: String(victim) } })).toBeUndefined();
+
+		// A lookup below is a history page's read: charged to the history limits, and refused past them.
+		Object.assign(sqlite.config, { historyRequestsPerUserMinute: 1, historyBurstPerUser: 1 });
+		expect(needs("limited", String(first))).toBe(true);
+		let refused: unknown;
+		try { needs("limited", String(first)); } catch (error) { refused = error; }
+		expectRetryAfter(refused);
+		expect(needs("limited", String(newest))).toBe(false);
 	});
 });
 

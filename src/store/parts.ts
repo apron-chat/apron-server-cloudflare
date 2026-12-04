@@ -19,7 +19,7 @@ import type { LiveKind } from "../live-text";
 import type { StatusChoice } from "../presence";
 import type { StoreConfig } from "./config";
 import type {
-  Broadcast, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, OverrunNotice, PendingHistory, PendingUpload,
+  Broadcast, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, OlderReferenceQuery, OverrunNotice, PendingHistory, PendingUpload,
   PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
   StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored, UploadFinish, UploadWrite,
 } from "./types";
@@ -387,12 +387,15 @@ export interface Messages {
    */
   author(messageId: string, now?: number): string | null;
   /**
-   * Whether a reference to `messageId` (a post's `reply_to`) needs the tiers below to check: the head no longer holds
-   * the message, but the history it publishes still reaches it (from the published floor up to the hot floor), so
+   * Whether a post's `reply_to` (`query.messageId`) needs the tiers below to check: the head no longer holds the
+   * message, but the history it publishes still reaches it (from the published floor up to the hot floor), so
    * `history` serves it from below. The runtime then looks for it there (HistoryChain) and passes what it found as
-   * `olderReference`. False without tiers, for a message the head holds, and for one older than any history kept.
+   * `olderReference`. False without tiers, for a message the head holds, for one older than any history kept, for a
+   * guest (whose history stops far above), for a `reply_to` an edit resubmits unchanged, and for a retry of a post
+   * already accepted. True is charged as a history page is (historyAcrossTiers): refused past the history limits,
+   * and while the degraded tier turns older history off.
    */
-  needsOlderReference(messageId: string, now?: number): boolean;
+  needsOlderReference(query: OlderReferenceQuery): boolean;
   /**
    * history, for a runtime with tiers below: a page that reaches below the
    * hot floor is a PendingHistory, which the runtime completes with the

@@ -474,6 +474,18 @@ export class HistoryChain {
 		return found;
 	}
 
+	/**
+	 * The records with log ID `logId` from the one tier that serves it, as a
+	 * history page reads it (planRead): none below the published floor, and
+	 * none from the head with `skipHead`. As stored: read a record back
+	 * (read) for the rewrites its tier has yet to take.
+	 */
+	async lookupServed(logId: number, options: { skipHead?: boolean } = {}): Promise<ChatRecord[]> {
+		const [view, published] = await Promise.all([this.view(), this.head.publishedFloor()]);
+		const [part] = planRead({ roomIds: [], lower: logId, upper: logId, forward: true, limit: 1 }, view.tiers, published, options);
+		return part ? this.tiers[part.tier].lookup([logId]) : [];
+	}
+
 	/** Each tier's counts, floors and limits, and its link below, for /status. Counts are of the log IDs each tier serves (above ones are copies). */
 	async stats(): Promise<TierReport[]> {
 		const view = await this.view();

@@ -37,7 +37,8 @@ bucket_name = "apron-history-dev"
 # tiers). Records there stay in history but become read-only: past
 # LIMIT_HISTORY_HOT_RECORDS, the oldest move from the object's SQLite to D1,
 # where history pages still read them but their messages can no longer be
-# edited, reacted to or replied to; past LIMIT_HISTORY_D1_RECORDS more, they
+# edited or reacted to (a post may still reply to one); past
+# LIMIT_HISTORY_D1_RECORDS more, they
 # go on to the cold tier (HISTORY_BLOB, above). Local development and the
 # tests use a local database; the id is a placeholder.
 [[d1_databases]]

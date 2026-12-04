@@ -6220,7 +6220,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const identity = identityOf(attachment);
 		if (!identity) throw { name: "denied", message: `Authenticate before ${action}` } satisfies ProtocolError;
 		// A reply to a message that left this SQLite is checked against the tiers below, as history reads them.
-		const older = method === "message" ? await this.olderReference(request.params) : undefined;
+		const older = method === "message" ? await this.olderReference(attachment, request) : undefined;
 		const input: StoreMutationInput = {
 			userId: identity.user_id,
 			tier: identity.tier,
@@ -6296,20 +6296,32 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/**
 	 * The message a post's `reply_to` names, where it has left this SQLite for
 	 * a tier below while the history this server publishes still reaches it
-	 * (Messages.needsOlderReference): found as `history` would serve it, so a
-	 * message anyone can page back to can be replied to. Its creation is found
-	 * by its log ID (a `message_id` is the log ID it was created at, §2), the
-	 * one index the tiers keep, then read back from its room through the chain,
-	 * which applies a `/purge` still on its way below and the published floor.
-	 * Undefined where the head decides alone: no tiers, the message held here
-	 * or older than any history kept, or not found below (the store then
-	 * refuses it as unknown or expired, as before). The tiers unreadable for
-	 * now: retry_after, as for a history page.
+	 * (Messages.needsOlderReference, which charges the lookup as a history
+	 * page): found as `history` would serve it, so a message an account can
+	 * page back to can be replied to. Its creation is found by its log ID (a
+	 * `message_id` is the log ID it was created at, §2), the one index the
+	 * tiers keep, in the tier that serves it, then read back from its room
+	 * through the chain, which applies a `/purge` still on its way below.
+	 * Undefined where the head decides alone: no tiers, a guest, the message
+	 * held here or older than any history kept, a reply an edit resubmits, or
+	 * not found below (the store then refuses it as unknown or expired, as
+	 * before). The tiers unreadable for now: retry_after, as for a history page.
 	 */
-	private async olderReference(params: Record<string, unknown>): Promise<OlderReference | undefined> {
+	private async olderReference(attachment: ConnectionAttachment, request: RequestFrame): Promise<OlderReference | undefined> {
+		const params = request.params;
 		const reply = params.reply_to;
 		const messageId = isObject(reply) && typeof reply.message_id === "string" ? reply.message_id : undefined;
-		if (messageId === undefined || !this.history || !this.store.messages.needsOlderReference(messageId, nowMs())) return undefined;
+		if (messageId === undefined || !this.history || !attachment.userId) return undefined;
+		const needed = this.store.messages.needsOlderReference({
+			messageId,
+			userId: attachment.userId,
+			ipKey: attachment.ipKey,
+			guest: attachment.tier !== "registered",
+			...(typeof params.message_id === "string" ? { editing: params.message_id } : {}),
+			...(typeof request.id === "string" ? { requestId: request.id } : {}),
+			now: nowMs(),
+		});
+		if (!needed) return undefined;
 		const created = Number(messageId);
 		const message = (records: readonly ChatRecord[]) => records
 			.filter((record) => record.kind === "message")
@@ -6317,7 +6329,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			.find(({ snapshot }) => snapshot?.message_id === messageId);
 		try {
 			if (await this.d1Missing()) throw new Error("the D1 tier is off");
-			const found = message(await this.history.lookup([created]));
+			const found = message(await this.history.lookupServed(created, { skipHead: true }));
 			if (!found) return undefined;
 			const read = message(await this.history.read({ roomIds: [found.record.room_id], lower: created, upper: created, forward: true, limit: 1 }, { skipHead: true }));
 			const from = read?.snapshot?.from;

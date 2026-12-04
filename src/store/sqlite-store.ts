@@ -23,7 +23,7 @@ import { PushModule } from "./push";
 import { WebhooksModule } from "./webhooks";
 import type {
   AccountingGuard, Broadcast, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
-  MessageSnapshot, MutationMethod, OlderReference, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
+  MessageSnapshot, MutationMethod, OlderReference, OlderReferenceQuery, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
   StoreMutationResult, Tier,
 } from "./types";
 import {
@@ -4327,22 +4327,55 @@ export class SqliteStore {
   }
 
   /**
-   * Whether a reference to `messageId` needs the tiers below to check (Messages.needsOlderReference): with tiers,
-   * created from the published floor up to the hot floor, and not held here. Nothing read for one at or past the hot
-   * floor; otherwise one indexed read.
+   * Whether a post's `reply_to` needs the tiers below to check (Messages.needsOlderReference): with tiers, a message
+   * created from the published floor up to the hot floor that SQLite no longer holds, named by an account (a guest's
+   * history stops `guestHistoryDepth` records back, far above the hot floor) in a new reference: not one an edit
+   * resubmits unchanged (accepted as it is, messageReference), nor a retry of a post already accepted. Nothing read for
+   * one at or past the hot floor. A lookup below is charged as a history page is (historyAcrossTiers), to the user's
+   * and IP's history limits and the server's daily count, and is older history, which the degraded tier turns off.
    */
-  needsOlderReference(messageId: string, now = this.clock.now()): boolean {
-    if (!this.config.tiered) return false;
+  needsOlderReference(query: OlderReferenceQuery): boolean {
+    if (!this.config.tiered || query.guest) return false;
     // A `message_id` is the log ID it was created at (protocol §2): below the published floor, no history holds it.
-    const created = parseLogId(messageId);
+    const created = parseLogId(query.messageId);
     if (created === undefined) return false;
     // Most replies answer a message the head holds: at or past the hot floor, as the log state kept in memory says
     // it is, nothing is read or reserved, and the reply costs what it did.
     if (this.logCache && created >= this.logCache.history_floor) return false;
     this.ensureReady();
-    return this.reserved("needsOlderReference", { reads: 8 }, false, now, () => {
+    const operationNow = query.now ?? this.clock.now();
+    const below = this.reserved("needsOlderReference", { reads: 16 }, false, operationNow, () => {
       const hot = this.logState().history_floor;
-      return created < hot && created >= this.publishedFloor() && !this.currentMessage(messageId, hot);
+      if (created >= hot || created < this.publishedFloor() || this.currentMessage(query.messageId, hot)) return false;
+      const editing = query.editing === undefined ? null : this.currentMessage(query.editing, hot);
+      return !editing || parseJson<MessageSnapshot>(editing.snapshot_json).reply_to?.message_id !== query.messageId;
+    });
+    if (!below) return false;
+    // Only a lookup to make is charged: one the server's daily history count has no room for is refused, as a page is.
+    return this.reserved("needsOlderReference", { reads: 32, writes: 32, history: 1 }, false, operationNow, (unused) => {
+      const effective = this.effectiveNow(operationNow);
+      try {
+        if (query.requestId !== undefined && this.dedupRow(query.userId, query.requestId, effective)) {
+          unused.history = 1;
+          return false;
+        }
+        this.assertNotDegraded("Loading older history", operationNow);
+        this.transaction(() => {
+          this.admission.chargeEvent(this.sqlHandle, "history", `user:${query.userId}`, effective,
+            { perMinute: this.config.historyRequestsPerUserMinute, burst: this.config.historyBurstPerUser },
+            "History request limit reached",
+            { limit: this.config.historyRequestsPerUserDay, message: "Daily history limit reached" }, "read");
+          this.admission.chargeEvent(this.sqlHandle, "history", `ip:${query.ipKey}`, effective,
+            { perMinute: this.config.historyRequestsPerIpMinute, burst: this.config.historyBurstPerIp },
+            "History request limit reached",
+            { limit: this.config.historyRequestsPerIpDay, message: "Daily history limit reached for this network" }, "read");
+        });
+      } catch (error) {
+        // Nothing read below: the server-wide count goes back, as for a history page refused unmeasured.
+        unused.history = 1;
+        throw error;
+      }
+      return true;
     });
   }
 

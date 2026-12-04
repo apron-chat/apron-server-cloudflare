@@ -223,20 +223,37 @@ export interface StoreMutationInput {
   system?: boolean;
   /**
    * The message `params.reply_to` names, where it has left this SQLite for a tier below and the runtime found it
-   * there as `history` serves it (Messages.olderReference): accepted as a reference that the head alone would refuse.
+   * there as `history` serves it (Messages.needsOlderReference): accepted as a reference that the head alone would
+   * refuse.
    */
   olderReference?: OlderReference;
 }
 
 /**
- * A message found below the hot floor for a reference to it (Messages.olderReference): its ID, the room its creation
- * was logged in (a message never moves into or out of a private room, so this says whether one holds it) and its
- * author, for waking them (protocol §4.9 `replies`).
+ * A message found below the hot floor for a reference to it (Messages.needsOlderReference): its ID, the room its
+ * creation was logged in (a message never moves into or out of a private room, so this says whether one holds it)
+ * and its author, for waking them (protocol §4.9 `replies`).
  */
 export interface OlderReference {
   message_id: string;
   room_id: string;
   author_id: string;
+}
+
+/** A post's `reply_to` the runtime may look up below the hot floor (Messages.needsOlderReference). */
+export interface OlderReferenceQuery {
+  /** The message `reply_to` names. */
+  messageId: string;
+  /** Who posts, from where: a lookup below is charged to their history limits. */
+  userId: string;
+  ipKey: string;
+  /** A guest's history stops far above the hot floor: it never looks below. */
+  guest: boolean;
+  /** The message a save edits (`params.message_id`): a `reply_to` it resubmits unchanged needs no lookup. */
+  editing?: string;
+  /** The post's request ID: a retry of one accepted needs no lookup. */
+  requestId?: string;
+  now?: number;
 }
 
 export interface StoreMutationResult {

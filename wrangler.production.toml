@@ -153,7 +153,7 @@ LIMIT_REGISTERED_CONNECTIONS_PER_USER = "8"
 # tiers). Records there stay in history but become read-only: once the
 # object's own SQLite holds more than LIMIT_HISTORY_HOT_RECORDS, the oldest
 # move here, where history pages still read them, but their messages can no
-# longer be edited, reacted to or replied to. The tier keeps
+# longer be edited or reacted to (a post may still reply to one). The tier keeps
 # LIMIT_HISTORY_D1_RECORDS of them, then they go on to the cold tier, or
 # expire without one. Both counts are ceilings: once a day, cleanup moves
 # what is past LIMIT_CLEANUP_THRESHOLD_PERCENT (80) of each.
