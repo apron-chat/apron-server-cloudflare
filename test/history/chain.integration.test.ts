@@ -15,7 +15,7 @@ import type { HistoryChain } from "../../src/history/chain";
 import { buildHistoryChain, historyLayout } from "../../src/history/config";
 import type { HistorySchedule } from "../../src/history/schedule";
 import { chainStateStore } from "../../src/history/state";
-import { type Store } from "../../src/store";
+import { type OlderReference, type Store } from "../../src/store";
 import { connect, greeting, request } from "../helpers/socket";
 import { expectRetryAfter } from "../helpers/store";
 import { sqliteOf } from "../../src/store/open";
@@ -254,6 +254,43 @@ it("loses nothing when SQLite copies straight into the cold tier, and pages ever
 		}
 		// The thread is kept, and listed, however much of its history went down.
 		expect(runtime.store.rooms.list(Date.now()).some((room) => room.room_id === thread)).toBe(true);
+	});
+});
+
+// A reply's `reply_to` must name a message that exists (protocol §3.5.4):
+// one history still serves from D1 does, though SQLite no longer holds it.
+it("lets a post reply to a message that left SQLite for D1, as history serves it, and still refuses what history doesn't", async () => {
+	await inObject("older-reply", 100, async (object) => {
+		const { runtime } = object;
+		const older = runtime as unknown as { olderReference(params: Record<string, unknown>): Promise<OlderReference | undefined> };
+		const post = (userId: string, params: Record<string, unknown>, olderReference?: OlderReference) => runtime.store.messages.mutate({
+			userId, ipKey: "ip", requestId: crypto.randomUUID(), method: "message", now: Date.now(),
+			params: { room_id: "general", body: { format: "plain", text: "re" }, ...params }, identity: { user_id: userId, name: userId },
+			...(olderReference ? { olderReference } : {}),
+		});
+		const victim = Number(post("victim", {}).message!.log_id);
+		await sleep(2);
+		const [first] = await object.post(6);
+		await object.cycles(4);
+		expect(object.hotLogs()).not.toContain(first);
+		const reply = { reply_to: { message_id: String(first) } };
+
+		// The head alone refuses it, as before; the runtime finds it below, as history does.
+		expect(() => post("p", reply)).toThrow(/unknown or expired/);
+		expect(runtime.store.messages.needsOlderReference(String(first))).toBe(true);
+		const found = await older.olderReference(reply);
+		expect(found).toEqual({ message_id: String(first), room_id: "general", author_id: "p" });
+		expect(post("p", reply, found).message?.reply_to).toEqual({ message_id: String(first) });
+
+		// A message the head holds needs nothing from below; a log ID no message was made at finds nothing.
+		const newest = Number(post("p", {}).message!.log_id);
+		expect(runtime.store.messages.needsOlderReference(String(newest))).toBe(false);
+		expect(await older.olderReference({ reply_to: { message_id: String(first + 1) } })).toBeUndefined();
+
+		// A /purge on its way to D1 drops the message from history at once, and so from what a reply may name.
+		expect(await older.olderReference({ reply_to: { message_id: String(victim) } })).toBeDefined();
+		runtime.store.accounts.purge({ userIds: ["victim"] });
+		expect(await older.olderReference({ reply_to: { message_id: String(victim) } })).toBeUndefined();
 	});
 });
 

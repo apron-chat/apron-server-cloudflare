@@ -221,6 +221,22 @@ export interface StoreMutationInput {
   digest?: string;
   /** An operator alert the server posts itself (Store.alert): no posting limits or storage high-water apply. */
   system?: boolean;
+  /**
+   * The message `params.reply_to` names, where it has left this SQLite for a tier below and the runtime found it
+   * there as `history` serves it (Messages.olderReference): accepted as a reference that the head alone would refuse.
+   */
+  olderReference?: OlderReference;
+}
+
+/**
+ * A message found below the hot floor for a reference to it (Messages.olderReference): its ID, the room its creation
+ * was logged in (a message never moves into or out of a private room, so this says whether one holds it) and its
+ * author, for waking them (protocol §4.9 `replies`).
+ */
+export interface OlderReference {
+  message_id: string;
+  room_id: string;
+  author_id: string;
 }
 
 export interface StoreMutationResult {

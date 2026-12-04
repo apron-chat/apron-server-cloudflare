@@ -387,6 +387,13 @@ export interface Messages {
    */
   author(messageId: string, now?: number): string | null;
   /**
+   * Whether a reference to `messageId` (a post's `reply_to`) needs the tiers below to check: the head no longer holds
+   * the message, but the history it publishes still reaches it (from the published floor up to the hot floor), so
+   * `history` serves it from below. The runtime then looks for it there (HistoryChain) and passes what it found as
+   * `olderReference`. False without tiers, for a message the head holds, and for one older than any history kept.
+   */
+  needsOlderReference(messageId: string, now?: number): boolean;
+  /**
    * history, for a runtime with tiers below: a page that reaches below the
    * hot floor is a PendingHistory, which the runtime completes with the
    * records it asks of them (HistoryChain.read). Charged and checked as

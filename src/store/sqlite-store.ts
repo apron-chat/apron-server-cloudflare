@@ -23,7 +23,7 @@ import { PushModule } from "./push";
 import { WebhooksModule } from "./webhooks";
 import type {
   AccountingGuard, Broadcast, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
-  MessageSnapshot, MutationMethod, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
+  MessageSnapshot, MutationMethod, OlderReference, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
   StoreMutationResult, Tier,
 } from "./types";
 import {
@@ -3966,9 +3966,11 @@ export class SqliteStore {
    * `viewer` may see; a save that resubmits its current reference unchanged
    * is accepted even after the target has expired, so old replies remain
    * editable. A message in a private room is answered only in that room
-   * (`roomId`), so a reply elsewhere never points into it.
+   * (`roomId`), so a reply elsewhere never points into it. One that has left
+   * this SQLite for a tier below, where the runtime found it as `history`
+   * serves it (`older`, Messages.needsOlderReference), is retained too.
    */
-  private messageReference(value: unknown, field: string, floor: number, options: { viewer: string; roomId: string; self?: string; unchanged?: string }): string | undefined {
+  private messageReference(value: unknown, field: string, floor: number, options: { viewer: string; roomId: string; self?: string; unchanged?: string; older?: OlderReference }): string | undefined {
     if (value === undefined) return undefined;
     if (!isPlainObject(value) || typeof value.message_id !== "string" || value.message_id.length === 0) {
       throw new StoreError("invalid_params", `${field}.message_id must be a non-empty string`);
@@ -3976,11 +3978,21 @@ export class SqliteStore {
     const messageId = ensureText(value.message_id, `${field}.message_id`, 256);
     if (options.self !== undefined && messageId === options.self) throw new StoreError("invalid_params", `${field} cannot name the message itself`);
     if (messageId !== options.unchanged) {
-      const target = this.visibleMessage(messageId, options.viewer, floor);
+      const target = this.visibleMessage(messageId, options.viewer, floor) ?? this.olderTarget(messageId, options.viewer, options.older);
       if (!target) throw new StoreError("invalid_params", `${field} names an unknown or expired message`);
       if (isPrivateRoomId(target.room_id) && target.room_id !== options.roomId) throw new StoreError("denied", `${field} names a message in a private room; reply there instead`);
     }
     return messageId;
+  }
+
+  /**
+   * A message found below the hot floor (`older`), as a reference sees it: the room its creation was logged in, while
+   * that room is still here (a thread removed takes its messages with it) and the viewer may see it. A message never
+   * moves into or out of a private room, so its creation's room says whether one holds it now.
+   */
+  private olderTarget(messageId: string, viewer: string, older: OlderReference | undefined): { room_id: string } | null {
+    if (older?.message_id !== messageId) return null;
+    return this.visibleRoomRow(older.room_id, viewer) ? { room_id: older.room_id } : null;
   }
 
   private allocateLogId(context: CommitContext): number {
@@ -4074,6 +4086,7 @@ export class SqliteStore {
       roomId,
       ...(typeof messageIdParam === "string" ? { self: messageIdParam } : {}),
       ...(previous?.reply_to ? { unchanged: previous.reply_to.message_id } : {}),
+      ...(input.olderReference ? { older: input.olderReference } : {}),
     });
     let body: Record<string, unknown> | undefined;
     if (!deleted) {
@@ -4311,6 +4324,26 @@ export class SqliteStore {
     this.rawExec("UPDATE message_state SET latest_log_id = ? WHERE message_id = ?", logId, message.message_id);
     this.finishCommit(context, startLogId);
     return [{ method: "message", params: clone(next) as unknown as Record<string, unknown>, rooms: [message.room_id] }];
+  }
+
+  /**
+   * Whether a reference to `messageId` needs the tiers below to check (Messages.needsOlderReference): with tiers,
+   * created from the published floor up to the hot floor, and not held here. Nothing read for one at or past the hot
+   * floor; otherwise one indexed read.
+   */
+  needsOlderReference(messageId: string, now = this.clock.now()): boolean {
+    if (!this.config.tiered) return false;
+    // A `message_id` is the log ID it was created at (protocol §2): below the published floor, no history holds it.
+    const created = parseLogId(messageId);
+    if (created === undefined) return false;
+    // Most replies answer a message the head holds: at or past the hot floor, as the log state kept in memory says
+    // it is, nothing is read or reserved, and the reply costs what it did.
+    if (this.logCache && created >= this.logCache.history_floor) return false;
+    this.ensureReady();
+    return this.reserved("needsOlderReference", { reads: 8 }, false, now, () => {
+      const hot = this.logState().history_floor;
+      return created < hot && created >= this.publishedFloor() && !this.currentMessage(messageId, hot);
+    });
   }
 
   /**

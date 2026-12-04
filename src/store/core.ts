@@ -16,7 +16,7 @@ import type { CostEstimate } from "../budget-ledger";
 import type { RawLimitRow } from "../limiter-cache";
 import type { StoreConfig } from "./config";
 import type { RawIdentityRow, RawLogState, RawMaintenanceRow, RawMessageRow, RawRoomRow } from "./rows";
-import type { Broadcast, LiveEntry, MessageSnapshot, SqlCursorLike, StoreClock, StoreMutationInput, StoreMutationResult } from "./types";
+import type { Broadcast, LiveEntry, MessageSnapshot, OlderReference, SqlCursorLike, StoreClock, StoreMutationInput, StoreMutationResult } from "./types";
 
 /**
  * What a reservation's callback may do with SQLite: its own queries, a
@@ -67,7 +67,7 @@ export interface Sql {
   /** A room the user may see (a private one only to its members), or null. */
   visibleRoomRow(roomId: string, userId: string): RawRoomRow | null;
   /** A `reply_to`-style reference checked as a post's is (SqliteStore.messageReference): the message ID, or undefined without one; refuses a bad one. */
-  messageReference(value: unknown, field: string, floor: number, options: { viewer: string; roomId: string; self?: string; unchanged?: string }): string | undefined;
+  messageReference(value: unknown, field: string, floor: number, options: { viewer: string; roomId: string; self?: string; unchanged?: string; older?: OlderReference }): string | undefined;
   /** Posts a live text command's message as its write is claimed: one commit of the log (the commit path's commitMessage). */
   commitLivePost(input: StoreMutationInput, effective: number, entry: LiveEntry): StoreMutationResult;
   /**

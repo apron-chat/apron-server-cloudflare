@@ -58,7 +58,7 @@ export { webhookAccount, webhookStopped } from "./webhooks";
 export type {
   AccountingGuard, Broadcast, ClaimedPush, EmojiDraft, EmojiEdit, EmojiEntry, Identity, LiveEntry, LiveFinish, MessageSnapshot, OverrunNotice,
   PendingHistory, PendingUpload, PushCandidate, PushClaim, PushRegistrationState, PushSubscriptionRecord, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord,
-  StoreCleanupResult, UnreadPushClaim, StoredServerMetadata, StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored,
+  OlderReference, StoreCleanupResult, UnreadPushClaim, StoredServerMetadata, StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored,
   UploadFinish, UploadWrite,
 } from "./types";
 export { isPendingHistory } from "./types";

@@ -87,6 +87,7 @@ import {
 	type RoomRecord,
 	type StatusInputRecord,
 	type StoreConfig,
+	type OlderReference,
 	type StoreMutationInput,
 	type StoreMutationResult,
 	type UnreadPushClaim,
@@ -1991,6 +1992,16 @@ function setAvatar(attachment: ConnectionAttachment, avatar: string | undefined)
 function setExt(attachment: ConnectionAttachment, ext: Record<string, unknown> | undefined): void {
 	if (ext && Object.keys(ext).length) attachment.ext = ext;
 	else delete attachment.ext;
+}
+
+/** A stored record's JSON as an object, or undefined where it isn't one. */
+function parseJsonObject(json: string): Record<string, unknown> | undefined {
+	try {
+		const value: unknown = JSON.parse(json);
+		return isObject(value) ? value : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -6208,6 +6219,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async commitAndBroadcast(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, method: "message" | "reactions", action: string): Promise<void> {
 		const identity = identityOf(attachment);
 		if (!identity) throw { name: "denied", message: `Authenticate before ${action}` } satisfies ProtocolError;
+		// A reply to a message that left this SQLite is checked against the tiers below, as history reads them.
+		const older = method === "message" ? await this.olderReference(request.params) : undefined;
 		const input: StoreMutationInput = {
 			userId: identity.user_id,
 			tier: identity.tier,
@@ -6217,6 +6230,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			now: nowMs(),
 			params: request.params,
 			identity,
+			...(older ? { olderReference: older } : {}),
 		};
 		let started = false;
 		let liveEnded = false;
@@ -6249,7 +6263,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.dropWakes(identity.user_id, created.room_id);
 			this.dropHeld(identity.user_id, created.room_id);
 			// A guest's message calls webhooks too (§4.9.4), but pushes to no one (wakeFor).
-			this.wakeFor(created, identity.tier === "registered");
+			this.wakeFor(created, identity.tier === "registered", older);
 		}
 		// Pending writes that never come are failed by the alarm (§4.8.3).
 		if (started) await this.rescheduleAlarm();
@@ -6276,6 +6290,41 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// it used to be accepted, and people send one by mistake (EMPTY_MESSAGE).
 			if (!(error instanceof StoreError && error.code === "invalid_params" && error.message === EMPTY_MESSAGE)) throw error;
 			this.fail(socket, request, { name: "invalid_params", message: EMPTY_MESSAGE });
+		}
+	}
+
+	/**
+	 * The message a post's `reply_to` names, where it has left this SQLite for
+	 * a tier below while the history this server publishes still reaches it
+	 * (Messages.needsOlderReference): found as `history` would serve it, so a
+	 * message anyone can page back to can be replied to. Its creation is found
+	 * by its log ID (a `message_id` is the log ID it was created at, §2), the
+	 * one index the tiers keep, then read back from its room through the chain,
+	 * which applies a `/purge` still on its way below and the published floor.
+	 * Undefined where the head decides alone: no tiers, the message held here
+	 * or older than any history kept, or not found below (the store then
+	 * refuses it as unknown or expired, as before). The tiers unreadable for
+	 * now: retry_after, as for a history page.
+	 */
+	private async olderReference(params: Record<string, unknown>): Promise<OlderReference | undefined> {
+		const reply = params.reply_to;
+		const messageId = isObject(reply) && typeof reply.message_id === "string" ? reply.message_id : undefined;
+		if (messageId === undefined || !this.history || !this.store.messages.needsOlderReference(messageId, nowMs())) return undefined;
+		const created = Number(messageId);
+		const message = (records: readonly ChatRecord[]) => records
+			.filter((record) => record.kind === "message")
+			.map((record) => ({ record, snapshot: parseJsonObject(record.record_json) }))
+			.find(({ snapshot }) => snapshot?.message_id === messageId);
+		try {
+			if (await this.d1Missing()) throw new Error("the D1 tier is off");
+			const found = message(await this.history.lookup([created]));
+			if (!found) return undefined;
+			const read = message(await this.history.read({ roomIds: [found.record.room_id], lower: created, upper: created, forward: true, limit: 1 }, { skipHead: true }));
+			const from = read?.snapshot?.from;
+			if (!read || !isObject(from) || typeof from.user_id !== "string") return undefined;
+			return { message_id: messageId, room_id: read.record.room_id, author_id: from.user_id };
+		} catch {
+			throw { name: "retry_after", message: "Older history is unavailable for now", data: { retry_after: 60, ...limitData("read") } } satisfies ProtocolError;
 		}
 	}
 
@@ -8998,14 +9047,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * transient notice (no `message_id`, such as a `~private` command reply)
 	 * is never pushed (§4.9), and never reaches here.
 	 */
-	private wakeFor(message: MessageSnapshot, pushes = true): void {
-		// The replied-to author, looked up once for pushes and webhooks, and only when one needs it.
+	private wakeFor(message: MessageSnapshot, pushes = true, older?: OlderReference): void {
+		// The replied-to author, looked up once for pushes and webhooks, and only when one needs it: found already,
+		// for a message below the hot floor (olderReference).
 		let author: string | null | undefined;
 		const replyAuthor = (): string | null => {
 			if (author !== undefined) return author;
 			author = null;
 			const replyTo = message.reply_to?.message_id;
 			if (replyTo === undefined) return author;
+			if (older?.message_id === replyTo) return (author = older.author_id);
 			try {
 				author = this.store.messages.author(replyTo, nowMs());
 			} catch (error) {
