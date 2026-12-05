@@ -390,9 +390,9 @@ export interface Messages {
    * Whether a post's `reply_to` (`query.messageId`) needs the tiers below to check: the head no longer holds the
    * message, but the history it publishes still reaches it (from the published floor up to the hot floor), so
    * `history` serves it from below. The runtime then looks for it there (HistoryChain) and passes what it found as
-   * `olderReference`. False without tiers, for a message the head holds, for one older than any history kept, for a
-   * guest (whose history stops far above), for a `reply_to` an edit resubmits unchanged, and for a retry of a post
-   * already accepted. True is charged as a history page is (historyAcrossTiers): refused past the history limits,
+   * `olderReference`. False without tiers, for a message the head holds or refuses (its room gone), for one older than
+   * any history kept, for a guest (by policy: replies below the hot floor are for accounts), for a save the commit
+   * refuses or whose `reply_to` it resubmits unchanged, and for a retry of a post already accepted. True is charged as a history page is (historyAcrossTiers): refused past the history limits,
    * and while the degraded tier turns older history off.
    */
   needsOlderReference(query: OlderReferenceQuery): boolean;

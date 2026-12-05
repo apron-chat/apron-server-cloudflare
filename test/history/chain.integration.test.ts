@@ -423,3 +423,32 @@ it("waits minutes, not a second, while a history job holds the lock, and the job
 		expect(object.runtime.deadlines.maintenance.at ?? Infinity).toBeLessThanOrEqual(Date.now() + 1_000);
 	});
 });
+
+it("refuses a reply to a message whose thread was removed, though its creation went down to D1, and looks up nothing for it", async () => {
+	await inObject("reply-removed-thread", 100, async (object) => {
+		const { runtime, state } = object;
+		type Older = { olderReference(attachment: Record<string, unknown>, request: Record<string, unknown>): Promise<OlderReference | undefined> };
+		const older = (userId: string, params: Record<string, unknown>) =>
+			(runtime as unknown as Older).olderReference({ userId, ipKey: `ip-${userId}`, tier: "registered" }, { method: "message", id: crypto.randomUUID(), params });
+		const mutate = (userId: string, method: string, params: Record<string, unknown>, olderReference?: OlderReference) => runtime.store.messages.mutate({
+			userId, ipKey: "ip", requestId: crypto.randomUUID(), method: method as never, now: Date.now(), params, identity: { user_id: userId, name: userId },
+			...(olderReference ? { olderReference } : {}),
+		});
+		runtime.store.accounts.createInvited({ userId: "mia", name: "mia", now: Date.now(), ipKey: "ip" });
+		const thread = String(mutate("mia", "room_set", { parent_room_id: "general", title: "T" }).result.room_id);
+		const message = mutate("mia", "message", { room_id: "general", body: { format: "plain", text: "orig" } }).message!;
+		await sleep(2);
+		await object.post(4);
+		// Moved into the thread, then its creation goes down to D1 while the move stays in SQLite.
+		mutate("mia", "message", { message_id: message.message_id, room_id: thread, body: { format: "plain", text: "orig" } });
+		await object.cycles(4);
+		expect(object.hotLogs()).not.toContain(Number(message.log_id));
+		// The thread empties and is removed, taking the message with it.
+		state.storage.sql.exec("DELETE FROM memberships WHERE room_id = ?", thread);
+		sqliteOf(runtime.store).removeEmptyThread(thread);
+		const reply = { room_id: "general", body: { format: "plain", text: "re" }, reply_to: { message_id: message.message_id } };
+		// Nothing is looked up for it, and what was found of its creation below wouldn't make it repliable either.
+		expect(await older("p", reply)).toBeUndefined();
+		expect(() => mutate("p", "message", reply, { message_id: message.message_id, room_id: "general", author_id: "mia" })).toThrow(/unknown or expired message/);
+	});
+});

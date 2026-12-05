@@ -3986,13 +3986,27 @@ export class SqliteStore {
   }
 
   /**
-   * A message found below the hot floor (`older`), as a reference sees it: the room its creation was logged in, while
-   * that room is still here (a thread removed takes its messages with it) and the viewer may see it. A message never
-   * moves into or out of a private room, so its creation's room says whether one holds it now.
+   * A message found below the hot floor (`older`), as a reference sees it: the room it is in, while that room is still
+   * here (a thread removed takes its messages with it) and the viewer may see it. That is the room its state names
+   * where that is still here (it may have moved since it was created), else the one its creation was logged in. A
+   * message never moves into or out of a private room, so either says whether one holds it now.
    */
   private olderTarget(messageId: string, viewer: string, older: OlderReference | undefined): { room_id: string } | null {
     if (older?.message_id !== messageId) return null;
-    return this.visibleRoomRow(older.room_id, viewer) ? { room_id: older.room_id } : null;
+    const now = this.messageRoom(messageId);
+    if (now === null) return null;
+    const roomId = now ?? older.room_id;
+    return this.visibleRoomRow(roomId, viewer) ? { room_id: roomId } : null;
+  }
+
+  /**
+   * The room a message is in by its state (`message_state`), whatever its records' tier: null where that room is gone
+   * (a thread removed), undefined where there is no state for it here.
+   */
+  private messageRoom(messageId: string): string | null | undefined {
+    const state = this.rawRows<{ room_id: string }>("SELECT room_id FROM message_state WHERE message_id = ? LIMIT 1", messageId)[0];
+    if (!state) return undefined;
+    return this.roomRow(state.room_id) ? state.room_id : null;
   }
 
   private allocateLogId(context: CommitContext): number {
@@ -4328,9 +4342,9 @@ export class SqliteStore {
 
   /**
    * Whether a post's `reply_to` needs the tiers below to check (Messages.needsOlderReference): with tiers, a message
-   * created from the published floor up to the hot floor that SQLite no longer holds, named by an account (a guest's
-   * history stops `guestHistoryDepth` records back, far above the hot floor) in a new reference: not one an edit
-   * resubmits unchanged (accepted as it is, messageReference), nor a retry of a post already accepted. Nothing read for
+   * created from the published floor up to the hot floor that SQLite no longer holds, named by an account (not a guest,
+   * by policy) in a new reference: not one an edit resubmits unchanged (accepted as it is, messageReference), nor a
+   * retry of a post already accepted, nor a save the commit refuses, nor one whose room is gone (the head refuses it). Nothing read for
    * one at or past the hot floor. A lookup below is charged as a history page is (historyAcrossTiers), to the user's
    * and IP's history limits and the server's daily count, and is older history, which the degraded tier turns off.
    */
@@ -4344,11 +4358,17 @@ export class SqliteStore {
     if (this.logCache && created >= this.logCache.history_floor) return false;
     this.ensureReady();
     const operationNow = query.now ?? this.clock.now();
-    const below = this.reserved("needsOlderReference", { reads: 16 }, false, operationNow, () => {
+    const below = this.reserved("needsOlderReference", { reads: 24 }, false, operationNow, () => {
       const hot = this.logState().history_floor;
       if (created >= hot || created < this.publishedFloor() || this.currentMessage(query.messageId, hot)) return false;
-      const editing = query.editing === undefined ? null : this.currentMessage(query.editing, hot);
-      return !editing || parseJson<MessageSnapshot>(editing.snapshot_json).reply_to?.message_id !== query.messageId;
+      // Its state still here, in a room gone (a thread removed takes its messages with it, removeEmptyThread): the head
+      // refuses it, with nothing read below.
+      if (this.messageRoom(query.messageId) === null) return false;
+      if (query.editing === undefined) return true;
+      // A save of a message this user can't see or that is gone, or of itself as its own reply, is refused at the
+      // commit: nothing to look up. One that keeps its reply needs none either (messageReference's `unchanged`).
+      const editing = query.editing === query.messageId ? null : this.visibleMessage(query.editing, query.userId, hot);
+      return Boolean(editing) && parseJson<MessageSnapshot>(editing!.snapshot_json).reply_to?.message_id !== query.messageId;
     });
     if (!below) return false;
     // Only a lookup to make is charged: one the server's daily history count has no room for is refused, as a page is.

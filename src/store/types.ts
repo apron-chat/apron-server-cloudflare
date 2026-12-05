@@ -247,7 +247,7 @@ export interface OlderReferenceQuery {
   /** Who posts, from where: a lookup below is charged to their history limits. */
   userId: string;
   ipKey: string;
-  /** A guest's history stops far above the hot floor: it never looks below. */
+  /** A guest never looks below: replying past the hot floor is for accounts (a policy, not what a guest may read). */
   guest: boolean;
   /** The message a save edits (`params.message_id`): a `reply_to` it resubmits unchanged needs no lookup. */
   editing?: string;
