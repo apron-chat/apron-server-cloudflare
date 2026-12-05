@@ -50,7 +50,7 @@ export function contentPolicy(limits: ContentLimits): ContentPolicy {
 	const snapshot = (value: SnapshotLike): Verdict<void> =>
 		contentBytes(value) > limits.maxSnapshotBytes ? refuse("too_large", "Message is too large") : accept(undefined);
 	const roomFields = (fields: Record<string, unknown>): Verdict<void> =>
-		utf8Bytes(JSON.stringify(fields)) > limits.roomMetadataBytes ? refuse("too_large", "Room title, description and ext are too large") : accept(undefined);
+		utf8Bytes(JSON.stringify(fields)) > limits.roomMetadataBytes ? refuse("too_large", "Room metadata is too large (title, description, ext)") : accept(undefined);
 
 	/** A message record's value as a post would have made it, in place. */
 	const message = (value: Record<string, unknown>): Verdict<void> => {
@@ -111,7 +111,7 @@ export function contentPolicy(limits: ContentLimits): ContentPolicy {
 			}
 			if (!isPlainObject(value)) return refuse("invalid_params", "Record is not a JSON object");
 			// Every recorded user a client's: bare, a protocol ID, a name within the limits.
-			if (!withClientUsers(value, record.kind, limits)) return refuse("invalid_params", "Record refers to a user that no client can be");
+			if (!withClientUsers(value, record.kind, limits)) return refuse("invalid_params", "Record has a user_id that clients cannot use");
 			const checked = record.kind === "message" ? message(value)
 				: record.kind === "reactions" ? reactions(value)
 				: record.kind === "room" ? room(value)

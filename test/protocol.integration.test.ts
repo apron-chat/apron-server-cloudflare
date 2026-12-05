@@ -654,7 +654,7 @@ it('names a history refusal `read` (ext:limits), with no amount or delay in its 
 	try {
 		await authenticate(peer);
 		const refused = (await request(peer, 'busy-history', 'history', { room_id: 'general' })).error;
-		expect(refused).toEqual({ code: -32002, message: 'Another history request is in progress', data: { retry_after: 1, ext: { limits: 'read' } } });
+		expect(refused).toEqual({ code: -32002, message: 'History request already in progress', data: { retry_after: 1, ext: { limits: 'read' } } });
 	} finally { peer.close(); await configure((config) => { config.limits.concurrentHistoryPerConnection = DEFAULT_LIMITS.concurrentHistoryPerConnection; }); }
 });
 

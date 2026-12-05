@@ -701,7 +701,7 @@ export class SqliteStore {
     if (!open) return;
     const until = this.guard.breakers[operation];
     if (until === undefined || until <= now || BREAKER_EXEMPT.has(operation)) return;
-    throw new StoreError("retry_after", "This action is paused because it used more storage than expected", {
+    throw new StoreError("retry_after", "Action is paused because it used more storage than expected", {
       retryAfterMs: Math.max(1_000, until - now),
       data: { reason: OPERATION_PAUSED },
     });
@@ -1897,7 +1897,7 @@ export class SqliteStore {
     // Per join, the user's memberships counted against MAX_MEMBERSHIPS_PER_USER (and for a private room, their private rooms).
     const cost = { reads: 16 + 4 * size + changes.join.length * (MEMBERSHIP_COUNT_READS + (isPrivate ? this.userRoomsReads() : 0)), writes: 8 + 3 * size };
     return this.reserved("restoreMembers", cost, true, now, () => this.transaction(() => {
-      if (!this.roomRow(roomId)) throw new StoreError("invalid_params", `Room ${roomId} is not here; restore it before its members`.slice(0, 200));
+      if (!this.roomRow(roomId)) throw new StoreError("invalid_params", `Room ${roomId} does not exist. Room must exist before restoring its members`.slice(0, 200));
       const member = (userId: string) => this.rawRows("SELECT 1 FROM memberships WHERE room_id = ? AND user_id = ? LIMIT 1", roomId, userId).length > 0;
       let joined = 0;
       let left = 0;
@@ -1953,7 +1953,7 @@ export class SqliteStore {
       if (!fresh.length) return [];
       const count = this.metaNumber("identity_count");
       if (count + fresh.length > this.config.registeredAccounts) {
-        throw new StoreError("denied", `This server holds at most ${this.config.registeredAccounts} accounts and has ${count}, so it cannot take ${fresh.length} more`.slice(0, 200), { data: { reason: "registration_closed" } });
+        throw new StoreError("denied", `Registration closed: Server holds at most ${this.config.registeredAccounts} accounts and has ${count}, so it cannot take ${fresh.length} more`.slice(0, 200), { data: { reason: "registration_closed" } });
       }
       const effective = this.effectiveNow(now);
       for (const user of fresh) {
@@ -2044,7 +2044,7 @@ export class SqliteStore {
     const horizon = now + RESTORE_FUTURE_MS;
     for (const value of [listing.log_id, listing.history_log_id]) {
       const logId = parseLogId(value);
-      if (logId !== undefined && logId > horizon) throw new StoreError("invalid_params", `Listing of ${roomId} has log ID ${logId}, which is later than this server's clock`.slice(0, 200));
+      if (logId !== undefined && logId > horizon) throw new StoreError("invalid_params", `Listing of ${roomId} has log ID ${logId} which exceeds this server's clock`.slice(0, 200));
     }
     const checked = records.map((record) => restoredRecord(roomId, record));
     const late = checked.find((record) => record.log_id > horizon || record.commit_ms > horizon);
@@ -2152,7 +2152,7 @@ export class SqliteStore {
               throw new StoreError("invalid_params", `Thread parent must be a public top-level room here: restore ${parentRoomId} first`.slice(0, 200));
             }
           } else if (this.rawRows(`SELECT room_id FROM rooms WHERE ${roomKind(0)} LIMIT ?`, MAX_CREATED_ROOMS + 1).length > MAX_CREATED_ROOMS) {
-            throw new StoreError("denied", "This server holds as many top-level rooms as it can", { data: { reason: "room_limit" } });
+            throw new StoreError("denied", "Room limit reached: Server is not accepting more top-level rooms", { data: { reason: "room_limit" } });
           }
           if (!slot("public")) throw new StoreError("denied", this.caps.publicRoomLimitMessage(), { data: { reason: "thread_limit" } });
         }
@@ -3235,7 +3235,7 @@ export class SqliteStore {
       if (this.identityRow(input.userId)) throw new StoreError("invalid_params", "This account already exists");
       if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", "This passkey is already registered");
       if (this.metaNumber("identity_count") >= this.config.registeredAccounts) {
-        throw new StoreError("denied", "This server holds as many accounts as it can", { data: { reason: "registration_closed" } });
+        throw new StoreError("denied", "Registration closed: Server is not accepting more users at this time", { data: { reason: "registration_closed" } });
       }
       this.ensureGrowthCapacity(this.config.maxSnapshotBytes);
       const effective = this.effectiveNow(input.now);
@@ -3249,7 +3249,7 @@ export class SqliteStore {
         // credential is made usable; concurrent verification cannot overrun caps.
         if (this.idTaken(input.userId)) throw new StoreError("invalid_params", "This account already exists");
         if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", "This passkey is already registered");
-        if (this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "This server holds as many accounts as it can", { data: { reason: "registration_closed" } });
+        if (this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "Registration closed: Server is not accepting more users at this time", { data: { reason: "registration_closed" } });
         this.admission.chargeRegistration(this.sqlHandle, input.ipKey, effective);
         const joined = this.existingRooms(starting);
         const publicKeyMetadata = JSON.stringify({
@@ -3669,9 +3669,9 @@ export class SqliteStore {
       if (held.includes(input.role)) return unchanged;
       if (input.role === "admin" && held.includes("bot")) throw new StoreError("denied", "Bots can't be admins");
       if (input.role === "bot") {
-        if (held.includes("admin")) throw new StoreError("denied", "Admins can't be bots; take away admin first");
+        if (held.includes("admin")) throw new StoreError("denied", "Admins can't be bots, take away admin first");
         if (this.rawRows("SELECT 1 FROM credentials WHERE user_id = ? LIMIT 1", input.userId).length) {
-          throw new StoreError("denied", "Bots sign in with a token and do not hold passkeys; this user has one");
+          throw new StoreError("denied", "Bots sign in with a token and do not hold passkeys. This user has a passkey");
         }
       }
       if (held.length >= MAX_ROLES_PER_USER) throw new StoreError("denied", `Users have at most ${MAX_ROLES_PER_USER} roles`);
@@ -3784,12 +3784,12 @@ export class SqliteStore {
     // held to the registration cap, limits, or storage high-water.
     const alerting = this.alerting;
     try {
-      if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "This server holds as many accounts as it can", { data: { reason: "registration_closed" } });
+      if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "Registration closed: Server is not accepting more users at this time", { data: { reason: "registration_closed" } });
       if (!alerting) this.ensureGrowthCapacity(this.config.maxSnapshotBytes);
       const effective = this.effectiveNow(input.now);
       return this.transaction(() => {
         if (this.identityRow(input.userId)) throw new StoreError("invalid_params", "This account already exists");
-        if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "This server holds as many accounts as it can", { data: { reason: "registration_closed" } });
+        if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "Registration closed: Server is not accepting more users at this time", { data: { reason: "registration_closed" } });
         if (!alerting) this.admission.chargeRegistration(this.sqlHandle, input.ipKey, effective);
         this.rawExec(
           "INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES (?, '', ?, ?, ?, ?, ?)",
@@ -3980,7 +3980,7 @@ export class SqliteStore {
     if (messageId !== options.unchanged) {
       const target = this.visibleMessage(messageId, options.viewer, floor) ?? this.olderTarget(messageId, options.viewer, options.older);
       if (!target) throw new StoreError("invalid_params", `${field} is outside this server's message window`);
-      if (isPrivateRoomId(target.room_id) && target.room_id !== options.roomId) throw new StoreError("denied", `${field} refers to a message in a private room; reply there instead`);
+      if (isPrivateRoomId(target.room_id) && target.room_id !== options.roomId) throw new StoreError("denied", `${field} refers to a message in a private room. Replies must be kept in the same private room`);
     }
     return messageId;
   }
@@ -4602,7 +4602,7 @@ export class SqliteStore {
       } else if (parentId === undefined) {
         if (!registered || !this.holdsRole(input.userId, ROOM_CREATOR_ROLES)) throw new StoreError("denied", "Only an admin or mod may create a room; others may create threads");
         const rooms = this.rawRows(`SELECT room_id FROM rooms WHERE ${roomKind(0)} LIMIT ?`, MAX_CREATED_ROOMS + 1).length;
-        if (rooms > MAX_CREATED_ROOMS) throw new StoreError("denied", "This server holds as many top-level rooms as it can", { data: { reason: "room_limit" } });
+        if (rooms > MAX_CREATED_ROOMS) throw new StoreError("denied", "Room limit reached: Server is not accepting more top-level rooms", { data: { reason: "room_limit" } });
       } else {
         if (typeof parentId !== "string" || parentId.length === 0) throw new StoreError("invalid_params", "parent_room_id must be a non-empty string");
         const parent = this.visibleRoomRow(parentId, input.userId);

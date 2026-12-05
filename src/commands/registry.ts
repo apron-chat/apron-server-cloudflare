@@ -459,7 +459,7 @@ export async function dispatchCommand<C extends ScopeBase>(
 	// Live text starts with its own commands, or in a message (§4.8.3).
 	if (hasLiveEmbed(body)) {
 		grants.admin?.settle("failed", details, "invalid_params");
-		throw { name: "invalid_params", message: "Terminal and append embeds go in a message; or use /embed-terminal or /embed-append" } satisfies ProtocolError;
+		throw { name: "invalid_params", message: "Terminal and append embeds go in a message (or use /embed-terminal or /embed-append)" } satisfies ProtocolError;
 	}
 	// A `posting` command is refused to a sender who may not post, as its handler would.
 	if (command.posting) host.assertPosts();

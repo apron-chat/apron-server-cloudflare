@@ -4519,11 +4519,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// that account (§4.10); signing in as someone else takes a reconnect, and
 		// a bot signs in with its token only.
 		const adding = attachment.tier === "registered";
-		if (adding && action !== "register") throw { name: "denied", message: "You are already signed in; reconnect to switch accounts" } satisfies ProtocolError;
+		if (adding && action !== "register") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 		if (adding && hasRole(attachment, "bot")) throw { name: "denied", message: "Bots sign in with their token and do not take a passkey" } satisfies ProtocolError;
 		// A passkey would outlive the token: deleting APRON_ADMIN_TOKEN must turn `admin` off.
 		if (adding && attachment.userId === ADMIN_USER_ID) {
-			throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
+			throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only (use /admin to make more)" } satisfies ProtocolError;
 		}
 		const step = requiredString(params, "step");
 		const origin = this.requestOrigin(socket);
@@ -4586,7 +4586,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// another action is used up, as any other mismatch is.
 			const code = await this.takeSignInCode(params, "passkey", pageOrigin, (record) => {
 				if (record.action === action && (record.adds ? attachment.userId !== record.userId || !adding : adding)) {
-					throw { name: "denied", message: record.adds ? "That passkey is for another account" : "You are already signed in; reconnect to switch accounts" } satisfies ProtocolError;
+					throw { name: "denied", message: record.adds ? "That passkey is for another account" : "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 				}
 			});
 			if (code.action !== action) throw { name: "denied", message: "Sign-in code is invalid or expired" } satisfies ProtocolError;
@@ -5403,7 +5403,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const excess = others.length + 1 - limit;
 		if (excess <= 0) return;
 		const evicted = others.slice(0, excess);
-		const denied = { name: "denied", message: `Signed out here: this account signed in on a newer connection, and at most ${limit} may be open at once. Sign in to use it here again.` } satisfies ProtocolError;
+		const denied = { name: "denied", message: `Signed out here: this account signed in on a newer connection, and at most ${limit} may be open at once. Sign in to use it here again` } satisfies ProtocolError;
 		for (const { peer } of evicted) {
 			const state = connectionAttachment(peer);
 			if (!state) continue;
@@ -5433,7 +5433,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	private async handleTokenResumeLocked(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, bearer: boolean): Promise<void> {
-		if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in; reconnect to switch accounts" } satisfies ProtocolError;
+		if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 		const origin = this.requestOrigin(socket);
 		if (!bearer && (!origin || !this.config.rpOrigins.includes(origin))) throw passkeyOriginRefusal(origin);
 		const token = requiredString(request.params, "token");
@@ -5508,7 +5508,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleBotToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in; reconnect to switch accounts" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
 			const key = BOT_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredBotToken>(key));
@@ -5527,7 +5527,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleInviteToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in; reconnect to switch accounts" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
 			const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredInviteToken>(key));
@@ -5596,7 +5596,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleDeviceToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in; reconnect to switch accounts" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
 			const key = DEVICE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredDeviceToken>(key));
@@ -5632,7 +5632,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleAdminToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in; reconnect to switch accounts" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			// On first use, the admin's logged join reaches this connection after
 			// its `auth` result (§3.2); signInKeyless releases it.
 			this.holdDeliveries(socket);
@@ -5707,7 +5707,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleJoinToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in; reconnect to switch accounts" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
 			const name = this.requestedName(request.params) ?? JOIN_DEFAULT_NAME;
 			const key = JOIN_TOKEN_KEY_PREFIX + await sha256Hex(token);
@@ -5951,7 +5951,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	private async handleHistory(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
 		if (!identityOf(attachment)) throw { name: "denied", message: "Authenticate before loading history" } satisfies ProtocolError;
-		if (attachment.historyInFlight >= this.config.limits.concurrentHistoryPerConnection) throw { name: "retry_after", message: "Another history request is in progress", data: { retry_after: 1, ...limitData("read") } } satisfies ProtocolError;
+		if (attachment.historyInFlight >= this.config.limits.concurrentHistoryPerConnection) throw { name: "retry_after", message: "History request already in progress", data: { retry_after: 1, ...limitData("read") } } satisfies ProtocolError;
 		const params = request.params;
 		// With room_id, that room's log, which any room's visitor may read
 		// without joining it, unless it is private (§4.3.1). Without room_id,
@@ -6830,7 +6830,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const limited = idleChange && idle === true;
 		if (limited) {
 			const wait = this.idleChanges.retry(state.connId, now);
-			if (wait !== undefined) throw { name: "retry_after", message: "Idle change limit reached", data: { retry_after: wait } } satisfies ProtocolError;
+			if (wait !== undefined) throw { name: "retry_after", message: "Idle changes limited", data: { retry_after: wait } } satisfies ProtocolError;
 		}
 		if (mute !== undefined) {
 			this.changeMute(state, roomId ?? null, mute, now);
@@ -6867,7 +6867,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// are refused. Only an applied change counts: a refused or failed one
 		// spends nothing.
 		const wait = this.statusChanges.retry(userId, now);
-		if (wait !== undefined) throw { name: "retry_after", message: "Mute change limit reached", data: { retry_after: wait } } satisfies ProtocolError;
+		if (wait !== undefined) throw { name: "retry_after", message: "Mute changes limited", data: { retry_after: wait } } satisfies ProtocolError;
 		const result = roomId === null ? this.store.accounts.setMute({ userId, untilMs, now }) : this.store.reads.setRoomMute({ userId, roomId, untilMs, now });
 		if ("refused" in result && result.refused) {
 			throw { name: "denied", message: `At most ${MAX_ROOM_MUTES_PER_USER} rooms can be muted; unmute one first` } satisfies ProtocolError;
@@ -7044,7 +7044,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if ((connectionAttachment(socket)?.choice ?? "online") === choice) return;
 		const now = nowMs();
 		const wait = this.statusChanges.retry(userId, now);
-		if (wait !== undefined) throw { name: "retry_after", message: "Status change limit reached", data: { retry_after: wait } } satisfies ProtocolError;
+		if (wait !== undefined) throw { name: "retry_after", message: "Status changes limited", data: { retry_after: wait } } satisfies ProtocolError;
 		// Choosing `invisible` shows a connected user `offline` at once, with
 		// a `seen` (announceStatus), settled here: when the one known no
 		// longer stands (seenFor), a registered user's is settled by the
@@ -7893,7 +7893,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const now = nowMs();
 		// Counted before validation, so refused registrations count too.
 		if (!this.pushRegisters.take(attachment.userId!, now)) {
-			throw { name: "retry_after", message: "Push registration limit reached", data: { retry_after: this.pushRegisters.retry(attachment.userId!, now) ?? 1 } } satisfies ProtocolError;
+			throw { name: "retry_after", message: "Push registrations limited", data: { retry_after: this.pushRegisters.retry(attachment.userId!, now) ?? 1 } } satisfies ProtocolError;
 		}
 		const kind = requiredString(request.params, "kind");
 		const webhooks = this.store.webhooks;
@@ -8924,7 +8924,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleWebhookToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in; reconnect to switch accounts" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			const invalid = { name: "denied", message: "auth: this webhook token is not valid or has expired" } satisfies ProtocolError;
 			const keys = this.webhookSigning;
 			if (!keys || token.length > WEBHOOK_TOKEN_MAX_CHARS) throw invalid;
@@ -8969,10 +8969,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (args.action === "add") {
 			// Counted before anything is read or checked, as push_register's are, so refused adds count too.
 			if (!this.pushRegisters.take(botId, now)) {
-				throw { name: "retry_after", message: "Push registration limit reached", data: { retry_after: this.pushRegisters.retry(botId, now) ?? 1 } } satisfies ProtocolError;
+				throw { name: "retry_after", message: "Push registrations limited", data: { retry_after: this.pushRegisters.retry(botId, now) ?? 1 } } satisfies ProtocolError;
 			}
 			// The owner's own bot: only /invite-bot makes `bot_<owner>`, which holds the role `bot` (no other user_id starts `bot_`).
-			if (!this.store.accounts.get(botId)?.roles.includes("bot")) throw { name: "invalid_params", message: "You do not have a bot yet; /invite-bot creates it" } satisfies ProtocolError;
+			if (!this.store.accounts.get(botId)?.roles.includes("bot")) throw { name: "invalid_params", message: "You do not have a bot yet. Use /invite-bot to create a bot account" } satisfies ProtocolError;
 			// A url the bot already holds keeps the triggers and mode that the add leaves out, so adding it again only verifies it again.
 			let held: WebhookRecord | undefined;
 			try {
@@ -9970,7 +9970,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			writeAttachment(socket, attachment);
 		} else {
 			const retry = this.throttleRetry(identity.user_id, "room_list", this.config.limits.roomListRequestsPerUserMinute, now);
-			if (retry !== undefined) throw { name: "retry_after", message: "Room listing limit reached", data: { retry_after: retry, ...limitData("read") } } satisfies ProtocolError;
+			if (retry !== undefined) throw { name: "retry_after", message: "Room listing limited", data: { retry_after: retry, ...limitData("read") } } satisfies ProtocolError;
 			// Counted before the storage read, so a listing of an unknown room counts too.
 			this.takeThrottle(socket, identity.user_id, "room_list", Number.MAX_SAFE_INTEGER, now);
 		}
@@ -10304,7 +10304,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!identityOf(attachment)) throw { name: "denied", message: "Authenticate first" } satisfies ProtocolError;
 		const params = request.params;
 		for (const name of ["message_id", "deleted"]) {
-			if (params[name] !== undefined) throw { name: "invalid_params", message: `Commands do not take ${name}; send it as a message instead` } satisfies ProtocolError;
+			if (params[name] !== undefined) throw { name: "invalid_params", message: `Commands do not take ${name}, send it as a message instead` } satisfies ProtocolError;
 		}
 		const named = optionalString(params, "room_id");
 		const roomId = named ?? ROOM_ID;
@@ -11386,7 +11386,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		assertAdmin(cap);
 		if (userId === attachment.userId) throw { name: "denied", message: "You can't /invite-reset yourself" } satisfies ProtocolError;
 		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only" } satisfies ProtocolError;
-		if (isBotId(userId)) throw { name: "denied", message: "Bots sign in with their token only; the owner replaces it with /invite-bot" } satisfies ProtocolError;
+		if (isBotId(userId)) throw { name: "denied", message: "Bots must sign in with their token (replace it by running /invite-bot again)" } satisfies ProtocolError;
 		if (!this.store.accounts.exists(userId)) throw { name: "invalid_params", message: `${userId} is not a user here`.slice(0, 200) } satisfies ProtocolError;
 		const token = INVITE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
@@ -12098,7 +12098,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async inviteDevice(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, requested: string | undefined): Promise<void> {
 		const userId = attachment.userId!;
 		// A token would outlive APRON_ADMIN_TOKEN, as a passkey would.
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
+		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only (use /admin to make more)" } satisfies ProtocolError;
 		checkDeviceId(requested);
 		const token = DEVICE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const key = DEVICE_TOKEN_KEY_PREFIX + await sha256Hex(token);
@@ -12154,7 +12154,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async removeDevice(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, id: string): Promise<void> {
 		const userId = attachment.userId!;
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
+		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only (use /admin to make more)" } satisfies ProtocolError;
 		checkDeviceId(id);
 		const pointerKey = DEVICES_KEY_PREFIX + userId;
 		const removed = await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: 2 }, async () => {

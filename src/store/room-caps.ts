@@ -60,8 +60,8 @@ export class RoomCapsModule {
   /** The refusal when the cap on public rooms and threads (maxThreads) is full. */
   publicRoomLimitMessage(): string {
     return this.core.config.roomCreationWindowMs > 0
-      ? `This server starts at most ${this.core.config.maxThreads} rooms and threads in ${windowDays(this.core.config.roomCreationWindowMs)}; try again later`
-      : "This server holds as many rooms and threads as it can; one frees up when everyone has left it";
+      ? `Thread limit reached: Server allows ${this.core.config.maxThreads} rooms and threads in ${windowDays(this.core.config.roomCreationWindowMs)}, try again later`
+      : "Thread limit reached. Old threads are removed when all members have left";
   }
 
   /**

@@ -316,7 +316,7 @@ it('closes the oldest connection past the per-user limit, telling it and the new
 	const newest = await resume(token, 'one-too-many');
 	expect(newest.reply.result.you.user_id).toBe(userId);
 	const { frame: evicted } = await until(open[0], (frame) => frame.id === undefined && frame.error !== undefined);
-	expect(evicted.error).toEqual({ code: -32001, message: `Signed out here: this account signed in on a newer connection, and at most ${limit} may be open at once. Sign in to use it here again.` });
+	expect(evicted.error).toEqual({ code: -32001, message: `Signed out here: this account signed in on a newer connection, and at most ${limit} may be open at once. Sign in to use it here again` });
 	await expect.poll(() => open[0].closed()).toEqual({ code: 1008, reason: 'Signed in on a newer connection' });
 	const { frame: notice } = await until(newest.peer, (frame) => frame.method === 'message' && frame.params.from?.user_id === '~private' && /oldest connection/.test(frame.params.body.text));
 	expect(notice.params.room_id).toBeUndefined();
