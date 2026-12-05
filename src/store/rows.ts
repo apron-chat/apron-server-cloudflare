@@ -392,7 +392,7 @@ export function canonicalize(value: unknown): string {
   if (typeof value === "string") return JSON.stringify(value);
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new StoreError("invalid_params", "non-finite JSON number");
+    if (!Number.isFinite(value)) throw new StoreError("invalid_params", "The request has a number that is not finite");
     return JSON.stringify(value);
   }
   if (typeof value === "bigint") return JSON.stringify(String(value));
@@ -402,7 +402,7 @@ export function canonicalize(value: unknown): string {
     const object = value as Record<string, unknown>;
     return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonicalize(object[key])}`).join(",")}}`;
   }
-  throw new StoreError("invalid_params", "unsupported value in request");
+  throw new StoreError("invalid_params", "The request has a value that JSON cannot hold");
 }
 
 export function digestOperation(method: string, params: unknown): string {

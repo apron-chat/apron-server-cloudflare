@@ -45,8 +45,8 @@ describe('a reaction set as kept (§4.7)', () => {
 
 	it.each([
 		['not an array', '👍', 'invalid_params', 'emojis must be an array'],
-		['a non-string entry', ['👍', 1], 'invalid_params', 'each emoji must be a non-empty string'],
-		['an empty entry', [''], 'invalid_params', 'each emoji must be a non-empty string'],
+		['a non-string entry', ['👍', 1], 'invalid_params', 'Each emoji must be a non-empty string'],
+		['an empty entry', [''], 'invalid_params', 'Each emoji must be a non-empty string'],
 		['an entry over MAX_EMOJI_BYTES', ['a'.repeat(MAX_EMOJI_BYTES + 1)], 'too_large', 'An emoji is too long'],
 		['a control character', ['👍\n'], 'invalid_params', 'An emoji must not contain control characters'],
 		['DEL', ['\u007f'], 'invalid_params', 'An emoji must not contain control characters'],

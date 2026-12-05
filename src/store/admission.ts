@@ -193,7 +193,7 @@ export class AdmissionModule {
    */
   reserveGuestNumbers(count: number, now = this.core.clock.now()): { first: number; limit: number } {
     this.core.ensureReady();
-    if (!Number.isSafeInteger(count) || count <= 0) throw new StoreError("invalid_params", "guest number block must be a positive safe integer");
+    if (!Number.isSafeInteger(count) || count <= 0) throw new StoreError("invalid_params", "The guest number block must be a positive safe integer");
     return this.core.reserved("reserveGuestNumbers", GUEST_NUMBER_BLOCK_COST, false, now, (sql) => sql.transaction(() => {
       const mark = sql.metaNumber(META_GUEST_NUMBER_MARK);
       if (mark > MAX_SAFE_ID - count - 1) throw new StoreError("internal_error", "guest numbers are exhausted");
@@ -206,7 +206,7 @@ export class AdmissionModule {
     this.core.ensureReady();
     const count = Math.max(1, Math.floor(input.count ?? 1));
     if (count > this.core.config.framesPerIpMinute || count > this.core.config.processedFramesPerDay) {
-      throw new StoreError("invalid_params", "frame reservation is too large");
+      throw new StoreError("invalid_params", "The frame reservation is too large");
     }
     this.core.reserved("reserveFrames", { reads: 16 + count * 4, writes: 16, frames: count }, false, input.now, (sql) => {
       const effective = this.core.effectiveNow(input.now);

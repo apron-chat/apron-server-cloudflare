@@ -660,7 +660,7 @@ describe('webhook calls', () => {
 			expect(errors).toEqual([
 				{ error: { code: -32700, message: 'Parse error' } },
 				{ error: { code: -32600, message: 'Request must be an object' } },
-				{ error: { code: -32600, message: 'Method must be a non-empty string' } },
+				{ error: { code: -32600, message: 'method must be a non-empty string' } },
 				{ id: 'empty', error: { code: -32602, message: expect.any(String) } },
 				...[49, 50, 51].map((index) => ({ id: `pair-${index}`, error: { code: -32001, message: 'message: past the 50 frames that a response to this call may run' } })),
 			]);

@@ -1894,7 +1894,7 @@ function passkeyCredentialParam(params: Record<string, unknown>, action: "regist
 	};
 	const id = requiredCredentialString(credential.id, "id");
 	const rawId = requiredCredentialString(credential.rawId, "rawId");
-	if (!/^[A-Za-z0-9_-]{1,1024}$/.test(id) || rawId !== id) throw { name: "invalid_params", message: "credential id must be unpadded base64url" } satisfies ProtocolError;
+	if (!/^[A-Za-z0-9_-]{1,1024}$/.test(id) || rawId !== id) throw { name: "invalid_params", message: "credential.id must be unpadded base64url" } satisfies ProtocolError;
 	if (credential.type !== "public-key") throw { name: "invalid_params", message: "credential.type must be public-key" } satisfies ProtocolError;
 	const response = objectParam(credential, "response");
 	if (!response) throw { name: "invalid_params", message: "credential.response is required" } satisfies ProtocolError;
@@ -2280,7 +2280,7 @@ function triggersParam(params: Record<string, unknown>, compatV10: boolean): { m
 	}
 	// Past the server's count limit, denied; an entry past its size, too_large (§1.1).
 	if (value.length > MAX_TRIGGER_ENTRIES) throw { name: "denied", message: `${field} lists at most ${MAX_TRIGGER_ENTRIES} trigger names` } satisfies ProtocolError;
-	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: `a trigger name in ${field} is at most 64 characters` } satisfies ProtocolError;
+	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: `A trigger name in ${field} is at most 64 characters` } satisfies ProtocolError;
 	let mask = 0;
 	for (const entry of value as string[]) if (Object.hasOwn(WAKE_SCOPES, entry)) mask |= WAKE_SCOPES[entry as keyof typeof WAKE_SCOPES];
 	// compat_v10: version 10 had no `unread`, so its `wake` keeps version 10's meaning without it.

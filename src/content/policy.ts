@@ -109,7 +109,7 @@ export function contentPolicy(limits: ContentLimits): ContentPolicy {
 			} catch {
 				value = undefined;
 			}
-			if (!isPlainObject(value)) return refuse("invalid_params", "record is not a JSON object");
+			if (!isPlainObject(value)) return refuse("invalid_params", "A record is not a JSON object");
 			// Every recorded user a client's: bare, a protocol ID, a name within the limits.
 			if (!withClientUsers(value, record.kind, limits)) return refuse("invalid_params", "The record refers to a user that no client can be");
 			const checked = record.kind === "message" ? message(value)
