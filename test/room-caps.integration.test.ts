@@ -284,8 +284,8 @@ it("a user in hundreds of rooms joins and leaves within their reservations, and 
 		join(MAX_MEMBERSHIPS_PER_USER - held - 1, 300);
 		expect(store.rooms.changeMembership({ userId: "bob_1", ipKey: "ip", roomId: room, join: true, now: clock.value }).changed).toBe(true);
 		const other = thread(store, clock, "Other");
-		expect(refusal(() => store.rooms.changeMembership({ userId: "bob_1", ipKey: "ip", roomId: other, join: true, now: clock.value }))).toBe(`denied: A user may be in at most ${MAX_MEMBERSHIPS_PER_USER} rooms; leave one to join another`);
-		expect(refusal(() => thread(store, clock, "Mine", "bob_1"))).toMatch(/^denied: A user may be in at most/);
+		expect(refusal(() => store.rooms.changeMembership({ userId: "bob_1", ipKey: "ip", roomId: other, join: true, now: clock.value }))).toBe(`denied: Users may be in at most ${MAX_MEMBERSHIPS_PER_USER} rooms; leave one to join another`);
+		expect(refusal(() => thread(store, clock, "Mine", "bob_1"))).toMatch(/^denied: Users may be in at most/);
 		// Leaving one makes room.
 		expect(store.rooms.changeMembership({ userId: "bob_1", ipKey: "ip", roomId: room, join: false, now: clock.value }).changed).toBe(true);
 		expect(store.rooms.changeMembership({ userId: "bob_1", ipKey: "ip", roomId: other, join: true, now: clock.value }).changed).toBe(true);

@@ -32,14 +32,14 @@ describe('a message body as kept (§3.5)', () => {
 		['multibyte text past maxTextBytes', { text: '€'.repeat(6) }, 'too_large', 'body.text is too large'],
 		['an unknown format', { text: 'hi', format: 'html' }, 'invalid_params', 'body.format must be plain or markdown'],
 		['embeds that are not an array', { embeds: {} }, 'invalid_params', 'body.embeds must be an array'],
-		['more embeds than maxEmbeds', { embeds: [{ kind: 'a' }, { kind: 'b' }, { kind: 'c' }] }, 'denied', 'A message has at most 2 embeds'],
+		['more embeds than maxEmbeds', { embeds: [{ kind: 'a' }, { kind: 'b' }, { kind: 'c' }] }, 'denied', 'Messages have at most 2 embeds'],
 		['an embed that is not an object', { embeds: ['link'] }, 'invalid_params', 'body.embeds must be objects with a kind'],
 		['an embed without a kind', { embeds: [{ url: 'https://x.test' }] }, 'invalid_params', 'body.embeds must be objects with a kind'],
 		['an embed with an empty kind', { embeds: [{ kind: '' }] }, 'invalid_params', 'body.embeds must be objects with a kind'],
 		['mentions that are not an array', { mentions: 'bob' }, 'invalid_params', 'body.mentions must be an array of user_id strings'],
 		['a mention that cannot be a user_id', { mentions: ['bob smith'] }, 'invalid_params', 'body.mentions must be an array of user_id strings'],
 		['a mention that is not a string', { mentions: [7] }, 'invalid_params', 'body.mentions must be an array of user_id strings'],
-		['a mention past MAX_MENTION_BYTES', { mentions: ['x'.repeat(MAX_MENTION_BYTES + 1)] }, 'too_large', 'A mentioned user_id is too long'],
+		['a mention past MAX_MENTION_BYTES', { mentions: ['x'.repeat(MAX_MENTION_BYTES + 1)] }, 'too_large', 'Mentioned user_id is too long'],
 	])('refuses %s', (_name, body, code, message) => {
 		expect(normalizeBody(body, limits)).toEqual({ ok: false, code, message });
 	});

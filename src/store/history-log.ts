@@ -718,7 +718,7 @@ export class HistoryModule {
         // A stored terminal's output is put back before the page is sent.
         const entryBytes = utf8Bytes(JSON.stringify(value)) + terminalOutputBytes(value);
         if (entryBytes + bytes + responseOverhead + 1 > maxBytes) {
-          if (selected.length === 0) throw new StoreError("too_large", "A history record is too large to send");
+          if (selected.length === 0) throw new StoreError("too_large", "History record is too large to send");
           stoppedForBytes = true;
           break;
         }

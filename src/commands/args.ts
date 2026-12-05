@@ -86,7 +86,7 @@ export function oneOf<T extends string>(word: string, choices: readonly T[], usa
 export function inviteUses(word: string, max: number, usage: string): InviteUses {
 	const uses = /^\d{1,3}$/.test(word) ? Number(word) : -1;
 	if (uses < 0) throw usageError(`Usage: ${usage}, 0 to ${max}`);
-	if (uses > max) throw { name: "denied", message: `An invite signs up at most ${max} users` } satisfies ProtocolError;
+	if (uses > max) throw { name: "denied", message: `Invites sign up at most ${max} users` } satisfies ProtocolError;
 	return uses as InviteUses;
 }
 

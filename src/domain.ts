@@ -112,7 +112,7 @@ export const BOT_MODERATOR_ROLES: readonly string[] = ["threader"];
  */
 export const BOT_NAME_PATTERN = /bot/i;
 /** Why a bot's `me` with another name is `denied`. */
-export const BOT_NAME_RULE = "A bot's name must contain \"bot\"";
+export const BOT_NAME_RULE = "Bot names must contain \"bot\"";
 /**
  * Roles whose registered holders may create top-level rooms beside
  * `general`, and save their client fields (§4.2.4); only `admin` may save

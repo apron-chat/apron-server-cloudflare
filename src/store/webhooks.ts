@@ -210,7 +210,7 @@ export class WebhooksModule {
       const existing = sql.rows<RawWebhookRow>(`SELECT ${COLUMNS} FROM webhooks WHERE user_id = ? AND url = ? LIMIT 1`, input.userId, input.url)[0];
       if (!existing) {
         if (all.filter((hook) => hook.userId === input.userId).length >= WEBHOOK_LIMITS.perUser) {
-          throw new StoreError("denied", `An account holds at most ${WEBHOOK_LIMITS.perUser} webhooks; unregister one first`);
+          throw new StoreError("denied", `Accounts hold at most ${WEBHOOK_LIMITS.perUser} webhooks; unregister one first`);
         }
         if (all.length >= WEBHOOK_LIMITS.perServer) throw new StoreError("denied", "This server holds as many webhooks as it can");
         sql.ensureGrowthCapacity(2 * MAX_PUSH_URL_BYTES);

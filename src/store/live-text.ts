@@ -93,7 +93,7 @@ export class LiveTextModule {
       throw new StoreError("retry_after", "Live text is busy on this server", { retryAfterMs: Math.max(1_000, soonest - now) });
     }
     const limit = kind === "terminal" ? policy.terminalKeepBytes : Math.min(policy.appendMaxBytes, this.core.config.maxTextBytes - utf8Bytes(link.text));
-    if (limit <= 0) throw new StoreError("too_large", "The message text leaves no room to append to");
+    if (limit <= 0) throw new StoreError("too_large", "Message text leaves no room to append to");
     const registered = sql.identityRow(input.userId) !== null;
     const principal = registered ? `user:${input.userId}` : `anonymous:${input.ipKey}`;
     const window = policy.startWindowMinutes;

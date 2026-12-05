@@ -1197,7 +1197,7 @@ async function sessionKey(token: string): Promise<string> {
 /** Throws `invalid_params` for a device id that is given but not DEVICE_ID_PATTERN. */
 function checkDeviceId(id: string | undefined): void {
 	if (id !== undefined && !DEVICE_ID_PATTERN.test(id)) {
-		throw { name: "invalid_params", message: "A device id is 1 to 32 letters, digits, _, . or -, starting with a letter or digit" } satisfies ProtocolError;
+		throw { name: "invalid_params", message: "Device id must be 1 to 32 letters, digits, _, . or -, starting with a letter or digit" } satisfies ProtocolError;
 	}
 }
 
@@ -2280,7 +2280,7 @@ function triggersParam(params: Record<string, unknown>, compatV10: boolean): { m
 	}
 	// Past the server's count limit, denied; an entry past its size, too_large (§1.1).
 	if (value.length > MAX_TRIGGER_ENTRIES) throw { name: "denied", message: `${field} lists at most ${MAX_TRIGGER_ENTRIES} trigger names` } satisfies ProtocolError;
-	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: `A trigger name in ${field} is at most 64 characters` } satisfies ProtocolError;
+	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: `Trigger names in ${field} are at most 64 characters` } satisfies ProtocolError;
 	let mask = 0;
 	for (const entry of value as string[]) if (Object.hasOwn(WAKE_SCOPES, entry)) mask |= WAKE_SCOPES[entry as keyof typeof WAKE_SCOPES];
 	// compat_v10: version 10 had no `unread`, so its `wake` keeps version 10's meaning without it.
@@ -4520,10 +4520,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// a bot signs in with its token only.
 		const adding = attachment.tier === "registered";
 		if (adding && action !== "register") throw { name: "denied", message: "You are already signed in; reconnect to switch accounts" } satisfies ProtocolError;
-		if (adding && hasRole(attachment, "bot")) throw { name: "denied", message: "A bot signs in with its token and does not take a passkey" } satisfies ProtocolError;
+		if (adding && hasRole(attachment, "bot")) throw { name: "denied", message: "Bots sign in with their token and do not take a passkey" } satisfies ProtocolError;
 		// A passkey would outlive the token: deleting APRON_ADMIN_TOKEN must turn `admin` off.
 		if (adding && attachment.userId === ADMIN_USER_ID) {
-			throw { name: "denied", message: "The admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
+			throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
 		}
 		const step = requiredString(params, "step");
 		const origin = this.requestOrigin(socket);
@@ -4540,7 +4540,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const stored = adding ? this.store.accounts.get(attachment.userId!) : null;
 			if (adding && !stored) throw { name: "denied", message: "Only a registered user can add a passkey" } satisfies ProtocolError;
 			const held = adding ? this.store.credentials.idsForUser(attachment.userId!) : [];
-			if (held.length >= MAX_PASSKEYS_PER_USER) throw { name: "denied", message: `An account holds at most ${MAX_PASSKEYS_PER_USER} passkeys` } satisfies ProtocolError;
+			if (held.length >= MAX_PASSKEYS_PER_USER) throw { name: "denied", message: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys` } satisfies ProtocolError;
 			const existing = adding && local ? await this.excludedPasskeys(attachment.userId!) : [];
 			// An account without a handle yet (an invited user) gets one now, so
 			// concurrent ceremonies for it share it.
@@ -5044,7 +5044,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		} else if (value.request) {
 			const found = await this.readRequestHandle(value.request, now);
 			if (!found) return pageJson(400, { error: "This link to add a passkey has expired. Start again from the app." });
-			if (this.store.credentials.idsForUser(found.identity.userId).length >= MAX_PASSKEYS_PER_USER) return pageJson(400, { error: `An account holds at most ${MAX_PASSKEYS_PER_USER} passkeys.` });
+			if (this.store.credentials.idsForUser(found.identity.userId).length >= MAX_PASSKEYS_PER_USER) return pageJson(400, { error: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys.` });
 			const existing = await this.excludedPasskeys(found.identity.userId);
 			adds = { userId: found.identity.userId, name: found.identity.name || found.identity.userId, existing, ...(found.record.userHandle ? { userHandle: found.record.userHandle } : {}) };
 		}
@@ -6281,7 +6281,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		delete request.params.log_id;
 		delete request.params.from;
 		const messageId = optionalString(request.params, "message_id");
-		if (messageId === undefined && request.params.body === undefined) throw { name: "invalid_params", message: "A new message needs a body" } satisfies ProtocolError;
+		if (messageId === undefined && request.params.body === undefined) throw { name: "invalid_params", message: "New message needs a body" } satisfies ProtocolError;
 		if (request.params.body !== undefined) objectParam(request.params, "body");
 		try {
 			await this.commitAndBroadcast(socket, attachment, request, "message", "posting");
@@ -10160,7 +10160,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		ownerCommand({
 			name: "invite-device", usageErrors: "reply",
 			forms: [
-				// The admin user signs in with APRON_ADMIN_TOKEN only, so it holds no device tokens.
+				// Admin user signs in with APRON_ADMIN_TOKEN only, so it holds no device tokens.
 				{ words: "add", hint: "[<id>]", description: "Get a token that signs in as you on another device", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
 				{ words: "list", description: "List the tokens that sign in as you on other devices" },
 				{ words: "remove", hint: "<id>", description: "Revoke a token that signs in as you on another device", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
@@ -10205,7 +10205,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		ownerCommand({
 			name: "passkeys", usageErrors: "reply",
 			forms: [
-				// The admin user signs in with APRON_ADMIN_TOKEN only, so it never holds a passkey.
+				// Admin user signs in with APRON_ADMIN_TOKEN only, so it never holds a passkey.
 				{ description: "List your account's passkeys", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
 				{ words: "remove", hint: "<n>", description: "Remove one of your account's passkeys", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
 			],
@@ -10229,7 +10229,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			parse: ({ words, usage }) => {
 				arity(words, 2, usage);
 				const from = requiredUserId(words[1], usage);
-				if (from === ADMIN_USER_ID) throw { name: "denied", message: "The admin user's user_id is fixed" } satisfies ProtocolError;
+				if (from === ADMIN_USER_ID) throw { name: "denied", message: "Admin user's user_id is fixed" } satisfies ProtocolError;
 				return { from, to: issuableUserId(stripMention(words[2])) };
 			},
 			audit: ({ from, to }) => ({ target: `${from} -> ${to}` }),
@@ -10304,12 +10304,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!identityOf(attachment)) throw { name: "denied", message: "Authenticate first" } satisfies ProtocolError;
 		const params = request.params;
 		for (const name of ["message_id", "deleted"]) {
-			if (params[name] !== undefined) throw { name: "invalid_params", message: `A command has no ${name}; send it as a message instead` } satisfies ProtocolError;
+			if (params[name] !== undefined) throw { name: "invalid_params", message: `Commands do not take ${name}; send it as a message instead` } satisfies ProtocolError;
 		}
 		const named = optionalString(params, "room_id");
 		const roomId = named ?? ROOM_ID;
 		const body = objectParam(params, "body");
-		if (!body) throw { name: "invalid_params", message: "A command needs a body" } satisfies ProtocolError;
+		if (!body) throw { name: "invalid_params", message: "Command needs a body" } satisfies ProtocolError;
 		const text = optionalString(body, "text") ?? "";
 		if (!this.roomExists(roomId) || !this.sees(attachment, roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
 		await dispatchCommand(ApronDemoServer.commandTable, { socket, attachment, request, roomId, runtime: this }, attachment, text, body, {
@@ -11131,7 +11131,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async purge(cap: AdminCapability, _lease: RewriteLease, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, userId: UserIdArg): Promise<void> {
 		assertAdmin(cap);
 		if (userId === attachment.userId) throw { name: "denied", message: "You can't purge yourself" } satisfies ProtocolError;
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "The admin user can't be purged" } satisfies ProtocolError;
+		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user can't be purged" } satisfies ProtocolError;
 		const userIds = isBotId(userId) ? [userId] : [userId, BOT_ID_PREFIX + userId];
 		const present = (id: string) => this.store.accounts.exists(id) || this.connectionsOf(id).length > 0;
 		// Purged before: nothing is logged under it since, so this only tells
@@ -11294,7 +11294,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			if (pending) {
 				lease.release();
-				throw { name: "invalid_params", message: "An unfinished history import is pending: run its `/history import <key>` again to finish it, or `/history import <key> restart` to abandon it; /purge and /rename wait until then" } satisfies ProtocolError;
+				throw { name: "invalid_params", message: "Unfinished history import is pending: run its `/history import <key>` again to finish it, or `/history import <key> restart` to abandon it; /purge and /rename wait until then" } satisfies ProtocolError;
 			}
 		}
 		try {
@@ -11385,8 +11385,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async inviteReset(cap: AdminCapability, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, userId: UserIdArg): Promise<void> {
 		assertAdmin(cap);
 		if (userId === attachment.userId) throw { name: "denied", message: "You can't /invite-reset yourself" } satisfies ProtocolError;
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "The admin user signs in with APRON_ADMIN_TOKEN only" } satisfies ProtocolError;
-		if (isBotId(userId)) throw { name: "denied", message: "A bot signs in with its token only; its owner replaces it with /invite-bot" } satisfies ProtocolError;
+		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only" } satisfies ProtocolError;
+		if (isBotId(userId)) throw { name: "denied", message: "Bots sign in with their token only; the owner replaces it with /invite-bot" } satisfies ProtocolError;
 		if (!this.store.accounts.exists(userId)) throw { name: "invalid_params", message: `${userId} is not a user here`.slice(0, 200) } satisfies ProtocolError;
 		const token = INVITE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
@@ -12098,7 +12098,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async inviteDevice(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, requested: string | undefined): Promise<void> {
 		const userId = attachment.userId!;
 		// A token would outlive APRON_ADMIN_TOKEN, as a passkey would.
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "The admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
+		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
 		checkDeviceId(requested);
 		const token = DEVICE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const key = DEVICE_TOKEN_KEY_PREFIX + await sha256Hex(token);
@@ -12154,7 +12154,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async removeDevice(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, id: string): Promise<void> {
 		const userId = attachment.userId!;
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "The admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
+		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
 		checkDeviceId(id);
 		const pointerKey = DEVICES_KEY_PREFIX + userId;
 		const removed = await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: 2 }, async () => {

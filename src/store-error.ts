@@ -5,7 +5,7 @@
  * (§3.5.1). The socket layer answers it without counting a policy violation:
  * it used to be accepted with `{}`, and a person can send one by mistake.
  */
-export const EMPTY_MESSAGE = "A new message needs text or embeds";
+export const EMPTY_MESSAGE = "New message needs text or embeds";
 
 export type ErrorCode =
   | "parse_error"

@@ -48,9 +48,9 @@ export interface ContentPolicy {
 
 export function contentPolicy(limits: ContentLimits): ContentPolicy {
 	const snapshot = (value: SnapshotLike): Verdict<void> =>
-		contentBytes(value) > limits.maxSnapshotBytes ? refuse("too_large", "The message is too large") : accept(undefined);
+		contentBytes(value) > limits.maxSnapshotBytes ? refuse("too_large", "Message is too large") : accept(undefined);
 	const roomFields = (fields: Record<string, unknown>): Verdict<void> =>
-		utf8Bytes(JSON.stringify(fields)) > limits.roomMetadataBytes ? refuse("too_large", "The room's title, description and ext are too large") : accept(undefined);
+		utf8Bytes(JSON.stringify(fields)) > limits.roomMetadataBytes ? refuse("too_large", "Room title, description and ext are too large") : accept(undefined);
 
 	/** A message record's value as a post would have made it, in place. */
 	const message = (value: Record<string, unknown>): Verdict<void> => {
@@ -67,10 +67,10 @@ export function contentPolicy(limits: ContentLimits): ContentPolicy {
 			delete value.body;
 			delete value.ext;
 		} else {
-			if (value.body === undefined) return refuse("invalid_params", "A new message needs a body");
+			if (value.body === undefined) return refuse("invalid_params", "New message needs a body");
 			const body = normalizeBody(value.body, limits);
 			if (!body.ok) return body;
-			if (isEmptyBody(body.value)) return refuse("invalid_params", "A message needs text or embeds");
+			if (isEmptyBody(body.value)) return refuse("invalid_params", "Message needs text or embeds");
 			value.body = body.value;
 		}
 		return snapshot(value as SnapshotLike);
@@ -109,9 +109,9 @@ export function contentPolicy(limits: ContentLimits): ContentPolicy {
 			} catch {
 				value = undefined;
 			}
-			if (!isPlainObject(value)) return refuse("invalid_params", "A record is not a JSON object");
+			if (!isPlainObject(value)) return refuse("invalid_params", "Record is not a JSON object");
 			// Every recorded user a client's: bare, a protocol ID, a name within the limits.
-			if (!withClientUsers(value, record.kind, limits)) return refuse("invalid_params", "The record refers to a user that no client can be");
+			if (!withClientUsers(value, record.kind, limits)) return refuse("invalid_params", "Record refers to a user that no client can be");
 			const checked = record.kind === "message" ? message(value)
 				: record.kind === "reactions" ? reactions(value)
 				: record.kind === "room" ? room(value)

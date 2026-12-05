@@ -124,7 +124,7 @@ missed a ping, then the oldest.
 | `unsupported` "Passkeys are not offered to origin "https://x.example"" or "… to a connection that sends no Origin"; `denied` "Origin "https://x.example" is not configured for passkeys" or "This connection sends no Origin; …" (a passkey `finish` with a credential, or a passkey session `token`) | A passkey ceremony in the client, and the session it gives, work only from the configured origin (`https://web.apron.chat` on the demo). On the demo's host, every other client gets the passkey page in a begin's `external.url`; its bearer token resumes from any origin or none. | A third-party client on another origin, or a native client, which sends no Origin, running the ceremony itself. Use the passkey page, a guest, a bot token (`/invite-bot`) or a device token (`/invite-device`), which work from any origin or none. |
 | `denied` "Session expired; sign in with your passkey" | A passkey session lasts 30 days, renewed on a resume once half has passed; it resumes only from the origin it was made on | A stale stored token, or a token from another origin. |
 | `denied` "You are already signed in; reconnect to switch accounts" | One identity per connection once signed in | Calling `auth` again on a signed-in socket. Open a new connection instead. |
-| `denied` "An account holds at most 8 passkeys" | 8 passkeys; 5 device tokens per account | Registering a new passkey on every sign-in. |
+| `denied` "Accounts hold at most 8 passkeys" | 8 passkeys; 5 device tokens per account | Registering a new passkey on every sign-in. |
 
 Guests get a new `guest_<n>` identity on every connection, and on the demo
 they can only read: writes are `denied` ("Guests can only read here; sign in
