@@ -354,7 +354,7 @@ export class WebAuthnService {
 		}
 		if (serializedBytes(credentialValue) > this.config.limits.maxCredentialBytes) throw new AuthTooLargeError();
 		// The page refuses to be framed, and so refuses a ceremony that a frame on another site ran (WebAuthn Level 3 §13.4.9).
-		if (challenge.page && clientDataFramed(credentialValue)) throw new AuthError("Passkey ceremony ran in a frame");
+		if (challenge.page && clientDataFramed(credentialValue)) throw new AuthError("Passkeys do not work inside a frame, open the page in a new tab");
 		let response: RegistrationResponseJSON | AuthenticationResponseJSON;
 		try {
 			response = asCredentialResponse(credentialValue, this.config.limits.maxCredentialBytes);

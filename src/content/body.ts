@@ -34,11 +34,11 @@ export function normalizeBody(value: unknown, limits: BodyLimits): Verdict<Messa
 	if (!text.ok) return text;
 	// The protocol defaults an omitted format to plain text.
 	const format = body.format === undefined ? "plain" : body.format;
-	if (format !== "plain" && format !== "markdown") return refuse("invalid_params", "body.format is invalid");
+	if (format !== "plain" && format !== "markdown") return refuse("invalid_params", "body.format must be plain or markdown");
 	const embeds = body.embeds === undefined ? [] : body.embeds;
 	if (!Array.isArray(embeds)) return refuse("invalid_params", "body.embeds must be an array");
 	// A count limit this server sets: denied (§1.1).
-	if (embeds.length > limits.maxEmbeds) return refuse("denied", `A message has at most ${limits.maxEmbeds} embeds`);
+	if (embeds.length > limits.maxEmbeds) return refuse("denied", `Messages have at most ${limits.maxEmbeds} embeds`);
 	for (const embed of embeds) {
 		if (!isPlainObject(embed) || typeof embed.kind !== "string" || embed.kind.length === 0) {
 			return refuse("invalid_params", "body.embeds must be objects with a kind");
@@ -51,7 +51,7 @@ export function normalizeBody(value: unknown, limits: BodyLimits): Verdict<Messa
 		for (const item of body.mentions) {
 			// Mentions are user_ids (§2.4): a string that cannot be one makes the whole message invalid.
 			if (!isProtocolId(item)) return refuse("invalid_params", "body.mentions must be an array of user_id strings");
-			if (utf8Bytes(item) > MAX_MENTION_BYTES) return refuse("too_large", "a mentioned user_id is too long");
+			if (utf8Bytes(item) > MAX_MENTION_BYTES) return refuse("too_large", "Mentioned user_id is too long");
 			unique.add(item);
 		}
 		mentions = [...unique];

@@ -395,7 +395,7 @@ it("denies thread creation beyond the thread ceiling", async () => {
 		} catch (error) {
 			expect(error).toBeInstanceOf(StoreError);
 			expect((error as StoreError).code).toBe("denied");
-			expect((error as StoreError).message).toBe("thread_limit");
+			expect((error as StoreError).data?.reason).toBe("thread_limit");
 		}
 	}, { ...ROOMY, maxThreads: 1 });
 });
@@ -998,7 +998,7 @@ it("lets an admin or a mod create and edit top-level rooms, which hold threads a
 			store.messages.mutate(op(clock, "ada", "one-more", "room_set", { title: "One more" }));
 			expect.unreachable();
 		} catch (error) {
-			expect((error as StoreError).message).toBe("room_limit");
+			expect((error as StoreError).data?.reason).toBe("room_limit");
 		}
 		thread(store, clock, "thread-still");
 	});

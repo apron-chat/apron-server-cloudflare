@@ -150,7 +150,7 @@ it('lets a registered user invite a bot that signs in from anywhere with its tok
 		expect(delivered.frame.params.from).toEqual({ user_id: 'bot_u_owner', name: 'Bot of Name of u_owner' });
 
 		// A bot names itself, but only with "bot" in the name, in any case; it cannot invite bots of its own.
-		for (const name of ['Evil', '']) expect((await request(bot, `rename-${name}`, 'me', { name })).error).toMatchObject({ code: -32001, message: 'A bot\'s name must contain "bot"' });
+		for (const name of ['Evil', '']) expect((await request(bot, `rename-${name}`, 'me', { name })).error).toMatchObject({ code: -32001, message: 'Bot names must contain the substring "bot"' });
 		for (const name of ['Threader Bot', 'roBOTic']) expect((await request(bot, `rename-${name}`, 'me', { name })).result.you.name).toBe(name);
 		const renamed = await until(owner, (frame) => frame.method === 'user' && frame.params.new?.name === 'roBOTic');
 		expect(renamed.frame.params.new.user_id).toBe('bot_u_owner');

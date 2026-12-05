@@ -441,7 +441,7 @@ describe('limiter row count', () => {
 			sqliteOf(store).historyLog.history({ roomId: 'general', limit: 1, now, userId: 'first', ipKey: 'home' });
 			expect(count(state)).toEqual([2]);
 			sqliteOf(store).historyLog.history({ roomId: 'general', limit: 1, now, userId: 'second', ipKey: 'home' });
-			expect(() => sqliteOf(store).historyLog.history({ roomId: 'general', limit: 1, now, userId: 'third', ipKey: 'home' })).toThrow('Demo capacity reached');
+			expect(() => sqliteOf(store).historyLog.history({ roomId: 'general', limit: 1, now, userId: 'third', ipKey: 'home' })).toThrow('Server capacity reached');
 		});
 	});
 });

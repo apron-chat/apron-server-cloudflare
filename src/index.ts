@@ -788,7 +788,7 @@ function emojiArgs(words: readonly string[], body: Readonly<Record<string, unkno
 	}
 	const key = args[1];
 	if (!isEmojiKey(key) || key.length - 2 > MAX_EMOJI_NAME_CHARS) {
-		throw usageError(`A custom emoji is written :name:, with a name of 1 to ${MAX_EMOJI_NAME_CHARS} letters, digits, _, + or -`);
+		throw usageError(`Custom emoji are written :name:, with a name of 1 to ${MAX_EMOJI_NAME_CHARS} letters, digits, _, + or -`);
 	}
 	if (action === "add" && !oneUploadEmbed(body.embeds)) throw usageError(`Attach one image to /emoji add ${key} as an upload embed`);
 	return { action, key };
@@ -816,8 +816,8 @@ function serverArgs(line: string, body: Readonly<Record<string, unknown>>, limit
 		return { field: "avatar", upload: embeds.length > 0 };
 	}
 	if (chosen !== "title" && chosen !== "description") throw usageError(`Usage: ${usage}`);
-	if (chosen === "title" && !validServerTitle(value, limits)) throw usageError(`A server title is one line of at most ${limits.maxNameCodePoints} characters`);
-	if (chosen === "description" && !validServerDescription(value)) throw usageError(`A server description is CommonMark of at most ${MAX_SERVER_DESCRIPTION_BYTES} bytes`);
+	if (chosen === "title" && !validServerTitle(value, limits)) throw usageError(`Server title must be one line of at most ${limits.maxNameCodePoints} characters`);
+	if (chosen === "description" && !validServerDescription(value)) throw usageError(`Server description must be CommonMark of at most ${MAX_SERVER_DESCRIPTION_BYTES} bytes`);
 	return value ? { field: chosen, value } : { field: chosen };
 }
 
@@ -1197,7 +1197,7 @@ async function sessionKey(token: string): Promise<string> {
 /** Throws `invalid_params` for a device id that is given but not DEVICE_ID_PATTERN. */
 function checkDeviceId(id: string | undefined): void {
 	if (id !== undefined && !DEVICE_ID_PATTERN.test(id)) {
-		throw { name: "invalid_params", message: "A device id is 1 to 32 letters, digits, _, . or -, starting with a letter or digit" } satisfies ProtocolError;
+		throw { name: "invalid_params", message: "Device id must be 1 to 32 letters, digits, _, . or -, starting with a letter or digit" } satisfies ProtocolError;
 	}
 }
 
@@ -1894,7 +1894,7 @@ function passkeyCredentialParam(params: Record<string, unknown>, action: "regist
 	};
 	const id = requiredCredentialString(credential.id, "id");
 	const rawId = requiredCredentialString(credential.rawId, "rawId");
-	if (!/^[A-Za-z0-9_-]{1,1024}$/.test(id) || rawId !== id) throw { name: "invalid_params", message: "credential id must be unpadded base64url" } satisfies ProtocolError;
+	if (!/^[A-Za-z0-9_-]{1,1024}$/.test(id) || rawId !== id) throw { name: "invalid_params", message: "credential.id must be unpadded base64url" } satisfies ProtocolError;
 	if (credential.type !== "public-key") throw { name: "invalid_params", message: "credential.type must be public-key" } satisfies ProtocolError;
 	const response = objectParam(credential, "response");
 	if (!response) throw { name: "invalid_params", message: "credential.response is required" } satisfies ProtocolError;
@@ -2280,7 +2280,7 @@ function triggersParam(params: Record<string, unknown>, compatV10: boolean): { m
 	}
 	// Past the server's count limit, denied; an entry past its size, too_large (§1.1).
 	if (value.length > MAX_TRIGGER_ENTRIES) throw { name: "denied", message: `${field} lists at most ${MAX_TRIGGER_ENTRIES} trigger names` } satisfies ProtocolError;
-	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: `a trigger name in ${field} is at most 64 characters` } satisfies ProtocolError;
+	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: `Trigger names in ${field} are at most 64 characters` } satisfies ProtocolError;
 	let mask = 0;
 	for (const entry of value as string[]) if (Object.hasOwn(WAKE_SCOPES, entry)) mask |= WAKE_SCOPES[entry as keyof typeof WAKE_SCOPES];
 	// compat_v10: version 10 had no `unread`, so its `wake` keeps version 10's meaning without it.
@@ -2374,7 +2374,7 @@ function fullRetryMs(random = Math.random): number {
 }
 
 function serverFull(): Response {
-	const response = responseError(429, "Demo capacity reached", fullRetryMs());
+	const response = responseError(429, "Server capacity reached", fullRetryMs());
 	response.headers.set(FULL_HEADER, "1");
 	return response;
 }
@@ -2522,14 +2522,14 @@ async function handleUploadWrite(request: Request, env: Env, token: string): Pro
 	if (declared && !kept.includes(declared)) return answer(415, refusal);
 	const length = Number(request.headers.get("Content-Length") ?? NaN);
 	if (!Number.isSafeInteger(length) || length <= 0) return answer(411, "Content-Length is required");
-	if (length > grant.maxBytes) return answer(413, `An upload here is at most ${grant.maxBytes} bytes`);
+	if (length > grant.maxBytes) return answer(413, `Uploads here are at most ${grant.maxBytes} bytes`);
 	const stub = env.DEMO.getByName(OBJECT_NAME);
 	try {
 		const claimed = await stub.claimUpload(grant.key);
 		if (claimed === "closed") return answer(429, "Daily upload limit reached for the server", 86_400_000 - Date.now() % 86_400_000);
 		if (!claimed) return answer(409, "This write_url was already used or has expired");
 	} catch {
-		return answer(503, "Demo capacity reached");
+		return answer(503, "Server capacity reached");
 	}
 	const fail = async (status: number, message: string): Promise<Response> => {
 		await stub.finishUpload({ key: grant.key, ok: false }).catch(() => false);
@@ -2539,9 +2539,9 @@ async function handleUploadWrite(request: Request, env: Env, token: string): Pro
 	try {
 		body = new Uint8Array(await request.arrayBuffer());
 	} catch {
-		return fail(400, "The upload was interrupted");
+		return fail(400, "Upload was interrupted");
 	}
-	if (body.byteLength !== length || body.byteLength > grant.maxBytes) return fail(400, "The body does not match its Content-Length");
+	if (body.byteLength !== length || body.byteLength > grant.maxBytes) return fail(400, "Body does not match its Content-Length");
 	// Declared Markdown is kept only as text, whatever its first bytes look like ("GIF89a is…").
 	const sniffed = text && declared === "text/markdown" ? sniffText(body) : sniffImage(body) ?? (attachment ? sniffAudio(body) ?? (text ? sniffText(body) : null) : null);
 	if (!sniffed) return fail(415, refusal);
@@ -2666,15 +2666,15 @@ async function liveAdmission(request: Request, env: Env, read = false): Promise<
 		// attempts, so a crowd reading a text leaves WebSocket admission alone.
 		const { CONNECTION_ATTEMPTS, PREFIX_ATTEMPTS } = env;
 		const location = read ? env.LIVE_READS : env.LOCATION_ATTEMPTS;
-		if (!CONNECTION_ATTEMPTS || !PREFIX_ATTEMPTS || !location) return { refused: liveAnswer(503, "Demo admission unavailable", UNAVAILABLE_RETRY_MS) };
+		if (!CONNECTION_ATTEMPTS || !PREFIX_ATTEMPTS || !location) return { refused: liveAnswer(503, "Server admission unavailable", UNAVAILABLE_RETRY_MS) };
 		const window = ADMISSION_BUDGET.workerWindowSeconds * 1_000;
 		if (!(await CONNECTION_ATTEMPTS.limit({ key })).success) return { refused: liveAnswer(429, "Too many requests from your address", window) };
 		// One host may hold a whole IPv6 /48, 256 addresses of the per-address limit.
 		const prefixKey = await hashIpv6PrefixKey(clientIp);
 		if (prefixKey && !(await PREFIX_ATTEMPTS.limit({ key: prefixKey })).success) return { refused: liveAnswer(429, "Too many requests from your network", window) };
-		if (!(await location.limit({ key: "location" })).success) return { refused: liveAnswer(503, "Demo is busy; try again shortly", window) };
+		if (!(await location.limit({ key: "location" })).success) return { refused: liveAnswer(503, "Server is busy; try again shortly", window) };
 	} catch {
-		return { refused: liveAnswer(503, "Demo admission unavailable", UNAVAILABLE_RETRY_MS) };
+		return { refused: liveAnswer(503, "Server admission unavailable", UNAVAILABLE_RETRY_MS) };
 	}
 	return { ipKey: key };
 }
@@ -2973,7 +2973,7 @@ async function fetchConnection(request: Request, env: Env): Promise<Response> {
 		return responseError(503, "Configuration unavailable");
 	}
 	if (!originAllowed(config, request)) return responseError(403, "Origin not allowed");
-	if (!config.admission) return responseError(503, "Demo admission is closed");
+	if (!config.admission) return responseError(503, "Server admission is closed");
 	const key = await hashIpKey(clientIp);
 	const prefixKey = await hashIpv6PrefixKey(clientIp);
 	// The object said it was full or paused moments ago: refuse here, before
@@ -2988,15 +2988,15 @@ async function fetchConnection(request: Request, env: Env): Promise<Response> {
 	// which bounds the Durable Object requests every address there spends.
 	try {
 		const { CONNECTION_ATTEMPTS, PREFIX_ATTEMPTS, LOCATION_ATTEMPTS } = env;
-		if (!CONNECTION_ATTEMPTS || !PREFIX_ATTEMPTS || !LOCATION_ATTEMPTS) return responseError(503, "Demo admission unavailable", UNAVAILABLE_RETRY_MS);
+		if (!CONNECTION_ATTEMPTS || !PREFIX_ATTEMPTS || !LOCATION_ATTEMPTS) return responseError(503, "Server admission unavailable", UNAVAILABLE_RETRY_MS);
 		const window = ADMISSION_BUDGET.workerWindowSeconds * 1_000;
 		if (!(await CONNECTION_ATTEMPTS.limit({ key })).success) return responseError(429, "Connection attempts exceeded", window);
 		if (prefixKey && !(await PREFIX_ATTEMPTS.limit({ key: prefixKey })).success) return responseError(429, "Connection attempts exceeded", window);
-		if (!(await LOCATION_ATTEMPTS.limit({ key: "location" })).success) return responseError(503, "Demo is busy; try again shortly", window);
+		if (!(await LOCATION_ATTEMPTS.limit({ key: "location" })).success) return responseError(503, "Server is busy; try again shortly", window);
 	} catch {
-		return responseError(503, "Demo admission unavailable", UNAVAILABLE_RETRY_MS);
+		return responseError(503, "Server admission unavailable", UNAVAILABLE_RETRY_MS);
 	}
-	if (!env.DEMO) return responseError(503, "Demo capacity unavailable");
+	if (!env.DEMO) return responseError(503, "Server capacity unavailable");
 	const headers = stripForwardingHeaders(request.headers);
 	headers.set(INTERNAL_IP_HEADER, key);
 	headers.delete("content-length");
@@ -3317,7 +3317,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			onStop: () => {
 				for (const peer of this.ctx.getWebSockets()) {
 					const state = connectionAttachment(peer);
-					if (state) this.closePolicy(peer as WebSocketConnection, state, 1013, "Demo account capacity reached; try later");
+					if (state) this.closePolicy(peer as WebSocketConnection, state, 1013, "Server account capacity reached; try later");
 				}
 			},
 			// A fresh reading may stop the server or lift its stop: the tier says which.
@@ -3379,10 +3379,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (request.method !== "GET" || (!isUpgrade(request) && !status)) return responseError(400, "WebSocket upgrade required");
 		const ipKey = trustedIpKey(request);
 		if (!ipKey) return responseError(403, "Trusted client address unavailable");
-		if (!this.config.admission) return responseError(503, "Demo admission is closed");
+		if (!this.config.admission) return responseError(503, "Server admission is closed");
 		this.sweepPresence();
 		this.accountUsage.noteActivity(nowMs());
-		if (this.accountUsage.stops(nowMs())) return responseError(503, "Demo account capacity reached", 300_000);
+		if (this.accountUsage.stops(nowMs())) return responseError(503, "Server account capacity reached", 300_000);
 		const origin = request.headers.get("Origin");
 		if (!isAllowedOrigin(this.config, origin)) return responseError(403, "Origin not allowed");
 		const refused = ACTOR.run(() => [`ip:${ipKey}`], () => this.admit(ipKey, status));
@@ -3439,11 +3439,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const idle = full && !evictedHere ? this.idlestGuest(sockets, now) : undefined;
 			// That address alone is refused: without the full marker, so the entry
 			// isolate does not refuse everyone else, whom an idle guest may yet admit.
-			if (evictedHere) return responseError(429, "Demo capacity reached", fullRetryMs());
+			if (evictedHere) return responseError(429, "Server capacity reached", fullRetryMs());
 			if (full && !idle) return serverFull();
 			if (peers.length >= this.config.limits.connectionsPerIp ||
 				peers.filter(peer => peer?.tier !== "registered").length >= this.config.limits.guestConnectionsPerIp) {
-				return responseError(429, "Demo capacity reached", 60_000);
+				return responseError(429, "Server capacity reached", 60_000);
 			}
 			if (status) {
 				this.store.admission.checkConnectionBudget(nowMs());
@@ -3533,7 +3533,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		this.accountUsage.noteActivity(nowMs());
 		if (this.accountUsage.stops(nowMs())) {
-			this.closePolicy(socket, attachment, 1013, "Demo account capacity reached; try later");
+			this.closePolicy(socket, attachment, 1013, "Server account capacity reached; try later");
 			return Promise.resolve();
 		}
 		if (typeof message !== "string") {
@@ -3895,7 +3895,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const protocol = errorToProtocol(error);
 		const status = protocol.name === "retry_after" ? 429 : protocol.name === "denied" ? 403 : 503;
 		const retry = protocol.data?.retry_after;
-		const message = protocol.data?.reason === "daily_budget" ? "Daily demo capacity reached" : protocol.message;
+		const message = protocol.data?.reason === "daily_budget" ? "Daily server capacity reached" : protocol.message;
 		// A 503 without its own delay still asks clients to wait, so an outage
 		// is not met with every client retrying at once.
 		const response = responseError(status, message, typeof retry === "number" ? retry * 1_000 : status === 503 ? UNAVAILABLE_RETRY_MS : undefined);
@@ -4112,7 +4112,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const guests = this.config.guestPosting ? "Guests can post under a new name each visit." : "Guests can read along.";
 		const signIn = this.passkeysOfferedTo(origin, endpoint)
 			? "**Create a passkey** to post, react, and start threads; it signs you in on your next visit too."
-			: "Passkeys work on the demo's own site; here, sign in with a bot token from `/invite-bot` there, or an invite token from an admin.";
+			: "Passkeys work on the server's own site; here, sign in with a bot token from `/invite-bot` there, or an invite token from an admin.";
 		const invites = "An admin's invite token also creates an account; add a passkey once you're in, so you can sign in again without it.";
 		return `**Apron public demo.** ${guests} ${signIn} ${invites} Bots sign in with a token their owner gets from \`/invite-bot\`.`;
 	}
@@ -4262,7 +4262,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const busy = parsed?.request.method === "auth" ? undefined : this.takeServerFrame(nowMs());
 		if (busy !== undefined) {
 			if (parsed && !isNotification(parsed.request.method, parsed.request.id)) {
-				this.fail(socket, parsed.request, { name: "retry_after", message: "Demo is busy with too many requests", data: { retry_after: busy } });
+				this.fail(socket, parsed.request, { name: "retry_after", message: "Server is busy with too many requests", data: { retry_after: busy } });
 			}
 			return;
 		}
@@ -4519,11 +4519,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// that account (§4.10); signing in as someone else takes a reconnect, and
 		// a bot signs in with its token only.
 		const adding = attachment.tier === "registered";
-		if (adding && action !== "register") throw { name: "denied", message: "Identity switching requires reconnect" } satisfies ProtocolError;
-		if (adding && hasRole(attachment, "bot")) throw { name: "denied", message: "A bot signs in with its token and takes no passkey" } satisfies ProtocolError;
+		if (adding && action !== "register") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
+		if (adding && hasRole(attachment, "bot")) throw { name: "denied", message: "Bots sign in with their token and do not take a passkey" } satisfies ProtocolError;
 		// A passkey would outlive the token: deleting APRON_ADMIN_TOKEN must turn `admin` off.
 		if (adding && attachment.userId === ADMIN_USER_ID) {
-			throw { name: "denied", message: "The admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
+			throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only (use /admin to make more)" } satisfies ProtocolError;
 		}
 		const step = requiredString(params, "step");
 		const origin = this.requestOrigin(socket);
@@ -4540,7 +4540,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const stored = adding ? this.store.accounts.get(attachment.userId!) : null;
 			if (adding && !stored) throw { name: "denied", message: "Only a registered user can add a passkey" } satisfies ProtocolError;
 			const held = adding ? this.store.credentials.idsForUser(attachment.userId!) : [];
-			if (held.length >= MAX_PASSKEYS_PER_USER) throw { name: "denied", message: `An account holds at most ${MAX_PASSKEYS_PER_USER} passkeys` } satisfies ProtocolError;
+			if (held.length >= MAX_PASSKEYS_PER_USER) throw { name: "denied", message: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys` } satisfies ProtocolError;
 			const existing = adding && local ? await this.excludedPasskeys(attachment.userId!) : [];
 			// An account without a handle yet (an invited user) gets one now, so
 			// concurrent ceremonies for it share it.
@@ -4586,7 +4586,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// another action is used up, as any other mismatch is.
 			const code = await this.takeSignInCode(params, "passkey", pageOrigin, (record) => {
 				if (record.action === action && (record.adds ? attachment.userId !== record.userId || !adding : adding)) {
-					throw { name: "denied", message: record.adds ? "That passkey is for another account" : "Identity switching requires reconnect" } satisfies ProtocolError;
+					throw { name: "denied", message: record.adds ? "That passkey is for another account" : "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 				}
 			});
 			if (code.action !== action) throw { name: "denied", message: "Sign-in code is invalid or expired" } satisfies ProtocolError;
@@ -5044,7 +5044,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		} else if (value.request) {
 			const found = await this.readRequestHandle(value.request, now);
 			if (!found) return pageJson(400, { error: "This link to add a passkey has expired. Start again from the app." });
-			if (this.store.credentials.idsForUser(found.identity.userId).length >= MAX_PASSKEYS_PER_USER) return pageJson(400, { error: `An account holds at most ${MAX_PASSKEYS_PER_USER} passkeys.` });
+			if (this.store.credentials.idsForUser(found.identity.userId).length >= MAX_PASSKEYS_PER_USER) return pageJson(400, { error: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys.` });
 			const existing = await this.excludedPasskeys(found.identity.userId);
 			adds = { userId: found.identity.userId, name: found.identity.name || found.identity.userId, existing, ...(found.record.userHandle ? { userHandle: found.record.userHandle } : {}) };
 		}
@@ -5130,7 +5130,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			// Kept with the code, not written: the account, or the addition, is the redeemer's.
 			registerCredential: (input) => {
-				if (this.store.credentials.get(input.credential.credentialId)) throw new AuthError("credential is already registered");
+				if (this.store.credentials.get(input.credential.credentialId)) throw new AuthError("This passkey is already registered");
 				created = { userId: input.userId, name: input.name, userHandle: input.userHandle, credential: input.credential };
 				return { user_id: input.userId, name: input.name };
 			},
@@ -5403,7 +5403,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const excess = others.length + 1 - limit;
 		if (excess <= 0) return;
 		const evicted = others.slice(0, excess);
-		const denied = { name: "denied", message: `Signed out here: this account signed in on a newer connection, and at most ${limit} may be open at once. Sign in to use it here again.` } satisfies ProtocolError;
+		const denied = { name: "denied", message: `Signed out here: this account signed in on a newer connection, and at most ${limit} may be open at once. Sign in to use it here again` } satisfies ProtocolError;
 		for (const { peer } of evicted) {
 			const state = connectionAttachment(peer);
 			if (!state) continue;
@@ -5433,7 +5433,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	private async handleTokenResumeLocked(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, bearer: boolean): Promise<void> {
-		if (attachment.tier === "registered") throw { name: "denied", message: "Identity switching requires reconnect" } satisfies ProtocolError;
+		if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 		const origin = this.requestOrigin(socket);
 		if (!bearer && (!origin || !this.config.rpOrigins.includes(origin))) throw passkeyOriginRefusal(origin);
 		const token = requiredString(request.params, "token");
@@ -5508,7 +5508,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleBotToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "Identity switching requires reconnect" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
 			const key = BOT_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredBotToken>(key));
@@ -5527,7 +5527,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleInviteToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "Identity switching requires reconnect" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
 			const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredInviteToken>(key));
@@ -5596,7 +5596,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleDeviceToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "Identity switching requires reconnect" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
 			const key = DEVICE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredDeviceToken>(key));
@@ -5632,7 +5632,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleAdminToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "Identity switching requires reconnect" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			// On first use, the admin's logged join reaches this connection after
 			// its `auth` result (§3.2); signInKeyless releases it.
 			this.holdDeliveries(socket);
@@ -5707,7 +5707,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleJoinToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "Identity switching requires reconnect" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
 			const name = this.requestedName(request.params) ?? JOIN_DEFAULT_NAME;
 			const key = JOIN_TOKEN_KEY_PREFIX + await sha256Hex(token);
@@ -6144,7 +6144,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			throw { name: "denied", message: BOT_NAME_RULE } satisfies ProtocolError;
 		}
 		if (writesExt && attachment.tier !== "registered") {
-			throw { name: "denied", message: "Only registered users keep ext" } satisfies ProtocolError;
+			throw { name: "denied", message: "Only registered users can set ext" } satisfies ProtocolError;
 		}
 		// Every check comes before any change, so an invalid `me` changes
 		// nothing (§3.3): the name's limits and the merged ext's size, as the
@@ -6281,7 +6281,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		delete request.params.log_id;
 		delete request.params.from;
 		const messageId = optionalString(request.params, "message_id");
-		if (messageId === undefined && request.params.body === undefined) throw { name: "invalid_params", message: "Missing body" } satisfies ProtocolError;
+		if (messageId === undefined && request.params.body === undefined) throw { name: "invalid_params", message: "New message needs a body" } satisfies ProtocolError;
 		if (request.params.body !== undefined) objectParam(request.params, "body");
 		try {
 			await this.commitAndBroadcast(socket, attachment, request, "message", "posting");
@@ -6536,7 +6536,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (target !== undefined && target !== identity.user_id) {
 			this.assertMayManage(attachment, target, roomId, false);
 			if (!this.store.accounts.exists(target) && !this.connectionsOf(target).length) {
-				throw { name: "invalid_params", message: `No user has the user_id ${target}`.slice(0, 200) } satisfies ProtocolError;
+				throw { name: "invalid_params", message: `${target} is not a user here`.slice(0, 200) } satisfies ProtocolError;
 			}
 			await this.removeMember(attachment, roomId, target);
 			this.reply(socket, request, {});
@@ -6592,7 +6592,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const read = asDecimalId(request.params.read_message_id, "read_message_id", false);
 		const roomId = request.params.room_id ?? ROOM_ID;
 		if ((typing !== undefined || read !== undefined) && !validRoomId(roomId)) {
-			throw { name: "invalid_params", message: "room_id must be a room" } satisfies ProtocolError;
+			throw { name: "invalid_params", message: "room_id must refer to a room" } satisfies ProtocolError;
 		}
 		if (typeof roomId !== "string" || (typing === undefined && read === undefined) || !this.roomExists(roomId) || !this.sees(attachment, roomId)) return;
 		const now = nowMs();
@@ -6817,7 +6817,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// `room_id` scopes only `mute`, so one without `mute` is invalid (§4.5).
 		const roomId = params.room_id;
 		if (roomId !== undefined && mute === undefined) throw { name: "invalid_params", message: "room_id scopes a mute; send it with mute" } satisfies ProtocolError;
-		if (roomId !== undefined && !validRoomId(roomId)) throw { name: "invalid_params", message: "room_id must be a room" } satisfies ProtocolError;
+		if (roomId !== undefined && !validRoomId(roomId)) throw { name: "invalid_params", message: "room_id must refer to a room" } satisfies ProtocolError;
 		// Guests get no pushes, so a mute could change nothing: denied, and
 		// the whole request with it, `idle` included.
 		if (mute !== undefined && (state.tier !== "registered" || !state.userId)) {
@@ -7911,7 +7911,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// `joined` counts only for a user who may push for it, as the store checks again.
 		// Only `triggers` is refused here: a version 10 `wake` that selects nothing is taken below (compat_v10).
 		if (triggers?.field === "triggers" && (triggers.mask & ~(this.wakesJoined(attachment) ? 0 : WAKE_SCOPES.joined)) === 0) {
-			throw { name: "invalid_params", message: "triggers selects no trigger this server supports for webpush" } satisfies ProtocolError;
+			throw { name: "invalid_params", message: "triggers does not select a trigger that this server supports for webpush" } satisfies ProtocolError;
 		}
 		const pushId = optionalString(params, "push_id");
 		if (pushId !== undefined && !PUSH_ID_PATTERN.test(pushId)) throw { name: "invalid_params", message: "push_id must be 1 to 64 letters, digits, _ or -" } satisfies ProtocolError;
@@ -8068,7 +8068,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const requested = triggersParam(params, this.config.compatV10);
 		// `unread` is web push's (§4.9.2): ignored here, as triggers the kind does not offer are.
 		const triggers = requested ? requested.mask & MESSAGE_WAKE : DEFAULT_WEBHOOK_TRIGGERS;
-		if (triggers === 0) throw { name: "invalid_params", message: `${requested!.field} selects no trigger this server supports for webhooks` } satisfies ProtocolError;
+		if (triggers === 0) throw { name: "invalid_params", message: `${requested!.field} does not select a trigger that this server supports for webhooks` } satisfies ProtocolError;
 		const mode = optionalString(params, "mode") ?? "full";
 		if (!WEBHOOK_MODES.includes(mode as WebhookMode)) throw { name: "invalid_params", message: `mode must be one of ${WEBHOOK_MODES.join(", ")}` } satisfies ProtocolError;
 		if (utf8Bytes(sent) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
@@ -8924,7 +8924,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async handleWebhookToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		return this.withSessionLock(async () => {
-			if (attachment.tier === "registered") throw { name: "denied", message: "Identity switching requires reconnect" } satisfies ProtocolError;
+			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			const invalid = { name: "denied", message: "auth: this webhook token is not valid or has expired" } satisfies ProtocolError;
 			const keys = this.webhookSigning;
 			if (!keys || token.length > WEBHOOK_TOKEN_MAX_CHARS) throw invalid;
@@ -8972,7 +8972,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				throw { name: "retry_after", message: "Push registrations limited", data: { retry_after: this.pushRegisters.retry(botId, now) ?? 1 } } satisfies ProtocolError;
 			}
 			// The owner's own bot: only /invite-bot makes `bot_<owner>`, which holds the role `bot` (no other user_id starts `bot_`).
-			if (!this.store.accounts.get(botId)?.roles.includes("bot")) throw { name: "invalid_params", message: "You have no bot yet; /invite-bot creates it" } satisfies ProtocolError;
+			if (!this.store.accounts.get(botId)?.roles.includes("bot")) throw { name: "invalid_params", message: "You do not have a bot yet. Use /invite-bot to create a bot account" } satisfies ProtocolError;
 			// A url the bot already holds keeps the triggers and mode that the add leaves out, so adding it again only verifies it again.
 			let held: WebhookRecord | undefined;
 			try {
@@ -10160,7 +10160,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		ownerCommand({
 			name: "invite-device", usageErrors: "reply",
 			forms: [
-				// The admin user signs in with APRON_ADMIN_TOKEN only, so it holds no device tokens.
+				// Admin user signs in with APRON_ADMIN_TOKEN only, so it holds no device tokens.
 				{ words: "add", hint: "[<id>]", description: "Get a token that signs in as you on another device", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
 				{ words: "list", description: "List the tokens that sign in as you on other devices" },
 				{ words: "remove", hint: "<id>", description: "Revoke a token that signs in as you on another device", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
@@ -10205,7 +10205,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		ownerCommand({
 			name: "passkeys", usageErrors: "reply",
 			forms: [
-				// The admin user signs in with APRON_ADMIN_TOKEN only, so it never holds a passkey.
+				// Admin user signs in with APRON_ADMIN_TOKEN only, so it never holds a passkey.
 				{ description: "List your account's passkeys", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
 				{ words: "remove", hint: "<n>", description: "Remove one of your account's passkeys", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
 			],
@@ -10229,7 +10229,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			parse: ({ words, usage }) => {
 				arity(words, 2, usage);
 				const from = requiredUserId(words[1], usage);
-				if (from === ADMIN_USER_ID) throw { name: "denied", message: "The admin user's user_id is fixed" } satisfies ProtocolError;
+				if (from === ADMIN_USER_ID) throw { name: "denied", message: "Admin user's user_id is fixed" } satisfies ProtocolError;
 				return { from, to: issuableUserId(stripMention(words[2])) };
 			},
 			audit: ({ from, to }) => ({ target: `${from} -> ${to}` }),
@@ -10259,7 +10259,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}),
 		adminCommand({
 			name: "status", usageErrors: "violation",
-			forms: [{ description: "Show today's Cloudflare usage and the demo's budgets" }],
+			forms: [{ description: "Show today's Cloudflare usage and the server's budgets" }],
 			parse: noArgs,
 			audit: () => ({}),
 			run: ({ cap, runtime, socket, request, roomId }) => runtime.sendStatus(cap, socket, request, roomId),
@@ -10304,12 +10304,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!identityOf(attachment)) throw { name: "denied", message: "Authenticate first" } satisfies ProtocolError;
 		const params = request.params;
 		for (const name of ["message_id", "deleted"]) {
-			if (params[name] !== undefined) throw { name: "invalid_params", message: `A command has no ${name}; send it as a message instead` } satisfies ProtocolError;
+			if (params[name] !== undefined) throw { name: "invalid_params", message: `Commands do not take ${name}, send it as a message instead` } satisfies ProtocolError;
 		}
 		const named = optionalString(params, "room_id");
 		const roomId = named ?? ROOM_ID;
 		const body = objectParam(params, "body");
-		if (!body) throw { name: "invalid_params", message: "Missing body" } satisfies ProtocolError;
+		if (!body) throw { name: "invalid_params", message: "Command needs a body" } satisfies ProtocolError;
 		const text = optionalString(body, "text") ?? "";
 		if (!this.roomExists(roomId) || !this.sees(attachment, roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
 		await dispatchCommand(ApronDemoServer.commandTable, { socket, attachment, request, roomId, runtime: this }, attachment, text, body, {
@@ -10676,7 +10676,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.accountUsage.noteActivity(now);
 		if (this.accountUsage.stops(now)) {
 			await request.body?.cancel().catch(() => undefined);
-			return liveAnswer(503, "Demo account capacity reached", 300_000);
+			return liveAnswer(503, "Server account capacity reached", 300_000);
 		}
 		try {
 			await this.recoverLiveTexts();
@@ -10696,7 +10696,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private liveError(error: unknown): Response {
 		const protocol = errorToProtocol(error);
 		const retry = typeof protocol.data?.retry_after === "number" ? protocol.data.retry_after * 1_000 : undefined;
-		if (protocol.name === "retry_after") return liveAnswer(429, protocol.data?.reason === "daily_budget" ? "Daily demo capacity reached" : protocol.message, retry);
+		if (protocol.name === "retry_after") return liveAnswer(429, protocol.data?.reason === "daily_budget" ? "Daily server capacity reached" : protocol.message, retry);
 		// The refusal metric keeps only the error's name: these messages may name users, ids or fields (noteRefusal).
 		if (protocol.name === "denied" || protocol.name === "invalid_params" || protocol.name === "too_large") return remembered(liveAnswer(410, `This text can no longer be posted: ${protocol.message}`), protocol.name);
 		return remembered(liveAnswer(503, protocol.message, retry ?? UNAVAILABLE_RETRY_MS), protocol.name);
@@ -10948,7 +10948,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (draft) outcome = await this.publishEmoji(draft) ? "removed" : "failed";
 		});
 		if (outcome === "unknown") throw { name: "invalid_params", message: `${key} is not a custom emoji here` } satisfies ProtocolError;
-		if (outcome === "failed") throw { name: "retry_after", message: "Storage is unavailable; try again", data: { retry_after: 10 } } satisfies ProtocolError;
+		if (outcome === "failed") throw { name: "retry_after", message: "Storage is unavailable", data: { retry_after: 10 } } satisfies ProtocolError;
 		this.sendNotice(socket, roomId, `Removed the custom emoji \`${key}\`.`);
 		this.reply(socket, request, {});
 	}
@@ -11131,7 +11131,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async purge(cap: AdminCapability, _lease: RewriteLease, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, userId: UserIdArg): Promise<void> {
 		assertAdmin(cap);
 		if (userId === attachment.userId) throw { name: "denied", message: "You can't purge yourself" } satisfies ProtocolError;
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "The admin user can't be purged" } satisfies ProtocolError;
+		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user can't be purged" } satisfies ProtocolError;
 		const userIds = isBotId(userId) ? [userId] : [userId, BOT_ID_PREFIX + userId];
 		const present = (id: string) => this.store.accounts.exists(id) || this.connectionsOf(id).length > 0;
 		// Purged before: nothing is logged under it since, so this only tells
@@ -11148,7 +11148,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const known = (id: string) => present(id) || this.store.accounts.purged(id);
 		const retiredOnly = !present(userId);
 		if (!known(userId)) {
-			throw { name: "invalid_params", message: `No user has the user_id ${userId}`.slice(0, 200) } satisfies ProtocolError;
+			throw { name: "invalid_params", message: `${userId} is not a user here`.slice(0, 200) } satisfies ProtocolError;
 		}
 		// The rooms each is in, stored or on their connections, read before
 		// those close: a thread the purge leaves nobody in is removed after it.
@@ -11168,7 +11168,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// A retired id is checked again where nothing interleaves: the daily
 			// sweep may have freed it meanwhile, and a new account taken it.
 			if (retiredOnly && (this.store.accounts.exists(userId) || !this.store.accounts.purged(userId))) {
-				throw { name: "invalid_params", message: `No user has the user_id ${userId}`.slice(0, 200) } satisfies ProtocolError;
+				throw { name: "invalid_params", message: `${userId} is not a user here`.slice(0, 200) } satisfies ProtocolError;
 			}
 			purged = this.store.accounts.purge({ userIds, now: nowMs() });
 		});
@@ -11294,7 +11294,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			if (pending) {
 				lease.release();
-				throw { name: "invalid_params", message: "An unfinished history import is pending: run its `/history import <key>` again to finish it, or `/history import <key> restart` to abandon it; /purge and /rename wait until then" } satisfies ProtocolError;
+				throw { name: "invalid_params", message: "Unfinished history import is pending: run its `/history import <key>` again to finish it, or `/history import <key> restart` to abandon it; /purge and /rename wait until then" } satisfies ProtocolError;
 			}
 		}
 		try {
@@ -11385,9 +11385,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async inviteReset(cap: AdminCapability, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, userId: UserIdArg): Promise<void> {
 		assertAdmin(cap);
 		if (userId === attachment.userId) throw { name: "denied", message: "You can't /invite-reset yourself" } satisfies ProtocolError;
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "The admin user signs in with APRON_ADMIN_TOKEN only" } satisfies ProtocolError;
-		if (isBotId(userId)) throw { name: "denied", message: "A bot signs in with its token only; its owner replaces it with /invite-bot" } satisfies ProtocolError;
-		if (!this.store.accounts.exists(userId)) throw { name: "invalid_params", message: `No user has the user_id ${userId}`.slice(0, 200) } satisfies ProtocolError;
+		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only" } satisfies ProtocolError;
+		if (isBotId(userId)) throw { name: "denied", message: "Bots must sign in with their token (their owner replaces it by running /invite-bot again)" } satisfies ProtocolError;
+		if (!this.store.accounts.exists(userId)) throw { name: "invalid_params", message: `${userId} is not a user here`.slice(0, 200) } satisfies ProtocolError;
 		const token = INVITE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 		const expiresMs = nowMs() + RESET_TOKEN_TTL_MS;
@@ -11717,7 +11717,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		assertAdmin(cap);
 		if (role === undefined) {
 			const identity = userId.startsWith("guest_") ? null : this.store.accounts.get(userId);
-			if (!identity) throw { name: "invalid_params", message: `No registered user has the user_id ${userId}`.slice(0, 200) } satisfies ProtocolError;
+			if (!identity) throw { name: "invalid_params", message: `${userId} is not a registered user`.slice(0, 200) } satisfies ProtocolError;
 			const who = `**${identity.name || userId}** (\`${userId}\`)`;
 			this.sendNotice(socket, roomId, identity.roles.length ? `${who} has the roles ${identity.roles.map((role) => `\`${role}\``).join(", ")}.` : `${who} has no roles.`);
 			this.reply(socket, request, {});
@@ -12001,7 +12001,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (ACCOUNT_USAGE_POLICY.monthly) lines.push("", await this.edgeStopLine());
 		lines.push(
 			"",
-			`**Demo budgets, ${budget.day}** (used / the ceiling that refuses work; ${DEGRADE_SHARE * 100}% degrades)`,
+			`**Server budgets, ${budget.day}** (used / the ceiling that refuses work; ${DEGRADE_SHARE * 100}% degrades)`,
 			"",
 			`- Foreground SQL rows read: ${share(budget.foreground_reads, limits.foregroundReadsPerDay)}`,
 			`- Foreground SQL rows written: ${share(budget.foreground_writes, limits.foregroundWritesPerDay)}`,
@@ -12098,7 +12098,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async inviteDevice(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, requested: string | undefined): Promise<void> {
 		const userId = attachment.userId!;
 		// A token would outlive APRON_ADMIN_TOKEN, as a passkey would.
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "The admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
+		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only (use /admin to make more)" } satisfies ProtocolError;
 		checkDeviceId(requested);
 		const token = DEVICE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const key = DEVICE_TOKEN_KEY_PREFIX + await sha256Hex(token);
@@ -12154,7 +12154,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async removeDevice(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, id: string): Promise<void> {
 		const userId = attachment.userId!;
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "The admin user signs in with APRON_ADMIN_TOKEN only; make your own account an admin with /admin" } satisfies ProtocolError;
+		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only (use /admin to make more)" } satisfies ProtocolError;
 		checkDeviceId(id);
 		const pointerKey = DEVICES_KEY_PREFIX + userId;
 		const removed = await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: 2 }, async () => {

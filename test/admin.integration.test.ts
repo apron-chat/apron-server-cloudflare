@@ -525,7 +525,7 @@ it('/invite-token creates a user who signs in with the token, which /rename move
 		first.peer.close();
 
 		// A taken user_id, a guest's or bot's, and a non-admin are refused.
-		expect((await command(admin, 'again', `/invite-token ${userId}`)).frame.error.message).toBe(`The user_id ${userId} is taken`);
+		expect((await command(admin, 'again', `/invite-token ${userId}`)).frame.error.message).toBe(`user_id ${userId} is taken`);
 		expect((await command(admin, 'guest', '/invite-token guest_9')).frame.error.code).toBe(-32602);
 		expect((await command(admin, 'self', '/invite-token admin')).frame.error.code).toBe(-32602);
 		expect((await command(admin, 'usage', '/invite-token')).frame.error.message).toBe('Usage: /invite-token <user_id>');
@@ -1836,13 +1836,13 @@ it('/role <user_id> bot makes a token user a bot in full, but not a passkey hold
 		expect((await command(admin, 'make-bot', `/role ${userId} bot`)).notice!.params.body.text).toMatch(/now has the role `bot`/);
 		expect((await until(bot, (frame) => frame.method === 'user' && frame.params.you !== undefined)).frame.params.you.roles).toEqual(['bot']);
 		// It acts as a bot: no passkey, no commands for owners, a name that says it is one, a fixed user_id, and never an admin.
-		expect((await command(bot, 'invite-bot', '/invite-bot')).frame.error.message).toBe("A bot can't use /invite-bot");
+		expect((await command(bot, 'invite-bot', '/invite-bot')).frame.error.message).toBe("Bots can't use /invite-bot");
 		expect((await request(bot, 'rename-self', 'me', { name: 'Other' })).error.code).toBe(-32001);
 		expect((await request(bot, 'rename-bot', 'me', { name: 'Announcer bot' })).result.you.name).toBe('Announcer bot');
 		// Its connection has no Origin, so passkeys are not offered to it at all: unsupported (§3.2).
 		expect((await request(bot, 'passkey', 'auth', { scheme: 'webauthn', action: 'register', step: 'begin' })).error.code).toBe(-32601);
-		expect((await command(admin, 'bot-admin', `/admin ${userId}`)).frame.error.message).toBe("A bot can't be an admin");
-		expect((await command(admin, 'bot-rename', `/rename ${userId} ${unique('moved')}`)).frame.error.message).toBe("A bot's user_id is fixed");
+		expect((await command(admin, 'bot-admin', `/admin ${userId}`)).frame.error.message).toBe("Bots can't be admins");
+		expect((await command(admin, 'bot-rename', `/rename ${userId} ${unique('moved')}`)).frame.error.message).toBe("Bot user_id is fixed");
 		const posted = await exchange(bot, 'post', 'message', { room_id: 'general', body: { text: 'beep' } });
 		expect(posted.frame.result.message_id).toBeDefined();
 

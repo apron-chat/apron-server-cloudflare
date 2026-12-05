@@ -252,9 +252,9 @@ async function holding<R>(holder: HistoryHolder, fn: () => Promise<R>): Promise<
 it.each([
 	[{ kind: 'cycle' }, '/history import backups/none.jsonl', 'History upkeep is running; try again in a moment'],
 	[{ kind: 'cycle' }, '/history export', 'History upkeep is running; try again in a moment'],
-	[{ kind: 'job', job: 'import' }, '/purge nobody-here', 'A history import is running; try again when it ends'],
-	[{ kind: 'job', job: 'import' }, '/rename nobody-here someone-else', 'A history import is running; try again when it ends'],
-	[{ kind: 'rewrite' }, '/history import backups/none.jsonl', 'A purge or rename is running; try again in a moment'],
+	[{ kind: 'job', job: 'import' }, '/purge nobody-here', 'History import is running; try again when it ends'],
+	[{ kind: 'job', job: 'import' }, '/rename nobody-here someone-else', 'History import is running; try again when it ends'],
+	[{ kind: 'rewrite' }, '/history import backups/none.jsonl', 'Purge or rename is running; try again in a moment'],
 ] as Array<[HistoryHolder, string, string]>)('while %j holds the history lock, refuses %s', async (holder, text, message) => {
 	const admin = await signedInAdmin();
 	try {
@@ -281,7 +281,7 @@ it('refuses /purge and /rename while an unfinished import\'s journal remains, wi
 		for (const text of ['/purge nobody-here', '/rename nobody-here someone-else']) {
 			const refused = await command(admin, `pending-${text.length}`, text);
 			expect(refused.frame.error).toMatchObject({ code: -32602 });
-			expect(refused.frame.error.message).toMatch(/unfinished history import is pending.*restart/);
+			expect(refused.frame.error.message).toMatch(/Unfinished history import is pending.*restart/);
 		}
 		// Each refusal gave its lease back.
 		await runInDurableObject(stub(), (instance) => expect((instance as unknown as Runtime).historySchedule.holder).toBeUndefined());

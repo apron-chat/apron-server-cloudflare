@@ -53,8 +53,15 @@ export class RoomCapsModule {
   /** The refusal when the private-room cap is full. */
   privateRoomLimitMessage(): string {
     return this.core.config.roomCreationWindowMs > 0
-      ? `This server starts at most ${this.core.config.maxPrivateRooms} private rooms in ${windowDays(this.core.config.roomCreationWindowMs)}; try again later`
-      : "The demo holds as many private rooms as it can; one frees up when everyone has left it";
+      ? `Private room limit reached: Server allows ${this.core.config.maxPrivateRooms} private rooms in ${windowDays(this.core.config.roomCreationWindowMs)}, try again later`
+      : "Private room limit reached. Rooms free up when all members have left";
+  }
+
+  /** The refusal when the cap on public rooms and threads (maxThreads) is full. */
+  publicRoomLimitMessage(): string {
+    return this.core.config.roomCreationWindowMs > 0
+      ? `Thread limit reached: Server allows ${this.core.config.maxThreads} rooms and threads in ${windowDays(this.core.config.roomCreationWindowMs)}, try again later`
+      : "Thread limit reached. Old threads are removed when all members have left";
   }
 
   /**

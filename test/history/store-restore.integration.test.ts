@@ -571,7 +571,7 @@ it("joins a new room's listed members with no membership record, within its acco
 		sqliteOf(store).restoreRoom(room(`private_${base + 1}`), []);
 		expect(sqliteOf(store).restoreMembers(`private_${base}`, { join: ["ana"], leave: [] })).toEqual({ joined: 1, left: 0, skipped: 0 });
 		expect(sqliteOf(store).restoreMembers(`private_${base + 1}`, { join: ["ana"], leave: [] })).toEqual({ joined: 0, left: 0, skipped: 1 });
-		expect(() => sqliteOf(store).restoreMembers("no-such-room", { join: ["ana"], leave: [] })).toThrow(/No room/);
+		expect(() => sqliteOf(store).restoreMembers("no-such-room", { join: ["ana"], leave: [] })).toThrow(/does not exist. Room must exist before restoring its members/);
 		expect(overruns).toEqual([]);
 	});
 });

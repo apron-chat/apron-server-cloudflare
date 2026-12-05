@@ -415,7 +415,7 @@ function authorize<C extends ScopeBase>(command: Command<C>, identity: CommandId
 	const name = command.name;
 	if (command.audience === "registered" && identity.tier !== "registered") throw { name: "denied", message: `Sign in with a passkey to use /${name}` } satisfies ProtocolError;
 	if (command.audience === "owners" && !isOwner(identity)) {
-		throw { name: "denied", message: holdsRole(identity, "bot") ? `A bot can't use /${name}` : `Sign in with a passkey to use /${name}` } satisfies ProtocolError;
+		throw { name: "denied", message: holdsRole(identity, "bot") ? `Bots can't use /${name}` : `Sign in with a passkey to use /${name}` } satisfies ProtocolError;
 	}
 	const admin = command.audience === "admins" ? authorizeAdmin(identity, name, host.audit, host.now) : undefined;
 	const roles = command.roles ? authorizeRoles(identity, name, command.roles) : undefined;
@@ -450,7 +450,7 @@ export async function dispatchCommand<C extends ScopeBase>(
 	const name = words[0];
 	const command = table.find(name, ctx.runtime);
 	if (!command) {
-		const message = line.startsWith("/") ? `Unknown command /${name}; try /help` : "A command starts with /; try /help";
+		const message = line.startsWith("/") ? `Unknown command /${name}; try /help` : "Commands start with /; try /help";
 		host.fail({ name: "invalid_params", message: message.slice(0, 200) });
 		return;
 	}
@@ -459,7 +459,7 @@ export async function dispatchCommand<C extends ScopeBase>(
 	// Live text starts with its own commands, or in a message (§4.8.3).
 	if (hasLiveEmbed(body)) {
 		grants.admin?.settle("failed", details, "invalid_params");
-		throw { name: "invalid_params", message: "A terminal or append embed goes in a message; or use /embed-terminal or /embed-append" } satisfies ProtocolError;
+		throw { name: "invalid_params", message: "Terminal and append embeds go in a message (or use /embed-terminal or /embed-append)" } satisfies ProtocolError;
 	}
 	// A `posting` command is refused to a sender who may not post, as its handler would.
 	if (command.posting) host.assertPosts();

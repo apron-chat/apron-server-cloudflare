@@ -417,7 +417,7 @@ export class HistoryModule {
   queueHistoryRewrites(sql: Sql, rewrites: readonly Rewrite[]): void {
     if (!this.core.config.tiered || !rewrites.length) return;
     const queued = this.queuedRewrites(sql);
-    if (queued.length + rewrites.length > MAX_HISTORY_REWRITES) throw new StoreError("retry_after", "older history has yet to catch up with earlier changes");
+    if (queued.length + rewrites.length > MAX_HISTORY_REWRITES) throw new StoreError("retry_after", "Older history is still catching up with earlier changes");
     let seq = sql.metaNumber(META_HISTORY_OPS_SEQ);
     const added = rewrites.map((rewrite) => ({ seq: (seq += 1), rewrite }));
     sql.writeMeta(META_HISTORY_OPS_SEQ, String(seq));
@@ -603,7 +603,7 @@ export class HistoryModule {
 
   private historyPageInternal(sql: Sql, query: StoreHistoryQuery, allowTiers = false): StoreHistoryResult | PendingHistory {
     const { multiple, sources } = this.historySources(sql, query);
-    if (!multiple && !sources.length) throw new StoreError("invalid_params", "unknown room");
+    if (!multiple && !sources.length) throw new StoreError("invalid_params", "Unknown room");
     // History starts at the published floor; the hot log holds records from
     // the hot floor on, and the tiers below those between them.
     const floor = sql.publishedFloor();
@@ -718,7 +718,7 @@ export class HistoryModule {
         // A stored terminal's output is put back before the page is sent.
         const entryBytes = utf8Bytes(JSON.stringify(value)) + terminalOutputBytes(value);
         if (entryBytes + bytes + responseOverhead + 1 > maxBytes) {
-          if (selected.length === 0) throw new StoreError("too_large", "history record exceeds response budget");
+          if (selected.length === 0) throw new StoreError("too_large", "History record is too large to send");
           stoppedForBytes = true;
           break;
         }

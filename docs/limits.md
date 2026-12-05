@@ -61,14 +61,14 @@ A limit can reach a client in four ways:
 | Status | `error` | Limit | Retry-After | Usual cause |
 | ---: | --- | --- | ---: | --- |
 | 429 | Connection attempts exceeded | 60 upgrade attempts a minute per address (IPv6 grouped by /56), 180 per IPv6 /48 | 60 | A reconnect loop without backoff. Probes and refused attempts count too. |
-| 503 | Demo is busy; try again shortly | 1,000 attempts a minute from everyone at one Cloudflare location | 60 | Other clients, or many of yours, near the same location. |
-| 429 | Demo capacity reached (with `Apron-Server-Full: 1`) | 500 open sockets on the server | 120 to 300, at random | The server is full. The entry Worker then refuses by itself for 30 seconds, so retries cost the server nothing; wait the `Retry-After` before retrying. |
-| 429 | Demo capacity reached | 32 open sockets per address; 24 per address that are not signed in to an account (guests and sockets still authenticating) | 60 | Sockets left open: extra tabs, hot reload, reconnect that never closes the old socket. |
+| 503 | Server is busy; try again shortly | 1,000 attempts a minute from everyone at one Cloudflare location | 60 | Other clients, or many of yours, near the same location. |
+| 429 | Server capacity reached (with `Apron-Server-Full: 1`) | 500 open sockets on the server | 120 to 300, at random | The server is full. The entry Worker then refuses by itself for 30 seconds, so retries cost the server nothing; wait the `Retry-After` before retrying. |
+| 429 | Server capacity reached | 32 open sockets per address; 24 per address that are not signed in to an account (guests and sockets still authenticating) | 60 | Sockets left open: extra tabs, hot reload, reconnect that never closes the old socket. |
 | 429 | Connection admission limit reached | 30 admitted connections a minute per address; 300,000 a day on the server | the bucket's wait, or until UTC midnight | Reconnecting on every error or page view. A passkey sign-in on a fresh page uses up to three admissions (guest, sign-in, signed-in reconnect). |
-| 429 | Daily demo capacity reached / Daily frame budget exhausted | The server's daily SQL or frame budget | until the next day | The whole demo is used up for the day. |
-| 503 | Demo account capacity reached | The Cloudflare account's usage stop | 300 | Same; the operator's account passed its bill cap. |
+| 429 | Daily server capacity reached / Daily frame budget exhausted | The server's daily SQL or frame budget | until the next day | The whole demo is used up for the day. |
+| 503 | Server account capacity reached | The Cloudflare account's usage stop | 300 | Same; the operator's account passed its bill cap. |
 | 503 | Server paused: unusual traffic; try later (with `Apron-Server-Paused`) | The attack pause | the hold left, up to 4 hours (5 minutes at most when the entry Worker answers for it) | Not your client: a flood of traffic. Open sockets close with 1013 and the same reason. |
-| 503 | Demo admission is closed | Operator switch | none | Maintenance or an incident. |
+| 503 | Server admission is closed | Operator switch | none | Maintenance or an incident. |
 | 503 | Server unavailable; try again shortly | Platform failure | 60 | Not your client. |
 | 403 | Origin not allowed | `ALLOWED_ORIGINS` (the demo allows any) | none | Only on a deployment that restricts origins. |
 | 400 | WebSocket upgrade required | Only `GET /` or `GET /ws` with `Upgrade: websocket`, or the probe | none | A plain HTTP request. A non-`GET` gets 405 "Method not allowed", and a handshake with a body 400 "WebSocket upgrade must not contain a body". |
@@ -93,7 +93,7 @@ still holds a slot until it goes stale; see
 | 1011 | Delivery failed / Delivery interrupted; reconnect to recover | The server could not deliver to the socket | Reconnect with backoff, then fetch history to catch up. |
 | 1011 | Connection state too large; reconnect | This connection's state (its rooms, unwritten read cursors, waiting status changes) outgrew what a connection may hold; only this connection is closed | Reconnect with backoff, then fetch history to catch up. |
 | 1013 | Frame rate limit reached | More than 480 frames a minute from your address, all connections together. Each connection reserves frames 10 at a time, so many short-lived connections spend this fast | Back off; fewer connections. |
-| 1013 | Demo account capacity reached; try later | The Cloudflare account's usage reached its stop line | Back off for minutes, not seconds. |
+| 1013 | Server account capacity reached; try later | The Cloudflare account's usage reached its stop line | Back off for minutes, not seconds. |
 | 1013 | Server paused: unusual traffic; try later | The attack pause | Back off for ten minutes or more. |
 | 4000 | Idle guest connection closed to make room; reconnect when you're back | A guest connection whose client sent `status` `idle` 10 minutes or more ago, with no frame since, closed when the full server needs its slot (never twice in 10 minutes for the same address's newcomer) | Reconnect when the user returns to the tab, not at once. |
 
@@ -118,13 +118,13 @@ missed a ping, then the oldest.
 
 | Error | Limit | Usual cause |
 | --- | --- | --- |
-| `denied` "Signed out here: this account signed in on a newer connection, and at most 8 may be open at once. Sign in to use it here again." (an error with no `id`, then a 1008 close) | 8 signed-in connections per account, across all devices and addresses. A sign-in past it is not refused: another of the account's connections is closed instead, one that stopped answering pings if any, else the oldest, and the new one gets a `~private` notice saying how many were open and when the closed one opened. | More tabs, devices or test instances on one account than 8, or old sockets not yet closed or stale (see above). Bots count too: 8 per bot. Don't reconnect automatically after this error, or two clients will take turns closing each other. |
+| `denied` "Signed out here: this account signed in on a newer connection, and at most 8 may be open at once. Sign in to use it here again" (an error with no `id`, then a 1008 close) | 8 signed-in connections per account, across all devices and addresses. A sign-in past it is not refused: another of the account's connections is closed instead, one that stopped answering pings if any, else the oldest, and the new one gets a `~private` notice saying how many were open and when the closed one opened. | More tabs, devices or test instances on one account than 8, or old sockets not yet closed or stale (see above). Bots count too: 8 per bot. Don't reconnect automatically after this error, or two clients will take turns closing each other. |
 | `retry_after` "Authentication attempts limited" | 64 auth attempts a minute per address, failed ones included (each connection's `auth` is one, guests too) | Retrying a failing `auth` in a loop. |
 | `retry_after` "Registration limit reached for this network" / "Registration limit reached" | 20 registrations a day per address; 5,000 a day on the server. Adding a passkey and a first `/invite-bot` each count as one. | Creating test accounts from one network. |
 | `unsupported` "Passkeys are not offered to origin "https://x.example"" or "… to a connection that sends no Origin"; `denied` "Origin "https://x.example" is not configured for passkeys" or "This connection sends no Origin; …" (a passkey `finish` with a credential, or a passkey session `token`) | A passkey ceremony in the client, and the session it gives, work only from the configured origin (`https://web.apron.chat` on the demo). On the demo's host, every other client gets the passkey page in a begin's `external.url`; its bearer token resumes from any origin or none. | A third-party client on another origin, or a native client, which sends no Origin, running the ceremony itself. Use the passkey page, a guest, a bot token (`/invite-bot`) or a device token (`/invite-device`), which work from any origin or none. |
 | `denied` "Session expired; sign in with your passkey" | A passkey session lasts 30 days, renewed on a resume once half has passed; it resumes only from the origin it was made on | A stale stored token, or a token from another origin. |
-| `denied` "Identity switching requires reconnect" | One identity per connection once signed in | Calling `auth` again on a signed-in socket. Open a new connection instead. |
-| `denied` "An account holds at most 8 passkeys" | 8 passkeys; 5 device tokens per account | Registering a new passkey on every sign-in. |
+| `denied` "You are already signed in, reconnect to switch accounts" | One identity per connection once signed in | Calling `auth` again on a signed-in socket. Open a new connection instead. |
+| `denied` "Accounts hold at most 8 passkeys" | 8 passkeys; 5 device tokens per account | Registering a new passkey on every sign-in. |
 
 Guests get a new `guest_<n>` identity on every connection, and on the demo
 they can only read: writes are `denied` ("Guests can only read here; sign in
@@ -172,7 +172,7 @@ storage cannot be edited, reacted to or replied to.
 
 ### Server-wide spikes
 
-"Demo is busy with too many requests" (`retry_after`) means the whole server
+"Server is busy with too many requests" (`retry_after`) means the whole server
 passed 5,000 frames in a minute. The socket stays open. Notifications sent
 meanwhile are dropped without a reply.
 
@@ -214,7 +214,7 @@ server offers `server.push.webhook`). Each limit is the server's policy
 | What | Limit | Past it |
 | --- | --- | --- |
 | Who may register | Bots only: an owner's bot, or an account with the role `bot` | `denied` "Only bots may register a webhook here". |
-| `triggers` | At least one of `mentions`, `replies`, `private`, `joined` (`records` is not offered); with `COMPAT_V10`, version 10's `wake` is taken where `triggers` is absent | `invalid_params` "triggers selects no trigger this server supports for webhooks" (naming `wake` where that was sent). The same holds for `webpush`: triggers with none of its own, `[]` included, are `invalid_params`, but for a version 10 `wake` (with `COMPAT_V10`), which removes the registration of that url ([configuration](configuration.md#version-10-clients)). |
+| `triggers` | At least one of `mentions`, `replies`, `private`, `joined` (`records` is not offered); with `COMPAT_V10`, version 10's `wake` is taken where `triggers` is absent | `invalid_params` "triggers does not select a trigger that this server supports for webhooks" (naming `wake` where that was sent). The same holds for `webpush`: triggers with none of its own, `[]` included, are `invalid_params`, but for a version 10 `wake` (with `COMPAT_V10`), which removes the registration of that url ([configuration](configuration.md#version-10-clients)). |
 | `mode` | `full` (the default) or `thin` | `invalid_params` "mode must be one of full, thin". |
 | Calls | 1,000 a UTC day per bot, 5,000 for the server, verification tries included; one at a time per webhook, at most 20 messages and 256 KiB each (past 256 KiB, `reply_to` is sent bare, then `rooms` and `users` are left out, then the records are split over several calls) | Left out, and counted in the next call's `skipped`, which counts calls (messages past the 20 waiting count one call for each 20 or part of 20). Catch up with `history`. |
 | Answer | 2xx within 30 seconds; redirects are not followed | A timeout, a failed connection, 429 or 5xx is retried after 5 and 30 seconds (a `Retry-After` of up to a minute is honoured, a longer one gives up); 3xx and other 4xx are not retried; 410 removes the registration. A call given up makes it `failing`, with why in `reason` (such as `delivery: HTTP 503 from the URL`); it is still called, and is `on` again after a success, until five are given up in a row: then it is `paused`, with that reason, until it registers again (`failing` until it is verified again) or its owner resumes it. Registering again, or a verification that passes, retries at once a call that waits for a retry. |
@@ -244,7 +244,7 @@ Both ways share these limits:
 | Live texts started per account | 3 at once, then one every 3 min 20 s; 20 a day | `retry_after` "Live text limit reached" / "Daily live text limit reached" |
 | Live texts started per IP address | 6 at once, then one every 1 min 40 s | `retry_after` "Live text limit reached" |
 | Live texts started on the server | 100 a day | `retry_after` "Daily live text limit reached for the server" |
-| Live texts open on the server | 4 | `retry_after` "Live text is busy on this server; try again shortly" |
+| Live texts open on the server | 4 | `retry_after` "Live text is busy on this server" |
 | Live texts per message | 1, and at most one `append` | `denied` |
 | `write_url` lifetime | 2 minutes | the `PUT` gets 403 or 409, and a message's embed is removed |
 | Streaming time, from the `PUT` | 120 s; 300 s for `admin` and `mod` | the text ends, and the `PUT` is answered |
@@ -254,7 +254,7 @@ Both ways share these limits:
 | Readers of one text at once | 200 | `GET` 429 with `Retry-After: 10`, marked `Apron-Live-Refused: readers` (an ended text's 404, `ended`) |
 | Readers from one address, every live text together, at once | 16 | `GET` 429 "Too many live text readers from your address" with `Retry-After: 10` (not marked: it is that address's own) |
 | Readers of every live text together, at once | 400 | `GET` 429 "Live text has as many readers as the server allows" with `Retry-After: 10`, marked `readers` |
-| Reads of live texts from one Cloudflare location | 1,000 a minute, apart from connection attempts | `GET` 503 "Demo is busy; try again shortly" with `Retry-After: 60` |
+| Reads of live texts from one Cloudflare location | 1,000 a minute, apart from connection attempts | `GET` 503 "Server is busy; try again shortly" with `Retry-After: 60` |
 
 Every one of these limits is server-wide policy: `retry_after` refusals carry
 no `ext.limits` category, since none of them counts every request of a row.
@@ -308,7 +308,7 @@ first.
 | Private rooms a user has started in 30 days / is a member of | 5 / 20 |
 | Private rooms started on the server in 30 days | 100 |
 | Rooms a user is a member of | 1,000 |
-| Users with a reaction on one message ("reaction limit reached for this message") | 32 |
+| Users with a reaction on one message ("This message has as many reactions as it can hold") | 32 |
 | Emoji in one user's reaction set on one message | 8 |
 | Room mutes per user | 100 |
 | Webhooks per bot / on the server | 2 / 32 |

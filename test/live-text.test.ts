@@ -335,7 +335,7 @@ describe('store live text', () => {
 			const keptAppend = { embed_id: writeOf(open.result).embed_id, kind: 'append' };
 			const twice = () => post(store, clock, 'bob', { message_id: open.result.message_id, body: { text: 'x', embeds: [keptAppend, { kind: 'append' }] } });
 			expect(errorCode(twice)).toBe('invalid_params');
-			expect(twice).toThrow('A message has at most one append embed');
+			expect(twice).toThrow('Messages have at most one append embed');
 		});
 	});
 
@@ -398,7 +398,7 @@ describe('store live text', () => {
 			try { post(store, clock, 'u3', { body: { embeds: [{ kind: 'terminal' }] } }); error = undefined; }
 			catch (caught) { error = caught; }
 			expectRetryAfter(error);
-			expect(error.message).toBe('Live text is busy on this server; try again shortly');
+			expect(error.message).toBe('Live text is busy on this server');
 			// A command's write that expires frees its owner, with nothing to publish.
 			clock.value = pending.writeExpiresMs + 1;
 			expect(store.liveText!.start({ userId: 'u1', ipKey: 'ip-1', identity: { user_id: 'u1' }, kind: 'append', roomId: 'general', now: clock.value }).owner).toBe('u1');

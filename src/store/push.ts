@@ -74,7 +74,7 @@ export class PushModule {
     if (utf8Bytes(input.url) > MAX_PUSH_URL_BYTES) throw new StoreError("too_large", "url is too long");
     if (input.pushId !== undefined && !PUSH_ID_PATTERN.test(input.pushId)) throw new StoreError("invalid_params", "push_id must be 1 to 64 letters, digits, _ or -");
     const requested = input.wake ?? DEFAULT_WAKE;
-    if (!Number.isInteger(requested) || requested < 0 || (requested & ~ALL_WAKE) !== 0) throw new StoreError("invalid_params", "wake must name known scopes");
+    if (!Number.isInteger(requested) || requested < 0 || (requested & ~ALL_WAKE) !== 0) throw new StoreError("invalid_params", "triggers lists a trigger that this server does not know");
     const now = input.now ?? this.core.clock.now();
     // The row and the user's index range; each eviction rewrites a row and
     // its index entries, four for one that keeps `joined`.
@@ -87,7 +87,7 @@ export class PushModule {
       const moderator = identity.tier === "registered" && parseRoles(identity.roles_json).some((role) => JOINED_WAKE_ROLES.includes(role));
       const wake = moderator ? requested : requested & ~WAKE_SCOPES.joined;
       // A wake that selects no scope this server supports for the user is refused (protocol §4.9.2).
-      if (wake === 0) throw new StoreError("invalid_params", "wake selects no scope this server supports for webpush");
+      if (wake === 0) throw new StoreError("invalid_params", "triggers does not select a trigger that this server supports for webpush");
       const pushId = input.pushId ?? null;
       const existing = sql.rows<{ p256dh: string; auth: string; push_id: string | null; wake: number; updated_ms: number; failure: string }>(
         "SELECT p256dh, auth, push_id, wake, updated_ms, failure FROM push_subscriptions WHERE user_id = ? AND url = ? LIMIT 1",

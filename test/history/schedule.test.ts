@@ -21,7 +21,7 @@ describe('HistorySchedule', () => {
 		expect(isRefusal(imported)).toBe(false);
 		const refused = schedule.acquire({ kind: 'rewrite' });
 		expect(refused).toEqual({ refused: 'job', job: 'import' });
-		expect(refusalMessage(refused as { refused: 'job'; job: 'import' })).toBe('A history import is running; try again when it ends');
+		expect(refusalMessage(refused as { refused: 'job'; job: 'import' })).toBe('History import is running; try again when it ends');
 		if (!isRefusal(imported)) {
 			imported.release();
 			expect(() => imported.release()).toThrow(/twice/);

@@ -15,7 +15,7 @@ export const LISTED_PRIVATE_ROOMS = 2 * MAX_PRIVATE_ROOM_LIMIT;
  * of a user's own rooms (userRooms, their private rooms, a purge or rename
  * of them) stay bounded and reserved for (MAX_MEMBERSHIP_ROWS).
  */
-export const MEMBERSHIP_LIMIT_MESSAGE = `A user may be in at most ${MAX_MEMBERSHIPS_PER_USER} rooms; leave one to join another`;
+export const MEMBERSHIP_LIMIT_MESSAGE = `Users may be in at most ${MAX_MEMBERSHIPS_PER_USER} rooms; leave one to join another`;
 /** Most private rows a maintenance listing reads: the ones it names. */
 export const PRIVATE_ROOM_ROWS = LISTED_PRIVATE_ROOMS;
 /**

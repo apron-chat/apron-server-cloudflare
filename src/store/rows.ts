@@ -266,7 +266,7 @@ export function statusColumns(row: RawMemberRow): Pick<RoomMember, "choice" | "s
 
 /** Refuses a `seen` that is not positive epoch milliseconds. */
 export function assertSeen(seen: number): void {
-  if (!Number.isSafeInteger(seen) || seen <= 0) throw new StoreError("invalid_params", "invalid seen");
+  if (!Number.isSafeInteger(seen) || seen <= 0) throw new StoreError("invalid_params", "seen must be positive epoch milliseconds");
 }
 
 /** A stored `seen_ms` as epoch milliseconds, or undefined for none (0). */
@@ -392,7 +392,7 @@ export function canonicalize(value: unknown): string {
   if (typeof value === "string") return JSON.stringify(value);
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new StoreError("invalid_params", "non-finite JSON number");
+    if (!Number.isFinite(value)) throw new StoreError("invalid_params", "Request has a number that is not finite");
     return JSON.stringify(value);
   }
   if (typeof value === "bigint") return JSON.stringify(String(value));
@@ -402,7 +402,7 @@ export function canonicalize(value: unknown): string {
     const object = value as Record<string, unknown>;
     return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonicalize(object[key])}`).join(",")}}`;
   }
-  throw new StoreError("invalid_params", "unsupported value in request");
+  throw new StoreError("invalid_params", "Request has a value that JSON cannot hold");
 }
 
 export function digestOperation(method: string, params: unknown): string {

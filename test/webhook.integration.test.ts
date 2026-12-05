@@ -660,7 +660,7 @@ describe('webhook calls', () => {
 			expect(errors).toEqual([
 				{ error: { code: -32700, message: 'Parse error' } },
 				{ error: { code: -32600, message: 'Request must be an object' } },
-				{ error: { code: -32600, message: 'Method must be a non-empty string' } },
+				{ error: { code: -32600, message: 'method must be a non-empty string' } },
 				{ id: 'empty', error: { code: -32602, message: expect.any(String) } },
 				...[49, 50, 51].map((index) => ({ id: `pair-${index}`, error: { code: -32001, message: 'message: past the 50 frames that a response to this call may run' } })),
 			]);
@@ -1087,7 +1087,7 @@ describe('owner controls', () => {
 		try {
 			// No bot yet: /invite-bot creates it.
 			const early = await command(owner, 'early', '/webhook add https://bot.example/none');
-			expect(early.frame.error).toMatchObject({ message: 'You have no bot yet; /invite-bot creates it' });
+			expect(early.frame.error).toMatchObject({ message: 'You do not have a bot yet. Use /invite-bot to create a bot account' });
 			const { peer: bot, botId } = await botOf(owner);
 			bot.close();
 			// The bot's endpoint is not ready at first: it learns its endpoint_id from the owner.
@@ -1121,7 +1121,7 @@ describe('owner controls', () => {
 			expect(paused.notice!.params.body.text).toContain('`/webhook resume` verifies it again');
 			// Bad arguments are the push_register refusals, and the usage error.
 			expect((await command(owner, 'http', '/webhook add http://bot.example/plain')).frame.error).toBeDefined();
-			expect((await command(owner, 'none-supported', `/webhook add ${url} badge`)).frame.error).toMatchObject({ message: 'triggers selects no trigger this server supports for webhooks' });
+			expect((await command(owner, 'none-supported', `/webhook add ${url} badge`)).frame.error).toMatchObject({ message: 'triggers does not select a trigger that this server supports for webhooks' });
 			expect((await command(owner, 'too-many', `/webhook add ${url} thin mentions extra`)).frame.error).toBeDefined();
 			await command(owner, 'cleanup', '/webhook remove');
 		} finally { owner.close(); }
@@ -1138,8 +1138,8 @@ describe('owner controls', () => {
 			const { peer: bot, botId } = await botOf(owner);
 			try {
 				// Neither an owner's bot nor a /role bot runs owner commands, so neither registers for another account.
-				expect((await command(bot, 'bot', '/webhook add https://bot.example/bot')).frame.error).toMatchObject({ code: -32001, message: "A bot can't use /webhook" });
-				expect((await command(role.peer, 'role', '/webhook add https://bot.example/role')).frame.error).toMatchObject({ code: -32001, message: "A bot can't use /webhook" });
+				expect((await command(bot, 'bot', '/webhook add https://bot.example/bot')).frame.error).toMatchObject({ code: -32001, message: "Bots can't use /webhook" });
+				expect((await command(role.peer, 'role', '/webhook add https://bot.example/role')).frame.error).toMatchObject({ code: -32001, message: "Bots can't use /webhook" });
 			} finally { bot.close(); }
 			endpoint();
 			// At most WEBHOOK_LIMITS.perUser for the bot: the next url is refused, as push_register's would be.

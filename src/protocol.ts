@@ -151,7 +151,7 @@ export function parseFrame(data: string | ArrayBuffer | ArrayBufferView, options
 	if (Object.hasOwn(value, "id")) {
 		if (typeof value.id !== "string" || utf8Bytes(value.id) > options.maxRequestIdBytes) {
 			// A notification-only method is never answered, whatever its `id` (NOTIFICATION_METHODS).
-			throw new FrameError({ name: "invalid_request", message: "Request id must be a bounded string" }, { notification: notificationOnly(value.method) });
+			throw new FrameError({ name: "invalid_request", message: "id must be a bounded string" }, { notification: notificationOnly(value.method) });
 		}
 		id = value.id;
 	}
@@ -161,7 +161,7 @@ export function parseFrame(data: string | ArrayBuffer | ArrayBufferView, options
 	const failure = { id: id ?? null, notification };
 	// An invalid envelope is answered, even without an `id`, unless its method is only a notification.
 	const envelope = { id: id ?? null, notification: notificationOnly(value.method) };
-	if (typeof value.method !== "string" || value.method.length === 0) throw new FrameError({ name: "invalid_request", message: "Method must be a non-empty string" }, envelope);
+	if (typeof value.method !== "string" || value.method.length === 0) throw new FrameError({ name: "invalid_request", message: "method must be a non-empty string" }, envelope);
 	try {
 		walkJson(value, state);
 	} catch (error) {
@@ -170,7 +170,7 @@ export function parseFrame(data: string | ArrayBuffer | ArrayBufferView, options
 	}
 	let params: Record<string, unknown> = {};
 	if (Object.hasOwn(value, "params")) {
-		if (!isObject(value.params)) throw new FrameError({ name: "invalid_params", message: "Params must be an object" }, failure);
+		if (!isObject(value.params)) throw new FrameError({ name: "invalid_params", message: "params must be an object" }, failure);
 		params = value.params;
 	}
 	// The parsed root is already bounded. Re-check the configured depth here so
