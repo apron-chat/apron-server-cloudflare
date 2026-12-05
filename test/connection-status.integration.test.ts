@@ -22,7 +22,7 @@ it('exposes daily exhaustion and Retry-After to browsers without spending SQL or
 		for (const path of ['/', '/ws']) {
 			const response = await SELF.fetch(`https://demo.test${path}?apron_connection_status=1`, { headers });
 			expect(response.status).toBe(429);
-			expect(await response.json()).toEqual({ error: 'Daily demo capacity reached' });
+			expect(await response.json()).toEqual({ error: 'Daily server capacity reached' });
 			expect(response.headers.get('Access-Control-Allow-Origin')).toBe('*');
 			expect(response.headers.get('Access-Control-Expose-Headers')).toBe('Retry-After, Apron-Connection-Status');
 			// Marks the probe's own answer, which clients read; others they ignore.
@@ -37,7 +37,7 @@ it('exposes daily exhaustion and Retry-After to browsers without spending SQL or
 		});
 		const upgrade = await SELF.fetch('https://demo.test/ws', { headers: { ...headers, Upgrade: 'websocket' } });
 		expect(upgrade.status).toBe(429);
-		expect(await upgrade.json()).toEqual({ error: 'Daily demo capacity reached' });
+		expect(await upgrade.json()).toEqual({ error: 'Daily server capacity reached' });
 	} finally {
 		await runInDurableObject(stub, (_instance, state) => {
 			for (const row of original) {
@@ -68,7 +68,7 @@ it('does not keep reporting yesterday\'s exhausted budget after UTC rollover', a
 		const store = openStore(state, {}, () => now);
 		store.lifecycle.initialize();
 		const before = sqliteOf(store).storageAccounting();
-		expect(() => store.admission.checkConnectionBudget()).toThrow('Demo capacity reached');
+		expect(() => store.admission.checkConnectionBudget()).toThrow('Server capacity reached');
 		expect(sqliteOf(store).storageAccounting()).toEqual(before);
 		now += 86400000;
 		expect(() => store.admission.checkConnectionBudget()).not.toThrow();

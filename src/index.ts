@@ -2374,7 +2374,7 @@ function fullRetryMs(random = Math.random): number {
 }
 
 function serverFull(): Response {
-	const response = responseError(429, "Demo capacity reached", fullRetryMs());
+	const response = responseError(429, "Server capacity reached", fullRetryMs());
 	response.headers.set(FULL_HEADER, "1");
 	return response;
 }
@@ -2529,7 +2529,7 @@ async function handleUploadWrite(request: Request, env: Env, token: string): Pro
 		if (claimed === "closed") return answer(429, "Daily upload limit reached for the server", 86_400_000 - Date.now() % 86_400_000);
 		if (!claimed) return answer(409, "This write_url was already used or has expired");
 	} catch {
-		return answer(503, "Demo capacity reached");
+		return answer(503, "Server capacity reached");
 	}
 	const fail = async (status: number, message: string): Promise<Response> => {
 		await stub.finishUpload({ key: grant.key, ok: false }).catch(() => false);
@@ -2666,15 +2666,15 @@ async function liveAdmission(request: Request, env: Env, read = false): Promise<
 		// attempts, so a crowd reading a text leaves WebSocket admission alone.
 		const { CONNECTION_ATTEMPTS, PREFIX_ATTEMPTS } = env;
 		const location = read ? env.LIVE_READS : env.LOCATION_ATTEMPTS;
-		if (!CONNECTION_ATTEMPTS || !PREFIX_ATTEMPTS || !location) return { refused: liveAnswer(503, "Demo admission unavailable", UNAVAILABLE_RETRY_MS) };
+		if (!CONNECTION_ATTEMPTS || !PREFIX_ATTEMPTS || !location) return { refused: liveAnswer(503, "Server admission unavailable", UNAVAILABLE_RETRY_MS) };
 		const window = ADMISSION_BUDGET.workerWindowSeconds * 1_000;
 		if (!(await CONNECTION_ATTEMPTS.limit({ key })).success) return { refused: liveAnswer(429, "Too many requests from your address", window) };
 		// One host may hold a whole IPv6 /48, 256 addresses of the per-address limit.
 		const prefixKey = await hashIpv6PrefixKey(clientIp);
 		if (prefixKey && !(await PREFIX_ATTEMPTS.limit({ key: prefixKey })).success) return { refused: liveAnswer(429, "Too many requests from your network", window) };
-		if (!(await location.limit({ key: "location" })).success) return { refused: liveAnswer(503, "Demo is busy; try again shortly", window) };
+		if (!(await location.limit({ key: "location" })).success) return { refused: liveAnswer(503, "Server is busy; try again shortly", window) };
 	} catch {
-		return { refused: liveAnswer(503, "Demo admission unavailable", UNAVAILABLE_RETRY_MS) };
+		return { refused: liveAnswer(503, "Server admission unavailable", UNAVAILABLE_RETRY_MS) };
 	}
 	return { ipKey: key };
 }
@@ -2973,7 +2973,7 @@ async function fetchConnection(request: Request, env: Env): Promise<Response> {
 		return responseError(503, "Configuration unavailable");
 	}
 	if (!originAllowed(config, request)) return responseError(403, "Origin not allowed");
-	if (!config.admission) return responseError(503, "Demo admission is closed");
+	if (!config.admission) return responseError(503, "Server admission is closed");
 	const key = await hashIpKey(clientIp);
 	const prefixKey = await hashIpv6PrefixKey(clientIp);
 	// The object said it was full or paused moments ago: refuse here, before
@@ -2988,15 +2988,15 @@ async function fetchConnection(request: Request, env: Env): Promise<Response> {
 	// which bounds the Durable Object requests every address there spends.
 	try {
 		const { CONNECTION_ATTEMPTS, PREFIX_ATTEMPTS, LOCATION_ATTEMPTS } = env;
-		if (!CONNECTION_ATTEMPTS || !PREFIX_ATTEMPTS || !LOCATION_ATTEMPTS) return responseError(503, "Demo admission unavailable", UNAVAILABLE_RETRY_MS);
+		if (!CONNECTION_ATTEMPTS || !PREFIX_ATTEMPTS || !LOCATION_ATTEMPTS) return responseError(503, "Server admission unavailable", UNAVAILABLE_RETRY_MS);
 		const window = ADMISSION_BUDGET.workerWindowSeconds * 1_000;
 		if (!(await CONNECTION_ATTEMPTS.limit({ key })).success) return responseError(429, "Connection attempts exceeded", window);
 		if (prefixKey && !(await PREFIX_ATTEMPTS.limit({ key: prefixKey })).success) return responseError(429, "Connection attempts exceeded", window);
-		if (!(await LOCATION_ATTEMPTS.limit({ key: "location" })).success) return responseError(503, "Demo is busy; try again shortly", window);
+		if (!(await LOCATION_ATTEMPTS.limit({ key: "location" })).success) return responseError(503, "Server is busy; try again shortly", window);
 	} catch {
-		return responseError(503, "Demo admission unavailable", UNAVAILABLE_RETRY_MS);
+		return responseError(503, "Server admission unavailable", UNAVAILABLE_RETRY_MS);
 	}
-	if (!env.DEMO) return responseError(503, "Demo capacity unavailable");
+	if (!env.DEMO) return responseError(503, "Server capacity unavailable");
 	const headers = stripForwardingHeaders(request.headers);
 	headers.set(INTERNAL_IP_HEADER, key);
 	headers.delete("content-length");
@@ -3317,7 +3317,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			onStop: () => {
 				for (const peer of this.ctx.getWebSockets()) {
 					const state = connectionAttachment(peer);
-					if (state) this.closePolicy(peer as WebSocketConnection, state, 1013, "Demo account capacity reached; try later");
+					if (state) this.closePolicy(peer as WebSocketConnection, state, 1013, "Server account capacity reached; try later");
 				}
 			},
 			// A fresh reading may stop the server or lift its stop: the tier says which.
@@ -3379,10 +3379,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (request.method !== "GET" || (!isUpgrade(request) && !status)) return responseError(400, "WebSocket upgrade required");
 		const ipKey = trustedIpKey(request);
 		if (!ipKey) return responseError(403, "Trusted client address unavailable");
-		if (!this.config.admission) return responseError(503, "Demo admission is closed");
+		if (!this.config.admission) return responseError(503, "Server admission is closed");
 		this.sweepPresence();
 		this.accountUsage.noteActivity(nowMs());
-		if (this.accountUsage.stops(nowMs())) return responseError(503, "Demo account capacity reached", 300_000);
+		if (this.accountUsage.stops(nowMs())) return responseError(503, "Server account capacity reached", 300_000);
 		const origin = request.headers.get("Origin");
 		if (!isAllowedOrigin(this.config, origin)) return responseError(403, "Origin not allowed");
 		const refused = ACTOR.run(() => [`ip:${ipKey}`], () => this.admit(ipKey, status));
@@ -3439,11 +3439,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const idle = full && !evictedHere ? this.idlestGuest(sockets, now) : undefined;
 			// That address alone is refused: without the full marker, so the entry
 			// isolate does not refuse everyone else, whom an idle guest may yet admit.
-			if (evictedHere) return responseError(429, "Demo capacity reached", fullRetryMs());
+			if (evictedHere) return responseError(429, "Server capacity reached", fullRetryMs());
 			if (full && !idle) return serverFull();
 			if (peers.length >= this.config.limits.connectionsPerIp ||
 				peers.filter(peer => peer?.tier !== "registered").length >= this.config.limits.guestConnectionsPerIp) {
-				return responseError(429, "Demo capacity reached", 60_000);
+				return responseError(429, "Server capacity reached", 60_000);
 			}
 			if (status) {
 				this.store.admission.checkConnectionBudget(nowMs());
@@ -3533,7 +3533,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		this.accountUsage.noteActivity(nowMs());
 		if (this.accountUsage.stops(nowMs())) {
-			this.closePolicy(socket, attachment, 1013, "Demo account capacity reached; try later");
+			this.closePolicy(socket, attachment, 1013, "Server account capacity reached; try later");
 			return Promise.resolve();
 		}
 		if (typeof message !== "string") {
@@ -3895,7 +3895,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const protocol = errorToProtocol(error);
 		const status = protocol.name === "retry_after" ? 429 : protocol.name === "denied" ? 403 : 503;
 		const retry = protocol.data?.retry_after;
-		const message = protocol.data?.reason === "daily_budget" ? "Daily demo capacity reached" : protocol.message;
+		const message = protocol.data?.reason === "daily_budget" ? "Daily server capacity reached" : protocol.message;
 		// A 503 without its own delay still asks clients to wait, so an outage
 		// is not met with every client retrying at once.
 		const response = responseError(status, message, typeof retry === "number" ? retry * 1_000 : status === 503 ? UNAVAILABLE_RETRY_MS : undefined);
@@ -4112,7 +4112,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const guests = this.config.guestPosting ? "Guests can post under a new name each visit." : "Guests can read along.";
 		const signIn = this.passkeysOfferedTo(origin, endpoint)
 			? "**Create a passkey** to post, react, and start threads; it signs you in on your next visit too."
-			: "Passkeys work on the demo's own site; here, sign in with a bot token from `/invite-bot` there, or an invite token from an admin.";
+			: "Passkeys work on the server's own site; here, sign in with a bot token from `/invite-bot` there, or an invite token from an admin.";
 		const invites = "An admin's invite token also creates an account; add a passkey once you're in, so you can sign in again without it.";
 		return `**Apron public demo.** ${guests} ${signIn} ${invites} Bots sign in with a token their owner gets from \`/invite-bot\`.`;
 	}
@@ -4262,7 +4262,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const busy = parsed?.request.method === "auth" ? undefined : this.takeServerFrame(nowMs());
 		if (busy !== undefined) {
 			if (parsed && !isNotification(parsed.request.method, parsed.request.id)) {
-				this.fail(socket, parsed.request, { name: "retry_after", message: "Demo is busy with too many requests", data: { retry_after: busy } });
+				this.fail(socket, parsed.request, { name: "retry_after", message: "Server is busy with too many requests", data: { retry_after: busy } });
 			}
 			return;
 		}
@@ -10259,7 +10259,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}),
 		adminCommand({
 			name: "status", usageErrors: "violation",
-			forms: [{ description: "Show today's Cloudflare usage and the demo's budgets" }],
+			forms: [{ description: "Show today's Cloudflare usage and the server's budgets" }],
 			parse: noArgs,
 			audit: () => ({}),
 			run: ({ cap, runtime, socket, request, roomId }) => runtime.sendStatus(cap, socket, request, roomId),
@@ -10676,7 +10676,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.accountUsage.noteActivity(now);
 		if (this.accountUsage.stops(now)) {
 			await request.body?.cancel().catch(() => undefined);
-			return liveAnswer(503, "Demo account capacity reached", 300_000);
+			return liveAnswer(503, "Server account capacity reached", 300_000);
 		}
 		try {
 			await this.recoverLiveTexts();
@@ -10696,7 +10696,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private liveError(error: unknown): Response {
 		const protocol = errorToProtocol(error);
 		const retry = typeof protocol.data?.retry_after === "number" ? protocol.data.retry_after * 1_000 : undefined;
-		if (protocol.name === "retry_after") return liveAnswer(429, protocol.data?.reason === "daily_budget" ? "Daily demo capacity reached" : protocol.message, retry);
+		if (protocol.name === "retry_after") return liveAnswer(429, protocol.data?.reason === "daily_budget" ? "Daily server capacity reached" : protocol.message, retry);
 		// The refusal metric keeps only the error's name: these messages may name users, ids or fields (noteRefusal).
 		if (protocol.name === "denied" || protocol.name === "invalid_params" || protocol.name === "too_large") return remembered(liveAnswer(410, `This text can no longer be posted: ${protocol.message}`), protocol.name);
 		return remembered(liveAnswer(503, protocol.message, retry ?? UNAVAILABLE_RETRY_MS), protocol.name);
@@ -12001,7 +12001,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (ACCOUNT_USAGE_POLICY.monthly) lines.push("", await this.edgeStopLine());
 		lines.push(
 			"",
-			`**Demo budgets, ${budget.day}** (used / the ceiling that refuses work; ${DEGRADE_SHARE * 100}% degrades)`,
+			`**Server budgets, ${budget.day}** (used / the ceiling that refuses work; ${DEGRADE_SHARE * 100}% degrades)`,
 			"",
 			`- Foreground SQL rows read: ${share(budget.foreground_reads, limits.foregroundReadsPerDay)}`,
 			`- Foreground SQL rows written: ${share(budget.foreground_writes, limits.foregroundWritesPerDay)}`,

@@ -32,10 +32,10 @@ it('stops admission before the DO and before spending an attempt', async () => {
 	for (let i = 0; i <= ADMISSION_BUDGET.requestsPerIpMinute; i++) {
 		const response = await fetchEntry(upgrade(ip), withoutObject({ ADMISSION: 'false' }));
 		expect(response.status).toBe(503);
-		expect(await response.text()).toContain('Demo admission is closed');
+		expect(await response.text()).toContain('Server admission is closed');
 	}
 	const reopened = await fetchEntry(upgrade(ip), withoutObject());
-	expect(await reopened.text()).toContain('Demo capacity unavailable');
+	expect(await reopened.text()).toContain('Server capacity unavailable');
 });
 
 it('rejects excess attempts before requiring a DO binding and shares the two paths', async () => {
@@ -43,14 +43,14 @@ it('rejects excess attempts before requiring a DO binding and shares the two pat
 	const ip = '198.18.1.2';
 	for (let i = 0; i < ADMISSION_BUDGET.requestsPerIpMinute; i++) {
 		const response = await fetchEntry(upgrade(ip, i % 2 ? '/' : '/ws'), withoutObject());
-		expect(await response.text()).toContain('Demo capacity unavailable');
+		expect(await response.text()).toContain('Server capacity unavailable');
 	}
 	const denied = await fetchEntry(upgrade(ip), withoutObject());
 	expect(denied.status).toBe(429);
 	expect(denied.headers.get('Retry-After')).toBe(String(ADMISSION_BUDGET.workerWindowSeconds));
 	expect(await denied.text()).toContain('Connection attempts exceeded');
 	const other = await fetchEntry(upgrade('198.18.1.3'), withoutObject());
-	expect(await other.text()).toContain('Demo capacity unavailable');
+	expect(await other.text()).toContain('Server capacity unavailable');
 });
 
 it('groups IPv6 attempts by /56, ignoring supplied internal keys', async () => {
@@ -58,12 +58,12 @@ it('groups IPv6 attempts by /56, ignoring supplied internal keys', async () => {
 	for (let i = 0; i < ADMISSION_BUDGET.requestsPerIpMinute; i++) {
 		const request = upgrade(`2001:db8:feed:1234::${i + 1}`);
 		request.headers.set('X-Apron-Trusted-IP-Key', `forged-${i}`);
-		expect(await (await fetchEntry(request, withoutObject())).text()).toContain('Demo capacity unavailable');
+		expect(await (await fetchEntry(request, withoutObject())).text()).toContain('Server capacity unavailable');
 	}
 	expect((await fetchEntry(upgrade('2001:db8:feed:1234::ffff'), withoutObject())).status).toBe(429);
 	// Another /64 of the same /56 shares the limit; another /56 does not.
 	expect((await fetchEntry(upgrade('2001:db8:feed:12ff::1'), withoutObject())).status).toBe(429);
-	expect(await (await fetchEntry(upgrade('2001:db8:feed:1334::1'), withoutObject())).text()).toContain('Demo capacity unavailable');
+	expect(await (await fetchEntry(upgrade('2001:db8:feed:1334::1'), withoutObject())).text()).toContain('Server capacity unavailable');
 });
 
 it('limits a native IPv6 /48 across its /56s', async () => {
@@ -74,13 +74,13 @@ it('limits a native IPv6 /48 across its /56s', async () => {
 	for (let subnet = 0; sent < perPrefix; subnet++) {
 		for (let i = 0; i < perAddress && sent < perPrefix; i++, sent++) {
 			const response = await fetchEntry(upgrade(`2001:db8:cafe:${(subnet * 0x100).toString(16)}::${i + 1}`), withoutObject());
-			expect(await response.text()).toContain('Demo capacity unavailable');
+			expect(await response.text()).toContain('Server capacity unavailable');
 		}
 	}
 	const denied = await fetchEntry(upgrade('2001:db8:cafe:ffff::1'), withoutObject());
 	expect(denied.status).toBe(429);
 	expect(denied.headers.get('Retry-After')).toBe(String(ADMISSION_BUDGET.workerWindowSeconds));
-	expect(await (await fetchEntry(upgrade('2001:db8:cafd::1'), withoutObject())).text()).toContain('Demo capacity unavailable');
+	expect(await (await fetchEntry(upgrade('2001:db8:cafd::1'), withoutObject())).text()).toContain('Server capacity unavailable');
 });
 
 it('stops passing attempts to the Durable Object past the location limit', async () => {
@@ -96,19 +96,19 @@ it('stops passing attempts to the Durable Object past the location limit', async
 	} } as unknown as RateLimit;
 	for (let i = 0; i < before; i++) {
 		const response = await fetchEntry(upgrade(`198.19.${Math.floor(i / 250)}.${(i % 250) + 1}`), withoutObject({ LOCATION_ATTEMPTS }));
-		expect(await response.text()).toContain('Demo capacity unavailable');
+		expect(await response.text()).toContain('Server capacity unavailable');
 	}
 	const busy = await fetchEntry(upgrade('198.19.200.1'), withoutObject({ LOCATION_ATTEMPTS }));
 	expect(busy.status).toBe(503);
 	expect(busy.headers.get('Retry-After')).toBe(String(ADMISSION_BUDGET.workerWindowSeconds));
-	expect(await busy.text()).toContain('Demo is busy');
+	expect(await busy.text()).toContain('Server is busy');
 });
 
 it('fails closed when a limiter binding is missing', async () => {
 	for (const missing of ['CONNECTION_ATTEMPTS', 'PREFIX_ATTEMPTS', 'LOCATION_ATTEMPTS']) {
 		const response = await fetchEntry(upgrade('198.18.1.4'), withoutObject({ [missing]: undefined }));
 		expect(response.status).toBe(503);
-		expect(await response.text()).toContain('Demo admission unavailable');
+		expect(await response.text()).toContain('Server admission unavailable');
 	}
 });
 
@@ -118,7 +118,7 @@ it('rejects malformed upgrades without consuming valid connection attempts', asy
 		const invalid = new Request('https://demo.test/ws', { headers: { 'CF-Connecting-IP': ip } });
 		expect((await fetchEntry(invalid, withoutObject())).status).toBe(400);
 	}
-	expect(await (await fetchEntry(upgrade(ip), withoutObject())).text()).toContain('Demo capacity unavailable');
+	expect(await (await fetchEntry(upgrade(ip), withoutObject())).text()).toContain('Server capacity unavailable');
 });
 
 it('refuses at the entry Worker for 30 seconds after the object says it is full, sparing it the retries', async () => {
@@ -126,7 +126,7 @@ it('refuses at the entry Worker for 30 seconds after the object says it is full,
 	let calls = 0;
 	const full = { getByName: () => ({ fetch: async () => {
 		calls += 1;
-		return new Response(JSON.stringify({ error: 'Demo capacity reached' }), { status: 429, headers: { 'Apron-Server-Full': '1', 'Retry-After': '200' } });
+		return new Response(JSON.stringify({ error: 'Server capacity reached' }), { status: 429, headers: { 'Apron-Server-Full': '1', 'Retry-After': '200' } });
 	} }) };
 	const first = await fetchEntry(upgrade('198.18.9.1'), withoutObject({ DEMO: full as never }));
 	expect(first.status).toBe(429);

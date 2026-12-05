@@ -27,7 +27,7 @@ describe('RefusalMeter', () => {
 		refusals.note('error', 'retry_after', 'history', 0);
 		refusals.note('error', 'retry_after', 'message', 0);
 		refusals.note('close', '1008 Frame rate limit reached', '', 0);
-		refusals.note('http', '429 Demo capacity reached', 'upgrade', 0);
+		refusals.note('http', '429 Server capacity reached', 'upgrade', 0);
 		expect(written.map(([, , , count]) => count)).toEqual([1, 1, 1, 1]);
 	});
 

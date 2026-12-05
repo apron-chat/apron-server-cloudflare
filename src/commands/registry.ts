@@ -450,7 +450,7 @@ export async function dispatchCommand<C extends ScopeBase>(
 	const name = words[0];
 	const command = table.find(name, ctx.runtime);
 	if (!command) {
-		const message = line.startsWith("/") ? `Unknown command /${name}; try /help` : "A command starts with /; try /help";
+		const message = line.startsWith("/") ? `Unknown command /${name}; try /help` : "Commands start with /; try /help";
 		host.fail({ name: "invalid_params", message: message.slice(0, 200) });
 		return;
 	}

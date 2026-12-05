@@ -523,7 +523,7 @@ export class BudgetLedger {
           foreground_write_limit: limits.foregroundWritesPerDay,
           total_read_limit: limits.sqlReadsPerDay, total_write_limit: limits.sqlWritesPerDay }));
       }
-      throw new StoreError("retry_after", maintenance ? "Maintenance budget exhausted" : "Demo capacity reached", {
+      throw new StoreError("retry_after", maintenance ? "Maintenance budget exhausted" : "Server capacity reached", {
         retryAfterMs: untilNextDay(at),
         data: { reason: "daily_budget" },
       });

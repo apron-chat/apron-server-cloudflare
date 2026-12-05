@@ -248,7 +248,7 @@ export class AdmissionModule {
 
   reserveConnection(input: { ipKey: string; now: number }): void {
     this.core.ensureReady();
-    if (!this.core.config.admissionEnabled) throw new StoreError("denied", "Demo admission is closed");
+    if (!this.core.config.admissionEnabled) throw new StoreError("denied", "Server admission is closed");
     this.core.reserved("reserveConnection", { reads: 64, writes: 32, admissions: 1 }, false, input.now, (sql) => {
       const now = this.core.effectiveNow(input.now);
       sql.transaction(() => {

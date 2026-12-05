@@ -669,7 +669,7 @@ it('limits the frames the whole server processes in a minute without closing soc
 		}
 		const busy = (await request(peer, 'busy', 'me', {})).error;
 		expect(busy.code).toBe(-32002);
-		expect(busy.message).toBe('Demo is busy with too many requests');
+		expect(busy.message).toBe('Server is busy with too many requests');
 		// A frame limit holds back everything, so it names no category (`ext:limits`).
 		expect(busy.data).toEqual({ retry_after: busy.data.retry_after });
 		expect(busy.data.retry_after).toBeGreaterThan(0);
@@ -1148,7 +1148,7 @@ it('speaks protocol v11: a sign-in welcome, no email sign-in, and ~private notic
 		expect(welcome.params.from).toEqual({ user_id: '~private', name: 'System message to you' });
 		const other = (await greeting(bot)).server.params;
 		expect(other.auth).toEqual(['token', 'guest']);
-		expect(other.welcome).toMatch(/Passkeys work on the demo's own site/);
+		expect(other.welcome).toMatch(/Passkeys work on the server's own site/);
 	} finally { withPasskeys.close(); bot.close(); }
 });
 

@@ -1176,7 +1176,7 @@ export class SqliteStore {
   checkConnectionBudget(now = this.clock.now()): void {
     this.ensureReady();
     this.assertAccounting();
-    if (!this.config.admissionEnabled) throw new StoreError("denied", "Demo admission is closed");
+    if (!this.config.admissionEnabled) throw new StoreError("denied", "Server admission is closed");
     this.ledger.checkConnection(Math.max(Math.trunc(now), this.lastEffectiveMs));
   }
 
@@ -1546,7 +1546,7 @@ export class SqliteStore {
       this.scheduledAlarmAt = undefined;
       this.alarmChanged = true;
     }
-    return new StoreError("retry_after", "Demo capacity reached", { retryAfterMs: PRESSURE_CLEANUP_RETRY_MS });
+    return new StoreError("retry_after", "Server capacity reached", { retryAfterMs: PRESSURE_CLEANUP_RETRY_MS });
   }
 
   /** Whether a refusal at the storage watermark needs the alarm brought forward; clears the flag. */
@@ -1559,7 +1559,7 @@ export class SqliteStore {
   private assertStorageTarget(): void {
     const size = this.databaseSize();
     if (size === null || size > this.config.storageHardTargetBytes) {
-      throw new StoreError("retry_after", "Demo capacity reached", { retryAfterMs: this.config.cleanupIntervalMs });
+      throw new StoreError("retry_after", "Server capacity reached", { retryAfterMs: this.config.cleanupIntervalMs });
     }
   }
 
@@ -3134,7 +3134,7 @@ export class SqliteStore {
       return rows[0];
     }
     if (this.metaNumber("principal_limit_count") >= this.config.principalLimitCap) {
-      throw new StoreError("retry_after", "Demo capacity reached", { retryAfterMs: 60_000 });
+      throw new StoreError("retry_after", "Server capacity reached", { retryAfterMs: 60_000 });
     }
     this.ensureGrowthCapacity(4096);
     const day = dayFor(now);
@@ -3979,7 +3979,7 @@ export class SqliteStore {
     if (options.self !== undefined && messageId === options.self) throw new StoreError("invalid_params", `${field} cannot refer to the message itself`);
     if (messageId !== options.unchanged) {
       const target = this.visibleMessage(messageId, options.viewer, floor) ?? this.olderTarget(messageId, options.viewer, options.older);
-      if (!target) throw new StoreError("invalid_params", `${field} is outside this server's message window`);
+      if (!target) throw new StoreError("invalid_params", `${field} refers to a message that is unknown or no longer kept`);
       if (isPrivateRoomId(target.room_id) && target.room_id !== options.roomId) throw new StoreError("denied", `${field} refers to a message in a private room. Replies must be kept in the same private room`);
     }
     return messageId;
@@ -4072,7 +4072,7 @@ export class SqliteStore {
     const messageIdParam = params.message_id;
     if (messageIdParam !== undefined && typeof messageIdParam !== "string") throw new StoreError("invalid_params", "message_id must be a string");
     const current = messageIdParam === undefined ? null : this.visibleMessage(ensureText(messageIdParam, "message_id", 256), input.userId, floor);
-    if (messageIdParam !== undefined && !current) throw new StoreError("invalid_params", "Message is outside this server's message window");
+    if (messageIdParam !== undefined && !current) throw new StoreError("invalid_params", "message_id refers to a message that is unknown or no longer kept");
     const previous = current ? parseJson<MessageSnapshot>(current.snapshot_json) : null;
     // A save of someone else's message in its own room may change only the
     // text that its sender shares with the users it mentions (ext:editors).
@@ -4471,7 +4471,7 @@ export class SqliteStore {
     if (typeof messageIdParam !== "string" || messageIdParam.length === 0) throw new StoreError("invalid_params", "message_id must be a non-empty string");
     const emojis = must(this.content.emojis(params.emojis));
     const message = this.visibleMessage(ensureText(messageIdParam, "message_id", 256), input.userId, floor);
-    if (!message) throw new StoreError("invalid_params", "Message is outside this server's message window");
+    if (!message) throw new StoreError("invalid_params", "message_id refers to a message that is unknown or no longer kept");
     const snapshot = parseJson<MessageSnapshot>(message.snapshot_json);
     // Clients hide a tombstone's reactions; the demo stores no new ones.
     if (snapshot.deleted === true && emojis.length) throw new StoreError("denied", "You cannot react to a deleted message");

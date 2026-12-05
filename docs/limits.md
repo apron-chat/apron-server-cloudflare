@@ -61,14 +61,14 @@ A limit can reach a client in four ways:
 | Status | `error` | Limit | Retry-After | Usual cause |
 | ---: | --- | --- | ---: | --- |
 | 429 | Connection attempts exceeded | 60 upgrade attempts a minute per address (IPv6 grouped by /56), 180 per IPv6 /48 | 60 | A reconnect loop without backoff. Probes and refused attempts count too. |
-| 503 | Demo is busy; try again shortly | 1,000 attempts a minute from everyone at one Cloudflare location | 60 | Other clients, or many of yours, near the same location. |
-| 429 | Demo capacity reached (with `Apron-Server-Full: 1`) | 500 open sockets on the server | 120 to 300, at random | The server is full. The entry Worker then refuses by itself for 30 seconds, so retries cost the server nothing; wait the `Retry-After` before retrying. |
-| 429 | Demo capacity reached | 32 open sockets per address; 24 per address that are not signed in to an account (guests and sockets still authenticating) | 60 | Sockets left open: extra tabs, hot reload, reconnect that never closes the old socket. |
+| 503 | Server is busy; try again shortly | 1,000 attempts a minute from everyone at one Cloudflare location | 60 | Other clients, or many of yours, near the same location. |
+| 429 | Server capacity reached (with `Apron-Server-Full: 1`) | 500 open sockets on the server | 120 to 300, at random | The server is full. The entry Worker then refuses by itself for 30 seconds, so retries cost the server nothing; wait the `Retry-After` before retrying. |
+| 429 | Server capacity reached | 32 open sockets per address; 24 per address that are not signed in to an account (guests and sockets still authenticating) | 60 | Sockets left open: extra tabs, hot reload, reconnect that never closes the old socket. |
 | 429 | Connection admission limit reached | 30 admitted connections a minute per address; 300,000 a day on the server | the bucket's wait, or until UTC midnight | Reconnecting on every error or page view. A passkey sign-in on a fresh page uses up to three admissions (guest, sign-in, signed-in reconnect). |
-| 429 | Daily demo capacity reached / Daily frame budget exhausted | The server's daily SQL or frame budget | until the next day | The whole demo is used up for the day. |
-| 503 | Demo account capacity reached | The Cloudflare account's usage stop | 300 | Same; the operator's account passed its bill cap. |
+| 429 | Daily server capacity reached / Daily frame budget exhausted | The server's daily SQL or frame budget | until the next day | The whole demo is used up for the day. |
+| 503 | Server account capacity reached | The Cloudflare account's usage stop | 300 | Same; the operator's account passed its bill cap. |
 | 503 | Server paused: unusual traffic; try later (with `Apron-Server-Paused`) | The attack pause | the hold left, up to 4 hours (5 minutes at most when the entry Worker answers for it) | Not your client: a flood of traffic. Open sockets close with 1013 and the same reason. |
-| 503 | Demo admission is closed | Operator switch | none | Maintenance or an incident. |
+| 503 | Server admission is closed | Operator switch | none | Maintenance or an incident. |
 | 503 | Server unavailable; try again shortly | Platform failure | 60 | Not your client. |
 | 403 | Origin not allowed | `ALLOWED_ORIGINS` (the demo allows any) | none | Only on a deployment that restricts origins. |
 | 400 | WebSocket upgrade required | Only `GET /` or `GET /ws` with `Upgrade: websocket`, or the probe | none | A plain HTTP request. A non-`GET` gets 405 "Method not allowed", and a handshake with a body 400 "WebSocket upgrade must not contain a body". |
@@ -93,7 +93,7 @@ still holds a slot until it goes stale; see
 | 1011 | Delivery failed / Delivery interrupted; reconnect to recover | The server could not deliver to the socket | Reconnect with backoff, then fetch history to catch up. |
 | 1011 | Connection state too large; reconnect | This connection's state (its rooms, unwritten read cursors, waiting status changes) outgrew what a connection may hold; only this connection is closed | Reconnect with backoff, then fetch history to catch up. |
 | 1013 | Frame rate limit reached | More than 480 frames a minute from your address, all connections together. Each connection reserves frames 10 at a time, so many short-lived connections spend this fast | Back off; fewer connections. |
-| 1013 | Demo account capacity reached; try later | The Cloudflare account's usage reached its stop line | Back off for minutes, not seconds. |
+| 1013 | Server account capacity reached; try later | The Cloudflare account's usage reached its stop line | Back off for minutes, not seconds. |
 | 1013 | Server paused: unusual traffic; try later | The attack pause | Back off for ten minutes or more. |
 | 4000 | Idle guest connection closed to make room; reconnect when you're back | A guest connection whose client sent `status` `idle` 10 minutes or more ago, with no frame since, closed when the full server needs its slot (never twice in 10 minutes for the same address's newcomer) | Reconnect when the user returns to the tab, not at once. |
 
@@ -172,7 +172,7 @@ storage cannot be edited, reacted to or replied to.
 
 ### Server-wide spikes
 
-"Demo is busy with too many requests" (`retry_after`) means the whole server
+"Server is busy with too many requests" (`retry_after`) means the whole server
 passed 5,000 frames in a minute. The socket stays open. Notifications sent
 meanwhile are dropped without a reply.
 
@@ -254,7 +254,7 @@ Both ways share these limits:
 | Readers of one text at once | 200 | `GET` 429 with `Retry-After: 10`, marked `Apron-Live-Refused: readers` (an ended text's 404, `ended`) |
 | Readers from one address, every live text together, at once | 16 | `GET` 429 "Too many live text readers from your address" with `Retry-After: 10` (not marked: it is that address's own) |
 | Readers of every live text together, at once | 400 | `GET` 429 "Live text has as many readers as the server allows" with `Retry-After: 10`, marked `readers` |
-| Reads of live texts from one Cloudflare location | 1,000 a minute, apart from connection attempts | `GET` 503 "Demo is busy; try again shortly" with `Retry-After: 60` |
+| Reads of live texts from one Cloudflare location | 1,000 a minute, apart from connection attempts | `GET` 503 "Server is busy; try again shortly" with `Retry-After: 60` |
 
 Every one of these limits is server-wide policy: `retry_after` refusals carry
 no `ext.limits` category, since none of them counts every request of a row.

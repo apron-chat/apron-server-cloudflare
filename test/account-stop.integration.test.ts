@@ -54,7 +54,7 @@ it('keeps a saved account-usage stop across a wake, refusing new connections', a
 	const response = await stub.fetch('https://demo.test/ws', { headers: { ...headers, Upgrade: 'websocket' } });
 	expect(response.status).toBe(503);
 	expect(response.headers.get('Retry-After')).toBe('300');
-	expect(await response.json()).toEqual({ error: 'Demo account capacity reached' });
+	expect(await response.json()).toEqual({ error: 'Server account capacity reached' });
 });
 
 it('closes a socket on its next frame once the account-usage stop holds', async () => {
@@ -64,7 +64,7 @@ it('closes a socket on its next frame once the account-usage stop holds', async 
 		(instance as unknown as { accountUsage: AccountUsageMonitor }).accountUsage.restore(stopSnapshot());
 	});
 	peer.socket.send(JSON.stringify({ id: 'after-stop', method: 'auth', params: { scheme: 'guest' } }));
-	expect(await peer.closed).toEqual({ code: 1013, reason: 'Demo account capacity reached; try later' });
+	expect(await peer.closed).toEqual({ code: 1013, reason: 'Server account capacity reached; try later' });
 });
 
 it('keeps every socket open when the daily frame budget runs out, refusing requests until the reset and telling the user once', async () => {

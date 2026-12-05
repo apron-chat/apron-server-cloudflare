@@ -1898,7 +1898,7 @@ describe('seen is written at most once in SEEN_WRITE_GRANULARITY_MS', () => {
 		});
 	}
 
-	const refused = () => new StoreError('retry_after', 'Demo capacity reached', { retryAfterMs: 60_000 });
+	const refused = () => new StoreError('retry_after', 'Server capacity reached', { retryAfterMs: 60_000 });
 
 	it('writes once when several tabs close together, each handled as the last, and tells one seen, the one listed', async () => {
 		const watcher = await signedIn(unique('watcher'));
