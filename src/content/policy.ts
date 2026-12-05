@@ -67,7 +67,7 @@ export function contentPolicy(limits: ContentLimits): ContentPolicy {
 			delete value.body;
 			delete value.ext;
 		} else {
-			if (value.body === undefined) return refuse("invalid_params", "New message needs a body");
+			if (value.body === undefined) return refuse("invalid_params", "Message record needs a body");
 			const body = normalizeBody(value.body, limits);
 			if (!body.ok) return body;
 			if (isEmptyBody(body.value)) return refuse("invalid_params", "Message needs text or embeds");

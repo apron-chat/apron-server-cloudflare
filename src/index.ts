@@ -788,7 +788,7 @@ function emojiArgs(words: readonly string[], body: Readonly<Record<string, unkno
 	}
 	const key = args[1];
 	if (!isEmojiKey(key) || key.length - 2 > MAX_EMOJI_NAME_CHARS) {
-		throw usageError(`A custom emoji is written :name:, with a name of 1 to ${MAX_EMOJI_NAME_CHARS} letters, digits, _, + or -`);
+		throw usageError(`Custom emoji are written :name:, with a name of 1 to ${MAX_EMOJI_NAME_CHARS} letters, digits, _, + or -`);
 	}
 	if (action === "add" && !oneUploadEmbed(body.embeds)) throw usageError(`Attach one image to /emoji add ${key} as an upload embed`);
 	return { action, key };
@@ -816,8 +816,8 @@ function serverArgs(line: string, body: Readonly<Record<string, unknown>>, limit
 		return { field: "avatar", upload: embeds.length > 0 };
 	}
 	if (chosen !== "title" && chosen !== "description") throw usageError(`Usage: ${usage}`);
-	if (chosen === "title" && !validServerTitle(value, limits)) throw usageError(`A server title is one line of at most ${limits.maxNameCodePoints} characters`);
-	if (chosen === "description" && !validServerDescription(value)) throw usageError(`A server description is CommonMark of at most ${MAX_SERVER_DESCRIPTION_BYTES} bytes`);
+	if (chosen === "title" && !validServerTitle(value, limits)) throw usageError(`Server title must be one line of at most ${limits.maxNameCodePoints} characters`);
+	if (chosen === "description" && !validServerDescription(value)) throw usageError(`Server description must be CommonMark of at most ${MAX_SERVER_DESCRIPTION_BYTES} bytes`);
 	return value ? { field: chosen, value } : { field: chosen };
 }
 
@@ -2522,7 +2522,7 @@ async function handleUploadWrite(request: Request, env: Env, token: string): Pro
 	if (declared && !kept.includes(declared)) return answer(415, refusal);
 	const length = Number(request.headers.get("Content-Length") ?? NaN);
 	if (!Number.isSafeInteger(length) || length <= 0) return answer(411, "Content-Length is required");
-	if (length > grant.maxBytes) return answer(413, `An upload here is at most ${grant.maxBytes} bytes`);
+	if (length > grant.maxBytes) return answer(413, `Uploads here are at most ${grant.maxBytes} bytes`);
 	const stub = env.DEMO.getByName(OBJECT_NAME);
 	try {
 		const claimed = await stub.claimUpload(grant.key);
@@ -2539,9 +2539,9 @@ async function handleUploadWrite(request: Request, env: Env, token: string): Pro
 	try {
 		body = new Uint8Array(await request.arrayBuffer());
 	} catch {
-		return fail(400, "The upload was interrupted");
+		return fail(400, "Upload was interrupted");
 	}
-	if (body.byteLength !== length || body.byteLength > grant.maxBytes) return fail(400, "The body does not match its Content-Length");
+	if (body.byteLength !== length || body.byteLength > grant.maxBytes) return fail(400, "Body does not match its Content-Length");
 	// Declared Markdown is kept only as text, whatever its first bytes look like ("GIF89a is…").
 	const sniffed = text && declared === "text/markdown" ? sniffText(body) : sniffImage(body) ?? (attachment ? sniffAudio(body) ?? (text ? sniffText(body) : null) : null);
 	if (!sniffed) return fail(415, refusal);
@@ -11386,7 +11386,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		assertAdmin(cap);
 		if (userId === attachment.userId) throw { name: "denied", message: "You can't /invite-reset yourself" } satisfies ProtocolError;
 		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only" } satisfies ProtocolError;
-		if (isBotId(userId)) throw { name: "denied", message: "Bots must sign in with their token (replace it by running /invite-bot again)" } satisfies ProtocolError;
+		if (isBotId(userId)) throw { name: "denied", message: "Bots must sign in with their token (their owner replaces it by running /invite-bot again)" } satisfies ProtocolError;
 		if (!this.store.accounts.exists(userId)) throw { name: "invalid_params", message: `${userId} is not a user here`.slice(0, 200) } satisfies ProtocolError;
 		const token = INVITE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);

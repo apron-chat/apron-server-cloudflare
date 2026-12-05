@@ -60,9 +60,9 @@ export function requiredUserId(word: string | undefined, usage: string): UserIdA
 
 /** A `user_id` an admin may issue: `admin` is taken (it is no passkey user's to take), and the rest must be of issuableShape. */
 export function issuableUserId(userId: string): IssuableUserId {
-	if (userId === ADMIN_USER_ID) throw usageError(`The user_id ${userId} is taken`);
+	if (userId === ADMIN_USER_ID) throw usageError(`user_id ${userId} is taken`);
 	if (!issuableShape(userId)) {
-		throw usageError("A user_id is 1 to 64 letters, digits, _ or -, starting with a letter or digit, ending with a letter, digit or _, and not guest_ or bot_");
+		throw usageError("user_id must be 1 to 64 letters, digits, _ or -, starting with a letter or digit, ending with a letter, digit or _, and not guest_ or bot_");
 	}
 	return userId as IssuableUserId;
 }

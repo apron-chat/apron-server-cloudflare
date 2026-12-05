@@ -1138,8 +1138,8 @@ describe('owner controls', () => {
 			const { peer: bot, botId } = await botOf(owner);
 			try {
 				// Neither an owner's bot nor a /role bot runs owner commands, so neither registers for another account.
-				expect((await command(bot, 'bot', '/webhook add https://bot.example/bot')).frame.error).toMatchObject({ code: -32001, message: "A bot can't use /webhook" });
-				expect((await command(role.peer, 'role', '/webhook add https://bot.example/role')).frame.error).toMatchObject({ code: -32001, message: "A bot can't use /webhook" });
+				expect((await command(bot, 'bot', '/webhook add https://bot.example/bot')).frame.error).toMatchObject({ code: -32001, message: "Bots can't use /webhook" });
+				expect((await command(role.peer, 'role', '/webhook add https://bot.example/role')).frame.error).toMatchObject({ code: -32001, message: "Bots can't use /webhook" });
 			} finally { bot.close(); }
 			endpoint();
 			// At most WEBHOOK_LIMITS.perUser for the bot: the next url is refused, as push_register's would be.

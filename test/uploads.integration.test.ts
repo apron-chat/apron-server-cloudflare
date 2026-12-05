@@ -768,7 +768,7 @@ describe('uploads end to end', () => {
 			for (const name of ['/avatar', '/embed-append', '/embed-terminal']) expect(listed).toContain(`\`${name}`);
 			for (const name of ['/invite-bot', '/invite-device', '/passkeys']) expect(listed).not.toContain(`\`${name}`);
 			for (const text of ['/invite-bot', '/invite-device add laptop', '/passkeys']) {
-				expect((await request(bot, `deny-${text}`, 'command', { body: { text } })).error).toMatchObject({ code: -32001, message: `A bot can't use /${text.slice(1).split(' ')[0]}` });
+				expect((await request(bot, `deny-${text}`, 'command', { body: { text } })).error).toMatchObject({ code: -32001, message: `Bots can't use /${text.slice(1).split(' ')[0]}` });
 			}
 
 			// Its avatar is set like anyone's, and its owner sees it.

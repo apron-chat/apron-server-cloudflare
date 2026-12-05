@@ -1416,7 +1416,7 @@ export class SqliteStore {
    */
   private assertNotDegraded(feature: string, now: number): void {
     if (!this.degraded(now)) return;
-    throw new StoreError("retry_after", `${feature} is off until the daily reset while the server is busy`, {
+    throw new StoreError("retry_after", `${feature} is off while the server is busy`, {
       retryAfterMs: Math.max(1_000, 86_400_000 - (now % 86_400_000)),
       data: { reason: DEGRADED },
     });
@@ -2527,7 +2527,7 @@ export class SqliteStore {
         cap + 1,
       )[0]?.count);
       if (count > cap) {
-        throw new StoreError("retry_after", "History is too large to scan until the next cleanup", { retryAfterMs: this.config.cleanupIntervalMs });
+        throw new StoreError("retry_after", "History is too large to scan", { retryAfterMs: this.config.cleanupIntervalMs });
       }
       return count;
     }, unchecked);
@@ -4104,7 +4104,7 @@ export class SqliteStore {
     });
     let body: Record<string, unknown> | undefined;
     if (!deleted) {
-      if (params.body === undefined) throw new StoreError("invalid_params", "New message needs a body");
+      if (params.body === undefined) throw new StoreError("invalid_params", current ? "Message edit needs a body" : "New message needs a body");
       // An editor's save keeps every other field of the body.
       body = editor ? must(this.content.sharedText(previous!.body, params.body)) : must(this.content.body(params.body));
       // Emptied, a message whose last embed then fails or ends with nothing is a tombstone (rewriteEmbed): only its sender deletes it.
@@ -4551,7 +4551,7 @@ export class SqliteStore {
     // deployment's privateRooms is always positive (loadConfig), so only tests use it.
     if (makePrivate && this.config.maxPrivateRooms === 0) throw new StoreError("unsupported", "Private rooms are not supported on this server");
     if (makePrivate && !registered) throw new StoreError("denied", "Sign in to start a private room");
-    if (makePrivate && params.parent_room_id !== undefined) throw new StoreError("denied", "Private rooms cannot be threads on this demo");
+    if (makePrivate && params.parent_room_id !== undefined) throw new StoreError("denied", "Private rooms cannot be threads on this server");
     const titleParam = params.title;
     if (titleParam !== undefined && typeof titleParam !== "string") throw new StoreError("invalid_params", "title must be a string");
     const descriptionParam = params.description;
@@ -4607,8 +4607,8 @@ export class SqliteStore {
         if (typeof parentId !== "string" || parentId.length === 0) throw new StoreError("invalid_params", "parent_room_id must be a non-empty string");
         const parent = this.visibleRoomRow(parentId, input.userId);
         if (!parent) throw new StoreError("invalid_params", "Unknown parent_room_id");
-        if (parent.parent_room_id !== null) throw new StoreError("denied", "Threads cannot be nested on this demo");
-        if (isPrivateRoomId(parentId)) throw new StoreError("denied", "Private rooms cannot have threads on this demo");
+        if (parent.parent_room_id !== null) throw new StoreError("denied", "Threads cannot be nested on this server");
+        if (isPrivateRoomId(parentId)) throw new StoreError("denied", "Private rooms cannot have threads on this server");
         parentRoomId = parentId;
         // So one account cannot take every slot: the threads a registered user
         // started within roomCreationWindowMs. A user holding any role (one an

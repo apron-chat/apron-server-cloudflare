@@ -50,9 +50,9 @@ export function refusalMessage(refusal: HistoryRefusal): string {
 		case "cycle":
 			return "History upkeep is running; try again in a moment";
 		case "rewrite":
-			return "A purge or rename is running; try again in a moment";
+			return "Purge or rename is running; try again in a moment";
 		case "job":
-			return refusal.job === "import" ? "A history import is running; try again when it ends" : "Another history export or import is running; try again when it ends";
+			return refusal.job === "import" ? "History import is running; try again when it ends" : "Another history export or import is running; try again when it ends";
 	}
 }
 

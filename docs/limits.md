@@ -308,7 +308,7 @@ first.
 | Private rooms a user has started in 30 days / is a member of | 5 / 20 |
 | Private rooms started on the server in 30 days | 100 |
 | Rooms a user is a member of | 1,000 |
-| Users with a reaction on one message ("reaction limit reached for this message") | 32 |
+| Users with a reaction on one message ("This message has as many reactions as it can hold") | 32 |
 | Emoji in one user's reaction set on one message | 8 |
 | Room mutes per user | 100 |
 | Webhooks per bot / on the server | 2 / 32 |
