@@ -23,7 +23,7 @@ import { PushModule } from "./push";
 import { WebhooksModule } from "./webhooks";
 import type {
   AccountingGuard, Broadcast, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
-  MessageSnapshot, MutationMethod, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
+  MessageSnapshot, MutationMethod, OlderReference, OlderReferenceQuery, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
   StoreMutationResult, Tier,
 } from "./types";
 import {
@@ -3966,9 +3966,11 @@ export class SqliteStore {
    * `viewer` may see; a save that resubmits its current reference unchanged
    * is accepted even after the target has expired, so old replies remain
    * editable. A message in a private room is answered only in that room
-   * (`roomId`), so a reply elsewhere never points into it.
+   * (`roomId`), so a reply elsewhere never points into it. One that has left
+   * this SQLite for a tier below, where the runtime found it as `history`
+   * serves it (`older`, Messages.needsOlderReference), is retained too.
    */
-  private messageReference(value: unknown, field: string, floor: number, options: { viewer: string; roomId: string; self?: string; unchanged?: string }): string | undefined {
+  private messageReference(value: unknown, field: string, floor: number, options: { viewer: string; roomId: string; self?: string; unchanged?: string; older?: OlderReference }): string | undefined {
     if (value === undefined) return undefined;
     if (!isPlainObject(value) || typeof value.message_id !== "string" || value.message_id.length === 0) {
       throw new StoreError("invalid_params", `${field}.message_id must be a non-empty string`);
@@ -3976,11 +3978,35 @@ export class SqliteStore {
     const messageId = ensureText(value.message_id, `${field}.message_id`, 256);
     if (options.self !== undefined && messageId === options.self) throw new StoreError("invalid_params", `${field} cannot name the message itself`);
     if (messageId !== options.unchanged) {
-      const target = this.visibleMessage(messageId, options.viewer, floor);
+      const target = this.visibleMessage(messageId, options.viewer, floor) ?? this.olderTarget(messageId, options.viewer, options.older);
       if (!target) throw new StoreError("invalid_params", `${field} names an unknown or expired message`);
       if (isPrivateRoomId(target.room_id) && target.room_id !== options.roomId) throw new StoreError("denied", `${field} names a message in a private room; reply there instead`);
     }
     return messageId;
+  }
+
+  /**
+   * A message found below the hot floor (`older`), as a reference sees it: the room it is in, while that room is still
+   * here (a thread removed takes its messages with it) and the viewer may see it. That is the room its state names
+   * where that is still here (it may have moved since it was created), else the one its creation was logged in. A
+   * message never moves into or out of a private room, so either says whether one holds it now.
+   */
+  private olderTarget(messageId: string, viewer: string, older: OlderReference | undefined): { room_id: string } | null {
+    if (older?.message_id !== messageId) return null;
+    const now = this.messageRoom(messageId);
+    if (now === null) return null;
+    const roomId = now ?? older.room_id;
+    return this.visibleRoomRow(roomId, viewer) ? { room_id: roomId } : null;
+  }
+
+  /**
+   * The room a message is in by its state (`message_state`), whatever its records' tier: null where that room is gone
+   * (a thread removed), undefined where there is no state for it here.
+   */
+  private messageRoom(messageId: string): string | null | undefined {
+    const state = this.rawRows<{ room_id: string }>("SELECT room_id FROM message_state WHERE message_id = ? LIMIT 1", messageId)[0];
+    if (!state) return undefined;
+    return this.roomRow(state.room_id) ? state.room_id : null;
   }
 
   private allocateLogId(context: CommitContext): number {
@@ -4074,6 +4100,7 @@ export class SqliteStore {
       roomId,
       ...(typeof messageIdParam === "string" ? { self: messageIdParam } : {}),
       ...(previous?.reply_to ? { unchanged: previous.reply_to.message_id } : {}),
+      ...(input.olderReference ? { older: input.olderReference } : {}),
     });
     let body: Record<string, unknown> | undefined;
     if (!deleted) {
@@ -4311,6 +4338,65 @@ export class SqliteStore {
     this.rawExec("UPDATE message_state SET latest_log_id = ? WHERE message_id = ?", logId, message.message_id);
     this.finishCommit(context, startLogId);
     return [{ method: "message", params: clone(next) as unknown as Record<string, unknown>, rooms: [message.room_id] }];
+  }
+
+  /**
+   * Whether a post's `reply_to` needs the tiers below to check (Messages.needsOlderReference): with tiers, a message
+   * created from the published floor up to the hot floor that SQLite no longer holds, named by an account (not a guest,
+   * by policy) in a new reference: not one an edit resubmits unchanged (accepted as it is, messageReference), nor a
+   * retry of a post already accepted, nor a save the commit refuses, nor one whose room is gone (the head refuses it). Nothing read for
+   * one at or past the hot floor. A lookup below is charged as a history page is (historyAcrossTiers), to the user's
+   * and IP's history limits and the server's daily count, and is older history, which the degraded tier turns off.
+   */
+  needsOlderReference(query: OlderReferenceQuery): boolean {
+    if (!this.config.tiered || query.guest) return false;
+    // A `message_id` is the log ID it was created at (protocol §2): below the published floor, no history holds it.
+    const created = parseLogId(query.messageId);
+    if (created === undefined) return false;
+    // Most replies answer a message the head holds: at or past the hot floor, as the log state kept in memory says
+    // it is, nothing is read or reserved, and the reply costs what it did.
+    if (this.logCache && created >= this.logCache.history_floor) return false;
+    this.ensureReady();
+    const operationNow = query.now ?? this.clock.now();
+    const below = this.reserved("needsOlderReference", { reads: 24 }, false, operationNow, () => {
+      const hot = this.logState().history_floor;
+      if (created >= hot || created < this.publishedFloor() || this.currentMessage(query.messageId, hot)) return false;
+      // Its state still here, in a room gone (a thread removed takes its messages with it, removeEmptyThread): the head
+      // refuses it, with nothing read below.
+      if (this.messageRoom(query.messageId) === null) return false;
+      if (query.editing === undefined) return true;
+      // A save of a message this user can't see or that is gone, or of itself as its own reply, is refused at the
+      // commit: nothing to look up. One that keeps its reply needs none either (messageReference's `unchanged`).
+      const editing = query.editing === query.messageId ? null : this.visibleMessage(query.editing, query.userId, hot);
+      return Boolean(editing) && parseJson<MessageSnapshot>(editing!.snapshot_json).reply_to?.message_id !== query.messageId;
+    });
+    if (!below) return false;
+    // Only a lookup to make is charged: one the server's daily history count has no room for is refused, as a page is.
+    return this.reserved("needsOlderReference", { reads: 32, writes: 32, history: 1 }, false, operationNow, (unused) => {
+      const effective = this.effectiveNow(operationNow);
+      try {
+        if (query.requestId !== undefined && this.dedupRow(query.userId, query.requestId, effective)) {
+          unused.history = 1;
+          return false;
+        }
+        this.assertNotDegraded("Loading older history", operationNow);
+        this.transaction(() => {
+          this.admission.chargeEvent(this.sqlHandle, "history", `user:${query.userId}`, effective,
+            { perMinute: this.config.historyRequestsPerUserMinute, burst: this.config.historyBurstPerUser },
+            "History request limit reached",
+            { limit: this.config.historyRequestsPerUserDay, message: "Daily history limit reached" }, "read");
+          this.admission.chargeEvent(this.sqlHandle, "history", `ip:${query.ipKey}`, effective,
+            { perMinute: this.config.historyRequestsPerIpMinute, burst: this.config.historyBurstPerIp },
+            "History request limit reached",
+            { limit: this.config.historyRequestsPerIpDay, message: "Daily history limit reached for this network" }, "read");
+        });
+      } catch (error) {
+        // Nothing read below: the server-wide count goes back, as for a history page refused unmeasured.
+        unused.history = 1;
+        throw error;
+      }
+      return true;
+    });
   }
 
   /**

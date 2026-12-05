@@ -18,9 +18,9 @@ export interface Limits {
 	 * HISTORY_D1) keeps, newest first, before they go on to the cold tier or
 	 * expire. Records there stay in history but become read-only: they leave
 	 * the object's SQLite, the hot log, and history pages still serve them
-	 * from D1, but their messages can no longer be edited, reacted to or
-	 * replied to, as an expired one cannot. 0, or no binding, turns the tier
-	 * off.
+	 * from D1, but their messages can no longer be edited or reacted to, as
+	 * an expired one cannot. A post may still reply to one, found in D1 as a
+	 * history page reads it. 0, or no binding, turns the tier off.
 	 */
 	historyD1Records: number;
 	/**
