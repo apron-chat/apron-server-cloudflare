@@ -2282,7 +2282,7 @@ describe('push subscriptions in the store', () => {
 			expect(store.reads.statusInputs('moe', clock.value)).toEqual({ choice: 'invisible', muteUntil: MUTE_FOREVER, roomMutes: [{ roomId: 'general', untilMs: MUTE_FOREVER }] });
 			store.accounts.purge({ userIds: ['moe'], now: clock.value });
 			// The purged user_id is retired, and nothing of theirs is left.
-			expect(() => registerUser(store, clock, 'moe')).toThrow('identity already exists');
+			expect(() => registerUser(store, clock, 'moe')).toThrow('This account already exists');
 			expect(store.reads.statusInputs('moe', clock.value)).toEqual({ choice: 'online', roomMutes: [] });
 			expect(store.accounts.setMute({ userId: 'moe', untilMs: null, now: clock.value })).toEqual({ changed: false });
 			// Back to the defaults, the row goes.

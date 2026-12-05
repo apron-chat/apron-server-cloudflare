@@ -57,6 +57,13 @@ export class RoomCapsModule {
       : "The demo holds as many private rooms as it can; one frees up when everyone has left it";
   }
 
+  /** The refusal when the cap on public rooms and threads (maxThreads) is full. */
+  publicRoomLimitMessage(): string {
+    return this.core.config.roomCreationWindowMs > 0
+      ? `This server starts at most ${this.core.config.maxThreads} rooms and threads in ${windowDays(this.core.config.roomCreationWindowMs)}; try again later`
+      : "This server holds as many rooms and threads as it can; one frees up when everyone has left it";
+  }
+
   /**
    * `/status`: the public rooms (besides `general`) and private rooms
    * created within roomCreationWindowMs, which the caps count, and those

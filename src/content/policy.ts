@@ -48,13 +48,13 @@ export interface ContentPolicy {
 
 export function contentPolicy(limits: ContentLimits): ContentPolicy {
 	const snapshot = (value: SnapshotLike): Verdict<void> =>
-		contentBytes(value) > limits.maxSnapshotBytes ? refuse("too_large", "message snapshot is too large") : accept(undefined);
+		contentBytes(value) > limits.maxSnapshotBytes ? refuse("too_large", "The message is too large") : accept(undefined);
 	const roomFields = (fields: Record<string, unknown>): Verdict<void> =>
-		utf8Bytes(JSON.stringify(fields)) > limits.roomMetadataBytes ? refuse("too_large", "room metadata is too large") : accept(undefined);
+		utf8Bytes(JSON.stringify(fields)) > limits.roomMetadataBytes ? refuse("too_large", "The room's title, description and ext are too large") : accept(undefined);
 
 	/** A message record's value as a post would have made it, in place. */
 	const message = (value: Record<string, unknown>): Verdict<void> => {
-		if (value.deleted !== undefined && typeof value.deleted !== "boolean") return refuse("invalid_params", "deleted must be boolean");
+		if (value.deleted !== undefined && typeof value.deleted !== "boolean") return refuse("invalid_params", "deleted must be a boolean");
 		if (value.ext !== undefined && !isPlainObject(value.ext)) return refuse("invalid_params", "ext must be an object");
 		if (value.reply_to !== undefined) {
 			const reply = value.reply_to;
@@ -67,10 +67,10 @@ export function contentPolicy(limits: ContentLimits): ContentPolicy {
 			delete value.body;
 			delete value.ext;
 		} else {
-			if (value.body === undefined) return refuse("invalid_params", "message body is required");
+			if (value.body === undefined) return refuse("invalid_params", "A new message needs a body");
 			const body = normalizeBody(value.body, limits);
 			if (!body.ok) return body;
-			if (isEmptyBody(body.value)) return refuse("invalid_params", "message cannot be empty");
+			if (isEmptyBody(body.value)) return refuse("invalid_params", "A message needs text or embeds");
 			value.body = body.value;
 		}
 		return snapshot(value as SnapshotLike);
@@ -111,7 +111,7 @@ export function contentPolicy(limits: ContentLimits): ContentPolicy {
 			}
 			if (!isPlainObject(value)) return refuse("invalid_params", "record is not a JSON object");
 			// Every recorded user a client's: bare, a protocol ID, a name within the limits.
-			if (!withClientUsers(value, record.kind, limits)) return refuse("invalid_params", "record names a user no client could be");
+			if (!withClientUsers(value, record.kind, limits)) return refuse("invalid_params", "The record refers to a user that no client can be");
 			const checked = record.kind === "message" ? message(value)
 				: record.kind === "reactions" ? reactions(value)
 				: record.kind === "room" ? room(value)

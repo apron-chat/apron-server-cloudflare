@@ -169,7 +169,7 @@ describe('COMPAT_V10 on (the default)', () => {
 			expect((await subscriptionsOf(userId)).map((row) => row.url)).toEqual([kept]);
 			// v11's `triggers` that select nothing stay refused, and change nothing.
 			const refused = await request(peer, 'v11-none', 'push_register', { kind: 'webpush', url: kept, subscription_keys: keys, triggers: [] });
-			expect(refused.error).toMatchObject({ code: -32602, message: 'triggers selects no trigger this server supports for webpush' });
+			expect(refused.error).toMatchObject({ code: -32602, message: 'triggers does not select a trigger that this server supports for webpush' });
 			expect((await subscriptionsOf(userId)).map((row) => row.url)).toEqual([kept]);
 		} finally { peer.close(); other.close(); }
 	});
@@ -194,7 +194,7 @@ describe('COMPAT_V10 on (the default)', () => {
 			endpointId.value = reply.result.endpoint_id;
 			expect((await hookOf(botId, url))?.triggers).toBe(2);
 			// A webhook is a version 11 kind: a v10 wake that selects nothing is refused, naming it.
-			expect((await request(bot, 'hook-none', 'push_register', { kind: 'webhook', url, wake: ['ext:x'] })).error).toMatchObject({ code: -32602, message: 'wake selects no trigger this server supports for webhooks' });
+			expect((await request(bot, 'hook-none', 'push_register', { kind: 'webhook', url, wake: ['ext:x'] })).error).toMatchObject({ code: -32602, message: 'wake does not select a trigger that this server supports for webhooks' });
 			expect((await hookOf(botId, url))?.triggers).toBe(2);
 			expect((await request(bot, 'unregister', 'push_unregister', { url })).result).toEqual({});
 		} finally { owner.close(); bot.close(); }
@@ -270,7 +270,7 @@ describe('version 11, whatever COMPAT_V10 says', () => {
 				expect((await subscriptionsOf(userId)).map((row) => [row.url, row.wake])).toEqual([[url, ['mentions']]]);
 				for (const triggers of [[], ['joined']]) {
 					const refused = await request(peer, 'v11-none', 'push_register', { kind: 'webpush', url, subscription_keys: keys, triggers });
-					expect(refused.error, JSON.stringify(triggers)).toMatchObject({ code: -32602, message: 'triggers selects no trigger this server supports for webpush' });
+					expect(refused.error, JSON.stringify(triggers)).toMatchObject({ code: -32602, message: 'triggers does not select a trigger that this server supports for webpush' });
 				}
 				expect((await subscriptionsOf(userId)).map((row) => row.url)).toEqual([url]);
 				const pushes = capturePushes();

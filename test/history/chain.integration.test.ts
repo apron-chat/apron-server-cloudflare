@@ -287,7 +287,7 @@ it("lets a post reply to a message that left SQLite for D1, as history serves it
 		const reply = { reply_to: { message_id: String(first) } };
 
 		// The head alone refuses it, as before; the runtime finds it below, as history does.
-		expect(() => post("p", reply)).toThrow(/unknown or expired/);
+		expect(() => post("p", reply)).toThrow(/outside this server's message window/);
 		expect(needs("p", String(first))).toBe(true);
 		const found = await older("p", reply);
 		expect(found).toEqual({ message_id: String(first), room_id: "general", author_id: "p" });
@@ -315,7 +315,7 @@ it("lets a post reply to a message that left SQLite for D1, as history serves it
 		const hiddenReply = { reply_to: { message_id: hidden } };
 		const inSecret = await older("mia", { ...hiddenReply, room_id: secret });
 		expect(inSecret).toEqual({ message_id: hidden, room_id: secret, author_id: "mia" });
-		expect(() => post("p", hiddenReply, inSecret)).toThrow(/unknown or expired/);
+		expect(() => post("p", hiddenReply, inSecret)).toThrow(/outside this server's message window/);
 		expect(() => post("mia", hiddenReply, inSecret)).toThrow(/private room/);
 		expect(post("mia", { ...hiddenReply, room_id: secret }, inSecret).message?.reply_to).toEqual({ message_id: hidden });
 
@@ -449,6 +449,6 @@ it("refuses a reply to a message whose thread was removed, though its creation w
 		const reply = { room_id: "general", body: { format: "plain", text: "re" }, reply_to: { message_id: message.message_id } };
 		// Nothing is looked up for it, and what was found of its creation below wouldn't make it repliable either.
 		expect(await older("p", reply)).toBeUndefined();
-		expect(() => mutate("p", "message", reply, { message_id: message.message_id, room_id: "general", author_id: "mia" })).toThrow(/unknown or expired message/);
+		expect(() => mutate("p", "message", reply, { message_id: message.message_id, room_id: "general", author_id: "mia" })).toThrow(/outside this server's message window/);
 	});
 });

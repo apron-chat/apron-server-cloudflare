@@ -73,8 +73,8 @@ export function normalizeEmojis(value: unknown, limits: { reactionEmojisPerUser:
 	const seen = new Set<string>();
 	for (const item of value) {
 		if (typeof item !== "string" || item.length === 0) return refuse("invalid_params", "each emoji must be a non-empty string");
-		if (utf8Bytes(item) > MAX_EMOJI_BYTES) return refuse("too_large", "emoji is too long");
-		if (CONTROL.test(item)) return refuse("invalid_params", "emoji is not a single sequence");
+		if (utf8Bytes(item) > MAX_EMOJI_BYTES) return refuse("too_large", "An emoji is too long");
+		if (CONTROL.test(item)) return refuse("invalid_params", "An emoji must not contain control characters");
 		const entry = isEmojiKey(item) ? item : qualifyEmoji(item);
 		const identity = emojiIdentity(entry);
 		if (seen.has(identity)) continue;

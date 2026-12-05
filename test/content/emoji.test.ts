@@ -47,9 +47,9 @@ describe('a reaction set as kept (§4.7)', () => {
 		['not an array', '👍', 'invalid_params', 'emojis must be an array'],
 		['a non-string entry', ['👍', 1], 'invalid_params', 'each emoji must be a non-empty string'],
 		['an empty entry', [''], 'invalid_params', 'each emoji must be a non-empty string'],
-		['an entry over MAX_EMOJI_BYTES', ['a'.repeat(MAX_EMOJI_BYTES + 1)], 'too_large', 'emoji is too long'],
-		['a control character', ['👍\n'], 'invalid_params', 'emoji is not a single sequence'],
-		['DEL', ['\u007f'], 'invalid_params', 'emoji is not a single sequence'],
+		['an entry over MAX_EMOJI_BYTES', ['a'.repeat(MAX_EMOJI_BYTES + 1)], 'too_large', 'An emoji is too long'],
+		['a control character', ['👍\n'], 'invalid_params', 'An emoji must not contain control characters'],
+		['DEL', ['\u007f'], 'invalid_params', 'An emoji must not contain control characters'],
 		['more entries than the cap', ['👍', '❤', '🎉', '🚀'], 'denied', 'A reaction set holds at most 3 emoji'],
 	])('refuses %s', (_name, emojis, code, message) => {
 		expect(normalizeEmojis(emojis, limits)).toEqual({ ok: false, code, message });

@@ -92,7 +92,7 @@ still holds a slot until it goes stale; see
 | 1009 | Frame exceeds the maximum size | A frame over 32,768 UTF-8 bytes | Check sizes before sending. Text counts as it is escaped in JSON: a quote, backslash or newline takes two bytes, so a 16 KiB text of mostly those can exceed the frame. |
 | 1011 | Delivery failed / Delivery interrupted; reconnect to recover | The server could not deliver to the socket | Reconnect with backoff, then fetch history to catch up. |
 | 1011 | Connection state too large; reconnect | This connection's state (its rooms, unwritten read cursors, waiting status changes) outgrew what a connection may hold; only this connection is closed | Reconnect with backoff, then fetch history to catch up. |
-| 1013 | Frame rate limit reached | More than 480 frames a minute from your address, all connections together. Each connection reserves frames 10 at a time, so many short-lived connections spend this fast | Back off; fewer connections. |
+| 1013 | Frame rate limit reached for this network | More than 480 frames a minute from your address, all connections together. Each connection reserves frames 10 at a time, so many short-lived connections spend this fast | Back off; fewer connections. |
 | 1013 | Demo account capacity reached; try later | The Cloudflare account's usage reached its stop line | Back off for minutes, not seconds. |
 | 1013 | Server paused: unusual traffic; try later | The attack pause | Back off for ten minutes or more. |
 | 4000 | Idle guest connection closed to make room; reconnect when you're back | A guest connection whose client sent `status` `idle` 10 minutes or more ago, with no frame since, closed when the full server needs its slot (never twice in 10 minutes for the same address's newcomer) | Reconnect when the user returns to the tab, not at once. |
@@ -123,7 +123,7 @@ missed a ping, then the oldest.
 | `retry_after` "Registration limit reached for this network" / "Registration limit reached" | 20 registrations a day per address; 5,000 a day on the server. Adding a passkey and a first `/invite-bot` each count as one. | Creating test accounts from one network. |
 | `unsupported` "Passkeys are not offered to origin "https://x.example"" or "… to a connection that sends no Origin"; `denied` "Origin "https://x.example" is not configured for passkeys" or "This connection sends no Origin; …" (a passkey `finish` with a credential, or a passkey session `token`) | A passkey ceremony in the client, and the session it gives, work only from the configured origin (`https://web.apron.chat` on the demo). On the demo's host, every other client gets the passkey page in a begin's `external.url`; its bearer token resumes from any origin or none. | A third-party client on another origin, or a native client, which sends no Origin, running the ceremony itself. Use the passkey page, a guest, a bot token (`/invite-bot`) or a device token (`/invite-device`), which work from any origin or none. |
 | `denied` "Session expired; sign in with your passkey" | A passkey session lasts 30 days, renewed on a resume once half has passed; it resumes only from the origin it was made on | A stale stored token, or a token from another origin. |
-| `denied` "Identity switching requires reconnect" | One identity per connection once signed in | Calling `auth` again on a signed-in socket. Open a new connection instead. |
+| `denied` "You are already signed in; reconnect to switch accounts" | One identity per connection once signed in | Calling `auth` again on a signed-in socket. Open a new connection instead. |
 | `denied` "An account holds at most 8 passkeys" | 8 passkeys; 5 device tokens per account | Registering a new passkey on every sign-in. |
 
 Guests get a new `guest_<n>` identity on every connection, and on the demo
@@ -155,11 +155,11 @@ mutation with the **same** `id`.
 
 | Message | Limit | Notes |
 | --- | --- | --- |
-| History request already in progress (`retry_after` 1) | 1 `history` request at a time per connection | Wait for the previous page. |
+| Another history request is in progress (`retry_after` 1) | 1 `history` request at a time per connection | Wait for the previous page. |
 | Sign in to load older history (`denied`) | Guests get the newest page (with or without `before` the head), `after`, windows bounded by both, and `before` alone up to `guestHistoryDepth` (200) records back from a room's head, but not further | Scrolling further back is for accounts. |
 | History request limit reached | 20 a minute per account (burst 60); 60 a minute per address (burst 120); a guest counts only against its address | `ext.limits` `read`. |
 | Daily history limit reached / …for this network / …for the server | 3,000 a day per account; 30,000 per address; 400,000 on the server | `ext.limits` `read`. |
-| Room listing limited | 6 `room_list` a minute per account | The first `filter: "joined"` listing after each sign-in is free. Keep the list current from `room_update` rather than polling. |
+| Room listing limit reached | 6 `room_list` a minute per account | The first `filter: "joined"` listing after each sign-in is free. Keep the list current from `room_update` rather than polling. |
 
 A history page holds at most 50 records (20 by default) and 256 KiB. History
 keeps the latest 4,000 records (messages, edits, reactions and room changes) in
@@ -199,9 +199,9 @@ and time to quote to an admin. Show it like any other `~private` message.
 | --- | --- | --- |
 | `activity` typing | 10 relayed a minute per account; a `typing: 0` that ends the account's indicator still showing in that room is not counted | Dropped, with one `~private` notice per minute. Send it as a notification (no `id`), refresh it no more often than every 10 seconds or so, and let a pause run the indicator out rather than stop and restart it. |
 | `activity` `read_message_id` | 10 relayed a minute per account, apart from typing's, to its other connections and, in a private room, the other members' (read receipts); registered accounts only (a guest's is dropped, without an error) | Kept but not relayed: the account's other devices, and a private room's members, get it after their next `room_list` of joined rooms. Send it as a notification, only while signed in to an account, at most one a room every few seconds. |
-| `status` idle changes | 12 a minute per connection | `retry_after` "Idle changes limited". `idle: false` is never refused. |
-| `status` mute and `me` status changes | 6 a minute per account, together | `retry_after` "Mute changes limited" / "Status changes limited". |
-| `push_register` | 10 a minute per account, both kinds together, and an owner's `/webhook add` for their bot | `retry_after` "Push registrations limited". |
+| `status` idle changes | 12 a minute per connection | `retry_after` "Idle change limit reached". `idle: false` is never refused. |
+| `status` mute and `me` status changes | 6 a minute per account, together | `retry_after` "Mute change limit reached" / "Status change limit reached". |
+| `push_register` | 10 a minute per account, both kinds together, and an owner's `/webhook add` for their bot | `retry_after` "Push registration limit reached". |
 | `push_unregister` | `url`, or `kind` alone to remove all of the account's registrations of that kind (with both, `url` wins) | `invalid_params` "push_unregister needs url, or kind to remove all of that kind" with neither. An unknown `url`, or a kind the account holds none of, removes nothing and succeeds. |
 | Pushes for trigger `unread` (a read cursor moved in a joined room, or the unread count zeroed) | 50 a UTC day per account, apart from its 100 message pushes, and 1,000 a day for the server (Free: 200), within its 5,000; at most one a minute per account (the first at once), each with the latest read cursor of up to 4 rooms, one push a room | The latest count and each room's latest cursor wait for the next minute (at most as many rooms as can still go today, and 32); once a daily allowance is spent, none are pushed until the next UTC day. |
 
@@ -214,7 +214,7 @@ server offers `server.push.webhook`). Each limit is the server's policy
 | What | Limit | Past it |
 | --- | --- | --- |
 | Who may register | Bots only: an owner's bot, or an account with the role `bot` | `denied` "Only bots may register a webhook here". |
-| `triggers` | At least one of `mentions`, `replies`, `private`, `joined` (`records` is not offered); with `COMPAT_V10`, version 10's `wake` is taken where `triggers` is absent | `invalid_params` "triggers selects no trigger this server supports for webhooks" (naming `wake` where that was sent). The same holds for `webpush`: triggers with none of its own, `[]` included, are `invalid_params`, but for a version 10 `wake` (with `COMPAT_V10`), which removes the registration of that url ([configuration](configuration.md#version-10-clients)). |
+| `triggers` | At least one of `mentions`, `replies`, `private`, `joined` (`records` is not offered); with `COMPAT_V10`, version 10's `wake` is taken where `triggers` is absent | `invalid_params` "triggers does not select a trigger that this server supports for webhooks" (naming `wake` where that was sent). The same holds for `webpush`: triggers with none of its own, `[]` included, are `invalid_params`, but for a version 10 `wake` (with `COMPAT_V10`), which removes the registration of that url ([configuration](configuration.md#version-10-clients)). |
 | `mode` | `full` (the default) or `thin` | `invalid_params` "mode must be one of full, thin". |
 | Calls | 1,000 a UTC day per bot, 5,000 for the server, verification tries included; one at a time per webhook, at most 20 messages and 256 KiB each (past 256 KiB, `reply_to` is sent bare, then `rooms` and `users` are left out, then the records are split over several calls) | Left out, and counted in the next call's `skipped`, which counts calls (messages past the 20 waiting count one call for each 20 or part of 20). Catch up with `history`. |
 | Answer | 2xx within 30 seconds; redirects are not followed | A timeout, a failed connection, 429 or 5xx is retried after 5 and 30 seconds (a `Retry-After` of up to a minute is honoured, a longer one gives up); 3xx and other 4xx are not retried; 410 removes the registration. A call given up makes it `failing`, with why in `reason` (such as `delivery: HTTP 503 from the URL`); it is still called, and is `on` again after a success, until five are given up in a row: then it is `paused`, with that reason, until it registers again (`failing` until it is verified again) or its owner resumes it. Registering again, or a verification that passes, retries at once a call that waits for a retry. |
@@ -244,7 +244,7 @@ Both ways share these limits:
 | Live texts started per account | 3 at once, then one every 3 min 20 s; 20 a day | `retry_after` "Live text limit reached" / "Daily live text limit reached" |
 | Live texts started per IP address | 6 at once, then one every 1 min 40 s | `retry_after` "Live text limit reached" |
 | Live texts started on the server | 100 a day | `retry_after` "Daily live text limit reached for the server" |
-| Live texts open on the server | 4 | `retry_after` "Live text is busy on this server; try again shortly" |
+| Live texts open on the server | 4 | `retry_after` "Live text is busy on this server" |
 | Live texts per message | 1, and at most one `append` | `denied` |
 | `write_url` lifetime | 2 minutes | the `PUT` gets 403 or 409, and a message's embed is removed |
 | Streaming time, from the `PUT` | 120 s; 300 s for `admin` and `mod` | the text ends, and the `PUT` is answered |

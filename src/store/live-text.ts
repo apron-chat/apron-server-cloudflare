@@ -90,7 +90,7 @@ export class LiveTextModule {
     }
     if (holding.length >= policy.concurrent || entries.length >= 2 * policy.concurrent) {
       const soonest = Math.min(...(holding.length ? holding : entries).map(liveDeadline));
-      throw new StoreError("retry_after", "Live text is busy on this server; try again shortly", { retryAfterMs: Math.max(1_000, soonest - now) });
+      throw new StoreError("retry_after", "Live text is busy on this server", { retryAfterMs: Math.max(1_000, soonest - now) });
     }
     const limit = kind === "terminal" ? policy.terminalKeepBytes : Math.min(policy.appendMaxBytes, this.core.config.maxTextBytes - utf8Bytes(link.text));
     if (limit <= 0) throw new StoreError("too_large", "The message text leaves no room to append to");
@@ -146,7 +146,7 @@ export class LiveTextModule {
     const now = input.now ?? this.core.clock.now();
     return this.core.reserved("startLiveCommand", { reads: 64, writes: 48 + LIVE_WRITES }, false, now, (sql) => sql.transaction(() => {
       const effective = this.core.effectiveNow(now);
-      if (!sql.visibleRoomRow(input.roomId, input.userId)) throw new StoreError("invalid_params", "unknown room");
+      if (!sql.visibleRoomRow(input.roomId, input.userId)) throw new StoreError("invalid_params", "Unknown room");
       const text = ensureText(input.text ?? "", "body.text", this.core.config.maxTextBytes);
       const replyTo = input.replyTo === undefined ? undefined
         : sql.messageReference({ message_id: input.replyTo }, "reply_to", sql.logState().history_floor, { viewer: input.userId, roomId: input.roomId });

@@ -73,7 +73,7 @@ describe('a record as a post would have made it', () => {
 	it('refuses a room record a room_set would refuse', () => {
 		const room = (value: Record<string, unknown>) => record('room', { room_id: 'lobby', log_id: '7', ...value });
 		expect(policy.record(room({ title: 'Lobby', description: 'Hi' })).ok).toBe(true);
-		expect(policy.record(room({ title: 'x'.repeat(200) }))).toMatchObject({ ok: false, code: 'too_large', message: 'room metadata is too large' });
+		expect(policy.record(room({ title: 'x'.repeat(200) }))).toMatchObject({ ok: false, code: 'too_large', message: "The room's title, description and ext are too large" });
 		expect(policy.record(room({ title: 5 }))).toMatchObject({ ok: false, code: 'invalid_params', message: 'title must be a string' });
 		expect(policy.record(room({ description: [] }))).toMatchObject({ ok: false, code: 'invalid_params', message: 'description must be a string' });
 		expect(policy.record(room({ ext: 'x' }))).toMatchObject({ ok: false, code: 'invalid_params', message: 'ext must be an object' });
@@ -91,9 +91,9 @@ describe('a record as a post would have made it', () => {
 describe('the parts a post calls', () => {
 	it('bounds a snapshot and a room\'s fields by the same limits as a record', () => {
 		expect(policy.snapshot({ body: { text: 'x'.repeat(400) } })).toEqual({ ok: true, value: undefined });
-		expect(policy.snapshot({ body: { text: 'x'.repeat(600) } })).toEqual({ ok: false, code: 'too_large', message: 'message snapshot is too large' });
+		expect(policy.snapshot({ body: { text: 'x'.repeat(600) } })).toEqual({ ok: false, code: 'too_large', message: 'The message is too large' });
 		expect(policy.roomFields({ title: 'x'.repeat(100) }).ok).toBe(true);
-		expect(policy.roomFields({ title: 'x'.repeat(200) })).toEqual({ ok: false, code: 'too_large', message: 'room metadata is too large' });
+		expect(policy.roomFields({ title: 'x'.repeat(200) })).toEqual({ ok: false, code: 'too_large', message: "The room's title, description and ext are too large" });
 		expect(policy.body({ text: 'hi' })).toEqual({ ok: true, value: { text: 'hi', format: 'plain', embeds: [] } });
 		expect(policy.sharedText({ text: 'a', format: 'markdown' }, { text: 'b' })).toEqual({ ok: true, value: { text: 'b', format: 'markdown' } });
 	});

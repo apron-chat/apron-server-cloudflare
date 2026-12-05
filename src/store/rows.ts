@@ -266,7 +266,7 @@ export function statusColumns(row: RawMemberRow): Pick<RoomMember, "choice" | "s
 
 /** Refuses a `seen` that is not positive epoch milliseconds. */
 export function assertSeen(seen: number): void {
-  if (!Number.isSafeInteger(seen) || seen <= 0) throw new StoreError("invalid_params", "invalid seen");
+  if (!Number.isSafeInteger(seen) || seen <= 0) throw new StoreError("invalid_params", "seen must be positive epoch milliseconds");
 }
 
 /** A stored `seen_ms` as epoch milliseconds, or undefined for none (0). */

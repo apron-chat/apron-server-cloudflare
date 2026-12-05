@@ -701,7 +701,7 @@ export class SqliteStore {
     if (!open) return;
     const until = this.guard.breakers[operation];
     if (until === undefined || until <= now || BREAKER_EXEMPT.has(operation)) return;
-    throw new StoreError("retry_after", "This action is paused after it used more storage than expected; try again later", {
+    throw new StoreError("retry_after", "This action is paused because it used more storage than expected", {
       retryAfterMs: Math.max(1_000, until - now),
       data: { reason: OPERATION_PAUSED },
     });
@@ -1416,7 +1416,7 @@ export class SqliteStore {
    */
   private assertNotDegraded(feature: string, now: number): void {
     if (!this.degraded(now)) return;
-    throw new StoreError("retry_after", `${feature} is off while the server is busy; try after the daily reset`, {
+    throw new StoreError("retry_after", `${feature} is off until the daily reset while the server is busy`, {
       retryAfterMs: Math.max(1_000, 86_400_000 - (now % 86_400_000)),
       data: { reason: DEGRADED },
     });
@@ -1722,7 +1722,7 @@ export class SqliteStore {
   /** The room record for `general` (or another room); throws when missing. */
   getRoomState(roomId = ROOM_ID): RoomRecord {
     const room = this.getRoom(roomId);
-    if (!room) throw new StoreError("invalid_params", "unknown room");
+    if (!room) throw new StoreError("invalid_params", "Unknown room");
     return room;
   }
 
@@ -1897,7 +1897,7 @@ export class SqliteStore {
     // Per join, the user's memberships counted against MAX_MEMBERSHIPS_PER_USER (and for a private room, their private rooms).
     const cost = { reads: 16 + 4 * size + changes.join.length * (MEMBERSHIP_COUNT_READS + (isPrivate ? this.userRoomsReads() : 0)), writes: 8 + 3 * size };
     return this.reserved("restoreMembers", cost, true, now, () => this.transaction(() => {
-      if (!this.roomRow(roomId)) throw new StoreError("invalid_params", `No room ${roomId} to restore members into`.slice(0, 200));
+      if (!this.roomRow(roomId)) throw new StoreError("invalid_params", `Room ${roomId} is not here; restore it before its members`.slice(0, 200));
       const member = (userId: string) => this.rawRows("SELECT 1 FROM memberships WHERE room_id = ? AND user_id = ? LIMIT 1", roomId, userId).length > 0;
       let joined = 0;
       let left = 0;
@@ -1953,7 +1953,7 @@ export class SqliteStore {
       if (!fresh.length) return [];
       const count = this.metaNumber("identity_count");
       if (count + fresh.length > this.config.registeredAccounts) {
-        throw new StoreError("denied", `registration_closed: ${fresh.length} new users would pass this server's ${this.config.registeredAccounts} accounts (it has ${count})`.slice(0, 200));
+        throw new StoreError("denied", `This server holds at most ${this.config.registeredAccounts} accounts and has ${count}, so it cannot take ${fresh.length} more`.slice(0, 200), { data: { reason: "registration_closed" } });
       }
       const effective = this.effectiveNow(now);
       for (const user of fresh) {
@@ -2044,7 +2044,7 @@ export class SqliteStore {
     const horizon = now + RESTORE_FUTURE_MS;
     for (const value of [listing.log_id, listing.history_log_id]) {
       const logId = parseLogId(value);
-      if (logId !== undefined && logId > horizon) throw new StoreError("invalid_params", `The listing of ${roomId} names log ID ${logId}, later than this server's clock`.slice(0, 200));
+      if (logId !== undefined && logId > horizon) throw new StoreError("invalid_params", `The listing of ${roomId} has log ID ${logId}, which is later than this server's clock`.slice(0, 200));
     }
     const checked = records.map((record) => restoredRecord(roomId, record));
     const late = checked.find((record) => record.log_id > horizon || record.commit_ms > horizon);
@@ -2152,9 +2152,9 @@ export class SqliteStore {
               throw new StoreError("invalid_params", `A thread's parent must be a public top-level room here: restore ${parentRoomId} first`.slice(0, 200));
             }
           } else if (this.rawRows(`SELECT room_id FROM rooms WHERE ${roomKind(0)} LIMIT ?`, MAX_CREATED_ROOMS + 1).length > MAX_CREATED_ROOMS) {
-            throw new StoreError("denied", "room_limit");
+            throw new StoreError("denied", "This server holds as many top-level rooms as it can", { data: { reason: "room_limit" } });
           }
-          if (!slot("public")) throw new StoreError("denied", "thread_limit");
+          if (!slot("public")) throw new StoreError("denied", this.caps.publicRoomLimitMessage(), { data: { reason: "thread_limit" } });
         }
         this.checkRoomFields(fields);
         this.checkRoomFieldsTotal(fields);
@@ -2427,7 +2427,7 @@ export class SqliteStore {
     const records = this.retainedRecords(now);
     const found = this.reserved("renameIdentity", { reads: 64 + 8 * records + 2 * (MAX_PUSH_SUBSCRIPTIONS_PER_USER + MAX_PUSH_WAKES_PER_USER + 1 + MAX_ROOM_MUTES_PER_USER) + 2 * (this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS) }, false, now, () => {
       const identity = this.identityRow(from);
-      if (!identity || identity.tier !== "registered") throw new StoreError("invalid_params", `No registered user has the user_id ${from}`.slice(0, 200));
+      if (!identity || identity.tier !== "registered") throw new StoreError("invalid_params", `${from} is not a registered user`.slice(0, 200));
       if (parseRoles(identity.roles_json).includes("bot")) throw new StoreError("denied", "A bot's user_id is fixed");
       if (this.idTaken(to)) throw new StoreError("invalid_params", `The user_id ${to} is taken`.slice(0, 200));
       const count = (sql: string) => integerColumn(this.rawRows<{ count: number }>(sql, from)[0]?.count);
@@ -2527,7 +2527,7 @@ export class SqliteStore {
         cap + 1,
       )[0]?.count);
       if (count > cap) {
-        throw new StoreError("retry_after", "History is too large to scan; try after cleanup", { retryAfterMs: this.config.cleanupIntervalMs });
+        throw new StoreError("retry_after", "History is too large to scan until the next cleanup", { retryAfterMs: this.config.cleanupIntervalMs });
       }
       return count;
     }, unchecked);
@@ -3232,10 +3232,10 @@ export class SqliteStore {
       if ([...input.name].length > this.config.maxNameCodePoints) throw new StoreError("too_large", "name is too long");
       ensureText(credential.credentialId, "credential_id", 16 * 1024);
       ensureText(credential.publicKey, "public_key", 16 * 1024);
-      if (this.identityRow(input.userId)) throw new StoreError("invalid_params", "identity already exists");
-      if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", "credential is already registered");
+      if (this.identityRow(input.userId)) throw new StoreError("invalid_params", "This account already exists");
+      if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", "This passkey is already registered");
       if (this.metaNumber("identity_count") >= this.config.registeredAccounts) {
-        throw new StoreError("denied", "registration_closed");
+        throw new StoreError("denied", "This server holds as many accounts as it can", { data: { reason: "registration_closed" } });
       }
       this.ensureGrowthCapacity(this.config.maxSnapshotBytes);
       const effective = this.effectiveNow(input.now);
@@ -3247,9 +3247,9 @@ export class SqliteStore {
         };
         // Recheck all persistent caps in the transaction immediately before the
         // credential is made usable; concurrent verification cannot overrun caps.
-        if (this.idTaken(input.userId)) throw new StoreError("invalid_params", "identity already exists");
-        if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", "credential is already registered");
-        if (this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "registration_closed");
+        if (this.idTaken(input.userId)) throw new StoreError("invalid_params", "This account already exists");
+        if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", "This passkey is already registered");
+        if (this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "This server holds as many accounts as it can", { data: { reason: "registration_closed" } });
         this.admission.chargeRegistration(this.sqlHandle, input.ipKey, effective);
         const joined = this.existingRooms(starting);
         const publicKeyMetadata = JSON.stringify({
@@ -3332,7 +3332,7 @@ export class SqliteStore {
         const identity = this.identityRow(input.userId);
         if (!identity || identity.tier !== "registered" || parseRoles(identity.roles_json).includes("bot")) throw new StoreError("denied", "Only a registered user can add a passkey");
         if (identity.user_id === ADMIN_USER_ID) throw new StoreError("denied", "The admin user signs in with APRON_ADMIN_TOKEN only");
-        if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", "credential is already registered");
+        if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", "This passkey is already registered");
         const count = integerColumn(this.rawRows<{ count: number }>(
           "SELECT COUNT(*) AS count FROM (SELECT 1 FROM credentials WHERE user_id = ? LIMIT ?)", input.userId, MAX_PASSKEYS_PER_USER,
         )[0]?.count);
@@ -3437,7 +3437,7 @@ export class SqliteStore {
   }
 
   updateCredentialCounter(credentialId: string, counter: number): void {
-    if (!Number.isSafeInteger(counter) || counter < 0) throw new StoreError("invalid_params", "invalid credential counter");
+    if (!Number.isSafeInteger(counter) || counter < 0) throw new StoreError("invalid_params", "The passkey's signature counter is invalid");
     this.ensureReady();
     this.reserved("updateCredentialCounter", { reads: 8, writes: 8 }, false, this.clock.now(), () => {
       const now = this.effectiveNow(this.clock.now());
@@ -3656,7 +3656,7 @@ export class SqliteStore {
     if (!ROLE_PATTERN.test(input.role)) throw new StoreError("invalid_params", "A role is 1 to 24 lowercase letters, digits, _ or -, starting with a letter");
     return this.reserved("setRole", { reads: 12, writes: 4 }, false, input.now ?? this.clock.now(), () => this.transaction(() => {
       const identity = this.identityRow(input.userId);
-      if (!identity || (identity.tier !== "registered" && identity.tier !== "bot")) throw new StoreError("invalid_params", "No registered user has that user_id");
+      if (!identity || (identity.tier !== "registered" && identity.tier !== "bot")) throw new StoreError("invalid_params", "That user_id does not belong to a registered user");
       const held = parseRoles(identity.roles_json);
       const on = input.on ?? !held.includes(input.role);
       const unchanged = { changed: false, on, name: identity.name, roles: held };
@@ -3671,7 +3671,7 @@ export class SqliteStore {
       if (input.role === "bot") {
         if (held.includes("admin")) throw new StoreError("denied", "An admin can't be a bot; take away admin first");
         if (this.rawRows("SELECT 1 FROM credentials WHERE user_id = ? LIMIT 1", input.userId).length) {
-          throw new StoreError("denied", "A bot signs in with a token and holds no passkey; this user has one");
+          throw new StoreError("denied", "A bot signs in with a token and does not hold a passkey; this user has one");
         }
       }
       if (held.length >= MAX_ROLES_PER_USER) throw new StoreError("denied", `A user has at most ${MAX_ROLES_PER_USER} roles`);
@@ -3784,12 +3784,12 @@ export class SqliteStore {
     // held to the registration cap, limits, or storage high-water.
     const alerting = this.alerting;
     try {
-      if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "registration_closed");
+      if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "This server holds as many accounts as it can", { data: { reason: "registration_closed" } });
       if (!alerting) this.ensureGrowthCapacity(this.config.maxSnapshotBytes);
       const effective = this.effectiveNow(input.now);
       return this.transaction(() => {
-        if (this.identityRow(input.userId)) throw new StoreError("invalid_params", "identity already exists");
-        if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "registration_closed");
+        if (this.identityRow(input.userId)) throw new StoreError("invalid_params", "This account already exists");
+        if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "This server holds as many accounts as it can", { data: { reason: "registration_closed" } });
         if (!alerting) this.admission.chargeRegistration(this.sqlHandle, input.ipKey, effective);
         this.rawExec(
           "INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES (?, '', ?, ?, ?, ?, ?)",
@@ -3878,7 +3878,7 @@ export class SqliteStore {
       if (input.join) this.ensureGrowthCapacity(1024);
       return this.transaction(() => {
         const identity = this.identityRow(input.userId);
-        if (!identity) throw new StoreError("denied", "Only registered identities keep rooms");
+        if (!identity) throw new StoreError("denied", "Only registered users keep rooms");
         // Only a private room's members see it, and only they add others to
         // it: nobody joins one by themselves (PRIVATE_ROOM_PREFIX).
         const room = privateJoin ? this.visibleRoomRow(input.roomId, input.actorId ?? input.userId) : this.roomRow(input.roomId);
@@ -3976,11 +3976,11 @@ export class SqliteStore {
       throw new StoreError("invalid_params", `${field}.message_id must be a non-empty string`);
     }
     const messageId = ensureText(value.message_id, `${field}.message_id`, 256);
-    if (options.self !== undefined && messageId === options.self) throw new StoreError("invalid_params", `${field} cannot name the message itself`);
+    if (options.self !== undefined && messageId === options.self) throw new StoreError("invalid_params", `${field} cannot refer to the message itself`);
     if (messageId !== options.unchanged) {
       const target = this.visibleMessage(messageId, options.viewer, floor) ?? this.olderTarget(messageId, options.viewer, options.older);
-      if (!target) throw new StoreError("invalid_params", `${field} names an unknown or expired message`);
-      if (isPrivateRoomId(target.room_id) && target.room_id !== options.roomId) throw new StoreError("denied", `${field} names a message in a private room; reply there instead`);
+      if (!target) throw new StoreError("invalid_params", `${field} is outside this server's message window`);
+      if (isPrivateRoomId(target.room_id) && target.room_id !== options.roomId) throw new StoreError("denied", `${field} refers to a message in a private room; reply there instead`);
     }
     return messageId;
   }
@@ -4065,14 +4065,14 @@ export class SqliteStore {
    */
   private commitMessage(input: StoreMutationInput, context: CommitContext, floor: number, liveClaim?: LiveEntry): StoreMutationResult {
     const params = input.params;
-    if (params.log_id !== undefined) throw new StoreError("invalid_params", "log_id is server assigned");
+    if (params.log_id !== undefined) throw new StoreError("invalid_params", "The server assigns log_id; leave it out");
     // Without room_id a message goes to the default room (§3.5).
     const roomId = params.room_id === undefined ? ROOM_ID : params.room_id;
     if (typeof roomId !== "string" || roomId.length === 0) throw new StoreError("invalid_params", "room_id must be a non-empty string");
     const messageIdParam = params.message_id;
     if (messageIdParam !== undefined && typeof messageIdParam !== "string") throw new StoreError("invalid_params", "message_id must be a string");
     const current = messageIdParam === undefined ? null : this.visibleMessage(ensureText(messageIdParam, "message_id", 256), input.userId, floor);
-    if (messageIdParam !== undefined && !current) throw new StoreError("invalid_params", "unknown or expired message");
+    if (messageIdParam !== undefined && !current) throw new StoreError("invalid_params", "The message is outside this server's message window");
     const previous = current ? parseJson<MessageSnapshot>(current.snapshot_json) : null;
     // A save of someone else's message in its own room may change only the
     // text that its sender shares with the users it mentions (ext:editors).
@@ -4086,14 +4086,14 @@ export class SqliteStore {
     const moving = current !== null && current.author_id !== input.userId && !editor;
     if (moving && (current.room_id === roomId || !this.isModerator(input.userId))) throw new StoreError("denied", "Only the original author may edit this message");
     // Posting needs no join, except in a private room, which only its members see.
-    if (!this.visibleRoomRow(roomId, input.userId)) throw new StoreError("invalid_params", "unknown room");
+    if (!this.visibleRoomRow(roomId, input.userId)) throw new StoreError("invalid_params", "Unknown room");
     // A private room's messages stay in it, and no other room's come in.
     if (current !== null && current.room_id !== roomId && (isPrivateRoomId(current.room_id) || isPrivateRoomId(roomId))) {
       throw new StoreError("denied", "Messages cannot be moved into or out of a private room");
     }
     const deleted = params.deleted === undefined ? false : params.deleted;
-    if (typeof deleted !== "boolean") throw new StoreError("invalid_params", "deleted must be boolean");
-    if (!current && deleted) throw new StoreError("invalid_params", "a message cannot be created deleted");
+    if (typeof deleted !== "boolean") throw new StoreError("invalid_params", "deleted must be a boolean");
+    if (!current && deleted) throw new StoreError("invalid_params", "A new message cannot be deleted");
     // An editor's save keeps the reply.
     const replyId = editor ? previous!.reply_to?.message_id : this.messageReference(params.reply_to, "reply_to", floor, {
       viewer: input.userId,
@@ -4104,12 +4104,12 @@ export class SqliteStore {
     });
     let body: Record<string, unknown> | undefined;
     if (!deleted) {
-      if (params.body === undefined) throw new StoreError("invalid_params", "message body is required");
+      if (params.body === undefined) throw new StoreError("invalid_params", "A new message needs a body");
       // An editor's save keeps every other field of the body.
       body = editor ? must(this.content.sharedText(previous!.body, params.body)) : must(this.content.body(params.body));
       // Emptied, a message whose last embed then fails or ends with nothing is a tombstone (rewriteEmbed): only its sender deletes it.
       if (editor && body.text === "") throw new StoreError("invalid_params", "Only the sender may empty this message's text");
-      if (isEmptyBody(body as MessageBody)) throw new StoreError("invalid_params", "message cannot be empty");
+      if (isEmptyBody(body as MessageBody)) throw new StoreError("invalid_params", "A message needs text or embeds");
     }
     // A save merges `ext` into the current snapshot's (§4.13); a tombstone carries none (§4.4),
     // so a creation, or a save of a tombstone, merges into an empty `ext`.
@@ -4260,7 +4260,7 @@ export class SqliteStore {
       if (embedId !== undefined) {
         const before = typeof embedId === "string" && !kept.has(embedId) ? earlier.get(embedId) : undefined;
         if (!before || (fields.kind === "upload") !== (before.kind === "upload") || ((isLive(fields.kind) || isLive(before.kind)) && fields.kind !== before.kind)) {
-          throw new StoreError("invalid_params", "unknown embed_id");
+          throw new StoreError("invalid_params", "Unknown embed_id");
         }
         kept.add(embedId as string);
         if (isLive(before.kind)) {
@@ -4471,10 +4471,10 @@ export class SqliteStore {
     if (typeof messageIdParam !== "string" || messageIdParam.length === 0) throw new StoreError("invalid_params", "message_id must be a non-empty string");
     const emojis = must(this.content.emojis(params.emojis));
     const message = this.visibleMessage(ensureText(messageIdParam, "message_id", 256), input.userId, floor);
-    if (!message) throw new StoreError("invalid_params", "unknown or expired message");
+    if (!message) throw new StoreError("invalid_params", "The message is outside this server's message window");
     const snapshot = parseJson<MessageSnapshot>(message.snapshot_json);
     // Clients hide a tombstone's reactions; the demo stores no new ones.
-    if (snapshot.deleted === true && emojis.length) throw new StoreError("denied", "cannot react to a deleted message");
+    if (snapshot.deleted === true && emojis.length) throw new StoreError("denied", "You cannot react to a deleted message");
     const existing = this.rawRows<RawReactionRow>(
       "SELECT message_id, user_id, log_id, from_json, emojis_json FROM reaction_state WHERE message_id = ? AND user_id = ? LIMIT 1",
       message.message_id, input.userId,
@@ -4502,7 +4502,7 @@ export class SqliteStore {
         "SELECT COUNT(*) AS count FROM (SELECT 1 FROM reaction_state WHERE message_id = ? LIMIT ?)",
         message.message_id, this.config.reactionUsersPerMessage,
       )[0]?.count);
-      if (count >= this.config.reactionUsersPerMessage) throw new StoreError("denied", "reaction limit reached for this message");
+      if (count >= this.config.reactionUsersPerMessage) throw new StoreError("denied", "This message has as many reactions as it can hold");
     }
     const logId = this.allocateLogId(context);
     const from = this.identityForMessage(input);
@@ -4602,11 +4602,11 @@ export class SqliteStore {
       } else if (parentId === undefined) {
         if (!registered || !this.holdsRole(input.userId, ROOM_CREATOR_ROLES)) throw new StoreError("denied", "Only an admin or mod may create a room; others may create threads");
         const rooms = this.rawRows(`SELECT room_id FROM rooms WHERE ${roomKind(0)} LIMIT ?`, MAX_CREATED_ROOMS + 1).length;
-        if (rooms > MAX_CREATED_ROOMS) throw new StoreError("denied", "room_limit");
+        if (rooms > MAX_CREATED_ROOMS) throw new StoreError("denied", "This server holds as many top-level rooms as it can", { data: { reason: "room_limit" } });
       } else {
         if (typeof parentId !== "string" || parentId.length === 0) throw new StoreError("invalid_params", "parent_room_id must be a non-empty string");
         const parent = this.visibleRoomRow(parentId, input.userId);
-        if (!parent) throw new StoreError("invalid_params", "unknown parent_room_id");
+        if (!parent) throw new StoreError("invalid_params", "Unknown parent_room_id");
         if (parent.parent_room_id !== null) throw new StoreError("denied", "Threads cannot be nested on this demo");
         if (isPrivateRoomId(parentId)) throw new StoreError("denied", "A private room has no threads on this demo");
         parentRoomId = parentId;
@@ -4621,7 +4621,7 @@ export class SqliteStore {
         }
       }
       const counter = makePrivate ? "private_count" : "thread_count";
-      if (!makePrivate && !this.caps.roomSlotFree(this.sqlHandle, "public", context.commitMs)) throw new StoreError("denied", "thread_limit");
+      if (!makePrivate && !this.caps.roomSlotFree(this.sqlHandle, "public", context.commitMs)) throw new StoreError("denied", this.caps.publicRoomLimitMessage(), { data: { reason: "thread_limit" } });
       const fields = roomFields(undefined);
       this.checkRoomFields(fields);
       this.checkRoomFieldsTotal(fields);
@@ -4640,7 +4640,7 @@ export class SqliteStore {
         fields_json: fieldsJson, created_ms: context.commitMs, updated_ms: context.commitMs, member_count: 0,
       };
     } else {
-      if (!existing) throw new StoreError("invalid_params", "unknown room");
+      if (!existing) throw new StoreError("invalid_params", "Unknown room");
       if (existing.room_id === ROOM_ID) {
         if (!registered || !this.holdsRole(input.userId, ["admin"])) throw new StoreError("denied", "Only an admin may edit the general room");
       } else if (existing.parent_room_id === null && !isPrivate && (!registered || !this.holdsRole(input.userId, ROOM_CREATOR_ROLES))) {
@@ -4817,7 +4817,7 @@ export class SqliteStore {
    */
   private deduplicatedCommit(row: RawDedupRow, digest: string, now: number): StoreMutationResult {
     // The digest covers the method and params, so a matching row is the same operation.
-    if (row.digest !== digest) throw new StoreError("invalid_params", "request ID was already used for a different operation");
+    if (row.digest !== digest) throw new StoreError("invalid_params", "This request ID was already used for another request");
     const stored = parseJson<Record<string, unknown>>(row.result_json, {});
     // Rows stored before this version name their method; they expire within the dedup TTL.
     delete stored.__method;
@@ -4854,9 +4854,9 @@ export class SqliteStore {
    */
   commitMutation(input: StoreMutationInput): StoreMutationResult {
     this.ensureReady();
-    if (!input.userId || !input.ipKey) throw new StoreError("denied", "authentication required");
+    if (!input.userId || !input.ipKey) throw new StoreError("denied", "Authenticate first");
     if (input.requestId !== undefined) {
-      if (typeof input.requestId !== "string" || utf8Bytes(input.requestId) > 128) throw new StoreError("invalid_params", "invalid request ID");
+      if (typeof input.requestId !== "string" || utf8Bytes(input.requestId) > 128) throw new StoreError("invalid_params", "The request ID is invalid");
     }
     const method = this.mutationMethod(input.method);
     const operationNow = input.now ?? this.clock.now();
@@ -4865,7 +4865,7 @@ export class SqliteStore {
       // checked first, so a hidden room answers as a missing one does.
       return this.reserved("commitMutation", { reads: 8 }, false, operationNow, () => {
         const roomId = input.params.room_id === undefined ? ROOM_ID : input.params.room_id;
-        if (typeof roomId !== "string" || !this.visibleRoomRow(roomId, input.userId)) throw new StoreError("invalid_params", "unknown room");
+        if (typeof roomId !== "string" || !this.visibleRoomRow(roomId, input.userId)) throw new StoreError("invalid_params", "Unknown room");
         throw new StoreError("invalid_params", EMPTY_MESSAGE);
       });
     }

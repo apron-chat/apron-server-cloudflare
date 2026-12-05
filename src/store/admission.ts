@@ -214,7 +214,7 @@ export class AdmissionModule {
         const row = sql.limitRow("frames", `ip:${input.ipKey}`, effective);
         const charged = chargeBucket(bucketOf(row), effective, { perMinute: this.core.config.framesPerIpMinute }, count);
         if ("retryAfterMs" in charged) {
-          throw new StoreError("retry_after", "Frame rate limit reached", { retryAfterMs: Math.max(1000, charged.retryAfterMs) });
+          throw new StoreError("retry_after", "Frame rate limit reached for this network", { retryAfterMs: Math.max(1000, charged.retryAfterMs) });
         }
         sql.updateLimitRow(row, bucketRow(charged.bucket), effective, count);
         const global = sql.limitRow("frames", "global", effective);

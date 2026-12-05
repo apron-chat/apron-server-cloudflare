@@ -1087,7 +1087,7 @@ describe('owner controls', () => {
 		try {
 			// No bot yet: /invite-bot creates it.
 			const early = await command(owner, 'early', '/webhook add https://bot.example/none');
-			expect(early.frame.error).toMatchObject({ message: 'You have no bot yet; /invite-bot creates it' });
+			expect(early.frame.error).toMatchObject({ message: 'You do not have a bot yet; /invite-bot creates it' });
 			const { peer: bot, botId } = await botOf(owner);
 			bot.close();
 			// The bot's endpoint is not ready at first: it learns its endpoint_id from the owner.
@@ -1121,7 +1121,7 @@ describe('owner controls', () => {
 			expect(paused.notice!.params.body.text).toContain('`/webhook resume` verifies it again');
 			// Bad arguments are the push_register refusals, and the usage error.
 			expect((await command(owner, 'http', '/webhook add http://bot.example/plain')).frame.error).toBeDefined();
-			expect((await command(owner, 'none-supported', `/webhook add ${url} badge`)).frame.error).toMatchObject({ message: 'triggers selects no trigger this server supports for webhooks' });
+			expect((await command(owner, 'none-supported', `/webhook add ${url} badge`)).frame.error).toMatchObject({ message: 'triggers does not select a trigger that this server supports for webhooks' });
 			expect((await command(owner, 'too-many', `/webhook add ${url} thin mentions extra`)).frame.error).toBeDefined();
 			await command(owner, 'cleanup', '/webhook remove');
 		} finally { owner.close(); }
@@ -1154,7 +1154,7 @@ describe('owner controls', () => {
 				const again = await command(owner, `again-${index}`, `/webhook add ${base}/0`);
 				if (again.frame.error?.data?.retry_after) limited = again.frame;
 			}
-			expect(limited?.error).toMatchObject({ message: 'Push registrations limited', data: { retry_after: expect.any(Number) } });
+			expect(limited?.error).toMatchObject({ message: 'Push registration limit reached', data: { retry_after: expect.any(Number) } });
 			await command(owner, 'cleanup', '/webhook remove');
 		} finally { guest.close(); owner.close(); role.peer.close(); }
 	});

@@ -49,7 +49,7 @@ const refusal = (fn: () => unknown): string => {
 	try {
 		fn();
 	} catch (error) {
-		if (error instanceof StoreError) return `${error.code}: ${error.message}`;
+		if (error instanceof StoreError) return `${error.code}: ${error.data?.reason ?? error.message}`;
 		throw error;
 	}
 	throw new Error("expected a refusal");

@@ -84,7 +84,7 @@ export class MemoryPush implements Push {
 		if (new TextEncoder().encode(input.url).byteLength > MAX_PUSH_URL_BYTES) throw new StoreError("too_large", "url is too long");
 		if (input.pushId !== undefined && !PUSH_ID_PATTERN.test(input.pushId)) throw new StoreError("invalid_params", "push_id must be 1 to 64 letters, digits, _ or -");
 		const requested = input.wake ?? DEFAULT_WAKE;
-		if (!Number.isInteger(requested) || requested < 0 || (requested & ~ALL_WAKE) !== 0) throw new StoreError("invalid_params", "wake must name known scopes");
+		if (!Number.isInteger(requested) || requested < 0 || (requested & ~ALL_WAKE) !== 0) throw new StoreError("invalid_params", "wake must list known scopes");
 		const now = input.now ?? this.clock.now();
 		const roles = this.world.roles(input.userId);
 		if (!roles) throw new StoreError("denied", "Sign in to receive push notifications");
