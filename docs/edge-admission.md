@@ -39,7 +39,7 @@ During an authorized deployment:
    server hostname, `GET` and `HEAD` of `/.well-known/webauthn`, the
    passkey [related origins](guide.md#passkeys-on-your-own-server), and
    where the server hostname is `AUTH_PASSKEY_RP_ID` or under it with `AUTH_PASSKEY_PAGE` on
-   (the default), the [passkey page](policy.md#passkey-page): `GET
+   (the default, unless `AUTH_PASSKEY` is off), the [passkey page](policy.md#passkey-page): `GET
    /passkey`, and `POST` of `/passkey/begin` and `/passkey/finish`. With
    `AUTH_EXTERNAL` it also lets through `GET /oauth/authorize`, `POST` and
    `OPTIONS` of `/oauth/token`, and `GET`, `HEAD` and `OPTIONS` of
@@ -50,10 +50,9 @@ During an authorized deployment:
    `/oauth/bluesky/client-metadata.json`, and with either `POST` of
    `/oauth/create`. With Previews, the same rule
    covers the Preview hosts, each host with what its own configuration
-   serves: production's `AUTH_EXTERNAL` is off and the Previews' on, so
-   only the Preview hosts let the `external` paths through, and the Preview
-   hosts, which have no uploads or live text, never let `/w/` or `/live/`
-   through. Both share one rule, as a Free zone has five custom rules. The
+   serves: both turn `AUTH_EXTERNAL`, `AUTH_SIWE` and `AUTH_BLUESKY` on, so
+   both let the `external` paths through, and the Preview hosts, which have
+   no uploads or live text, never let `/w/` or `/live/` through. Both share one rule, as a Free zone has five custom rules. The
    sign-in pages are counted
    against the same per-address and per-location attempt limiters as
    connections, except the metadata, which is answered from configuration. Probes
