@@ -11,7 +11,9 @@
  * requests only: what is kept, and when, is the Durable Object's (index.ts,
  * "Sign-in pages").
  */
-import { boundedText } from "./ethereum";
+import { boundedText, DISALLOWED_TLDS, publicHttpsUrl as httpsUrl, type Fetcher } from "./outbound";
+
+export type { Fetcher };
 
 /** The page paths, on the server's origin. */
 export const BLUESKY_CLIENT_METADATA_PATH = "/oauth/bluesky/client-metadata.json";
@@ -32,10 +34,6 @@ const PLC_DIRECTORY = "https://plc.directory";
 const HANDLE_PATTERN = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
 const PLC_PATTERN = /^did:plc:[a-z2-7]{24}$/;
 const WEB_PATTERN = /^did:web:[a-z0-9.-]{1,253}$/;
-/** Top-level names a handle never uses (atproto.com/specs/handle). */
-const DISALLOWED_TLDS = new Set(["alt", "arpa", "example", "internal", "invalid", "local", "localhost", "onion"]);
-
-export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>;
 
 export class BlueskyError extends Error {}
 
@@ -265,22 +263,6 @@ function httpsOrigin(value: unknown): string | undefined {
 	if (!url) return undefined;
 	const parsed = new URL(url);
 	return parsed.pathname === "/" && !parsed.search ? parsed.origin : undefined;
-}
-
-/** `value` as an `https` URL on a domain name (never an IP address or a local name), or undefined. */
-function httpsUrl(value: unknown): string | undefined {
-	if (typeof value !== "string" || value.length > 2_048) return undefined;
-	let url: URL;
-	try {
-		url = new URL(value);
-	} catch {
-		return undefined;
-	}
-	if (url.protocol !== "https:" || url.username || url.password || url.hash) return undefined;
-	const host = url.hostname.toLowerCase();
-	if (!/[a-z]/.test(host.slice(host.lastIndexOf(".") + 1)) || host.startsWith("[") || !host.includes(".")) return undefined;
-	if (DISALLOWED_TLDS.has(host.slice(host.lastIndexOf(".") + 1))) return undefined;
-	return url.href;
 }
 
 /** A request to another host: `https` only, no redirects, bounded in time. */

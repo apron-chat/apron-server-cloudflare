@@ -1,69 +1,60 @@
 /*
- * Sign-In with Ethereum (EIP-4361) for the `/oauth/authorize` page: the
- * message the server asks a wallet to sign, the address that signed it
- * (`personal_sign`, EIP-191), and, with an Ethereum JSON-RPC endpoint
- * (ETH_RPC_URL), a contract wallet's signature (EIP-1271) and the address's
- * ENS name, which the page offers as a new account's name. Pure helpers and
- * bounded requests only: what is kept, and when, is the Durable Object's
- * (index.ts, "Sign-in pages").
+ * Sign-In with Ethereum (EIP-4361) for the `/oauth/authorize` page, with
+ * viem: the message the server asks a wallet to sign (`createSiweMessage`),
+ * and whether the address signed it (`validateSiweMessage`, `verifyHash`):
+ * a key's signature (`personal_sign`, EIP-191) is checked here, and, with an
+ * Ethereum mainnet JSON-RPC endpoint (ETH_RPC_URL), a smart account's on
+ * chain 1, deployed (EIP-1271) or not yet (ERC-6492). With the endpoint, the
+ * address's primary ENS name (ENS's Universal Resolver, which checks that the
+ * name resolves back to the address, offchain names included) is what the
+ * page offers as a new account's name. viem's requests go through
+ * `ethereumClient`, bounded as every request to another host is
+ * (outbound.ts). Pure helpers and bounded requests only: what is kept, and
+ * when, is the Durable Object's (index.ts, "Sign-in pages").
  */
-import { secp256k1 } from "@noble/curves/secp256k1.js";
-import { keccak_256 } from "@noble/hashes/sha3.js";
+import { createPublicClient, custom, getAddress, hashMessage, isAddress, type Hex, type PublicClient } from "viem";
+import { verifyHash } from "viem/actions";
+import { mainnet } from "viem/chains";
+import { normalize } from "viem/ens";
+import { createSiweMessage, parseSiweMessage, validateSiweMessage } from "viem/siwe";
+import { boundedText, publicHttpsUrl, type Fetcher } from "./outbound";
 
 /** How long the page has to get the message signed, from its begin: a wallet may ask to unlock first. */
 export const SIWE_TTL_MS = 10 * 60_000;
 /** An address as the page sends it: `0x` and 40 hex digits, any case. */
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
-/** A signature as `personal_sign` returns it: r, s and v, 65 bytes; contract wallets' may be longer. */
-const SIGNATURE_PATTERN = /^0x(?:[0-9a-fA-F]{2}){65,2048}$/;
+/** A signature as `personal_sign` returns it: r, s and v, 65 bytes; a smart account's may be longer. */
+const SIGNATURE_PATTERN = /^0x(?:[0-9a-fA-F]{2}){65,4096}$/;
 /** Longest ENS name offered as a display name; longer ones are left out. */
 const MAX_ENS_NAME_CHARS = 255;
-/** How long one JSON-RPC call may take. */
-const RPC_TIMEOUT_MS = 5_000;
-/** The most of an RPC answer read: ENS names and booleans are small. */
-const MAX_RPC_RESPONSE_BYTES = 64 * 1024;
-
-/** The ENS registry, the same address on mainnet and its testnets. */
-const ENS_REGISTRY = "0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e";
-/** Function selectors: `resolver(bytes32)`, `name(bytes32)`, `addr(bytes32)`, `isValidSignature(bytes32,bytes)`. */
-const SELECTOR = { resolver: "0178b8bf", name: "691f3431", addr: "3b3b57de", isValidSignature: "1626ba7e" } as const;
-/** EIP-1271's answer for a valid signature: the selector of `isValidSignature`. */
-const EIP1271_MAGIC = "0x1626ba7e";
+/** How long one request to the RPC endpoint or an ENS gateway may take. */
+const REQUEST_TIMEOUT_MS = 5_000;
+/** The most of an answer read: RPC results and gateway answers here are small. */
+const MAX_RESPONSE_BYTES = 64 * 1024;
 
 export interface SiweFields {
 	/** The server's host, as RFC 3986 authority: what the wallet checks against the page's origin. */
 	domain: string;
-	/** The signing address, EIP-55 checksummed. */
+	/** The signing address, any case. */
 	address: string;
 	statement: string;
 	/** The server's origin. */
 	uri: string;
 	chainId: number;
+	/** At least 8 letters and digits. */
 	nonce: string;
-	issuedAt: string;
-	expirationTime: string;
+	issuedAt: Date;
+	expirationTime: Date;
 }
 
 /** The EIP-4361 message for `fields`, exactly as the wallet shows and signs it. */
 export function siweMessage(fields: SiweFields): string {
-	return [
-		`${fields.domain} wants you to sign in with your Ethereum account:`,
-		fields.address,
-		"",
-		fields.statement,
-		"",
-		`URI: ${fields.uri}`,
-		"Version: 1",
-		`Chain ID: ${fields.chainId}`,
-		`Nonce: ${fields.nonce}`,
-		`Issued At: ${fields.issuedAt}`,
-		`Expiration Time: ${fields.expirationTime}`,
-	].join("\n");
+	return createSiweMessage({ ...fields, address: getAddress(fields.address), version: "1" });
 }
 
 /** `value` as a lowercase address, or undefined. */
 export function parseAddress(value: unknown): string | undefined {
-	return typeof value === "string" && ADDRESS_PATTERN.test(value) ? value.toLowerCase() : undefined;
+	return typeof value === "string" && ADDRESS_PATTERN.test(value) && isAddress(value, { strict: false }) ? value.toLowerCase() : undefined;
 }
 
 /** A chain ID as a wallet's `eth_chainId` gives it (`0x1`), or a number: a positive safe integer, or undefined. */
@@ -74,11 +65,7 @@ export function parseChainId(value: unknown): number | undefined {
 
 /** An address in EIP-55 mixed case. */
 export function checksumAddress(address: string): string {
-	const lower = address.toLowerCase().replace(/^0x/, "");
-	const hash = toHex(keccak_256(new TextEncoder().encode(lower)));
-	let out = "0x";
-	for (let index = 0; index < lower.length; index++) out += Number.parseInt(hash[index]!, 16) >= 8 ? lower[index]!.toUpperCase() : lower[index]!;
-	return out;
+	return getAddress(address.toLowerCase());
 }
 
 /** An address as people read it: `0x1234…abcd`. */
@@ -87,187 +74,112 @@ export function shortAddress(address: string): string {
 	return `${checksummed.slice(0, 6)}…${checksummed.slice(-4)}`;
 }
 
-/** The EIP-191 hash that `personal_sign` signs for `message`. */
-export function personalMessageHash(message: string): Uint8Array {
-	const body = new TextEncoder().encode(message);
-	const prefix = new TextEncoder().encode(`\x19Ethereum Signed Message:\n${body.length}`);
-	const joined = new Uint8Array(prefix.length + body.length);
-	joined.set(prefix);
-	joined.set(body, prefix.length);
-	return keccak_256(joined);
-}
-
-/**
- * The lowercase address whose key made `signature` (65 bytes: r, s, and v as
- * 27 or 28, or 0 or 1) over `hash`, or undefined for any other signature.
- */
-export function recoverAddress(hash: Uint8Array, signature: string): string | undefined {
-	if (!SIGNATURE_PATTERN.test(signature) || signature.length !== 2 + 130) return undefined;
-	const bytes = fromHex(signature.slice(2));
-	const v = bytes[64]!;
-	const recovery = v >= 27 ? v - 27 : v;
-	if (recovery !== 0 && recovery !== 1) return undefined;
-	const recovered = new Uint8Array(65);
-	recovered[0] = recovery;
-	recovered.set(bytes.subarray(0, 64), 1);
-	try {
-		const publicKey = secp256k1.recoverPublicKey(recovered, hash, { prehash: false });
-		const point = secp256k1.Point.fromBytes(publicKey).toBytes(false);
-		return `0x${toHex(keccak_256(point.subarray(1)).subarray(12))}`;
-	} catch {
-		return undefined;
-	}
-}
-
-/** Whether `signature` is a well-formed hex signature, as a contract wallet's may be. */
-export function wellFormedSignature(signature: unknown): signature is string {
+/** Whether `signature` is a well-formed hex signature, as a key's or a smart account's may be. */
+export function wellFormedSignature(signature: unknown): signature is Hex {
 	return typeof signature === "string" && SIGNATURE_PATTERN.test(signature);
 }
 
-/** An Ethereum JSON-RPC call: `eth_call` against the latest block. */
-export type EthCall = (to: string, data: string) => Promise<string | undefined>;
-
 /**
- * `eth_call` through the JSON-RPC endpoint `rpcUrl` (ETH_RPC_URL), bounded in
- * time and size, with no redirects: the hex it returns, or undefined for any
- * failure, which callers treat as no answer.
+ * A viem client for Ethereum mainnet whose JSON-RPC requests go to `rpcUrl`
+ * (ETH_RPC_URL) and whose ENS gateway requests (CCIP-Read, EIP-3668) go to
+ * public `https` names only, each through `fetcher` with no redirects,
+ * within 5 seconds and 64 KB. Without `rpcUrl`, every request fails, so only
+ * what needs none works: a key's signature.
  */
-export function rpcEthCall(rpcUrl: string, fetcher: typeof fetch = fetch): EthCall {
-	return async (to, data) => {
-		const deadline = new AbortController();
-		const timer = setTimeout(() => deadline.abort(), RPC_TIMEOUT_MS);
-		try {
-			const response = await fetcher(rpcUrl, {
+export function ethereumClient(rpcUrl: string | undefined, fetcher: Fetcher): PublicClient {
+	const transport = custom({
+		async request({ method, params }: { method: string; params?: unknown }) {
+			if (!rpcUrl) throw new Error("No Ethereum JSON-RPC endpoint is configured");
+			const text = await boundedRequest(fetcher, rpcUrl, {
 				method: "POST",
 				headers: { "Content-Type": "application/json", Accept: "application/json" },
-				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_call", params: [{ to, data }, "latest"] }),
-				redirect: "manual",
-				signal: deadline.signal,
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: params ?? [] }),
 			});
-			if (!response.ok) return undefined;
-			const text = await boundedText(response, MAX_RPC_RESPONSE_BYTES);
-			const answer = text === undefined ? undefined : JSON.parse(text) as { result?: unknown };
-			return typeof answer?.result === "string" && /^0x(?:[0-9a-fA-F]{2})*$/.test(answer.result) ? answer.result.toLowerCase() : undefined;
-		} catch {
-			return undefined;
-		} finally {
-			clearTimeout(timer);
-		}
-	};
+			const answer = JSON.parse(text) as { result?: unknown; error?: { code?: unknown; message?: unknown; data?: unknown } };
+			if (answer.error) {
+				// viem reads a revert's data from the error, as an EIP-1193 provider gives it.
+				throw Object.assign(new Error(typeof answer.error.message === "string" ? answer.error.message : "JSON-RPC error"), {
+					code: typeof answer.error.code === "number" ? answer.error.code : -32603, data: answer.error.data,
+				});
+			}
+			return answer.result;
+		},
+	}, { retryCount: 0 });
+	return createPublicClient({
+		chain: mainnet, transport, batch: { multicall: false },
+		ccipRead: {
+			async request({ data, sender, urls }) {
+				for (const url of urls) {
+					const target = publicHttpsUrl(url.replace("{sender}", sender.toLowerCase()).replace("{data}", data));
+					if (!target) continue;
+					const get = url.includes("{data}");
+					try {
+						const text = await boundedRequest(fetcher, target, get ? { method: "GET" } : {
+							method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ data, sender }),
+						});
+						const result = (JSON.parse(text) as { data?: unknown }).data;
+						if (typeof result === "string" && /^0x(?:[0-9a-fA-F]{2})*$/.test(result)) return result as Hex;
+					} catch { /* the next gateway */ }
+				}
+				throw new Error("No ENS gateway answered");
+			},
+		},
+	}) as PublicClient;
 }
 
 /**
- * Whether the contract at `address` accepts `signature` over `hash`
- * (EIP-1271), as a contract wallet signs: only on the chain `call` reaches.
+ * Whether `signature` is `address`'s over `message`, the SIWE message this
+ * server made for that address, for `domain` (the server's host) and with
+ * `nonce`, before its expiry: a key's, checked here; else, on chain 1, a
+ * smart account's, asked of the chain through `client` (EIP-1271, ERC-6492).
+ * Never another chain's smart accounts, which mainnet can't vouch for.
  */
-export async function contractSignatureValid(call: EthCall, address: string, hash: Uint8Array, signature: string): Promise<boolean> {
-	const sig = fromHex(signature.slice(2));
-	const data = `0x${SELECTOR.isValidSignature}${toHex(hash)}${word(64n)}${word(BigInt(sig.length))}${toHex(sig)}${"00".repeat((32 - sig.length % 32) % 32)}`;
-	const result = await call(address, data);
-	return result !== undefined && result.length >= 10 && result.slice(0, 10) === EIP1271_MAGIC;
-}
-
-/**
- * The primary ENS name of `address` (its reverse record, `<addr>.addr.reverse`),
- * if that name resolves back to the address, as ENS asks clients to check;
- * else undefined. Only names an on-chain resolver answers: an off-chain one
- * (CCIP-Read) gives none here.
- */
-export async function ensName(call: EthCall, address: string): Promise<string | undefined> {
-	const lower = address.toLowerCase().replace(/^0x/, "");
-	const reverseNode = namehash(`${lower}.addr.reverse`);
-	const reverseResolver = await resolverOf(call, reverseNode);
-	if (!reverseResolver) return undefined;
-	const name = decodeString(await call(reverseResolver, `0x${SELECTOR.name}${toHex(reverseNode)}`));
-	if (!name || name.length > MAX_ENS_NAME_CHARS || !/^[^\s/\\]+\.[^\s/\\]+$/u.test(name)) return undefined;
-	const node = namehash(name);
-	const resolver = await resolverOf(call, node);
-	if (!resolver) return undefined;
-	const forward = decodeAddress(await call(resolver, `0x${SELECTOR.addr}${toHex(node)}`));
-	return forward === `0x${lower}` ? name : undefined;
-}
-
-async function resolverOf(call: EthCall, node: Uint8Array): Promise<string | undefined> {
-	const resolver = decodeAddress(await call(ENS_REGISTRY, `0x${SELECTOR.resolver}${toHex(node)}`));
-	return resolver && resolver !== `0x${"0".repeat(40)}` ? resolver : undefined;
-}
-
-/** ENS's namehash (ENSIP-1) of a name, already normalized as resolvers store it. */
-export function namehash(name: string): Uint8Array {
-	let node: Uint8Array = new Uint8Array(32);
-	if (!name) return node;
-	for (const label of name.split(".").reverse()) {
-		const joined = new Uint8Array(64);
-		joined.set(node);
-		joined.set(keccak_256(new TextEncoder().encode(label)), 32);
-		node = keccak_256(joined);
-	}
-	return node;
-}
-
-/** An ABI-encoded `address` return, or undefined. */
-function decodeAddress(result: string | undefined): string | undefined {
-	if (!result || result.length !== 2 + 64) return undefined;
-	return `0x${result.slice(2 + 24)}`;
-}
-
-/** An ABI-encoded `string` return, or undefined. */
-function decodeString(result: string | undefined): string | undefined {
-	if (!result || result.length < 2 + 128) return undefined;
-	const bytes = fromHex(result.slice(2));
-	const offset = Number(readWord(bytes, 0));
-	if (!Number.isSafeInteger(offset) || offset + 32 > bytes.length) return undefined;
-	const length = Number(readWord(bytes, offset));
-	if (!Number.isSafeInteger(length) || offset + 32 + length > bytes.length) return undefined;
+export async function siweSignatureValid(client: PublicClient, input: { message: string; signature: Hex; address: string; domain: string; nonce: string; chainId: number }): Promise<boolean> {
+	const address = getAddress(input.address.toLowerCase());
+	if (!validateSiweMessage({ message: parseSiweMessage(input.message), address, domain: input.domain, nonce: input.nonce })) return false;
+	const hash = hashMessage(input.message);
 	try {
-		return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(offset + 32, offset + 32 + length)) || undefined;
+		// `eoa`: the key's signature first, with no request; then the chain, unless it isn't mainnet.
+		return await verifyHash(input.chainId === 1 ? client : ethereumClient(undefined, () => Promise.reject(new Error("offline"))), { address, hash, signature: input.signature, mode: "eoa" });
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The primary ENS name of `address`, which ENS's Universal Resolver returns
+ * only where it resolves back to the address, if it is already normalized
+ * (ENSIP-15), as a name shown to people should be; else undefined.
+ */
+export async function ensName(client: PublicClient, address: string): Promise<string | undefined> {
+	try {
+		const name = await client.getEnsName({ address: getAddress(address.toLowerCase()) });
+		if (!name || name.length > MAX_ENS_NAME_CHARS || normalize(name) !== name) return undefined;
+		return name;
 	} catch {
 		return undefined;
 	}
 }
 
-function readWord(bytes: Uint8Array, at: number): bigint {
-	return BigInt(`0x${toHex(bytes.subarray(at, at + 32)) || "0"}`);
+/** A request to a public `https` URL through `fetcher`, bounded in time and size, with no redirects: its body, or an error. */
+async function boundedRequest(fetcher: Fetcher, url: string, init: RequestInit): Promise<string> {
+	if (!publicHttpsUrl(url)) throw new Error("Only public https addresses are reached");
+	const deadline = new AbortController();
+	const timer = setTimeout(() => deadline.abort(), REQUEST_TIMEOUT_MS);
+	try {
+		const response = await fetcher(url, { ...init, redirect: "manual", signal: deadline.signal });
+		if (!response.ok) throw new Error(`HTTP ${response.status}`);
+		const text = await boundedText(response, MAX_RESPONSE_BYTES);
+		if (text === undefined) throw new Error("Answer too large");
+		return text;
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
-function word(value: bigint): string {
-	return value.toString(16).padStart(64, "0");
-}
-
+/** Bytes as lowercase hex, without `0x`. */
 export function toHex(bytes: Uint8Array): string {
 	let out = "";
 	for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
 	return out;
-}
-
-function fromHex(hex: string): Uint8Array {
-	const out = new Uint8Array(hex.length / 2);
-	for (let index = 0; index < out.length; index++) out[index] = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
-	return out;
-}
-
-/** A response's body as text, or undefined past `limit` bytes. */
-export async function boundedText(response: Response, limit: number): Promise<string | undefined> {
-	if (Number(response.headers.get("Content-Length") ?? 0) > limit) return undefined;
-	const reader = response.body?.getReader();
-	if (!reader) return "";
-	const chunks: Uint8Array[] = [];
-	let size = 0;
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		size += value.byteLength;
-		if (size > limit) {
-			await reader.cancel().catch(() => {});
-			return undefined;
-		}
-		chunks.push(value);
-	}
-	const joined = new Uint8Array(size);
-	let at = 0;
-	for (const chunk of chunks) {
-		joined.set(chunk, at);
-		at += chunk.byteLength;
-	}
-	return new TextDecoder().decode(joined);
 }

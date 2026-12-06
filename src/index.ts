@@ -135,8 +135,8 @@ import {
 	type ExternalKind,
 } from "./domain";
 import {
-	checksumAddress, contractSignatureValid, ensName, parseAddress, parseChainId, personalMessageHash, recoverAddress, rpcEthCall, shortAddress,
-	SIWE_TTL_MS, siweMessage, wellFormedSignature,
+	checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, SIWE_TTL_MS, siweMessage, siweSignatureValid, toHex,
+	wellFormedSignature,
 } from "./ethereum";
 import {
 	BLUESKY_CALLBACK_PATH, BLUESKY_CLIENT_METADATA_PATH, BLUESKY_FLOW_TTL_MS, BlueskyError, blueskyClient, blueskyClientMetadata, LOOPBACK_CALLBACK_HOST, newDpopKey, parseAccountInput,
@@ -1134,6 +1134,8 @@ interface StoredEthereumSignIn extends StoredAuthorizeContext {
 	address: string;
 	chainId: number;
 	message: string;
+	/** The message's nonce, which its signature must carry. */
+	nonce: string;
 	expiresMs: number;
 }
 
@@ -5600,14 +5602,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if ("refused" in found) return found.refused;
 		const now = nowMs();
 		const challengeId = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+		const nonce = toHex(crypto.getRandomValues(new Uint8Array(12)));
 		const message = siweMessage({
-			domain: new URL(origin).host, address: checksumAddress(address),
+			domain: new URL(origin).host, address,
 			statement: `Sign in to ${this.serverMetadata().title ?? this.config.rpName}.`,
-			uri: origin, chainId, nonce: [...crypto.getRandomValues(new Uint8Array(12))].map((byte) => byte.toString(16).padStart(2, "0")).join(""),
-			issuedAt: new Date(now).toISOString(), expirationTime: new Date(now + SIWE_TTL_MS).toISOString(),
+			uri: origin, chainId, nonce, issuedAt: new Date(now), expirationTime: new Date(now + SIWE_TTL_MS),
 		});
 		await this.putSignInRecord(ETHEREUM_KEY_PREFIX + await sha256Hex(challengeId), {
-			v: 1, ...found.context, address, chainId, message, expiresMs: now + SIWE_TTL_MS,
+			v: 1, ...found.context, address, chainId, message, nonce, expiresMs: now + SIWE_TTL_MS,
 		} satisfies StoredEthereumSignIn);
 		await this.rescheduleAlarm();
 		return pageJson(200, { challenge_id: challengeId, message });
@@ -5615,10 +5617,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * `POST /oauth/ethereum/finish`: the message's signature, used up once
-	 * tried. A key's signature (`personal_sign`) must recover the address; a
-	 * contract wallet's is asked of the contract (EIP-1271) on chain 1, where
-	 * ETH_RPC_URL reaches. A new account's name is the address's ENS name,
-	 * where it has one and ETH_RPC_URL can find it.
+	 * tried: the address's key's (`personal_sign`), or on chain 1, where
+	 * ETH_RPC_URL reaches, its smart account's (EIP-1271, ERC-6492). A new
+	 * account's name is the address's ENS name, where it has one and
+	 * ETH_RPC_URL can find it.
 	 */
 	private async ethereumFinish(body: Record<string, unknown>, origin: string, ipKey: string): Promise<Response> {
 		const challengeId = typeof body.challenge_id === "string" && /^[A-Za-z0-9_-]{43}$/.test(body.challenge_id) ? body.challenge_id : undefined;
@@ -5628,14 +5630,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.store.admission.reserveAuthAttempt({ ipKey, now });
 		const record = await this.takeSignInRecord<StoredEthereumSignIn>(ETHEREUM_KEY_PREFIX + await sha256Hex(challengeId));
 		if (record?.v !== 1 || !(record.expiresMs > now) || record.request.resource !== origin) return pageJson(400, { error: "This sign-in expired. Try again." });
-		const hash = personalMessageHash(record.message);
-		const rpc = this.config.ethRpcUrl ? rpcEthCall(this.config.ethRpcUrl, this.outboundFetch as typeof fetch) : undefined;
-		let valid = recoverAddress(hash, signature) === record.address;
-		if (!valid && rpc && record.chainId === 1) valid = await contractSignatureValid(rpc, record.address, hash, signature);
+		const client = ethereumClient(this.config.ethRpcUrl, this.outboundFetch);
+		const valid = await siweSignatureValid(client, { message: record.message, signature, address: record.address, domain: new URL(origin).host, nonce: record.nonce, chainId: record.chainId });
 		if (!valid) return pageJson(400, { error: "That signature isn't from the address the wallet shared. Try again." });
 		return pageJson(200, await this.externalSignedIn(record, {
 			kind: "ethereum", subject: record.address, label: shortAddress(record.address), from: "your ENS name",
-			suggest: async () => rpc ? await ensName(rpc, record.address) : undefined,
+			suggest: async () => this.config.ethRpcUrl ? await ensName(client, record.address) : undefined,
 		}, origin));
 	}
 

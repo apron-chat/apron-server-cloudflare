@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checksumAddress, namehash, parseAddress, parseChainId, recoverAddress, shortAddress, toHex } from '../src/ethereum';
+import { checksumAddress, parseAddress, parseChainId, shortAddress, siweMessage, wellFormedSignature } from '../src/ethereum';
 import { blueskyClient, blueskyClientMetadata, parseAccountInput } from '../src/atproto';
 import { externalCredentialId, externalSubject, isExternalCredentialId } from '../src/domain';
 
@@ -12,10 +12,14 @@ describe('Ethereum helpers', () => {
 		expect(shortAddress('0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed')).toBe('0x5aAe…eAed');
 	});
 
-	it('hashes ENS names as ENSIP-1 does', () => {
-		expect(toHex(namehash(''))).toBe('0'.repeat(64));
-		expect(toHex(namehash('eth'))).toBe('93cdeb708b7545dc668eb9280176169d1c33cfd8ed6f04690a0bcc88a93fc4ae');
-		expect(toHex(namehash('foo.eth'))).toBe('de9b09fd7c5f901e23a3f19fecc54828e9c848539801e86591bd9801b019f84f');
+	it('writes the EIP-4361 message a wallet shows', () => {
+		expect(siweMessage({
+			domain: 'chat.example', address: '0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed', statement: 'Sign in to Chat.', uri: 'https://chat.example',
+			chainId: 1, nonce: 'abcdef0123456789', issuedAt: new Date('2026-12-06T00:00:00Z'), expirationTime: new Date('2026-12-06T00:10:00Z'),
+		})).toBe([
+			'chat.example wants you to sign in with your Ethereum account:', '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed', '', 'Sign in to Chat.', '',
+			'URI: https://chat.example', 'Version: 1', 'Chain ID: 1', 'Nonce: abcdef0123456789', 'Issued At: 2026-12-06T00:00:00.000Z', 'Expiration Time: 2026-12-06T00:10:00.000Z',
+		].join('\n'));
 	});
 
 	it('takes only well-formed addresses, chain IDs and signatures', () => {
@@ -24,8 +28,8 @@ describe('Ethereum helpers', () => {
 		expect(parseChainId('0x1')).toBe(1);
 		expect(parseChainId(8453)).toBe(8453);
 		for (const bad of ['1', '0x0', 0, -1, 1.5, '0x']) expect(parseChainId(bad)).toBeUndefined();
-		expect(recoverAddress(new Uint8Array(32), `0x${'00'.repeat(65)}`)).toBeUndefined();
-		expect(recoverAddress(new Uint8Array(32), '0x1234')).toBeUndefined();
+		expect(wellFormedSignature(`0x${'00'.repeat(65)}`)).toBe(true);
+		for (const bad of ['0x1234', `${'00'.repeat(65)}`, `0x${'0'.repeat(129)}`, 7]) expect(wellFormedSignature(bad)).toBe(false);
 	});
 });
 

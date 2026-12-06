@@ -1,9 +1,9 @@
 import { env, runInDurableObject } from 'cloudflare:test';
-import { secp256k1 } from '@noble/curves/secp256k1.js';
-import { keccak_256 } from '@noble/hashes/sha3.js';
+import { encodeFunctionResult, getChainContractAddress, type Hex } from 'viem';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
+import { mainnet } from 'viem/chains';
 import { afterEach, expect, it } from 'vitest';
 import { fetchEntry } from '../src/index';
-import { personalMessageHash, toHex } from '../src/ethereum';
 import { connect as open, exchange, greeting, request, type Peer } from './helpers/socket';
 
 // `/oauth/authorize`'s other sign-ins (SIWE_SIGN_IN, BLUESKY_SIGN_IN), on the
@@ -85,14 +85,10 @@ const pageConfig = (html: string) => JSON.parse(/<script type="application\/json
 
 /** An Ethereum account with a key (an EOA), which signs as `personal_sign` does. */
 function wallet() {
-	const key = secp256k1.utils.randomSecretKey();
-	const address = `0x${toHex(keccak_256(secp256k1.getPublicKey(key, false).subarray(1)).subarray(12))}`;
+	const account = privateKeyToAccount(generatePrivateKey());
 	return {
-		address,
-		sign(message: string) {
-			const signature = secp256k1.sign(personalMessageHash(message), key, { prehash: false, format: 'recovered' });
-			return `0x${toHex(signature.subarray(1))}${(27 + signature[0]!).toString(16)}`;
-		},
+		address: account.address.toLowerCase(),
+		sign: (message: string) => account.signMessage({ message }),
 	};
 }
 type Wallet = ReturnType<typeof wallet>;
@@ -101,7 +97,7 @@ type Wallet = ReturnType<typeof wallet>;
 async function signInWithEthereum(app: Client, account: Wallet, query = app.query()) {
 	const begun = await pagePost('/oauth/ethereum/begin', { query, address: account.address, chain_id: '0x1' });
 	expect(begun.status).toBe(200);
-	return { message: begun.body.message as string, ...await pagePost('/oauth/ethereum/finish', { challenge_id: begun.body.challenge_id, signature: account.sign(begun.body.message) }) };
+	return { message: begun.body.message as string, ...await pagePost('/oauth/ethereum/finish', { challenge_id: begun.body.challenge_id, signature: await account.sign(begun.body.message) }) };
 }
 
 /** Redeems `code` on a new connection, as a client does after the page. */
@@ -168,13 +164,13 @@ it('refuses a signature from another key, and a message signed twice', async () 
 	await configure({ siweSignIn: true });
 	const app = await client();
 	const begun = await pagePost('/oauth/ethereum/begin', { query: app.query(), address: wallet().address, chain_id: '0x1' });
-	const forged = await pagePost('/oauth/ethereum/finish', { challenge_id: begun.body.challenge_id, signature: wallet().sign(begun.body.message) });
+	const forged = await pagePost('/oauth/ethereum/finish', { challenge_id: begun.body.challenge_id, signature: await wallet().sign(begun.body.message) });
 	expect(forged).toEqual({ status: 400, body: { error: "That signature isn't from the address the wallet shared. Try again." } });
 
 	const account = wallet();
 	const fresh = await pagePost('/oauth/ethereum/begin', { query: app.query(), address: account.address, chain_id: 10 });
 	expect(fresh.body.message).toContain('Chain ID: 10');
-	const signature = account.sign(fresh.body.message);
+	const signature = await account.sign(fresh.body.message);
 	expect((await pagePost('/oauth/ethereum/finish', { challenge_id: fresh.body.challenge_id, signature })).status).toBe(200);
 	expect((await pagePost('/oauth/ethereum/finish', { challenge_id: fresh.body.challenge_id, signature })).body).toEqual({ error: 'This sign-in expired. Try again.' });
 
@@ -183,34 +179,75 @@ it('refuses a signature from another key, and a message signed twice', async () 
 	expect((await pagePost('/oauth/ethereum/begin', { query: app.query(), chain_id: '0x1' })).body.error).toBe("The wallet didn't share an address. Try again.");
 });
 
-it("suggests the address's ENS name for a new account, where ETH_RPC_URL finds one that resolves back", async () => {
-	const account = wallet();
-	const resolver = `0x${'ab'.repeat(20)}`;
-	const word = (hex: string) => hex.replace(/^0x/, '').padStart(64, '0');
-	const abiString = (text: string) => {
-		const bytes = toHex(new TextEncoder().encode(text));
-		return `0x${word('20')}${word(text.length.toString(16))}${bytes.padEnd(Math.ceil(bytes.length / 64) * 64, '0')}`;
-	};
-	let forward = account.address;
-	const calls: string[] = [];
-	await configure({ siweSignIn: true, ethRpcUrl: 'https://rpc.example.com/v1' }, async (url, init) => {
-		expect(url).toBe('https://rpc.example.com/v1');
-		const { params: [{ data }] } = JSON.parse(String(init!.body));
-		const selector = String(data).slice(2, 10);
-		calls.push(selector);
-		const result = selector === '0178b8bf' ? `0x${word(resolver)}` : selector === '691f3431' ? abiString('satoshi.eth') : `0x${word(forward)}`;
-		return Response.json({ jsonrpc: '2.0', id: 1, result });
-	});
-	const app = await client();
-	const named = await signInWithEthereum(app, account);
-	expect(named.body.create).toMatchObject({ name: 'satoshi.eth', from: 'your ENS name' });
-	// resolver(reverse node), name(), then forward: resolver(name), addr().
-	expect(calls).toEqual(['0178b8bf', '691f3431', '0178b8bf', '3b3b57de']);
+/** ENS's Universal Resolver's reverse lookup, as viem asks it of mainnet. */
+const REVERSE_ABI = [{
+	name: 'reverseWithGateways', type: 'function', stateMutability: 'view',
+	inputs: [{ type: 'bytes', name: 'reverseName' }, { type: 'uint256', name: 'coinType' }, { type: 'string[]', name: 'gateways' }],
+	outputs: [{ type: 'string', name: 'resolvedName' }, { type: 'address', name: 'resolver' }, { type: 'address', name: 'reverseResolver' }],
+}] as const;
+const UNIVERSAL_RESOLVER = getChainContractAddress({ chain: mainnet, contract: 'ensUniversalResolver' }).toLowerCase();
 
-	// A name that resolves to another address is not this address's.
-	forward = wallet().address;
-	const other = await signInWithEthereum(await client(), wallet());
-	expect(other.body.create).toMatchObject({ name: '' });
+/** A JSON-RPC endpoint at https://rpc.example.com/v1 that answers `eth_call` with `answer`, by its target (`to`, absent for a deployless call). */
+function rpcEndpoint(answer: (to: string | undefined, data: string) => Response | Hex) {
+	const calls: Array<string | undefined> = [];
+	const outbound = async (url: string, init?: RequestInit) => {
+		expect(url).toBe('https://rpc.example.com/v1');
+		expect(init?.redirect).toBe('manual');
+		const { method, params: [{ to, data }] } = JSON.parse(String(init!.body));
+		expect(method).toBe('eth_call');
+		calls.push(to?.toLowerCase());
+		const result = answer(to?.toLowerCase(), data);
+		return result instanceof Response ? result : Response.json({ jsonrpc: '2.0', id: 1, result });
+	};
+	return { calls, outbound };
+}
+
+it("suggests the address's ENS name for a new account, where ETH_RPC_URL finds one, as ENS's Universal Resolver checks it", async () => {
+	const account = wallet();
+	let name = 'satoshi.eth';
+	const resolver = `0x${'ab'.repeat(20)}` as Hex;
+	const rpc = rpcEndpoint((to) => {
+		expect(to).toBe(UNIVERSAL_RESOLVER);
+		if (name === 'mismatch') return Response.json({ jsonrpc: '2.0', id: 1, error: { code: 3, message: 'execution reverted', data: '0xef9c03ce' } });
+		return encodeFunctionResult({ abi: REVERSE_ABI, functionName: 'reverseWithGateways', result: [name, resolver, resolver] });
+	});
+	await configure({ siweSignIn: true, ethRpcUrl: 'https://rpc.example.com/v1' }, rpc.outbound);
+	const named = await signInWithEthereum(await client(), account);
+	expect(named.body.create).toMatchObject({ name: 'satoshi.eth', from: 'your ENS name' });
+	// A key's signature takes no request: the one call is the name's.
+	expect(rpc.calls).toEqual([UNIVERSAL_RESOLVER]);
+
+	// A name the resolver won't vouch for, or one that isn't normalized as people should see it, isn't offered.
+	for (const unsuitable of ['mismatch', 'Satoshi.eth', '']) {
+		name = unsuitable;
+		const other = await signInWithEthereum(await client(), wallet());
+		expect(other.body.create).toMatchObject({ name: '' });
+		expect(other.body.create.from).toBeUndefined();
+	}
+});
+
+it('signs in a smart account on chain 1, which the chain vouches for (ERC-6492), and never on another chain', async () => {
+	// No key signs for this address: only the chain can say the signature is its.
+	const address = `0x${'5a'.repeat(20)}`;
+	const signature = `0x${'11'.repeat(97)}`;
+	let valid = true;
+	const rpc = rpcEndpoint((to) => {
+		expect(to).toBeUndefined();
+		return `0x${valid ? '1'.padStart(64, '0') : '0'.repeat(64)}`;
+	});
+	await configure({ siweSignIn: true, ethRpcUrl: 'https://rpc.example.com/v1' }, rpc.outbound);
+	const begin = async (chain: string) => {
+		const app = await client();
+		const begun = await pagePost('/oauth/ethereum/begin', { query: app.query(), address, chain_id: chain });
+		return pagePost('/oauth/ethereum/finish', { challenge_id: begun.body.challenge_id, signature });
+	};
+	expect((await begin('0x1')).body.create).toMatchObject({ kind: 'ethereum' });
+	valid = false;
+	expect((await begin('0x1')).body.error).toBe("That signature isn't from the address the wallet shared. Try again.");
+	valid = true;
+	const calls = rpc.calls.length;
+	expect((await begin('0xa')).body.error).toBe("That signature isn't from the address the wallet shared. Try again.");
+	expect(rpc.calls.length).toBe(calls);
 });
 
 it('adds an Ethereum account to a signed-in account, and never another account\'s', async () => {
