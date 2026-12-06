@@ -5,11 +5,14 @@ name: Announce
 # announce environment. Without that secret the job succeeds without posting.
 # The environment's optional APRON_ROOM_ID variable picks another room.
 #
-# pull_request_target runs this workflow with secrets, even for pull requests
-# from forks. The apron-pr-bot action never checks out or runs the pull
-# request's head: the event's text reaches it only as JSON data.
+# On pull_request, which GitHub allows on public repositories without an
+# Actions policy, unlike pull_request_target: a pull request from a branch of
+# this repository runs it with secrets, and one from a fork gets none, so it
+# is merged without an announcement. The apron-pr-bot action never checks out
+# or runs the pull request's head: the event's text reaches it only as JSON
+# data.
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
     branches: [main]
 
