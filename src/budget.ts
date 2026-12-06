@@ -677,10 +677,11 @@ export const MAX_ROOM_LISTING_BYTES = 1024 * 1024;
 export const ROOM_LISTING_ENTRY_BYTES = 256;
 /**
  * A room listing's worst size: every room it names (`general`, the created
- * rooms, listedThreads, and the caller's private rooms, at most
- * privateMembershipsPerUser) at roomMetadataMinBytes each, and what they hold
- * past that together (roomMetadataTotalBytes). At the defaults, about
- * 550 KiB; with them, `threads` may go up to 288.
+ * rooms, listedThreads, the caller's private rooms, at most
+ * privateMembershipsPerUser, and the caller's rooms read by room_id, at most
+ * MAX_LISTED_USER_ROOMS) at roomMetadataMinBytes each, and what they hold past
+ * that together (roomMetadataTotalBytes). At the defaults, about 1,014 KiB;
+ * with them, `threads` may go up to 104.
  */
 export function roomListingWorstBytes(limits: Pick<Limits, "threads" | "privateMembershipsPerUser" | "roomMetadataMinBytes" | "roomMetadataTotalBytes">): number {
 	// The rooms a listing names, and the caller's own that it does not, read by

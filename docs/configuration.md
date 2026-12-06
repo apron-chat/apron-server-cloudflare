@@ -1581,8 +1581,9 @@ threads (at least 200) and is sent whole, so its worst case, every listed
 public room at `roomMetadataMinBytes` plus 256 bytes and
 `roomMetadataTotalBytes` besides, must stay within 1 MiB
 (`roomListingWorstBytes`, `MAX_ROOM_LISTING_BYTES`); at the default room
-metadata limits that allows up to 288 (the caller's private rooms, at most
-`privateMembershipsPerUser`, count too). Listing and room-count reservations
+metadata limits that allows up to 104 (the caller's private rooms, at most
+`privateMembershipsPerUser`, and the joined rooms the listing reads by
+`room_id`, at most `MAX_LISTED_USER_ROOMS`, count too). Listing and room-count reservations
 scale with it; what a user's own listing and a connection's attachment carry
 (`MAX_USER_ROOMS`, `MAX_LISTED_USER_ROOMS`) stays fixed, calibrated at 100
 (`CALIBRATED_THREAD_LIMIT`).

@@ -309,6 +309,12 @@ bookkeeping is one written row, the budget row with the effective clock.
   each thread with a description (in its own row); listing all 101 rooms
   measured 205/1 against its 452/16 reservation, which is derived from that
   ceiling (`32 + 4 × 101` rows plus reservation control).
+- A listing with `joined` also reads, by `room_id`, the caller's rooms that
+  its threads (the most recently active) leave out, so `joined` is complete
+  (§4.2.1): a separate reservation of `16 + 4 × rooms` reads and no writes,
+  at most `MAX_LISTED_USER_ROOMS` (369) rooms, 1,492 reads, and none when the
+  listing names them all, as it does unless a server has more threads than a
+  listing names.
 - A 180-record fixture mixing room, message, and reaction records returned a
   50-record forward page (`more: true`, `first_log_id`/`last_log_id`
   spanning all kinds) at 55/1 against its 272/48 reservation.
@@ -370,8 +376,9 @@ posts.
   day allow about 600 times (about 20,200 at Free's 100, about 120 times its
   2,500,000). That is at `threads` 100: a listing names up to
   `1 + 16 + 2 × threads` public rooms and the caller's private ones, so at
-  the most the config check allows (288 on Paid) it is about 613 rooms and
-  about 248,000 reads, about 100 times the foreground reads a day. A room whose page of registered members is full also reads its
+  the most the config check allows (104 on Paid) it is about 245 rooms, and
+  with the caller's rooms read by `room_id` (at most 369 more) about 614
+  rooms and about 248,000 reads, about 100 times the foreground reads a day. A room whose page of registered members is full also reads its
   `member_count` (one row, within the per-room slack).
 - Adding a passkey while signed in (§4.10) is one reservation of 96 reads
   and 48 writes, charged as a registration (the per-IP and daily
