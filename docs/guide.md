@@ -28,7 +28,8 @@ It speaks protocol 9 and advertises:
   client's `client_id` in the form or with HTTP Basic and an empty password,
   and its metadata) with `EXTERNAL_SIGN_IN`, on the passkey page's host;
   its sign-in page also offers Ethereum (`SIWE_SIGN_IN`) and Bluesky
-  (`BLUESKY_SIGN_IN`) where those are on.
+  (`BLUESKY_SIGN_IN`) where those are on, and then `ext:auth_external`, which
+  lists those ways so a client can offer each and open the page on it.
 
 See [authentication and policy](policy.md) and [the implementation
 specification](../SPEC.md).

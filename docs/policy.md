@@ -514,7 +514,9 @@ address. Bluesky sends the person to their own account's sign-in server
 others will see, filled in with the address's ENS name (where `ETH_RPC_URL`
 can find one) or the Bluesky handle, before the account is made. Someone
 signed in can add either to their account from the same page ("Add a
-sign-in"), and an account's sign-ins count toward the 8 it may hold. Neither
+sign-in"), and an account's sign-ins count toward the 8 it may hold. The
+`server` frame lists the ways (`ext:auth_external`), so a client can show a
+button for each that opens the page on it. Neither
 proves one human per account. See [the specification](../SPEC.md), section
 5, Passkey page.
 

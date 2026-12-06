@@ -417,3 +417,43 @@ it('signs in with Bluesky on http://localhost too, as a loopback client whose ca
 	expect((await fetchEntry(new Request('http://127.0.0.1:8787/oauth/authorize', { headers: { 'CF-Connecting-IP': ip() } }), withSwitches())).status).not.toBe(303);
 	expect((await fetchEntry(new Request('http://127.0.0.1:8787/oauth/bluesky/callback?state=s1', { headers: { 'CF-Connecting-IP': ip() } }), { ...withSwitches(), BLUESKY_SIGN_IN: 'false' } as unknown as Env)).status).not.toBe(303);
 });
+
+it('lists its ways (ext:auth_external), and opens the page on the one a begin prefers', async () => {
+	await configure({ siweSignIn: true, blueskySignIn: true });
+	const peer = await connect();
+	try {
+		const { server } = await greeting(peer);
+		expect(server.params.capabilities).toContain('ext:auth_external');
+		expect(server.params.ext.auth_external).toEqual({ options: [{ id: 'passkey', label: 'Passkey' }, { id: 'ethereum', label: 'Ethereum' }, { id: 'bluesky', label: 'Bluesky' }] });
+		const begin = async (ext?: unknown) => new URL((await request(peer, 'begin', 'auth', { scheme: 'external', ...(ext ? { ext } : {}) })).result.external.url);
+		expect((await begin({ auth_external: { prefer: 'ethereum' } })).search).toBe('?provider=ethereum');
+		expect((await begin({ auth_external: { prefer: 'bluesky' } })).searchParams.get('provider')).toBe('bluesky');
+		// An unknown way, or none, opens the page that lists them all.
+		for (const ext of [{ auth_external: { prefer: 'github' } }, { auth_external: { prefer: 7 } }, { auth_external: 'ethereum' }, undefined]) expect((await begin(ext)).search).toBe('');
+	} finally { peer.close(); }
+
+	// The page leads with the chosen way, and keeps the others, the passkey's included, a click away.
+	const app = await client();
+	const ethereum = await (await page(`/oauth/authorize?${app.query(`${ORIGIN}/oauth/authorize?provider=ethereum`)}`)).text();
+	expect(ethereum).toContain('<div class="actions"><button type="button" class="primary" data-ethereum>');
+	expect(ethereum).toContain('<button type="button" class="link" data-other>Other ways to sign in</button>');
+	expect(ethereum).toMatch(/<div data-others hidden><div class="or">or<\/div>\n<div class="ways">\n<button type="button" data-passkey>Continue with passkey<\/button>\n<button type="button" data-bluesky>/);
+	const bluesky = await (await page(`/oauth/authorize?${app.query(`${ORIGIN}/oauth/authorize?provider=bluesky`)}`)).text();
+	expect(bluesky).toContain('<div id="bluesky-field" class="field"><label for="bluesky-handle">');
+	const passkey = await (await page(`/oauth/authorize?${app.query(`${ORIGIN}/oauth/authorize?provider=passkey`)}`)).text();
+	expect(passkey).toContain('<button type="button" class="primary" data-passkey>Continue with passkey</button><button type="button" data-cancel>Cancel</button></div><p class="muted switch">New here?');
+	expect(passkey).toContain('data-other>Other ways to sign in');
+	// An unknown one is the usual page.
+	const plain = await (await page(`/oauth/authorize?${app.query()}`)).text();
+	expect(await (await page(`/oauth/authorize?${app.query(`${ORIGIN}/oauth/authorize?provider=github`)}`)).text()).not.toContain('data-other>');
+	expect(plain).not.toContain('data-other>');
+
+	// With only passkeys, there is one way: no extension.
+	await configure({});
+	const single = await connect();
+	try {
+		const { server } = await greeting(single);
+		expect(server.params.capabilities).not.toContain('ext:auth_external');
+		expect(server.params.ext.auth_external).toBeUndefined();
+	} finally { single.close(); }
+});

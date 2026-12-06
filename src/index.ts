@@ -798,6 +798,20 @@ function loginsArgs(words: readonly string[], usage: string, list: boolean): Log
 	return { remove: passkeyNumber(args[1], usageError(`Usage: ${usage}`)) };
 }
 
+/** A way `/oauth/authorize` signs in, as ext:auth_external's options and the page's `provider` name it. */
+type ExternalWay = "passkey" | "ethereum" | "bluesky";
+
+/** `{provider}` for the page's view where `provider` is one of `ways`; else nothing. */
+function wayChosen(ways: ReadonlyArray<{ id: ExternalWay }>, provider: string | null): { provider?: ExternalWay } {
+	const found = ways.find((way) => way.id === provider);
+	return found ? { provider: found.id } : {};
+}
+
+/** `value[key]` where `value` is a plain object; else undefined. */
+function objectField(value: unknown, key: string): unknown {
+	return value && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, key) ? (value as Record<string, unknown>)[key] : undefined;
+}
+
 /**
  * A sign-in as `/logins` names it: a passkey by the start of its ID, an
  * Ethereum address checksummed, a Bluesky account by its DID. `removed`
@@ -4062,6 +4076,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const general = this.generalDescription();
 		const server = originOfEndpoint(endpoint);
 		const external = this.config.externalSignIn && server !== undefined && this.pageServes(server);
+		const externalWays = external ? this.externalWays(server) : [];
 		return {
 			method: "server",
 			params: {
@@ -4098,6 +4113,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 					// with the standard OAuth parts (ext:oauth): the metadata, the
 					// token endpoint (tokenEndpoint), and CORS on both.
 					...(external ? ["ext:oauth"] : []),
+					// Its ways, where there are two or more (ext:auth_external): a passkey, Ethereum, Bluesky.
+					...(externalWays.length > 1 ? ["ext:auth_external"] : []),
 				],
 				// Passkeys where they are offered: in the client on RP_ORIGINS, and
 				// through the passkey page for every client where the host serves it;
@@ -4140,9 +4157,25 @@ export class ApronDemoServer extends DurableObject<Env> {
 					// Extension `ext:emoji`: where clients fetch the catalog, which
 					// changes with it (publishEmoji).
 					...(emoji ? { emoji: { catalog_url: emoji } } : {}),
+					// Extension `ext:auth_external`: `external`'s ways, which a begin's `prefer` opens the page on.
+					...(externalWays.length > 1 ? { auth_external: { options: externalWays } } : {}),
 				},
 			},
 		};
+	}
+
+	/**
+	 * The ways `/oauth/authorize` on `origin` signs in (ext:auth_external), in
+	 * its order: a passkey, then Ethereum (SIWE_SIGN_IN) and Bluesky
+	 * (BLUESKY_SIGN_IN, where this origin has a Bluesky client), each by an
+	 * `id` that a begin's `prefer` and the page's `provider` name.
+	 */
+	private externalWays(origin: string): Array<{ id: ExternalWay; label: string }> {
+		return [
+			{ id: "passkey", label: "Passkey" },
+			...(this.config.siweSignIn ? [{ id: "ethereum" as const, label: "Ethereum" }] : []),
+			...(this.config.blueskySignIn && blueskyClient(origin) !== undefined ? [{ id: "bluesky" as const, label: "Bluesky" }] : []),
+		];
 	}
 
 	/**
@@ -5040,7 +5073,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const adds = stored && stored.userId !== ADMIN_USER_ID && !(stored.roles ?? []).includes("bot") && !isBotId(stored.userId);
 			const handle = adds ? await this.createRequestHandle(stored.userId, stored.userHandle || undefined, nowMs()) : undefined;
 			if (handle) await this.rescheduleAlarm();
-			this.reply(socket, request, { external: { url: pageUrl(origin, AUTHORIZE_PATH, handle ? { request: handle } : {}) } });
+			// The way the user chose (ext:auth_external), which the page opens on; an unknown one is no choice.
+			const chosen = objectField(objectField(params.ext, "auth_external"), "prefer");
+			const provider = typeof chosen === "string" ? this.externalWays(origin).find((way) => way.id === chosen)?.id : undefined;
+			this.reply(socket, request, { external: { url: pageUrl(origin, AUTHORIZE_PATH, { ...(provider ? { provider } : {}), ...(handle ? { request: handle } : {}) }) } });
 			return;
 		}
 		// A new account's name (§3.2), checked before the code is used up.
@@ -5167,6 +5203,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			deny: redirectWith(value.redirectUri, { error: "access_denied", state: value.state, iss: origin }),
 			...(page === "authorize" ? {
 				ways: { ethereum: this.config.siweSignIn, bluesky: this.config.blueskySignIn && blueskyClient(origin) !== undefined },
+				// The way the client's user chose (ext:auth_external), if this page offers it.
+				...wayChosen(this.externalWays(origin), new URLSearchParams(query).get("provider")),
 				maxName: this.config.limits.maxNameCodePoints,
 			} : {}),
 			...(extra.create ? { create: extra.create } : {}),

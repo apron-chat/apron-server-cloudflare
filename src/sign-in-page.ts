@@ -46,6 +46,8 @@ export interface SignInPageView {
 	deny: string;
 	/** On `/oauth/authorize`, the sign-ins it offers besides passkeys. */
 	ways?: { ethereum?: boolean; bluesky?: boolean };
+	/** On `/oauth/authorize`, the way the client's user chose (ext:auth_external `prefer`, the page's `provider`): it leads, the others wait under "Other ways to sign in". */
+	provider?: "passkey" | "ethereum" | "bluesky";
 	/** On `/oauth/authorize`, a new account for an external sign-in, whose name the page asks for. */
 	create?: NewAccountView;
 	/** The longest name the page takes, in code points (the server's name limit). */
@@ -459,6 +461,14 @@ for (const button of document.querySelectorAll("[data-bluesky]")) button.addEven
 for (const button of document.querySelectorAll("[data-bluesky-go]")) button.addEventListener("click", bluesky);
 if ($("bluesky-handle")) $("bluesky-handle").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); bluesky(); } });
 for (const button of document.querySelectorAll("[data-screen]")) button.addEventListener("click", () => screen(button.dataset.screen));
+for (const button of document.querySelectorAll("[data-other]")) button.addEventListener("click", () => {
+	const others = button.closest("p").nextElementSibling;
+	others.hidden = false;
+	button.closest("p").hidden = true;
+	const first = others.querySelector("button");
+	if (first) first.focus();
+});
+if (config.provider === "bluesky" && $("bluesky-handle") && !$("bluesky-field").hidden && !config.create) $("bluesky-handle").focus();
 for (const button of document.querySelectorAll("[data-create]")) button.addEventListener("click", finishCreate);
 if ($("create-name")) $("create-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); finishCreate(); } });
 if ($("register-name")) $("register-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); document.querySelector('#register [data-passkey="register"]').click(); } });
@@ -483,13 +493,29 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	const account = view.account ? `${view.account.name} (@${view.account.userId})` : "";
 	const authorize = view.page === "authorize";
 	const maxName = view.maxName ? ` maxlength="${view.maxName}"` : "";
-	// `/oauth/authorize`'s other sign-ins, under the passkey's buttons.
-	const ways = authorize && (view.ways?.ethereum || view.ways?.bluesky) ? `<div class="or">or</div>
-<div class="ways">
-${view.ways.ethereum ? `<button type="button" data-ethereum>${icon("eth")}Continue with Ethereum</button>` : ""}
-${view.ways.bluesky ? `<button type="button" data-bluesky>${icon("sky")}Continue with Bluesky</button>
-<div id="bluesky-field" class="field" hidden><label for="bluesky-handle">Your Bluesky handle</label><div class="row"><input id="bluesky-handle" type="text" inputmode="url" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="alice.bsky.social" maxlength="256"><button type="button" class="primary" data-bluesky-go>Continue</button></div></div>` : ""}
-</div>` : "";
+	// `/oauth/authorize`'s other sign-ins, under the passkey's buttons; or, where the client's user chose one
+	// (`provider`), that one first and the rest, the passkey's included, under "Other ways to sign in".
+	const offered = { passkey: true, ethereum: authorize && !!view.ways?.ethereum, bluesky: authorize && !!view.ways?.bluesky };
+	const chosen = authorize && view.provider && offered[view.provider] ? view.provider : undefined;
+	const blueskyField = (shown: boolean) => `<div id="bluesky-field" class="field"${shown ? "" : " hidden"}><label for="bluesky-handle">Your Bluesky handle</label><div class="row"><input id="bluesky-handle" type="text" inputmode="url" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="alice.bsky.social" maxlength="256"><button type="button" class="primary" data-bluesky-go>Continue</button></div></div>`;
+	const wayButtons = (passkey: string) => [
+		chosen && chosen !== "passkey" ? passkey.replace(' class="primary"', "") : "",
+		offered.ethereum && chosen !== "ethereum" ? `<button type="button" data-ethereum>${icon("eth")}Continue with Ethereum</button>` : "",
+		offered.bluesky && chosen !== "bluesky" ? `<button type="button" data-bluesky>${icon("sky")}Continue with Bluesky</button>\n${blueskyField(false)}` : "",
+	].filter(Boolean).join("\n");
+	const waysBlock = (passkey: string) => {
+		const buttons = wayButtons(passkey);
+		return buttons ? `<div class="or">or</div>\n<div class="ways">\n${buttons}\n</div>` : "";
+	};
+	/** A first screen's actions: the passkey's button (`passkey`) and Cancel, the other ways, and `tail`; the chosen way first where there is one. */
+	const firstActions = (passkey: string, tail: string) => {
+		if (!chosen) return `<div class="actions">${passkey}${cancel}</div>\n${waysBlock(passkey)}${tail}`;
+		const lead = chosen === "passkey" ? `<div class="actions">${passkey}${cancel}</div>`
+			: chosen === "ethereum" ? `<div class="actions"><button type="button" class="primary" data-ethereum>${icon("eth")}Continue with Ethereum</button>${cancel}</div>`
+			: `${blueskyField(true)}\n<div class="actions">${cancel}</div>`;
+		const others = `${waysBlock(passkey)}${chosen === "passkey" ? "" : tail}`;
+		return `${lead}${chosen === "passkey" ? tail : ""}${others ? `\n<p class="muted switch"><button type="button" class="link" data-other>Other ways to sign in</button></p>\n<div data-others hidden>${others}</div>` : ""}`;
+	};
 	// `/oauth/authorize`'s screens after the first: a new account's name before its passkey, and before an external sign-in's.
 	const more = authorize ? `<div id="register" hidden>
 <h1 tabindex="-1">Create an account on ${e(view.title)}</h1>
@@ -512,8 +538,7 @@ ${view.ways.bluesky ? `<button type="button" data-bluesky>${icon("sky")}Continue
 ${chips(`${e(view.client)} signing in to ${e(view.title)}`, [chip({ icon: "app", name: e(view.client), note: "Wants to sign in as you" })])}
 ${caution}
 ${legacy ? `${legacy.tries}\n${statusLine}` : ""}
-<div class="actions">${signIn}${cancel}</div>
-${view.page === "authorize" ? `${ways}<p class="muted switch">New here? <button type="button" class="link" data-screen="register">Create an account</button></p>` : ""}`,
+${authorize ? firstActions(signIn, `<p class="muted switch">New here? <button type="button" class="link" data-screen="register">Create an account</button></p>`) : `<div class="actions">${signIn}${cancel}</div>`}`,
 		register: `<h1>Create an account on ${e(view.title)}</h1>
 <p>${who} wants to create an account for you on ${host}, with a new passkey. It will be able to read and send messages as you.</p>
 ${chips(`${e(view.client)} creating an account`, [chip({ icon: "app", name: e(view.client), note: "Wants to create an account for you" })])}
@@ -523,8 +548,7 @@ ${caution}
 <p>${who} wants to add a way to sign in to <strong>${e(account)}</strong>’s account on ${host}.</p>
 ${chips(`${e(view.client)} adding a sign-in`, [chip({ icon: "app", name: e(view.client), note: `Wants to add a sign-in to ${e(account)}` })])}
 ${caution}
-<div class="actions"><button type="button" class="primary" data-passkey>Create passkey</button>${cancel}</div>
-${ways}` : `<h1>Add a passkey</h1>
+${firstActions(`<button type="button" class="primary" data-passkey>Create passkey</button>`, "")}` : `<h1>Add a passkey</h1>
 <p>${who} wants to add a passkey to <strong>${e(account)}</strong>’s account on ${host}.</p>
 ${chips(`${e(view.client)} adding a passkey`, [chip({ icon: "app", name: e(view.client), note: `Wants to add a passkey to ${e(account)}` })])}
 ${caution}
@@ -552,7 +576,7 @@ ${legacy && (view.start === "login" || view.start === "create") ? "" : statusLin
 <script type="application/json" id="config">${scriptJson({
 		page: view.page, start: view.start, query: view.query, deny: view.deny, ...(view.first ? { first: view.first } : {}),
 		...(view.legacyRpId ? { names: { login: view.rpId ?? view.host, legacy: view.legacyRpId } } : {}),
-		...(view.create ? { create: view.create } : {}), ...(view.notice ? { notice: view.notice } : {}),
+		...(view.create ? { create: view.create } : {}), ...(view.notice ? { notice: view.notice } : {}), ...(view.provider ? { provider: view.provider } : {}),
 	})}</script>
 <script nonce="${nonce}">${SCRIPT}</script>
 ${authorize ? `<script nonce="${nonce}">${AUTHORIZE_SCRIPT}</script>` : ""}
