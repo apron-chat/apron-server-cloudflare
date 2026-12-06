@@ -171,13 +171,6 @@ export function isLinkUser(user: unknown): boolean {
 	return typeof remote?.server === "string" && remote.user_id === undefined;
 }
 
-/** `ext` without `remote`, which only the server sets; undefined when nothing is left. */
-export function withoutRemote(ext: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
-	if (!ext || !Object.hasOwn(ext, "remote")) return ext;
-	const rest = Object.fromEntries(Object.entries(ext).filter(([key]) => key !== "remote"));
-	return Object.keys(rest).length ? rest : undefined;
-}
-
 /**
  * What an act-as request names in `params.ext.remote` (from a link): the
  * exact `user_id`, and `server` for a user the link relays. Undefined
