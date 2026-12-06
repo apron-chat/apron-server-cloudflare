@@ -1,7 +1,7 @@
 /*
- * A previous RP ID (LEGACY_RP_ID), such as production's `apron.chat` before
+ * A previous RP ID (AUTH_PASSKEY_LEGACY_RP_ID), such as production's `apron.chat` before
  * its RP ID became the server's own host, `server.apron.chat`. New passkeys
- * are made for RP_ID; passkeys made for the previous one keep working:
+ * are made for AUTH_PASSKEY_RP_ID; passkeys made for the previous one keep working:
  *   - the passkey page's "Continue with passkey" finds either kind without
  *     asking which (src/legacy-passkeys-page.ts): it asks the device for the
  *     kind it last signed in with there, else the previous one, and the next
@@ -10,24 +10,24 @@
  *     to the account at once ("Not now" skips it), unless the account
  *     already has one made since (`since`).
  * Only the passkey page takes the previous RP ID, for sign-ins only;
- * clients' own ceremonies and every new passkey use RP_ID. An old passkey
- * is one made before this server first ran with LEGACY_RP_ID (`since`).
+ * clients' own ceremonies and every new passkey use AUTH_PASSKEY_RP_ID. An old passkey
+ * is one made before this server first ran with AUTH_PASSKEY_LEGACY_RP_ID (`since`).
  */
 import type { StoredCredential } from "./domain";
 
 /**
- * `LEGACY_RP_ID`: unset or empty for none, else a host name that `rpId` is
+ * `AUTH_PASSKEY_LEGACY_RP_ID`: unset or empty for none, else a host name that `rpId` is
  * under (not `rpId` itself), so the passkey page, on `rpId` or a host under
  * it, may run ceremonies for it. Only the passkey page uses it, so it needs
- * `PASSKEY_PAGE`. An `error` is a ConfigError's message.
+ * `AUTH_PASSKEY_PAGE`. An `error` is a ConfigError's message.
  */
 export function loadLegacyRpId(value: string | undefined, rpId: string, passkeyPage: boolean): { legacyRpId?: string; error?: string } {
 	const legacy = String(value ?? "").trim().toLowerCase();
 	if (!legacy) return {};
-	if (legacy.includes("://") || legacy.includes("/") || legacy.includes(" ")) return { error: "LEGACY_RP_ID must be a host name" };
-	if (!legacy.includes(".")) return { error: "LEGACY_RP_ID must be a registrable domain, such as apron.chat, not a public suffix" };
-	if (!rpId.endsWith(`.${legacy}`)) return { error: "LEGACY_RP_ID must be a domain RP_ID is under, such as apron.chat for server.apron.chat" };
-	if (!passkeyPage) return { error: "LEGACY_RP_ID needs PASSKEY_PAGE, whose page signs in with its passkeys" };
+	if (legacy.includes("://") || legacy.includes("/") || legacy.includes(" ")) return { error: "AUTH_PASSKEY_LEGACY_RP_ID must be a host name" };
+	if (!legacy.includes(".")) return { error: "AUTH_PASSKEY_LEGACY_RP_ID must be a registrable domain, such as apron.chat, not a public suffix" };
+	if (!rpId.endsWith(`.${legacy}`)) return { error: "AUTH_PASSKEY_LEGACY_RP_ID must be a domain AUTH_PASSKEY_RP_ID is under, such as apron.chat for server.apron.chat" };
+	if (!passkeyPage) return { error: "AUTH_PASSKEY_LEGACY_RP_ID needs AUTH_PASSKEY_PAGE, whose page signs in with its passkeys" };
 	return { legacyRpId: legacy };
 }
 
@@ -54,7 +54,7 @@ export function legacyBegin(body: Record<string, unknown>, legacyRpId: string | 
 /** How long the page offers the upgrade after a legacy sign-in; a sign-in's code is issued when it ends. */
 export const UPGRADE_TTL_MS = 10 * 60_000;
 const UPGRADE_KEY_PREFIX = "signin-upgrade:";
-/** When this server first ran with LEGACY_RP_ID (ms): an object storage key. */
+/** When this server first ran with AUTH_PASSKEY_LEGACY_RP_ID (ms): an object storage key. */
 export const SINCE_KEY = "legacy-rp:since";
 
 function validToken(value: unknown): value is string {
@@ -97,7 +97,7 @@ export interface LegacyAccount {
 /** The Durable Object's side, which this module uses. */
 export interface LegacyPort {
 	account(userId: string): LegacyAccount | undefined;
-	/** When this server first ran with LEGACY_RP_ID (SINCE_KEY), recorded on first use; undefined where it cannot be read. */
+	/** When this server first ran with AUTH_PASSKEY_LEGACY_RP_ID (SINCE_KEY), recorded on first use; undefined where it cannot be read. */
 	since(): Promise<number | undefined>;
 	/** Sign-in records (`putSignInRecord`, a read, `takeSignInRecord`), with their expiry index. */
 	put(key: string, record: StoredUpgrade): Promise<void>;
@@ -169,7 +169,7 @@ export async function offerUpgrade(port: LegacyPort, userId: string, code: Recor
  * Only an order: both RP IDs are always offered, so a wrong or stale hint
  * costs one more tap, never a sign-in. It does show anyone who names a
  * `user_id` whether that account exists with a passkey, and whether it has
- * one for RP_ID yet: a `user_id` is public in chat, as every message names
+ * one for AUTH_PASSKEY_RP_ID yet: a `user_id` is public in chat, as every message names
  * its sender.
  */
 export function firstKind(input: { passkeys?: readonly { createdMs: number }[]; since: number | undefined; last?: string; rpId: string; legacyRpId: string }): "login" | "legacy" | undefined {
@@ -183,12 +183,12 @@ export function firstKind(input: { passkeys?: readonly { createdMs: number }[]; 
 }
 
 /**
- * Of an account's passkeys, those for RP_ID: made since the switch
+ * Of an account's passkeys, those for AUTH_PASSKEY_RP_ID: made since the switch
  * (`since`), as every passkey made since is; none while `since` is unknown.
  * Only these go in a new passkey's `excludeCredentials`. The spec matches
  * that list within the new passkey's RP ID, but a password manager may match
  * by credential ID alone (Bitwarden does), and then refuses to save a
- * passkey for RP_ID beside the previous RP ID's one it already holds.
+ * passkey for AUTH_PASSKEY_RP_ID beside the previous RP ID's one it already holds.
  */
 export function passkeysForRpId(passkeys: readonly { credentialId: string; createdMs: number }[], since: number | undefined): string[] {
 	return since === undefined ? [] : passkeys.filter((passkey) => passkey.createdMs >= since).map((passkey) => passkey.credentialId);
@@ -197,7 +197,7 @@ export function passkeysForRpId(passkeys: readonly { credentialId: string; creat
 /**
  * An upgrade's begin, on the page it was offered on: the addition it is
  * (the account, under its user handle then, and the passkeys to exclude:
- * only those for RP_ID, `passkeysForRpId`), and the key its finish takes;
+ * only those for AUTH_PASSKEY_RP_ID, `passkeysForRpId`), and the key its finish takes;
  * else undefined.
  */
 export async function beginUpgrade(port: LegacyPort, token: string, binding: UpgradeBinding, now: number):

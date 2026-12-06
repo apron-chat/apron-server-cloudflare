@@ -14,7 +14,7 @@ Edit limits in the selected plan file under `src/plans/`, then run
 `npm run budget:generate` and review
 [`edge-rules.generated.json`](edge-rules.generated.json). The server hostname
 is read from the production Wrangler custom domain, and, for a plan with
-uploads, the media hostname from its `MEDIA_ORIGIN`; where its `RP_ID` is
+uploads, the media hostname from its `MEDIA_ORIGIN`; where its `AUTH_PASSKEY_RP_ID` is
 that same hostname, the rules let passkey related origins through. With
 [Previews](guide.md#previews), a custom domain with `previews_enabled`
 (`previews.apron.chat`), every rule scoped to the server hostname also covers
@@ -35,25 +35,30 @@ During an authorized deployment:
    Upgrade headers, except for the explicit `apron_connection_status=1` HTTP
    diagnostic probe, with uploads or live text, `write_url` requests (`PUT`
    and `OPTIONS` on `/w/`), with live text the reads of a live `url`
-   (`GET`, `HEAD` and `OPTIONS` on `/live/`), and where `RP_ID` is the
+   (`GET`, `HEAD` and `OPTIONS` on `/live/`), and where `AUTH_PASSKEY_RP_ID` is the
    server hostname, `GET` and `HEAD` of `/.well-known/webauthn`, the
    passkey [related origins](guide.md#passkeys-on-your-own-server), and
-   where the server hostname is `RP_ID` or under it with `PASSKEY_PAGE` on
-   (the default), the [passkey page](policy.md#passkey-page): `GET
-   /passkey`, and `POST` of `/passkey/begin` and `/passkey/finish`. With
-   `EXTERNAL_SIGN_IN` it also lets through `GET /oauth/authorize`, `POST` and
-   `OPTIONS` of `/oauth/token`, and `GET`, `HEAD` and `OPTIONS` of
-   `/.well-known/oauth-authorization-server`. With `REMOTE_SELF` (extension
+   where the server hostname is `AUTH_PASSKEY_RP_ID` or under it with `AUTH_PASSKEY_PAGE` on
+   (the default, unless `AUTH_PASSKEY` is off), the [passkey page](policy.md#passkey-page)
+   (`GET /passkey`, and `POST` of `/passkey/begin` and `/passkey/finish`),
+   which the rule lets through as `GET`, `HEAD` and `POST` of all three. With
+   `AUTH_EXTERNAL` it also lets through `GET`, `HEAD`, `POST` and `OPTIONS`
+   of every path under `/oauth/` and of `/.well-known/oauth-authorization-server`:
+   by prefix rather than path by path, so turning `AUTH_SIWE` or
+   `AUTH_BLUESKY` on or off needs no change to the rule. The Worker answers
+   a sign-in path or method it doesn't serve with a 404 or 405, before any
+   limiter or storage read: a billed request, and no more. With `REMOTE_SELF` (extension
    `ext:remote`), it lets through `POST` of `/remote/wake/<key>`, an owner's
    webhook call for this server's mirror rooms. With Previews, the same rule
    covers the Preview hosts, each host with what its own configuration
-   serves: production's `EXTERNAL_SIGN_IN` is off and the Previews' on, so
-   only the Preview hosts let the `external` paths through, and the Preview
-   hosts, which have no uploads or live text, never let `/w/` or `/live/`
-   through. Both share one rule, as a Free zone has five custom rules. The
+   serves, what both let through listed once: both turn `AUTH_EXTERNAL` on, so
+   both let the sign-in paths through, and the Preview hosts, which have
+   no uploads or live text, never let `/w/` or `/live/` through. Both share one rule, as a Free zone has five custom rules. The
    sign-in pages are counted
    against the same per-address and per-location attempt limiters as
-   connections, except the metadata, which is answered from configuration. Probes
+   connections, except what is answered from configuration (the
+   authorization server and Bluesky client metadata, and preflights) and
+   those 404s and 405s. Probes
    retain Worker rate limiting and origin checks; live text requests are
    counted against the same per-address and per-location attempt limiters
    as connections. The related origins are answered from configuration
@@ -127,17 +132,20 @@ After applying rules, use a handful of requests, not a quota-exhaustion load tes
 - Confirm `GET /ws?apron_connection_status=1` reaches the Worker and exposes
   capacity errors, `Retry-After`, and the `Apron-Connection-Status: 1` marker to
   the frontend through CORS.
-- Where `RP_ID` is the server hostname, confirm
-  `GET /.well-known/webauthn` returns `RP_ORIGINS` as `{"origins": [...]}`.
+- Where `AUTH_PASSKEY_RP_ID` is the server hostname, confirm
+  `GET /.well-known/webauthn` returns `AUTH_PASSKEY_RP_ORIGINS` as `{"origins": [...]}`.
 - With the passkey page, confirm `GET /passkey?action=login` without the
   OAuth parameters reaches the Worker and shows "This sign-in link doesn't
   work" (400), with `X-Frame-Options: DENY`.
 - With uploads, confirm an uploaded image loads from the media hostname, and
   a query string or a path outside `/f/`, `/a/` and `/e/` there is blocked.
+- With `AUTH_EXTERNAL`, confirm `GET /oauth/authorize` reaches the Worker
+  (its sign-in page, or "This sign-in link doesn't work" without the OAuth
+  parameters), and an unknown path such as `GET /oauth/x` gets the Worker's
+  404, not the edge's block page.
 - With Previews, confirm a handshake to `wss://<preview>.previews.apron.chat/`
-  succeeds, `GET /oauth/authorize` there reaches the Worker, and a `POST /`
-  there is blocked; and that `GET /oauth/authorize` on the server hostname is
-  still blocked at the edge.
+  succeeds, the same `/oauth/` paths reach the Worker there, and a `POST /`
+  and a `PUT /w/x` there are blocked.
 - Confirm the web and documentation hosts are unaffected by the custom rules.
 - Review aggregate Worker/DO metrics and active edge definitions against the
   generated policy. Local tests verify admission behavior, not live WAF billing.

@@ -31,8 +31,8 @@ async function setExternal(on: boolean): Promise<void> {
 
 afterEach(() => setExternal(false));
 
-/** The Worker's environment with EXTERNAL_SIGN_IN on, for what it answers from its own configuration. */
-const withExternal = () => ({ ...env, EXTERNAL_SIGN_IN: 'true' }) as unknown as Env;
+/** The Worker's environment with AUTH_EXTERNAL on, for what it answers from its own configuration. */
+const withExternal = () => ({ ...env, AUTH_EXTERNAL: 'true' }) as unknown as Env;
 
 const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 
@@ -117,7 +117,7 @@ async function registerThroughPage(name = 'Ada'): Promise<{ peer: Peer; passkey:
 
 /**
  * A `POST /oauth/token` from another site's client, form-encoded, through the
- * Worker with EXTERNAL_SIGN_IN on; `headers` adds to its own, such as HTTP Basic.
+ * Worker with AUTH_EXTERNAL on; `headers` adds to its own, such as HTTP Basic.
  */
 const tokenRequest = (params: Record<string, string>, headers: Record<string, string> = {}) => fetchEntry(new Request(`${ORIGIN}/oauth/token`, {
 	method: 'POST', body: new URLSearchParams(params).toString(),
@@ -171,7 +171,7 @@ it('offers the passkey page in webauthn begin results, to every client on a host
 		expect(welcome.params.body.text).toMatch(/^Welcome to Apron Chat/);
 		const remote = await begin(app, 'register');
 		expect(remote.result).toEqual({ external: { url: `${ORIGIN}/passkey?action=register` } });
-		// A credential finish still needs one of RP_ORIGINS.
+		// A credential finish still needs one of AUTH_PASSKEY_RP_ORIGINS.
 		const finish = await request(app, 'f', 'auth', { scheme: 'webauthn', action: 'login', step: 'finish', challenge_id: 'x', credential: {} });
 		expect(finish.error).toMatchObject({ code: -32001, message: 'This connection sends no Origin; use a code from the passkey page in external.url' });
 
@@ -535,7 +535,7 @@ it('tells the page of a passkey no account has, only when no code may still give
 	expect(await login(stranger)).toMatchObject({ status: 400, body: unknown });
 });
 
-it('offers external with EXTERNAL_SIGN_IN: metadata, /oauth/authorize with a passkey, codes on the connection or at /oauth/token', async () => {
+it('offers external with AUTH_EXTERNAL: metadata, /oauth/authorize with a passkey, codes on the connection or at /oauth/token', async () => {
 	// Off by default: no metadata, no authorize page, and `external` is unsupported.
 	expect((await SELF.fetch(`${ORIGIN}/.well-known/oauth-authorization-server`)).status).toBe(404);
 	const off = await connect();
@@ -580,10 +580,13 @@ it('offers external with EXTERNAL_SIGN_IN: metadata, /oauth/authorize with a pas
 		expect(shown.status).toBe(200);
 		expect(shown.headers.get('X-Frame-Options')).toBe('DENY');
 		const html = await shown.text();
-		// The same one screen as the passkey page, with "Create an account" running a new passkey from it.
+		// The same first screen as the passkey page, with "Create an account" asking a name before a new passkey.
 		expect(html).toContain('<h1>Sign in to Apron Demo on an app on this device (com.example.myapp)?</h1>');
 		expect(html).toContain('<button type="button" class="primary" data-passkey>Continue with passkey</button><button type="button" data-cancel>Cancel</button>');
-		expect(html).toContain('New here? <button type="button" class="link" data-passkey="register">Create an account</button>');
+		expect(html).toContain('New here? <button type="button" class="link" data-screen="register">Create an account</button>');
+		expect(html).toContain('<input id="register-name" type="text" autocomplete="nickname" maxlength="80">');
+		// Without AUTH_SIWE or AUTH_BLUESKY, passkeys only.
+		for (const other of ['<button type="button" data-ethereum>', '<button type="button" data-bluesky>']) expect(html).not.toContain(other);
 		expect(html.match(/<h1>/g)).toHaveLength(1);
 		for (const gone of ['Allow access', '>Allow<', 'Not you?', 'Already have an account?']) expect(html).not.toContain(gone);
 		const passkey = await softPasskey(ORIGIN);

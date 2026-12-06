@@ -105,6 +105,7 @@ const LINES: Record<string, { run?: (users: Users) => string; target?: (users: U
 	'invite-reset': { run: (u) => `/invite-reset ${u.resetting}`, target: (u) => u.resetting, usage: '/invite-reset' },
 	'invite-token': { run: (u) => `/invite-token ${u.invited}`, target: (u) => u.invited, usage: '/invite-token' },
 	'kick': { run: (u) => `/kick ${u.kicked}`, target: (u) => u.kicked, usage: '/kick' },
+	'logins': { usage: '/logins remove' },
 	'passkeys': { usage: '/passkeys remove' },
 	'purge': { run: (u) => `/purge ${u.purged}`, target: (u) => u.purged, usage: '/purge' },
 	'remote': { run: () => '/remote list', target: () => undefined, usage: '/remote bogus' },

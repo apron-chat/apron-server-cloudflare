@@ -243,7 +243,7 @@ upper bounds can be compared with the measured worst case:
 | Push subscription register, a moderator keeping `joined` (one more index entry) | 9 | 5 | 172 | 436 |
 | Push wake claim (one user, one subscription; creates the server, sender and recipient counters) | 26 | 15 | 106 | 160 |
 | Push wake claim, 31 unregistered candidates before one registered | 76 | 6 | 1,408 | 160 |
-| Push registrations clear (`/passkeys remove`, a new bot token) | 1 | 2 | 144 | 400 |
+| Push registrations clear (`/logins remove`, a new bot token) | 1 | 2 | 144 | 400 |
 | Mute set (`status` `mute`, unscoped) | 3 | 2 | 24 | 24 |
 | Status set (`me` `status`) | 3 | 2 | 24 | 24 |
 | Seen settled, written (a registered user shown `offline` as their last connection closed, the `seen` their connection holds and the stored one over 10 minutes old: one conditional update; within 10 minutes of the one held: no statement) | 2 | 2 | 16 | 16 |
@@ -400,7 +400,7 @@ posts.
   registration caps bound it): the identity and credential lookups, a count
   of the account's passkeys (at most 8, `MAX_PASSKEYS_PER_USER`), the
   credential row with its index, and the registration limiter rows.
-  `/passkeys` reads at most 8 credential rows; `/passkeys remove` adds one
+  `/logins` reads at most 8 credential rows; `/logins remove` adds one
   delete with its index. Adding a passkey to an account without a WebAuthn
   user handle writes it at `begin` (one conditional row update).
 - The passkey page (`/passkey`, [policy](policy.md#passkey-page)) keeps its
@@ -408,7 +408,7 @@ posts.
   writes its ceremony (2 writes with its expiry entry); its finish reads and
   deletes the ceremony (1 read, 1 write) and writes the code (2 writes),
   and for a new passkey its pending record (2 writes); a login whose passkey
-  no account has reads the pending record with `SIGNAL_UNKNOWN_PASSKEYS`
+  no account has reads the pending record with `AUTH_PASSKEY_SIGNAL_UNKNOWN`
   (1 read; off by default); a
   redemption reads and deletes the code (1 read, 1 write), then costs what
   a passkey sign-in, registration or addition costs, plus the session's 2

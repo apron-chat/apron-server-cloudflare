@@ -8,8 +8,8 @@ function selfHosted(extra: Record<string, string | undefined> = {}): Env {
 	return {
 		...env,
 		DEMO: undefined,
-		RP_ID: 'apron.shazow.net',
-		RP_ORIGINS: 'https://apron.shazow.net,https://web.apron.chat',
+		AUTH_PASSKEY_RP_ID: 'apron.shazow.net',
+		AUTH_PASSKEY_RP_ORIGINS: 'https://apron.shazow.net,https://web.apron.chat',
 		ALLOWED_ORIGINS: 'https://apron.shazow.net,https://web.apron.chat',
 		...extra,
 	} as unknown as Env;
@@ -17,7 +17,7 @@ function selfHosted(extra: Record<string, string | undefined> = {}): Env {
 
 const wellKnown = (host: string, method = 'GET') => new Request(`https://${host}/.well-known/webauthn`, { method });
 
-it('publishes RP_ORIGINS as related origins on the RP ID host', async () => {
+it('publishes AUTH_PASSKEY_RP_ORIGINS as related origins on the RP ID host', async () => {
 	const response = await fetchEntry(wellKnown('apron.shazow.net'), selfHosted());
 	expect(response.status).toBe(200);
 	expect(response.headers.get('Content-Type')).toBe('application/json');
@@ -32,7 +32,7 @@ it('publishes RP_ORIGINS as related origins on the RP ID host', async () => {
 });
 
 it('publishes them on server.apron.chat, as production now is', async () => {
-	const production = selfHosted({ RP_ID: 'server.apron.chat', RP_ORIGINS: 'https://web.apron.chat', ALLOWED_ORIGINS: '*' });
+	const production = selfHosted({ AUTH_PASSKEY_RP_ID: 'server.apron.chat', AUTH_PASSKEY_RP_ORIGINS: 'https://web.apron.chat', ALLOWED_ORIGINS: '*' });
 	const response = await fetchEntry(wellKnown('server.apron.chat'), production);
 	expect(response.status).toBe(200);
 	expect(await response.json()).toEqual({ origins: ['https://web.apron.chat'] });
@@ -42,7 +42,7 @@ it('publishes them on server.apron.chat, as production now is', async () => {
 
 it('is not found on a host other than the RP ID', async () => {
 	// The Worker on server.apron.chat with a parent-domain RP ID, apron.chat, as production had before 2026-11-22.
-	const parent = selfHosted({ RP_ID: 'apron.chat', RP_ORIGINS: 'https://web.apron.chat', ALLOWED_ORIGINS: '*' });
+	const parent = selfHosted({ AUTH_PASSKEY_RP_ID: 'apron.chat', AUTH_PASSKEY_RP_ORIGINS: 'https://web.apron.chat', ALLOWED_ORIGINS: '*' });
 	expect((await fetchEntry(wellKnown('server.apron.chat'), parent)).status).toBe(404);
 	expect((await fetchEntry(wellKnown('web.apron.shazow.net'), selfHosted())).status).toBe(404);
 	// Only GET and HEAD, and only that path.
@@ -51,9 +51,9 @@ it('is not found on a host other than the RP ID', async () => {
 });
 
 it('is not found where passkeys are not configured', async () => {
-	// No RP_ID: only the local default, which nothing needs published.
-	expect((await fetchEntry(wellKnown('localhost'), selfHosted({ RP_ID: undefined }))).status).toBe(404);
+	// No AUTH_PASSKEY_RP_ID: only the local default, which nothing needs published.
+	expect((await fetchEntry(wellKnown('localhost'), selfHosted({ AUTH_PASSKEY_RP_ID: undefined }))).status).toBe(404);
 	// A configuration that does not load offers no passkeys.
-	const unconfigured = selfHosted({ ALLOWED_ORIGINS: undefined, RP_ORIGINS: undefined, ENVIRONMENT: undefined, NODE_ENV: undefined });
+	const unconfigured = selfHosted({ ALLOWED_ORIGINS: undefined, AUTH_PASSKEY_RP_ORIGINS: undefined, ENVIRONMENT: undefined, NODE_ENV: undefined });
 	expect((await fetchEntry(wellKnown('apron.shazow.net'), unconfigured)).status).toBe(404);
 });

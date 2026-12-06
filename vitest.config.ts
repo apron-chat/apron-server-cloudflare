@@ -44,7 +44,7 @@ export default defineConfig({
 				bindings: {
 					GUEST_POSTING: "true",
 					// Off by default (src/config.ts); on here, to exercise the passkey page's signal.
-					SIGNAL_UNKNOWN_PASSKEYS: "true",
+					AUTH_PASSKEY_SIGNAL_UNKNOWN: "true",
 					ACTIVITY: "false",
 					MEDIA_ORIGIN: "https://media.test",
 					// As if the media host's apron_media_nosniff rule were on: attachments may be text.

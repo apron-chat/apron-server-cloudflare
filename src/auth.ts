@@ -30,7 +30,7 @@ export interface ChallengeRecord {
 	adds?: boolean;
 	/**
 	 * A ceremony on the passkey page (protocol §4.10.1): `origin` is
-	 * the server's own, under the RP ID, rather than one of `RP_ORIGINS`, and
+	 * the server's own, under the RP ID, rather than one of `AUTH_PASSKEY_RP_ORIGINS`, and
 	 * client data from a frame on another site is refused.
 	 */
 	page?: boolean;
@@ -244,12 +244,13 @@ function identityWithTier(identity: Identity): AuthIdentity {
 export class WebAuthnService {
 	constructor(private readonly config: RuntimeConfig) {}
 
-	/** A ceremony's origin: one of `RP_ORIGINS`, or for the passkey page the server's own origin under the RP ID. */
+	/** A ceremony's origin: one of `AUTH_PASSKEY_RP_ORIGINS`, or for the passkey page the server's own origin under the RP ID. */
 	private originAllowed(origin: string, page: boolean): boolean {
+		if (!this.config.passkeys) return false;
 		return page ? this.config.passkeyPage && pageOriginServes(origin, this.config.rpId) : this.config.rpOrigins.includes(origin);
 	}
 
-	/** Whether a ceremony may be for `rpId`: the RP ID, or LEGACY_RP_ID for a sign-in on the passkey page. */
+	/** Whether a ceremony may be for `rpId`: the RP ID, or AUTH_PASSKEY_LEGACY_RP_ID for a sign-in on the passkey page. */
 	private rpIdAllowed(rpId: string, action: WebAuthnAction, page: boolean): boolean {
 		return rpId === this.config.rpId || legacyRpIdAllowed(this.config.legacyRpId, rpId, action, page);
 	}
@@ -269,7 +270,7 @@ export class WebAuthnService {
 		registration: { name?: string; userIdTaken?: (userId: string) => boolean; adds?: { userHandle?: string } } = {},
 		/**
 		 * `page`: a ceremony on the passkey page, on the server's own origin.
-		 * `legacy`: a sign-in there with a passkey for LEGACY_RP_ID (src/legacy-passkeys.ts).
+		 * `legacy`: a sign-in there with a passkey for AUTH_PASSKEY_LEGACY_RP_ID (src/legacy-passkeys.ts).
 		 */
 		ceremony: { page?: boolean; legacy?: boolean } = {},
 	): Promise<BeginResult> {

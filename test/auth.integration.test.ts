@@ -41,8 +41,8 @@ it('verifies signed ceremonies against SQLite identities and rejects challenge, 
 		const now = Date.now() + 1_000;
 		const store = openStore(state, {}, { now: () => now });
 		const service = new WebAuthnService(loadConfig({
-			ALLOWED_ORIGINS: 'https://chat.example.test', RP_ORIGINS: 'https://chat.example.test',
-			RP_ID: 'example.test',
+			ALLOWED_ORIGINS: 'https://chat.example.test', AUTH_PASSKEY_RP_ORIGINS: 'https://chat.example.test',
+			AUTH_PASSKEY_RP_ID: 'example.test',
 		}));
 		const repository: CredentialRepository = {
 			getCredential: id => store.credentials.get(id),

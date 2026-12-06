@@ -1116,7 +1116,7 @@ describe('uploads end to end', () => {
 			runtime.config = { ...runtime.config, server };
 		});
 		try {
-			// Nothing set: no title (not RP_NAME), description or avatar.
+			// Nothing set: no title (not AUTH_PASSKEY_RP_NAME), description or avatar.
 			const before = (await watcher.next()).params;
 			expect(before).not.toHaveProperty('title');
 			expect(before).not.toHaveProperty('description');

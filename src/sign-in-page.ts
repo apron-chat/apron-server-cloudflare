@@ -8,14 +8,21 @@
  * back to the client with its code; the device's passkey sheet has already
  * shown which account it is.
  */
+import type { ExternalKind } from "./domain";
 import { legacyPageParts } from "./legacy-passkeys-page";
-import { PAGE_BEGIN_PATH, PAGE_FINISH_PATH, PAGE_PREPARED_FRESH_MS, type SignInPage } from "./oauth";
+import {
+	CREATE_ACCOUNT_PATH, ETHEREUM_BEGIN_PATH, ETHEREUM_FINISH_PATH, BLUESKY_BEGIN_PATH, PAGE_BEGIN_PATH, PAGE_FINISH_PATH, PAGE_PREPARED_FRESH_MS, type SignInPage,
+} from "./oauth";
 
 /** What a sign-in page shows: everything is text, escaped here. */
 export interface SignInPageView {
 	page: SignInPage;
-	/** The page's one screen: `login`, `register`, or `add`, an addition for `account`. */
-	start: "login" | "register" | "add";
+	/**
+	 * The page's first screen: `login`, `register`, or `add`, an addition for
+	 * `account`; on `/oauth/authorize`, `create`, a new account's name for an
+	 * external sign-in (`create`).
+	 */
+	start: "login" | "register" | "add" | "create";
 	/** The server's title, as in the `server` frame ("Apron Demo"). */
 	title: string;
 	/** The server's host, such as `server.apron.chat`. */
@@ -28,7 +35,7 @@ export interface SignInPageView {
 	recognised: boolean;
 	/** The account an addition adds to. */
 	account?: { userId: string; name: string };
-	/** On a sign-in screen, a previous RP ID (`LEGACY_RP_ID`) whose passkeys it also finds (src/legacy-passkeys-page.ts), beside `rpId`. */
+	/** On a sign-in screen, a previous RP ID (`AUTH_PASSKEY_LEGACY_RP_ID`) whose passkeys it also finds (src/legacy-passkeys-page.ts), beside `rpId`. */
 	legacyRpId?: string;
 	rpId?: string;
 	/** With `legacyRpId`, which RP ID to ask for first where the server knows (`firstKind`); else the device's choice. */
@@ -37,6 +44,31 @@ export interface SignInPageView {
 	query: string;
 	/** Where Cancel goes: the redirect with `error=access_denied`. */
 	deny: string;
+	/** On `/oauth/authorize`, the ways it signs in: a passkey (unless `passkey` is false, AUTH_PASSKEY_PAGE off), Ethereum, Bluesky. */
+	ways?: { passkey?: boolean; ethereum?: boolean; bluesky?: boolean };
+	/** On `/oauth/authorize`, the way the client's user chose (ext:auth_external `prefer`, the page's `provider`): it leads, the others wait under "Other ways to sign in". */
+	provider?: "passkey" | "ethereum" | "bluesky";
+	/** On `/oauth/authorize`, a new account for an external sign-in, whose name the page asks for. */
+	create?: NewAccountView;
+	/** The longest name the page takes, in code points (the server's name limit). */
+	maxName?: number;
+	/** A problem to show as the page opens, such as a Bluesky sign-in that came back without one. */
+	notice?: string;
+}
+
+/** A new account for an external sign-in, on the page's `create` screen. */
+export interface NewAccountView {
+	/** The handle that names it to `POST /oauth/create`. */
+	ticket: string;
+	kind: ExternalKind;
+	/** The sign-in, as people read it: `0x1234…abcd` or `@alice.bsky.social`. */
+	label: string;
+	/** The name the page suggests: the ENS name or the handle, or empty. */
+	name: string;
+	/** Where `name` came from, for the note under the field: "ENS", "Bluesky". */
+	from?: string;
+	/** The account's `user_id`, where the sign-in's own name makes it (`alice.bsky.social`, `vitalik.eth`). */
+	userId?: string;
 }
 
 /** Headers every sign-in page response carries: never framed, never cached, no referrer to the client. */
@@ -116,6 +148,19 @@ button:disabled { opacity: 0.6; cursor: default; }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .switch { margin: 24px 0 0; }
 code { font-size: 0.9em; }
+.or { display: flex; align-items: center; gap: 12px; margin: 24px 0 12px; color: var(--muted); font-size: 0.875rem; }
+.or::before, .or::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.ways { display: grid; gap: 10px; }
+.ways > button { width: 100%; }
+/* A button with an icon before its label: both centred, side by side, wherever the button is. */
+button:has(> .i) { display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
+button > .i { flex: none; }
+.field { display: grid; gap: 8px; margin: 16px 0 0; }
+.field label { font-size: 0.9375rem; font-weight: 600; }
+.field .row { display: flex; gap: 8px; }
+.field .row input { flex: 1; min-width: 0; }
+input[type="text"] { font: inherit; font-size: 1rem; padding: 11px 14px; min-height: 48px; border-radius: 12px; border: 1px solid var(--line); background: var(--chip); color: var(--text); }
+input[type="text"]:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
 @media (max-width: 30rem) { h1 { font-size: 1.625rem; } .actions button { flex: 1 1 100%; } }
 `;
 
@@ -126,6 +171,8 @@ const ICONS = {
 	search: '<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4M8.8 11h4.4"/>',
 	app: '<rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 8h18M8 21h8"/>',
 	down: '<path d="M12 5v14m-5-5 5 5 5-5"/>',
+	eth: '<path d="M12 2 5 12.3 12 16l7-3.7z"/><path d="m5 13.8 7 8.2 7-8.2-7 3.7z"/>',
+	sky: '<path d="M12 11.2C10.6 8.5 6.9 3.4 3.6 2.9 2.4 2.7 2 3.6 2 5.2c0 1 .5 5.4.8 6.3 1 3.2 4.3 3.9 7.3 3.4-4.4.7-5.5 3.2-3.1 5.7 4.6 4.7 6.6-1.2 7-2.6l.1-.3.1.3c.4 1.4 2.4 7.3 7 2.6 2.4-2.5 1.3-5-3.1-5.7 3 .5 6.3-.2 7.3-3.4.3-.9.8-5.3.8-6.3 0-1.6-.4-2.5-1.6-2.3-3.3.5-7 5.6-8.4 8.3z"/>',
 	miss: '<circle cx="12" cy="12" r="9"/><path d="m9.2 9.2 5.6 5.6m0-5.6-5.6 5.6"/>',
 } as const;
 
@@ -269,7 +316,9 @@ function prepare(action) {
 	prepared = null;
 	const mine = { action };
 	preparing = mine;
-	mine.done = post(${JSON.stringify(PAGE_BEGIN_PATH)}, { page: config.page, query: config.query, action }).then((result) => {
+	// \`/oauth/authorize\`'s new account is named on the page (its \`register\` screen).
+	const named = config.page === "authorize" && action === "register" && $("register-name") ? { name: $("register-name").value.trim() } : {};
+	mine.done = post(${JSON.stringify(PAGE_BEGIN_PATH)}, { page: config.page, query: config.query, action, ...named }).then((result) => {
 		if (preparing !== mine) return;
 		preparing = null;
 		if (result.error) { status(result.error); return; }
@@ -322,10 +371,117 @@ async function passkey(action) {
 	location.assign(result.redirect);
 }
 
-for (const button of document.querySelectorAll("[data-passkey]")) button.addEventListener("click", () => passkey(button.dataset.passkey || primary));
+for (const button of document.querySelectorAll("[data-passkey]")) button.addEventListener("click", () => {
+	const action = button.dataset.passkey || primary;
+	if (action === "register" && config.page === "authorize" && $("register-name") && !$("register-name").value.trim()) { status("Enter the name others will see."); $("register-name").focus(); return; }
+	passkey(action);
+});
 for (const button of document.querySelectorAll("[data-cancel]")) button.addEventListener("click", () => { busy(true); location.assign(config.deny); });
-// With LEGACY_RP_ID, the page's sign-in button is the legacy script's, which prepares its own ceremony.
+// With AUTH_PASSKEY_LEGACY_RP_ID, the page's sign-in button is the legacy script's, which prepares its own ceremony.
 if (document.querySelector('[data-passkey=""]')) prepare(primary);
+`;
+
+/**
+ * `/oauth/authorize`'s own script, after the passkey page's: its screens
+ * (`screen`), a new account's name before its passkey, Sign-In with
+ * Ethereum through the browser's wallet (EIP-1193, or the first EIP-6963
+ * wallet that announces itself), Bluesky by handle (the page goes on to the
+ * account's own sign-in server), and a new account's name for either.
+ */
+const AUTHORIZE_SCRIPT = `
+"use strict";
+(() => {
+const config = JSON.parse(document.getElementById("config").textContent);
+${PAGE_HELPERS}
+// Shows the screen \`id\` in place of the rest, keeping the brand line and the status, which moves under its buttons.
+function screen(id) {
+	const target = $(id);
+	for (const element of target.parentElement.children) if (element !== target && element.id !== "status" && !element.classList.contains("brand") && element.tagName !== "SCRIPT") element.hidden = true;
+	target.hidden = false;
+	status("");
+	const actions = target.querySelector(".actions");
+	if (actions) actions.after($("status"));
+	const field = target.querySelector("input");
+	if (field) field.focus(); else target.querySelector("h1").focus();
+}
+let ticket = config.create ? config.create.ticket : null;
+function create(account) {
+	ticket = account.ticket;
+	$("create-label").textContent = account.label;
+	$("create-name").value = account.name || "";
+	$("create-from").textContent = account.from ? "Suggested from " + account.from + ". Others see this name; you can change it later." : "Others see this name. You can change it later.";
+	$("create-user-id").hidden = !account.userId;
+	$("create-user-id").textContent = account.userId ? "Your username is @" + account.userId + "." : "";
+	screen("create");
+	$("create-name").select();
+}
+// Where a sign-in goes next: back to the client with its code, or a new account's name.
+function outcome(result) {
+	if (result.error) { busy(false); status(result.error); return; }
+	if (result.create) { busy(false); create(result.create); return; }
+	location.assign(result.redirect);
+}
+
+// Wallets announce themselves (EIP-6963); \`window.ethereum\` is the one the browser put first.
+const announced = [];
+window.addEventListener("eip6963:announceProvider", (event) => { if (event.detail && event.detail.provider) announced.push(event.detail.provider); });
+window.dispatchEvent(new Event("eip6963:requestProvider"));
+const toHex = (text) => "0x" + Array.from(new TextEncoder().encode(text), (byte) => byte.toString(16).padStart(2, "0")).join("");
+async function ethereum() {
+	status("");
+	const wallet = window.ethereum || announced[0];
+	if (!wallet || typeof wallet.request !== "function") { status("No Ethereum wallet was found in this browser. Unlock or install one, or open this page in your wallet's browser."); return; }
+	busy(true);
+	hint("Continue in your wallet.");
+	try {
+		const accounts = await wallet.request({ method: "eth_requestAccounts" });
+		const address = Array.isArray(accounts) ? accounts[0] : undefined;
+		const chainId = await wallet.request({ method: "eth_chainId" });
+		const begun = await post(${JSON.stringify(ETHEREUM_BEGIN_PATH)}, { query: config.query, address, chain_id: chainId });
+		if (begun.error) { busy(false); status(begun.error); return; }
+		const signature = await wallet.request({ method: "personal_sign", params: [toHex(begun.message), address] });
+		hint("Checking the signature…");
+		outcome(await post(${JSON.stringify(ETHEREUM_FINISH_PATH)}, { challenge_id: begun.challenge_id, signature }));
+	} catch (error) {
+		busy(false);
+		status(error && error.code === 4001 ? "The wallet didn't sign in. Try again when you're ready." : "Your wallet couldn't sign in" + (error && error.message ? ": " + error.message : "."));
+	}
+}
+async function bluesky() {
+	const handle = $("bluesky-handle").value.trim();
+	if (!handle) { status("Enter your handle, such as alice.bsky.social."); $("bluesky-handle").focus(); return; }
+	busy(true);
+	hint("Finding your account…");
+	const result = await post(${JSON.stringify(BLUESKY_BEGIN_PATH)}, { query: config.query, handle });
+	if (result.error) { busy(false); status(result.error); $("bluesky-handle").focus(); return; }
+	location.assign(result.redirect);
+}
+async function finishCreate() {
+	const name = $("create-name").value.trim();
+	if (!name) { status("Enter the name others will see."); $("create-name").focus(); return; }
+	busy(true);
+	outcome(await post(${JSON.stringify(CREATE_ACCOUNT_PATH)}, { ticket, name }));
+}
+
+for (const button of document.querySelectorAll("[data-ethereum]")) button.addEventListener("click", ethereum);
+for (const button of document.querySelectorAll("[data-bluesky]")) button.addEventListener("click", () => { $("bluesky-field").hidden = false; $("bluesky-handle").focus(); });
+for (const button of document.querySelectorAll("[data-bluesky-go]")) button.addEventListener("click", bluesky);
+if ($("bluesky-handle")) $("bluesky-handle").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); bluesky(); } });
+for (const button of document.querySelectorAll("[data-screen]")) button.addEventListener("click", () => screen(button.dataset.screen));
+for (const button of document.querySelectorAll("[data-other]")) button.addEventListener("click", () => {
+	const others = button.closest("p").nextElementSibling;
+	others.hidden = false;
+	button.closest("p").hidden = true;
+	const first = others.querySelector("button");
+	if (first) first.focus();
+});
+if (config.provider === "bluesky" && $("bluesky-handle") && !$("bluesky-field").hidden && !config.create) $("bluesky-handle").focus();
+for (const button of document.querySelectorAll("[data-create]")) button.addEventListener("click", finishCreate);
+if ($("create-name")) $("create-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); finishCreate(); } });
+if ($("register-name")) $("register-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); document.querySelector('#register [data-passkey="register"]').click(); } });
+if (config.create) create(config.create);
+if (config.notice) status(config.notice);
+})();
 `;
 
 /** A sign-in page, ready for `navigator.credentials` on the server's origin. */
@@ -336,12 +492,56 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	const caution = `${view.recognised ? "" : `<p class="warn">${e(view.host)} has not verified this app.</p>`}
 <p class="muted" data-only-continue>Only continue if you just started signing in on ${e(view.where)}.</p>`;
 	const cancel = `<button type="button" data-cancel>Cancel</button>`;
-	// The page's status (a live region): with LEGACY_RP_ID, on the login screen, under the checklist it speaks for.
+	// The page's status (a live region): with AUTH_PASSKEY_LEGACY_RP_ID, on the login screen, under the checklist it speaks for.
 	const statusLine = `<p id="status" class="status" role="status" aria-live="polite"></p>`;
-	// With LEGACY_RP_ID, a "Continue with passkey" that finds either kind, and the upgrade after an old one.
+	// With AUTH_PASSKEY_LEGACY_RP_ID, a "Continue with passkey" that finds either kind, and the upgrade after an old one.
 	const legacy = view.legacyRpId ? legacyPageParts({ legacyRpId: view.legacyRpId, rpId: view.rpId ?? view.host, host: view.host, title: view.title }, e, { begin: PAGE_BEGIN_PATH, finish: PAGE_FINISH_PATH }, nonce) : undefined;
 	const signIn = legacy?.button ?? `<button type="button" class="primary" data-passkey>Continue with passkey</button>`;
 	const account = view.account ? `${view.account.name} (@${view.account.userId})` : "";
+	const authorize = view.page === "authorize";
+	const maxName = view.maxName ? ` maxlength="${view.maxName}"` : "";
+	// `/oauth/authorize`'s other sign-ins, under the passkey's buttons; or, where the client's user chose one
+	// (`provider`), that one first and the rest, the passkey's included, under "Other ways to sign in".
+	// Without passkeys (AUTH_PASSKEY_PAGE off), the other ways alone, side by side.
+	const offered = { passkey: !authorize || view.ways?.passkey !== false, ethereum: authorize && !!view.ways?.ethereum, bluesky: authorize && !!view.ways?.bluesky };
+	const chosen = authorize && view.provider && offered[view.provider] ? view.provider : undefined;
+	const blueskyField = (shown: boolean) => `<div id="bluesky-field" class="field"${shown ? "" : " hidden"}><label for="bluesky-handle">Your Bluesky handle</label><div class="row"><input id="bluesky-handle" type="text" inputmode="url" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="alice.bsky.social" maxlength="256"><button type="button" class="primary" data-bluesky-go>Continue</button></div></div>`;
+	const wayButtons = (passkey: string) => [
+		offered.passkey && chosen && chosen !== "passkey" ? passkey.replace(' class="primary"', "") : "",
+		offered.ethereum && chosen !== "ethereum" ? `<button type="button" data-ethereum>${icon("eth")}Continue with Ethereum</button>` : "",
+		offered.bluesky && chosen !== "bluesky" ? `<button type="button" data-bluesky>${icon("sky")}Continue with Bluesky</button>\n${blueskyField(false)}` : "",
+	].filter(Boolean).join("\n");
+	const waysBlock = (passkey: string) => {
+		const buttons = wayButtons(passkey);
+		return buttons ? `<div class="or">or</div>\n<div class="ways">\n${buttons}\n</div>` : "";
+	};
+	/** A first screen's actions: the passkey's button (`passkey`) and Cancel, the other ways, and `tail`; the chosen way first where there is one. */
+	const firstActions = (passkey: string, tail: string) => {
+		if (!offered.passkey) tail = "";
+		if (!chosen && !offered.passkey) return `<div class="ways">\n${wayButtons(passkey)}\n</div>\n<div class="actions">${cancel}</div>`;
+		if (!chosen) return `<div class="actions">${passkey}${cancel}</div>\n${waysBlock(passkey)}${tail}`;
+		const lead = chosen === "passkey" ? `<div class="actions">${passkey}${cancel}</div>`
+			: chosen === "ethereum" ? `<div class="actions"><button type="button" class="primary" data-ethereum>${icon("eth")}Continue with Ethereum</button>${cancel}</div>`
+			: `${blueskyField(true)}\n<div class="actions">${cancel}</div>`;
+		const others = `${waysBlock(passkey)}${chosen === "passkey" ? "" : tail}`;
+		return `${lead}${chosen === "passkey" ? tail : ""}${others ? `\n<p class="muted switch"><button type="button" class="link" data-other>Other ways to sign in</button></p>\n<div data-others hidden>${others}</div>` : ""}`;
+	};
+	// `/oauth/authorize`'s screens after the first: a new account's name before its passkey, and before an external sign-in's.
+	const more = authorize ? `${offered.passkey ? `<div id="register" hidden>
+<h1 tabindex="-1">Create an account on ${e(view.title)}</h1>
+<p>${who} wants to create an account for you on ${host}, with a new passkey. It will be able to read and send messages as you.</p>
+<div class="field"><label for="register-name">Your name</label><input id="register-name" type="text" autocomplete="nickname"${maxName}></div>
+<p class="muted">Others see this name. You can change it later.</p>
+<div class="actions"><button type="button" class="primary" data-passkey="register">Create passkey</button><button type="button" data-screen="first">Back</button></div>
+</div>` : ""}
+<div id="create" hidden>
+<h1 tabindex="-1">Create an account on ${e(view.title)}</h1>
+<p>No account on ${host} signs in with <strong id="create-label"></strong> yet. ${who} wants to create one for you. It will be able to read and send messages as you.</p>
+<div class="field"><label for="create-name">Your name</label><input id="create-name" type="text" autocomplete="nickname"${maxName}></div>
+<p class="muted" id="create-from"></p>
+<p class="muted" id="create-user-id" hidden></p>
+<div class="actions"><button type="button" class="primary" data-create>Create account</button>${cancel}</div>
+</div>` : "";
 	const screens = {
 		// `/oauth/authorize` is always this screen, with a new account's passkey besides.
 		login: `<h1>Sign in to ${e(view.title)} on ${e(view.client)}?</h1>
@@ -349,20 +549,23 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 ${chips(`${e(view.client)} signing in to ${e(view.title)}`, [chip({ icon: "app", name: e(view.client), note: "Wants to sign in as you" })])}
 ${caution}
 ${legacy ? `${legacy.tries}\n${statusLine}` : ""}
-<div class="actions">${signIn}${cancel}</div>
-${view.page === "authorize" ? `<p class="muted switch">New here? <button type="button" class="link" data-passkey="register">Create an account</button></p>` : ""}`,
+${authorize ? firstActions(signIn, `<p class="muted switch">New here? <button type="button" class="link" data-screen="register">Create an account</button></p>`) : `<div class="actions">${signIn}${cancel}</div>`}`,
 		register: `<h1>Create an account on ${e(view.title)}</h1>
 <p>${who} wants to create an account for you on ${host}, with a new passkey. It will be able to read and send messages as you.</p>
 ${chips(`${e(view.client)} creating an account`, [chip({ icon: "app", name: e(view.client), note: "Wants to create an account for you" })])}
 ${caution}
 <div class="actions"><button type="button" class="primary" data-passkey>Create passkey</button>${cancel}</div>`,
-		add: `<h1>Add a passkey</h1>
+		add: authorize ? `<h1>Add a sign-in</h1>
+<p>${who} wants to add a way to sign in to <strong>${e(account)}</strong>’s account on ${host}.</p>
+${chips(`${e(view.client)} adding a sign-in`, [chip({ icon: "app", name: e(view.client), note: `Wants to add a sign-in to ${e(account)}` })])}
+${caution}
+${firstActions(`<button type="button" class="primary" data-passkey>Create passkey</button>`, "")}` : `<h1>Add a passkey</h1>
 <p>${who} wants to add a passkey to <strong>${e(account)}</strong>’s account on ${host}.</p>
 ${chips(`${e(view.client)} adding a passkey`, [chip({ icon: "app", name: e(view.client), note: `Wants to add a passkey to ${e(account)}` })])}
 ${caution}
 <div class="actions"><button type="button" class="primary" data-passkey>Create passkey</button>${cancel}</div>`,
 	};
-	const pageTitle = view.start === "add" ? "Add a passkey" : view.start === "register" ? `Create an account on ${view.title}` : `Sign in to ${view.title}`;
+	const pageTitle = view.start === "add" ? (authorize ? "Add a sign-in" : "Add a passkey") : view.start === "create" ? `Create an account on ${view.title}` : view.start === "register" ? `Create an account on ${view.title}` : `Sign in to ${view.title}`;
 	return `<!doctype html>
 <html lang="en">
 <head>
@@ -375,13 +578,19 @@ ${caution}
 <body>
 <main>
 ${brand(e(view.title), e(view.host))}
-${screens[view.start]}
+${authorize ? `<div id="first"${view.start === "create" ? " hidden" : ""}>${screens[view.start === "create" ? "login" : view.start]}</div>` : screens[view.start as "login" | "register" | "add"]}
+${more}
 ${legacy?.screen ?? ""}
-<noscript><p>This page needs JavaScript to use your passkey.</p></noscript>
-${legacy && view.start === "login" ? "" : statusLine}
+<noscript><p>This page needs JavaScript to sign you in.</p></noscript>
+${legacy && (view.start === "login" || view.start === "create") ? "" : statusLine}
 </main>
-<script type="application/json" id="config">${scriptJson({ page: view.page, start: view.start, query: view.query, deny: view.deny, ...(view.first ? { first: view.first } : {}), ...(view.legacyRpId ? { names: { login: view.rpId ?? view.host, legacy: view.legacyRpId } } : {}) })}</script>
+<script type="application/json" id="config">${scriptJson({
+		page: view.page, start: view.start, query: view.query, deny: view.deny, ...(view.first ? { first: view.first } : {}),
+		...(view.legacyRpId ? { names: { login: view.rpId ?? view.host, legacy: view.legacyRpId } } : {}),
+		...(view.create ? { create: view.create } : {}), ...(view.notice ? { notice: view.notice } : {}), ...(view.provider ? { provider: view.provider } : {}),
+	})}</script>
 <script nonce="${nonce}">${SCRIPT}</script>
+${authorize ? `<script nonce="${nonce}">${AUTHORIZE_SCRIPT}</script>` : ""}
 ${legacy?.script ?? ""}
 </body>
 </html>`;

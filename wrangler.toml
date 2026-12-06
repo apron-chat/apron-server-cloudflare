@@ -51,14 +51,18 @@ database_id = "00000000-0000-0000-0000-000000000000"
 # documented in docs/configuration.md; limits are set as LIMIT_<NAME>.
 
 # ---- Passkeys and origins ----
-# The local web client and this Worker. SIGNAL_UNKNOWN_PASSKEYS is off by
+# The local web client and this Worker. AUTH_PASSKEY_SIGNAL_UNKNOWN is off by
 # default, and here above all: every project on localhost shares that RP ID,
 # so the passkey page must not ask the browser to drop a passkey this server
 # has never seen.
-RP_ID = "localhost"
-RP_ORIGINS = "http://localhost:5173,http://localhost:8787"
+AUTH_PASSKEY_RP_ID = "localhost"
+AUTH_PASSKEY_RP_ORIGINS = "http://localhost:5173,http://localhost:8787"
 ALLOWED_ORIGINS = "http://localhost:5173,http://localhost:8787"
-SIGNAL_UNKNOWN_PASSKEYS = "false"
+AUTH_PASSKEY_SIGNAL_UNKNOWN = "false"
+# Ethereum sign-in's ENS names and contract wallets (AUTH_SIWE): a public
+# mainnet JSON-RPC endpoint, free and without a key; replace it with your own
+# provider's for more reliability.
+AUTH_SIWE_ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
 
 # ---- History and backups ----
 # The plan's own history limits written out, as in production (History

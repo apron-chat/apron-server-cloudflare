@@ -66,7 +66,7 @@ import {
 import { EMPTY_MESSAGE, StoreError } from "../store-error";
 import {
   BOT_MODERATOR_ROLES, BOT_NAME_PATTERN, BOT_NAME_RULE, DEFAULT_JOINED_ROOMS, isPrivateRoomId, isProtocolId, MAX_CREATED_ROOMS,
-  MAX_LISTED_USER_ROOMS, MAX_PASSKEYS_PER_USER, MAX_ROLES_PER_USER, MAX_ROOM_MUTES_PER_USER, MAX_USER_ROOMS, MODERATOR_ROLES,
+  isExternalCredentialId, MAX_LISTED_USER_ROOMS, MAX_PASSKEYS_PER_USER, MAX_ROLES_PER_USER, MAX_ROOM_MUTES_PER_USER, MAX_USER_ROOMS, MODERATOR_ROLES,
   PRIVATE_ROOM_PREFIX, ROLE_PATTERN, ROOM_CREATOR_ROLES, ROOM_ID, type StoredCredential, type StoredIdentity, UNCLAIMED_ROLE,
 } from "../domain";
 import { ADMIN_USER_ID, restorableUserId } from "../user-ids";
@@ -3107,9 +3107,23 @@ export class SqliteStore {
     });
   }
 
+  /** A passkey by credential ID, for WebAuthn: never an external sign-in (StoredCredential.external). */
   getCredential(credentialId: string): StoredCredential | null {
     this.ensureReady();
+    if (isExternalCredentialId(credentialId)) return null;
     return this.reserved("getCredential", { reads: 8 }, false, this.clock.now(), () => this.credentialValue(credentialId));
+  }
+
+  /** The account an external sign-in belongs to, by its credential ID (externalCredentialId), or null. */
+  externalOwner(credentialId: string): string | null {
+    return this.externalSignIn(credentialId)?.userId ?? null;
+  }
+
+  /** An external sign-in by its credential ID (externalCredentialId), with what linked it (StoredCredential.signer), or null. */
+  externalSignIn(credentialId: string): StoredCredential | null {
+    this.ensureReady();
+    if (!isExternalCredentialId(credentialId)) return null;
+    return this.reserved("externalOwner", { reads: 8 }, false, this.clock.now(), () => this.credentialValue(credentialId));
   }
 
   private credentialValue(credentialId: string): StoredCredential | null {
@@ -3128,6 +3142,8 @@ export class SqliteStore {
       ...(Array.isArray(metadata.transports) ? { transports: metadata.transports.filter((item): item is string => typeof item === "string") } : {}),
       ...(typeof metadata.deviceType === "string" ? { deviceType: metadata.deviceType } : {}),
       ...(typeof metadata.backedUp === "boolean" ? { backedUp: metadata.backedUp } : {}),
+      ...(metadata.external === "ethereum" || metadata.external === "bluesky" ? { external: metadata.external } : {}),
+      ...(metadata.signer === "key" || metadata.signer === "contract" ? { signer: metadata.signer } : {}),
     };
   }
 
@@ -3315,7 +3331,7 @@ export class SqliteStore {
       ensureText(credential.credentialId, "credential_id", 16 * 1024);
       ensureText(credential.publicKey, "public_key", 16 * 1024);
       if (this.identityRow(input.userId)) throw new StoreError("invalid_params", "This account already exists");
-      if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", "This passkey is already registered");
+      if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", alreadyRegistered(credential));
       if (this.metaNumber("identity_count") >= this.config.registeredAccounts) {
         throw new StoreError("denied", "Registration closed: Server is not accepting more users at this time", { data: { reason: "registration_closed" } });
       }
@@ -3330,16 +3346,11 @@ export class SqliteStore {
         // Recheck all persistent caps in the transaction immediately before the
         // credential is made usable; concurrent verification cannot overrun caps.
         if (this.idTaken(input.userId)) throw new StoreError("invalid_params", "This account already exists");
-        if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", "This passkey is already registered");
+        if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", alreadyRegistered(credential));
         if (this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "Registration closed: Server is not accepting more users at this time", { data: { reason: "registration_closed" } });
         this.admission.chargeRegistration(this.sqlHandle, input.ipKey, effective);
         const joined = this.existingRooms(starting);
-        const publicKeyMetadata = JSON.stringify({
-          publicKey: credential.publicKey,
-          ...(credential.transports ? { transports: credential.transports } : {}),
-          ...(credential.deviceType ? { deviceType: credential.deviceType } : {}),
-          ...(credential.backedUp !== undefined ? { backedUp: credential.backedUp } : {}),
-        });
+        const publicKeyMetadata = credentialMetadata(credential);
         this.rawExec(
           "INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms) VALUES (?, ?, ?, 'registered', ?, ?)",
           input.userId,
@@ -3412,13 +3423,13 @@ export class SqliteStore {
       const effective = this.effectiveNow(input.now);
       return this.transaction(() => {
         const identity = this.identityRow(input.userId);
-        if (!identity || identity.tier !== "registered" || parseRoles(identity.roles_json).includes("bot")) throw new StoreError("denied", "Only a registered user can add a passkey");
+        if (!identity || identity.tier !== "registered" || parseRoles(identity.roles_json).includes("bot")) throw new StoreError("denied", credential.external ? "Only a registered user can add a sign-in" : "Only a registered user can add a passkey");
         if (identity.user_id === ADMIN_USER_ID) throw new StoreError("denied", "Admin user signs in with APRON_ADMIN_TOKEN only");
-        if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", "This passkey is already registered");
+        if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", alreadyRegistered(credential));
         const count = integerColumn(this.rawRows<{ count: number }>(
           "SELECT COUNT(*) AS count FROM (SELECT 1 FROM credentials WHERE user_id = ? LIMIT ?)", input.userId, MAX_PASSKEYS_PER_USER,
         )[0]?.count);
-        if (count >= MAX_PASSKEYS_PER_USER) throw new StoreError("denied", `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys`);
+        if (count >= MAX_PASSKEYS_PER_USER) throw new StoreError("denied", `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys and other sign-ins`);
         this.admission.chargeRegistration(this.sqlHandle, input.ipKey, effective);
         this.rawExec(
           `INSERT INTO credentials
@@ -3426,12 +3437,7 @@ export class SqliteStore {
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
           credential.credentialId,
           input.userId,
-          JSON.stringify({
-            publicKey: credential.publicKey,
-            ...(credential.transports ? { transports: credential.transports } : {}),
-            ...(credential.deviceType ? { deviceType: credential.deviceType } : {}),
-            ...(credential.backedUp !== undefined ? { backedUp: credential.backedUp } : {}),
-          }),
+          credentialMetadata(credential),
           Math.max(0, Math.floor(credential.counter)),
           credential.transports ? JSON.stringify(credential.transports) : null,
           effective,
@@ -3464,8 +3470,24 @@ export class SqliteStore {
     }));
   }
 
-  /** An identity's passkeys, oldest first: at most MAX_PASSKEYS_PER_USER, for `/passkeys`. */
+  /** An identity's passkeys, oldest first: at most MAX_PASSKEYS_PER_USER. Never its external sign-ins (externalSignIns). */
   passkeys(userId: string, now = this.clock.now()): Array<{ credentialId: string; createdMs: number; usedMs: number }> {
+    return this.userCredentials(userId, now).filter((row) => !isExternalCredentialId(row.credentialId));
+  }
+
+  /** An identity's external sign-ins (StoredCredential.external), oldest first. */
+  externalSignIns(userId: string, now = this.clock.now()): Array<{ credentialId: string; createdMs: number; usedMs: number }> {
+    return this.userCredentials(userId, now).filter((row) => isExternalCredentialId(row.credentialId));
+  }
+
+  /** Every way an identity signs in, for `/logins`: its passkeys, then its external sign-ins, each oldest first. */
+  signIns(userId: string, now = this.clock.now()): Array<{ credentialId: string; createdMs: number; usedMs: number }> {
+    const rows = this.userCredentials(userId, now);
+    return [...rows.filter((row) => !isExternalCredentialId(row.credentialId)), ...rows.filter((row) => isExternalCredentialId(row.credentialId))];
+  }
+
+  /** Every credential of an identity, passkeys and external sign-ins, oldest first: at most MAX_PASSKEYS_PER_USER, which bounds both together. */
+  private userCredentials(userId: string, now: number): Array<{ credentialId: string; createdMs: number; usedMs: number }> {
     this.ensureReady();
     return this.reserved("passkeys", { reads: 8 + 2 * MAX_PASSKEYS_PER_USER }, false, now, () => this.rawRows<{ credential_id: string; created_ms: number; updated_ms: number }>(
       "SELECT credential_id, created_ms, updated_ms FROM credentials INDEXED BY credentials_user_idx WHERE user_id = ? ORDER BY created_ms, credential_id LIMIT ?",
@@ -3474,18 +3496,19 @@ export class SqliteStore {
   }
 
   /**
-   * Removes one of an identity's passkeys, for `/passkeys remove`. Not the
-   * last one, which would leave a passkey user no way back in once their
-   * session ends. Returns whether it was removed.
+   * Removes one of the ways an identity signs in (a passkey or an external
+   * sign-in), for `/logins remove`. Not the last one, which would leave the
+   * user no way back in once their session ends. Returns whether it was
+   * removed.
    */
-  removePasskey(input: { userId: string; credentialId: string; now?: number }): boolean {
+  removeSignIn(input: { userId: string; credentialId: string; now?: number }): boolean {
     this.ensureReady();
-    return this.reserved("removePasskey", { reads: 8 + 2 * MAX_PASSKEYS_PER_USER, writes: 16 }, false, input.now ?? this.clock.now(), () => this.transaction(() => {
+    return this.reserved("removeSignIn", { reads: 8 + 2 * MAX_PASSKEYS_PER_USER, writes: 16 }, false, input.now ?? this.clock.now(), () => this.transaction(() => {
       const count = integerColumn(this.rawRows<{ count: number }>(
         "SELECT COUNT(*) AS count FROM (SELECT 1 FROM credentials WHERE user_id = ? LIMIT ?)", input.userId, MAX_PASSKEYS_PER_USER + 1,
       )[0]?.count);
       if (!this.rawRows("SELECT 1 FROM credentials WHERE credential_id = ? AND user_id = ? LIMIT 1", input.credentialId, input.userId).length) return false;
-      if (count <= 1) throw new StoreError("denied", "You can't remove your only passkey");
+      if (count <= 1) throw new StoreError("denied", "Your only way to sign in can't be removed. Add another first");
       this.rawExec("DELETE FROM credentials WHERE credential_id = ? AND user_id = ?", input.credentialId, input.userId);
       return true;
     }));
@@ -3514,7 +3537,7 @@ export class SqliteStore {
     this.ensureReady();
     return this.reserved("credentialIdsForUser", { reads: 32 }, false, this.clock.now(), () => {
       const rows = this.rawRows<{ credential_id: string }>("SELECT credential_id FROM credentials WHERE user_id = ? ORDER BY credential_id LIMIT 16", userId);
-      return rows.map((row) => row.credential_id);
+      return rows.map((row) => row.credential_id).filter((id) => !isExternalCredentialId(id));
     });
   }
 
@@ -5760,4 +5783,20 @@ export class SqliteStore {
 /** The `removed_at:` key of a removal at log position `position`, which sorts by position. */
 function removedAtKey(position: number, userId: string): string {
   return `${META_REMOVED_AT_PREFIX}${String(position).padStart(16, "0")}:${userId}`;
+}
+
+/** A credential's stored metadata (`public_key_json`): a passkey's public key and what WebAuthn told of it, or an external sign-in's kind (and an Ethereum one's signer). */
+function credentialMetadata(credential: StoredCredential): string {
+  if (credential.external) return JSON.stringify({ publicKey: "", external: credential.external, ...(credential.signer ? { signer: credential.signer } : {}) });
+  return JSON.stringify({
+    publicKey: credential.publicKey,
+    ...(credential.transports ? { transports: credential.transports } : {}),
+    ...(credential.deviceType ? { deviceType: credential.deviceType } : {}),
+    ...(credential.backedUp !== undefined ? { backedUp: credential.backedUp } : {}),
+  });
+}
+
+/** Why a credential can't be registered again: it is another account's already. */
+function alreadyRegistered(credential: StoredCredential): string {
+  return credential.external ? "This sign-in already belongs to an account" : "This passkey is already registered";
 }
