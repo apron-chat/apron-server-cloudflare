@@ -102,6 +102,26 @@ describe("planImport", () => {
 		expect(again.report.records).toBe(plan.report.records);
 	});
 
+	it("makes a thread's move copies again in the parents it left and went to that are new", async () => {
+		const roomRecord = (log: number, parent: string, title = "Deploy"): ChatRecord => ({
+			room_id: "t", log_id: log, commit_ms: log, kind: "room", record_json: JSON.stringify({ room_id: "t", log_id: String(log), parent_room_id: parent, title }),
+		});
+		// Created under a, retitled, moved to b, retitled again: only the move is logged in both parents.
+		const records = [roomRecord(10, "a"), message(11, "t", "ada"), roomRecord(12, "a", "Deploys"), roomRecord(20, "b"), roomRecord(30, "b", "Done")];
+		const rooms = [room("a"), room("b"), room("t", { parent_room_id: "b" })];
+		const plan = await planImport(archive(records, rooms), memoryTarget(), options());
+		expect(plan.records.map((record) => `${record.log_id}@${record.room_id}`)).toEqual(["10@t", "11@t", "12@t", "20@a", "20@b", "20@t", "30@t"]);
+		// The copies are the thread's record, in the parents' logs, and count among the parents' bounds.
+		expect(JSON.parse(plan.records[3]!.record_json)).toMatchObject({ room_id: "t", parent_room_id: "b" });
+		expect(plan.rooms.find((entry) => entry.roomId === "a")!.listing).toMatchObject({ latest_log_id: "20" });
+		// A parent that exists here is skipped whole, copies included.
+		const skipped = await planImport(archive(records, rooms), memoryTarget({ rooms: ["a"] }), options());
+		expect(skipped.records.map((record) => `${record.log_id}@${record.room_id}`)).toEqual(["10@t", "11@t", "12@t", "20@b", "20@t", "30@t"]);
+		// The record before the move tells the parent even when it is a reference (below the thread's history).
+		const later = await planImport(archive(records, [room("a"), room("b"), room("t", { parent_room_id: "b", history_log_id: "15" })]), memoryTarget(), options());
+		expect(later.records.map((record) => `${record.log_id}@${record.room_id}`)).toEqual(["20@a", "20@b", "20@t", "30@t"]);
+	});
+
 	it("maps users: new placeholders, free IDs past taken and retired ones, the rules' base for IDs that cannot stand", async () => {
 		const rules: UserIdRules = { restorable: (id) => /^[a-z]+$/.test(id), placeholderBase: (id) => `imported-${id.replace(/[^a-z]/g, "")}` };
 		const plan = await planImport(

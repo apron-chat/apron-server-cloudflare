@@ -61,7 +61,8 @@ means; the server says what is true there (`ImportTarget`,
   (content and references, ARCHIVE.md §3.1), `archiveIdentity`.
 - `plan.ts`: `planImport(archive, target, options)`, what importing an
   archive into a history would do, writing nothing: new and skipped rooms,
-  a move's copy in the room it left, user mapping (match, new, overrides,
+  a message move's copy in the room it left and a thread move's in the
+  parents it left and went to, user mapping (match, new, overrides,
   free IDs, placeholders under `UserIdRules`), duplicates and collisions
   (looked up through the target, nudged to free log IDs), renumbering, and
   the remapped records and listings. Placeholders must fit the room the

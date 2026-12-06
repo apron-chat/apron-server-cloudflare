@@ -628,3 +628,47 @@ it("refuses an import past the server's caps on rooms in its dry run, before any
 		expect(fits.roomsAdded).toHaveLength(6 - before);
 	});
 });
+
+it("carries a thread's move through export and import: the thread's row has its new parent, and both parents' logs have the move again", async () => {
+	const rooms = { from: "", into: "", thread: "", move: 0 };
+	const exportAll = async (store: Store, clock: TestClock) => {
+		const lines: string[] = [];
+		await exportArchive(archiveChain(undefined, { store: store.history, limits: LIMITS, clock: clock.clock }), store.history.export(), jsonlWriter(async (line) => { lines.push(line); }), { clock: clock.clock, roomIds: [rooms.from, rooms.into, rooms.thread], prepare: withoutOutputs });
+		return lines;
+	};
+	const roomRecords = (state: DurableObjectState) => state.storage.sql.exec<{ room_id: string; record_json: string }>(
+		"SELECT room_id, record_json FROM records WHERE log_id = ? AND kind = 'room' ORDER BY room_id", rooms.move).toArray();
+	const source = await withStore("export-move", CONFIG, async (store, clock, state) => {
+		store.accounts.createInvited({ userId: "ada", name: "Ada", now: clock.value, ipKey: "ip" });
+		store.accounts.setRole({ userId: "ada", role: "admin", on: true, now: clock.value });
+		rooms.from = store.messages.mutate(input(clock, "ada", "room_set", { title: "From" })).result.room_id as string;
+		rooms.into = store.messages.mutate(input(clock, "ada", "room_set", { title: "Into" })).result.room_id as string;
+		rooms.thread = store.messages.mutate(input(clock, "ada", "room_set", { parent_room_id: rooms.from, title: "Thread" })).result.room_id as string;
+		store.messages.mutate(input(clock, "ada", "message", { room_id: rooms.thread, body: { format: "plain", text: "before" } }));
+		const moved = store.messages.mutate(input(clock, "ada", "room_set", { room_id: rooms.thread, parent_room_id: rooms.into }));
+		expect(moved.movedFrom).toBe(rooms.from);
+		rooms.move = Number(moved.room!.log_id);
+		store.messages.mutate(input(clock, "ada", "message", { room_id: rooms.thread, body: { format: "plain", text: "after" } }));
+		const records = roomRecords(state);
+		expect(records.map((row) => row.room_id)).toEqual([rooms.from, rooms.into, rooms.thread].sort());
+		return { lines: await exportAll(store, clock), records, clock: clock.value };
+	});
+	// The move is written once, in the thread's own records.
+	const archive = await collectArchive(jsonlReader(linesOf(source.lines.join(""))));
+	const moves = archive.records.filter((record) => record.kind === "room" && record.log_id === rooms.move);
+	expect(moves.map((record) => [record.room_id, JSON.parse(record.record_json).parent_room_id])).toEqual([[rooms.thread, rooms.into]]);
+	await withStore("import-move", CONFIG, async (store, clock, state) => {
+		clock.value = source.clock + 60_000;
+		const chain = archiveChain(undefined, { store: store.history, limits: LIMITS, clock: clock.clock });
+		const report = await importArchive(chain, store.history.restore(), jsonlReader(linesOf(source.lines.join(""))), { clock: clock.clock });
+		expect(report).toMatchObject({ rejected: 0, collisions: 0, references: 0 });
+		expect(state.storage.sql.exec<{ parent_room_id: string }>("SELECT parent_room_id FROM rooms WHERE room_id = ?", rooms.thread).one().parent_room_id).toBe(rooms.into);
+		// The same record, in the same three logs.
+		expect(roomRecords(state)).toEqual(source.records);
+		// Exported again, the same rooms and records (an imported account is unclaimed, so not its roles).
+		const again = await exportAll(store, clock);
+		const listed = (lines: string[]) => (JSON.parse(lines[1]!) as { not_joined: unknown[] }).not_joined;
+		expect(listed(again)).toEqual(listed(source.lines));
+		expect(again.slice(2)).toEqual(source.lines.slice(2));
+	});
+});

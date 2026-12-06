@@ -2186,11 +2186,15 @@ export class SqliteStore {
         "SELECT log_id FROM records WHERE room_id = ? AND log_id IN (SELECT value FROM json_each(?))", roomId, JSON.stringify(batch.map((record) => record.log_id)),
       ).map((row) => integerColumn(row.log_id)) : []);
       const fresh = batch.filter((record) => !stored.has(record.log_id));
+      // A thread's move logged in this room, its parent before or after it
+      // (§4.3.1), changes nothing here: it need not be replayed with the
+      // room's newer records, so it may come out of the room's order.
+      const own = fresh.filter((record) => !isRoomCopy(record, roomId));
       const newest = integerColumn(this.rawRows<{ log_id: number }>("SELECT log_id FROM records WHERE room_id = ? ORDER BY log_id DESC LIMIT 1", roomId)[0]?.log_id);
-      if (!fresh.length || fresh[0].log_id > newest) return { fresh, replay: [] as RestoredRecord[] };
+      if (!own.length || own[0].log_id > newest) return { fresh, replay: [] as RestoredRecord[] };
       const rows = this.rawRows<ChatRecord>(
         "SELECT room_id, log_id, commit_ms, kind, record_json FROM records WHERE room_id = ? AND log_id > ? ORDER BY log_id LIMIT ?",
-        roomId, fresh[0].log_id, RESTORE_REPLAY_CAP + 1,
+        roomId, own[0].log_id, RESTORE_REPLAY_CAP + 1,
       );
       if (rows.length > RESTORE_REPLAY_CAP) throw new StoreError("invalid_params", "Too many of the room's records are newer than these: restore a room's records oldest first");
       const replay = rows.map((row): ChatRecord => ({
@@ -2232,7 +2236,9 @@ export class SqliteStore {
       let row = this.roomRow(roomId);
       const created = row === null;
       if (!row) {
-        const parentRoomId = listingParent ?? (typeof latestRoom?.fields.parent_room_id === "string" ? latestRoom.fields.parent_room_id : null);
+        // The parent of the newer of the listing and the latest room record: a thread may have moved (§4.2.4).
+        const recordParent = typeof latestRoom?.fields.parent_room_id === "string" ? latestRoom.fields.parent_room_id : undefined;
+        const parentRoomId = (latestRoom && latestRoom.log_id >= (listingLog ?? 0) ? recordParent ?? listingParent : listingParent ?? recordParent) ?? null;
         const known = [listingLog, listingHistory, batch[0]?.log_id].filter((logId): logId is number => logId !== undefined);
         if (!known.length) throw new StoreError("invalid_params", "Restored room needs records or its listing's log_id");
         const createdLogId = Math.min(...known);
@@ -2270,7 +2276,8 @@ export class SqliteStore {
         );
         this.adjustCount(isPrivate ? "private_count" : "thread_count", 1);
       } else {
-        if (listingParent !== undefined && listingParent !== row.parent_room_id) throw new StoreError("invalid_params", `Room ${roomId} here has another parent`.slice(0, 200));
+        // A listing names the room's parent as of its log_id; a thread's moves are its room records' to make, below.
+        if (listingParent !== undefined && row.parent_room_id === null) throw new StoreError("invalid_params", `Room ${roomId} here is a top-level room`.slice(0, 200));
         // The latest room record among the new ones alone: the replay above also reads the room's own records.
         const imported = fresh.some((record) => record.kind === "room") ? replayRecords(fresh).rooms.get(roomId) : undefined;
         const own = imported && imported.log_id < row.record_log_id ? this.emptyRoomOwnRecord(row) : undefined;
@@ -2292,7 +2299,7 @@ export class SqliteStore {
           this.checkRoomFields(fields);
           // The client fields are replaced; a creator kept beside them stays.
           const creator = storedCreator(row.fields_json);
-          row = { ...row, record_log_id: latestRoom.log_id, fields_json: JSON.stringify(creator === undefined ? fields : { ...fields, creator_id: creator }) };
+          row = { ...row, parent_room_id: this.restoredParent(row, latestRoom.fields.parent_room_id), record_log_id: latestRoom.log_id, fields_json: JSON.stringify(creator === undefined ? fields : { ...fields, creator_id: creator }) };
         }
       }
       for (const record of fresh) {
@@ -2376,10 +2383,11 @@ export class SqliteStore {
       const state = this.logState();
       const known = Math.max(state.last_log_id, newest);
       const latest = Math.max(row.latest_log_id, newest, Math.min(listingLatest ?? 0, known));
-      const createdLogId = fresh.length ? Math.min(row.created_log_id, fresh[0].log_id) : row.created_log_id;
+      const first = fresh.find((record) => !isRoomCopy(record, roomId));
+      const createdLogId = first ? Math.min(row.created_log_id, first.log_id) : row.created_log_id;
       this.rawExec(
-        "UPDATE rooms SET created_log_id = ?, record_log_id = ?, latest_log_id = MAX(latest_log_id, ?), fields_json = ?, member_count = MAX(0, member_count + ?), updated_ms = ? WHERE room_id = ?",
-        createdLogId, row.record_log_id, latest, row.fields_json, members, effective, roomId,
+        "UPDATE rooms SET parent_room_id = ?, created_log_id = ?, record_log_id = ?, latest_log_id = MAX(latest_log_id, ?), fields_json = ?, member_count = MAX(0, member_count + ?), updated_ms = ? WHERE room_id = ?",
+        row.parent_room_id, createdLogId, row.record_log_id, latest, row.fields_json, members, effective, roomId,
       );
       if (fresh.length) this.noteRetiredRelog([...named], newest);
       // The log head: later commits take greater log IDs than any record restored.
@@ -2390,6 +2398,26 @@ export class SqliteStore {
       }
       return { created, stored: fresh.length, ...(collided.size ? { collided: collided.size } : {}), ...(rejected ? { rejected } : {}), ...(membersSkipped ? { membersSkipped } : {}) };
     }));
+  }
+
+  /**
+   * The parent a restored room record leaves a room under: the room's own,
+   * or another public top-level room here when the record moved the thread
+   * (§4.2.4), so the row says what its latest logged record does (exports
+   * list rows; replay reads records). A record cannot make a thread
+   * top-level or a top-level room a thread (`invalid_params`).
+   */
+  private restoredParent(row: RawRoomRow, recorded: unknown): string | null {
+    const parent = typeof recorded === "string" && recorded !== "" ? recorded : null;
+    if (parent === row.parent_room_id) return parent;
+    if (parent === null || row.parent_room_id === null) {
+      throw new StoreError("invalid_params", `Room ${row.room_id} here is ${row.parent_room_id === null ? "a top-level room" : "a thread"}`.slice(0, 200));
+    }
+    const target = this.roomRow(parent);
+    if (!target || target.parent_room_id !== null || isPrivateRoomId(target.room_id) || parent === row.room_id) {
+      throw new StoreError("invalid_params", `Thread parent must be a public top-level room here: restore ${parent} first`.slice(0, 200));
+    }
+    return parent;
   }
 
   /**
@@ -5996,4 +6024,9 @@ function credentialMetadata(credential: StoredCredential): string {
 /** Why a credential can't be registered again: it is another account's already. */
 function alreadyRegistered(credential: StoredCredential): string {
   return credential.external ? "This sign-in already belongs to an account" : "This passkey is already registered";
+}
+
+/** Whether a restored record is a room record of another room: a thread's move, logged in its parents too (§4.3.1). */
+function isRoomCopy(record: RestoredRecord, roomId: string): boolean {
+  return record.kind === "room" && typeof record.value.room_id === "string" && record.value.room_id !== roomId;
 }

@@ -325,6 +325,12 @@ export interface ArchiveIndex {
 	moreUsers: Map<number, Uint32Array>;
 	/** The room each moved message left (an index into roomNames), by entry. */
 	moved: Map<number, number>;
+	/**
+	 * The parent each thread's room record names (an index into roomNames),
+	 * by entry: where it differs from the parent of the thread's previous
+	 * room record, the record moved the thread (PROTOCOL §4.2.4).
+	 */
+	parents: Map<number, number>;
 	/** Membership records as normalized, by entry. */
 	memberships: Map<number, ChatRecord>;
 	/** Decoded bytes read. */
@@ -440,6 +446,7 @@ export async function indexArchive(source: ArchiveLines, options: IndexOptions =
 	const user = new Column((n) => new Uint32Array(n));
 	const moreUsers = new Map<number, Uint32Array>();
 	const moved = new Map<number, number>();
+	const parents = new Map<number, number>();
 	const memberships = new Map<number, ChatRecord>();
 	let first = Number.POSITIVE_INFINITY;
 	let last = Number.NEGATIVE_INFINITY;
@@ -470,6 +477,10 @@ export async function indexArchive(source: ArchiveLines, options: IndexOptions =
 					const from = (JSON.parse(record.record_json) as { prev_room_id?: unknown }).prev_room_id;
 					if (typeof from === "string") moved.set(entry, roomNames.of(from));
 				}
+				if (record.kind === "room" && record.record_json.includes('"parent_room_id"')) {
+					const parent = (JSON.parse(record.record_json) as { parent_room_id?: unknown }).parent_room_id;
+					if (typeof parent === "string" && parent) parents.set(entry, roomNames.of(parent));
+				}
 				const kindAt = KINDS.indexOf(record.kind as typeof KINDS[number]);
 				const plain = normalized(record, options);
 				if (!plain) {
@@ -495,7 +506,7 @@ export async function indexArchive(source: ArchiveLines, options: IndexOptions =
 		header: top,
 		identity: canonicalJson({ header: top, records: entries, first: entries ? first : null, last: entries ? last : null }),
 		rooms, profiles, entries, roomNames: roomNames.list, userNames: userNames.list,
-		logId: logId.trim(), room: room.trim(), kind: kind.trim(), key: key.trim(), user: user.trim(), moreUsers, moved, memberships, bytes,
+		logId: logId.trim(), room: room.trim(), kind: kind.trim(), key: key.trim(), user: user.trim(), moreUsers, moved, parents, memberships, bytes,
 	};
 }
 
@@ -514,9 +525,11 @@ export interface StreamPlan {
 	/**
 	 * Each write, in the order `select` gives them: its room (an index into
 	 * `rooms`, the room IDs there) and its log ID there. What a writer
-	 * places, counts and orders before reading the archive again.
+	 * places, counts and orders before reading the archive again. `roomCopy`
+	 * marks a thread's move copied into a parent's log: it changes nothing
+	 * there, so it need not come in that room's log order.
 	 */
-	written(): { rooms: readonly string[]; room: Uint32Array; logId: Float64Array };
+	written(): { rooms: readonly string[]; room: Uint32Array; logId: Float64Array; roomCopy: Uint8Array };
 	/** The membership records it writes, remapped: what a new room's listing is checked against (the writer's membersOf). */
 	memberships: ChatRecord[];
 	/**
@@ -641,6 +654,8 @@ export async function planFromIndex(index: ArchiveIndex, source: ArchiveLines, t
 	}
 	const copyEntries: number[] = [];
 	const copyRooms: number[] = [];
+	// Of a thread's moves (copies of its room record in a parent's log), which change nothing there.
+	const roomCopies = new Set<number>();
 	for (let at = 0; at < contents; at += 1) {
 		const entry = content[at]!;
 		const from = index.moved.get(entry);
@@ -651,10 +666,37 @@ export async function planFromIndex(index: ArchiveIndex, source: ArchiveLines, t
 		copyEntries.push(entry);
 		copyRooms.push(from);
 	}
+	// A thread's move: a room record of the thread naming another parent than
+	// its room record before (by log ID) did. An archive holds it once, in
+	// the thread; it is logged in the previous and the new parent too
+	// (PROTOCOL §4.3.1), so its copies are made again in those that are new.
+	// Every record of the thread, references included, tells its parent.
+	{
+		const isContent = new Uint8Array(index.entries);
+		for (let at = 0; at < contents; at += 1) isContent[content[at]!] = 1;
+		const last = new Map<number, { logId: number; parent: number; before: number | undefined }>();
+		for (const entry of order) {
+			const parent = index.parents.get(entry);
+			if (parent === undefined) continue;
+			const own = room[entry]!;
+			const seen = last.get(own);
+			// Repeats of one record (same log ID) look back past each other.
+			const before = seen === undefined ? undefined : seen.logId === logId[entry] ? seen.before : seen.parent;
+			last.set(own, { logId: logId[entry]!, parent, before });
+			if (before === undefined || before === parent || !isContent[entry] || kind[entry]! & REJECTED) continue;
+			for (const into of [before, parent]) {
+				if (into === own || !isFresh[into]) continue;
+				roomCopies.add(copyEntries.length);
+				copyEntries.push(entry);
+				copyRooms.push(into);
+			}
+		}
+	}
 	// In log order (byLog): the copies merged in among the room's own, which are in it already.
 	const total = ownEntries.length + copyEntries.length;
 	const itemEntry = new Uint32Array(total);
 	const itemRoom = new Uint32Array(total);
+	const itemRoomCopy = new Uint8Array(total);
 	{
 		const copies = copyEntries.map((_, at) => at).sort((a, b) => logId[copyEntries[a]!]! - logId[copyEntries[b]!]! || rank[copyRooms[a]!]! - rank[copyRooms[b]!]!);
 		let own = 0;
@@ -666,6 +708,7 @@ export async function planFromIndex(index: ArchiveIndex, source: ArchiveLines, t
 			if (takeCopy) {
 				itemEntry[at] = copyEntries[copyAt]!;
 				itemRoom[at] = copyRooms[copyAt]!;
+				if (roomCopies.has(copyAt)) itemRoomCopy[at] = 1;
 				copy += 1;
 			} else {
 				itemEntry[at] = ownEntry!;
@@ -888,6 +931,7 @@ export async function planFromIndex(index: ArchiveIndex, source: ArchiveLines, t
 		entry: Uint32Array.from(writeOrder, (item) => itemEntry[item]!),
 		room: Uint32Array.from(writeOrder, (item) => itemRoom[item]!),
 		logId: Float64Array.from(writeOrder, itemLog),
+		roomCopy: Uint8Array.from(writeOrder, (item) => itemRoomCopy[item]!),
 	};
 	return {
 		report,
@@ -906,10 +950,10 @@ export async function planFromIndex(index: ArchiveIndex, source: ArchiveLines, t
  * made apart from planFromIndex, so a plan holds these and not the index
  * and the arrays it was made with.
  */
-function writing(writes: { entry: Uint32Array; room: Uint32Array; logId: Float64Array }, roomNames: readonly string[], normalizing: Pick<IndexOptions, "prepare" | "normalize">, map: IdMap): Pick<StreamPlan, "written" | "select"> {
+function writing(writes: { entry: Uint32Array; room: Uint32Array; logId: Float64Array; roomCopy: Uint8Array }, roomNames: readonly string[], normalizing: Pick<IndexOptions, "prepare" | "normalize">, map: IdMap): Pick<StreamPlan, "written" | "select"> {
 	let cursor = 0;
 	return {
-		written: () => ({ rooms: roomNames.map((name) => map.roomId(name)), room: writes.room, logId: writes.logId.map((id) => map.logId(id)) }),
+		written: () => ({ rooms: roomNames.map((name) => map.roomId(name)), room: writes.room, logId: writes.logId.map((id) => map.logId(id)), roomCopy: writes.roomCopy }),
 		select({ records, entry }) {
 			while (cursor < writes.entry.length && writes.entry[cursor]! < entry) cursor += 1;
 			const out: ChatRecord[] = [];

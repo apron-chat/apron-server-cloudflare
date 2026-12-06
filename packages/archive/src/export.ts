@@ -11,6 +11,11 @@
  * memory.
  * A move is logged in both rooms, and each may serve it in its history,
  * naming the room it went to: it is written once, the first time it comes.
+ * A thread's move (a room record) is logged in the thread and in its previous
+ * and new parent: it is written in the thread's own records only, so each
+ * room's records stay in log order, and a deleted thread's (a source still
+ * serving it from a parent's log) is not written at all. An import makes
+ * the parents' copies again (planImport).
  */
 
 import { type ChatRecord, namedUsers } from "./records.ts";
@@ -126,6 +131,17 @@ function repeatedMove(record: ChatRecord, written: Set<string>): boolean {
 	return false;
 }
 
+/** Whether a record is a room record in another room's log: a thread's move, in a parent (PROTOCOL §4.3.1). */
+function copiedRoomRecord(record: ChatRecord, roomId: string): boolean {
+	if (record.kind !== "room") return false;
+	try {
+		const value = JSON.parse(record.record_json) as { room_id?: unknown };
+		return typeof value.room_id === "string" && value.room_id !== roomId;
+	} catch {
+		return false;
+	}
+}
+
 /** Writes a history's parts: rooms, the users they name, and their records. */
 async function writeHistory(source: ArchiveSource, out: ArchiveWriter, options: ExportOptions): Promise<{ rooms: number; users: number; records: number; truncated: TruncatedMembers[] }> {
 	const all = await source.rooms();
@@ -159,7 +175,8 @@ async function writeHistory(source: ArchiveSource, out: ArchiveWriter, options: 
 	const moves = new Set<string>();
 	for (const room of rooms) {
 		for await (const read of source.records(room.listing.room_id)) {
-			const page = (options.prepare ? await options.prepare(read) : read).filter((record) => !repeatedMove(record, moves));
+			const roomId = room.listing.room_id;
+			const page = (options.prepare ? await options.prepare(read) : read).filter((record) => !copiedRoomRecord(record, roomId) && !repeatedMove(record, moves));
 			if (!page.length) continue;
 			const users = await userPart(page.flatMap(namedUsers));
 			if (users.length) await out.listing({ users });
