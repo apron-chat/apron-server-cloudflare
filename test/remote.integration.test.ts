@@ -683,7 +683,7 @@ it('holds a link\'s new messages as all its remote users to REMOTE_MIRROR_MESSAG
 		expect(second.result.message_id).toBeDefined();
 		// A third new remote user is held back, as Go's aprond answers: retry_after, its wait in seconds, no limit category.
 		const held = await post(unique('u3'), 'three');
-		expect(held.error).toMatchObject({ code: -32002, message: 'The link posts too many messages; slow down' });
+		expect(held.error).toMatchObject({ code: -32002, message: 'Link message limit reached' });
 		expect(held.error.data.retry_after).toBeGreaterThanOrEqual(1);
 		expect(held.error.data.ext).toBeUndefined();
 		// Its message is not written (its join, as Go's, comes before).

@@ -165,7 +165,7 @@ export class AdmissionModule {
   chargeLinkMessage(sql: Sql, link: string, now: number): void {
     const perMinute = this.core.config.remoteMirrorMessagesPerMinute;
     if (!(perMinute > 0)) return;
-    this.chargeEvent(sql, "post", `link-messages:${link}`, now, { perMinute }, "The link posts too many messages; slow down");
+    this.chargeEvent(sql, "post", `link-messages:${link}`, now, { perMinute }, "Link message limit reached");
   }
 
   /**

@@ -182,9 +182,9 @@ export class Federation {
 	 */
 	async invite(socket: unknown, client: FederationClient, request: RequestFrame, roomId: string, address: string): Promise<void> {
 		const server = normalizeServerAddress(address);
-		if (!server) throw usage("The address is the mirror server's WebSocket URL, ws:// or wss://, such as wss://chat.example/ws");
+		if (!server) throw usage("Address must be the mirror server's WebSocket URL, ws:// or wss://, such as wss://chat.example/ws");
 		if (server === this.host.self) throw usage("That is this server's own address");
-		if (!authorityFitsId(addressAuthority(server))) throw usage(`The host of ${server} cannot end a user_id, so its users could have none here`);
+		if (!authorityFitsId(addressAuthority(server))) throw usage(`Host of ${server} cannot end a user_id, so its users could have none here`);
 		if (this.mirrorOf(roomId)) throw usage("This room mirrors another server's room; invite to the room there");
 		const room = this.store.rooms.get(roomId, this.now());
 		if (!room) throw usage("Unknown room");
@@ -193,7 +193,7 @@ export class Federation {
 		let linkId = Object.entries(links).find(([, link]) => link.server === server)?.[0];
 		// One link a host and port: their remote users would get the same user_ids.
 		const clash = Object.entries(links).find(([id, link]) => id !== linkId && addressAuthority(link.server) === addressAuthority(server));
-		if (clash) throw usage(`The link \`${clash[0]}\` is bound to ${clash[1].server}, on the same host and port`);
+		if (clash) throw usage(`Link \`${clash[0]}\` is already bound to ${clash[1].server}, on the same host and port`);
 		if (linkId === undefined) {
 			await this.host.runMutation(async () => {
 				const created = this.remote.createLink({ server, name: `Link bot for ${addressAuthority(server)}`.slice(0, 64), roomId, now: this.now(), ipKey: client.ipKey });
@@ -221,7 +221,7 @@ export class Federation {
 	 */
 	async connect(socket: unknown, client: FederationClient, request: RequestFrame, link: string): Promise<void> {
 		const invite = parseInvite(link);
-		if (!invite) throw usage("The invite is a link from /remote invite on the owner, with server, room and token");
+		if (!invite) throw usage("Invite must be a link from /remote invite on the owner, with server, room and token");
 		if (invite.server === this.host.self) throw usage("That invite is this server's own");
 		const now = this.now();
 		if (this.remote.mirror(now).rooms.some((room) => room.server === invite.server && room.owner_room === invite.room && !room.unshared)) {
@@ -269,7 +269,7 @@ export class Federation {
 			room = result.room;
 			if (room) this.host.roomCreated(client.userId!, room, result.membership);
 		});
-		if (!room) throw { name: "internal_error", message: "The mirror room was not made" } satisfies ProtocolError;
+		if (!room) throw { name: "internal_error", message: "Mirror room was not created" } satisfies ProtocolError;
 		const state = this.remote.mirror(this.now());
 		state.rooms.push({ room_id: room.room_id, server: invite.server, owner_room: invite.room, start, threads: {} });
 		const entry = state.servers[invite.server] ??= { token: invite.token, cursor: start };
@@ -1442,7 +1442,7 @@ export class Federation {
 		const server = mirror.room.server;
 		if (mirror.stopped) throw { name: "denied", message: `This ${mirror.thread ? "thread" : "room"} no longer mirrors ${addressAuthority(server)}, and takes no more writes` } satisfies ProtocolError;
 		if (client.tier !== "registered" || !client.userId) throw { name: "denied", message: "Sign in to write in a shared room" } satisfies ProtocolError;
-		if (request.method === "room_set" && typeof request.params.room_id !== "string" && mirror.room.room_id.startsWith("private_")) throw { name: "denied", message: "A private room has no threads on this server" } satisfies ProtocolError;
+		if (request.method === "room_set" && typeof request.params.room_id !== "string" && mirror.room.room_id.startsWith("private_")) throw { name: "denied", message: "Private rooms have no threads on this server" } satisfies ProtocolError;
 		const body = request.params.body as Record<string, unknown> | undefined;
 		if (request.method === "message" && Array.isArray(body?.embeds) && body.embeds.length) {
 			throw { name: "invalid_params", message: `${addressAuthority(server)}, which hosts this room, takes no attachments from this server: post a link instead` } satisfies ProtocolError;
@@ -1495,7 +1495,7 @@ export class Federation {
 	private ownerError(server: string, ownerRoom: string, error: NonNullable<ReplyFrame["error"]>, connection: LinkConnection): ProtocolError {
 		if (remoteReason(error) === "not_joined") this.stop(server, ownerRoom);
 		if (unanswered(connection, { error })) return unreachable(server);
-		return { name: ERROR_NAMES[error.code] ?? "internal_error", message: (error.message ?? "refused by the owner").slice(0, 200), ...(error.data ? { data: error.data } : {}) };
+		return { name: ERROR_NAMES[error.code] ?? "internal_error", message: (error.message ?? "Owner refused the request").slice(0, 200), ...(error.data ? { data: error.data } : {}) };
 	}
 
 	/** A local request's params with its IDs mapped to the owner's: rooms, messages (from the copies), users; never its text. */
@@ -1708,7 +1708,7 @@ function usage(text: string): ProtocolError {
 }
 
 function unreachable(server: string): ProtocolError {
-	return { name: "retry_after", message: `The room's owner, ${addressAuthority(server)}, cannot be reached; try again later`, data: { retry_after: 5 } };
+	return { name: "retry_after", message: `${addressAuthority(server)}, which hosts this room, cannot be reached`, data: { retry_after: 5 } };
 }
 
 function isProtocolError(error: unknown): boolean {

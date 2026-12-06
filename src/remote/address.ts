@@ -89,9 +89,9 @@ export function linkWebhookUrlError(url: string, linkServer: string): string | n
 		return "url must be an absolute URL";
 	}
 	if (parsed.username || parsed.password || parsed.hash) return "url must have no user information or fragment";
-	if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopbackHost(parsed.hostname))) return "A link's webhook url is https, or http on a loopback host";
+	if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopbackHost(parsed.hostname))) return "Link webhook url must be https, or http on a loopback host";
 	const want = httpHostPort(linkServer);
-	if (want === undefined || httpHostPort(url) !== want) return `A link's webhook url is on the host and port of its server, ${want ?? addressAuthority(linkServer)}`;
+	if (want === undefined || httpHostPort(url) !== want) return `Link webhook url must be on the host and port of its server, ${want ?? addressAuthority(linkServer)}`;
 	return null;
 }
 
@@ -99,8 +99,8 @@ export function linkWebhookUrlError(url: string, linkServer: string): string | n
 export function remoteIdError(value: unknown): string | undefined {
 	if (typeof value !== "string" || value.length === 0) return "ext.remote.user_id must be a non-empty string";
 	if (encoder.encode(value).length > MAX_REMOTE_ID_BYTES) return `ext.remote.user_id is at most ${MAX_REMOTE_ID_BYTES} bytes`;
-	if (/\p{Cc}/u.test(value)) return "ext.remote.user_id has control characters";
-	if (value.startsWith("~")) return "ext.remote.user_id names a system identity";
+	if (/\p{Cc}/u.test(value)) return "ext.remote.user_id must not contain control characters";
+	if (value.startsWith("~")) return "ext.remote.user_id refers to a system identity";
 	return undefined;
 }
 

@@ -6504,7 +6504,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const roomId = this.store.remote?.message(messageId)?.roomId;
 			if (roomId !== undefined) {
 				// A message in a private room the link is not in is unknown, as it is to anyone else (§5.3).
-				if (!this.sees(connectionAttachment(socket) ?? attachment, roomId)) throw { name: "invalid_params", message: "unknown or expired message" } satisfies ProtocolError;
+				if (!this.sees(connectionAttachment(socket) ?? attachment, roomId)) throw { name: "invalid_params", message: "message_id refers to a message that is unknown or no longer kept" } satisfies ProtocolError;
 				await this.remoteJoins(socket, attachment, actor, roomId);
 			}
 		}
@@ -12037,8 +12037,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (utf8Bytes(sent) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
 		const triggers = params.triggers;
 		if (triggers !== undefined && (!Array.isArray(triggers) || triggers.some((entry) => typeof entry !== "string"))) throw { name: "invalid_params", message: "triggers must be an array of trigger names" } satisfies ProtocolError;
-		if (!Array.isArray(triggers) || !triggers.includes("records")) throw { name: "invalid_params", message: "A link's webhook has the trigger records" } satisfies ProtocolError;
-		if (params.mode !== "thin") throw { name: "invalid_params", message: "A link's webhook has the mode thin" } satisfies ProtocolError;
+		if (!Array.isArray(triggers) || !triggers.includes("records")) throw { name: "invalid_params", message: "Link webhooks must have the trigger records" } satisfies ProtocolError;
+		if (params.mode !== "thin") throw { name: "invalid_params", message: "Link webhooks must have the mode thin" } satisfies ProtocolError;
 		const problem = linkWebhookUrlError(sent, server);
 		if (problem) throw { name: "invalid_params", message: problem } satisfies ProtocolError;
 		const url = new URL(sent).href;
@@ -12110,7 +12110,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (method !== "message" && method !== "reactions" && method !== "me" && method !== "room_leave" && method !== "room_set" && method !== "room_join") return false;
 		const target = actAsTarget(request.params);
 		if (target === undefined) {
-			if (method === "room_set") throw { name: "denied", message: "A link's own room_set is refused: it makes and saves threads as its remote users" } satisfies ProtocolError;
+			if (method === "room_set") throw { name: "denied", message: "Links make and save threads as their remote users, not with their own room_set" } satisfies ProtocolError;
 			return false;
 		}
 		const problem = remoteIdError(target.userId);
@@ -12136,7 +12136,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const resent = (userId: string) => request.id !== undefined && method !== "me" ? store.accepted(userId, request.id, operation) : undefined;
 		const replayed = (accepted: ReturnType<typeof resent>) => {
 			if (!accepted) return false;
-			if (!accepted.same) throw { name: "invalid_params", message: "request ID was already used for a different operation" } satisfies ProtocolError;
+			if (!accepted.same) throw { name: "invalid_params", message: "This request ID was already used for another request" } satisfies ProtocolError;
 			this.reply(socket, request, accepted.result);
 			return true;
 		};
@@ -12156,7 +12156,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			});
 			return true;
 		}
-		if (!authorityFitsRemote(origin)) throw { name: "invalid_params", message: `The host of ${origin} cannot end a user_id` } satisfies ProtocolError;
+		if (!authorityFitsRemote(origin)) throw { name: "invalid_params", message: `Host of ${origin} cannot end a user_id` } satisfies ProtocolError;
 		const ensured = this.store.remote!.ensureUser({
 			server: origin, remoteId: target.userId, ...(via ? { via } : {}), name: fitName(target.userId, this.config.limits), now: nowMs(), ipKey: attachment.ipKey,
 			candidate: (n) => remoteUserIdCandidate(target.userId, origin, n),
@@ -12222,12 +12222,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// A resend's result is the store's alone (§1.2): none of the checks or the join before it.
 		if (!actor.replay) {
 			if (roomId !== undefined && !this.roomExists(roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
-			if (parentId === undefined) throw { name: "denied", message: "A link's remote users create and save threads only" } satisfies ProtocolError;
+			if (parentId === undefined) throw { name: "denied", message: "Remote users of a link may only create and save threads" } satisfies ProtocolError;
 			this.assertLinkIn(socket, attachment, parentId);
 			if (roomId !== undefined) this.assertLinkIn(socket, attachment, roomId);
 			if (roomId === undefined) {
 				const authority = addressAuthority(String(actor.remote.server));
-				if (this.store.remote!.threadsMadeBy(authority) >= MAX_REMOTE_THREADS) throw { name: "denied", message: `The remote users of ${authority} make at most ${MAX_REMOTE_THREADS} threads here at once` } satisfies ProtocolError;
+				if (this.store.remote!.threadsMadeBy(authority) >= MAX_REMOTE_THREADS) throw { name: "denied", message: `Remote users of ${authority} make at most ${MAX_REMOTE_THREADS} threads here at once` } satisfies ProtocolError;
 				await this.remoteJoins(socket, attachment, actor, parentId);
 			}
 		}
@@ -12469,7 +12469,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async rename(cap: AdminCapability, _lease: RewriteLease, socket: WebSocketConnection, request: RequestFrame, roomId: string, from: UserIdArg, to: IssuableUserId): Promise<void> {
 		assertAdmin(cap);
 		// A remote user's user_id is its server's user's, and a link's its binding's key (ext:remote).
-		if (isRemoteForm(from) || this.remote?.linkServer(from) !== undefined) throw { name: "denied", message: "A link's or a remote user's user_id is fixed" } satisfies ProtocolError;
+		if (isRemoteForm(from) || this.remote?.linkServer(from) !== undefined) throw { name: "denied", message: "Links and remote users have a fixed user_id" } satisfies ProtocolError;
 		const renamed = this.store.accounts.rename({ from, to, now: nowMs() });
 		// Before any await: from the commit on, nothing on this object acts as the retired user_id.
 		this.moveUserState(from, to);
