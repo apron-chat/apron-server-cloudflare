@@ -88,6 +88,7 @@ import {
 	type StatusInputRecord,
 	type StoreConfig,
 	type OlderReference,
+	type OlderReferenceQuery,
 	type StoreMutationInput,
 	type StoreMutationResult,
 	type UnreadPushClaim,
@@ -6467,8 +6468,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const params = request.params;
 		const reply = params.reply_to;
 		const messageId = isObject(reply) && typeof reply.message_id === "string" ? reply.message_id : undefined;
-		if (messageId === undefined || !this.history || !identity) return undefined;
-		const needed = this.store.messages.needsOlderReference({
+		if (messageId === undefined || !identity) return undefined;
+		const read = await this.olderMessage({
 			messageId,
 			userId: identity.user_id,
 			ipKey: attachment.ipKey,
@@ -6477,20 +6478,32 @@ export class ApronDemoServer extends DurableObject<Env> {
 			...(typeof request.id === "string" ? { requestId: request.id } : {}),
 			now: nowMs(),
 		});
-		if (!needed) return undefined;
+		const from = read?.snapshot.from;
+		if (!read || !isObject(from) || typeof from.user_id !== "string") return undefined;
+		return { message_id: messageId, room_id: read.record.room_id, author_id: from.user_id };
+	}
+
+	/**
+	 * The creation record of the message `query.messageId`, found below the
+	 * hot floor as `history` serves it, where Messages.needsOlderReference says
+	 * to look (and charges it): by its log ID in the tier that serves it, then
+	 * read back from its room through the chain (olderReference). Undefined
+	 * where there is nothing to look up or nothing is found; the tiers
+	 * unreadable for now: retry_after, as for a history page.
+	 */
+	private async olderMessage(query: OlderReferenceQuery): Promise<{ record: ChatRecord; snapshot: Record<string, unknown> } | undefined> {
+		if (!this.history || !this.store.messages.needsOlderReference(query)) return undefined;
+		const messageId = query.messageId;
 		const created = Number(messageId);
 		const message = (records: readonly ChatRecord[]) => records
 			.filter((record) => record.kind === "message")
 			.map((record) => ({ record, snapshot: parseJsonObject(record.record_json) }))
-			.find(({ snapshot }) => snapshot?.message_id === messageId);
+			.find((found): found is { record: ChatRecord; snapshot: Record<string, unknown> } => found.snapshot?.message_id === messageId);
 		try {
 			if (await this.d1Missing()) throw new Error("the D1 tier is off");
 			const found = message(await this.history.lookupServed(created, { skipHead: true }));
 			if (!found) return undefined;
-			const read = message(await this.history.read({ roomIds: [found.record.room_id], lower: created, upper: created, forward: true, limit: 1 }, { skipHead: true }));
-			const from = read?.snapshot?.from;
-			if (!read || !isObject(from) || typeof from.user_id !== "string") return undefined;
-			return { message_id: messageId, room_id: read.record.room_id, author_id: from.user_id };
+			return message(await this.history.read({ roomIds: [found.record.room_id], lower: created, upper: created, forward: true, limit: 1 }, { skipHead: true }));
 		} catch {
 			throw { name: "retry_after", message: "Older history is unavailable for now", data: { retry_after: 60, ...limitData("read") } } satisfies ProtocolError;
 		}
@@ -12382,6 +12395,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			mayDial: () => {
 				const now = nowMs();
 				return !this.pausedUntil(now) && !this.accountUsage.stops(now);
+			},
+			// A mirror user's reply to a copy that left this SQLite: its original, from the copy's `ext.remote` below.
+			olderOriginal: async (client, messageId) => {
+				if (!client.userId) return undefined;
+				const read = await this.olderMessage({ messageId, userId: client.userId, ipKey: client.ipKey, guest: client.tier !== "registered", now: nowMs() });
+				const remote = isObject(read?.snapshot.ext) ? read.snapshot.ext.remote : undefined;
+				return isObject(remote) && typeof remote.server === "string" && typeof remote.message_id === "string" ? { server: remote.server, originalId: remote.message_id } : undefined;
 			},
 		};
 	}

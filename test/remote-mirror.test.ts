@@ -19,7 +19,7 @@ type Internals = {
 	copyMessage(server: string, snapshot: MessageSnapshot): Promise<void>;
 	copyReactions(server: string, record: Record<string, unknown>): Promise<void>;
 	flushRenames(server: string): Promise<void>;
-	mapOut(server: string, request: Record<string, unknown>, ownerRoom: string, userId: string): Promise<Record<string, any>>;
+	mapOut(server: string, request: Record<string, unknown>, ownerRoom: string, client: { userId: string; tier: string; ipKey: string }): Promise<Record<string, any>>;
 	catchUp(session: unknown, connection: LinkConnection): Promise<void>;
 	reread(server: string, ownerRoom: string, start: number, readTo: number): Promise<void>;
 	noteSent(server: string, sent: { id: string; user_id: string; method: 'message' | 'reactions'; owner_room?: string; message_id?: string; at: number }): void;
@@ -45,7 +45,7 @@ async function mirrorOf<T>(
 				changeMemberNow: (change) => store.rooms.changeMembership({ ...change, now: Date.now() }).changed,
 				reply: () => undefined, notice: () => undefined, userChanged: () => undefined,
 				mintLinkToken: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
-				wakeAt: async () => undefined, pushFor: () => undefined, mayDial: () => true,
+				wakeAt: async () => undefined, pushFor: () => undefined, mayDial: () => true, olderOriginal: async () => undefined,
 				...host,
 			};
 			return { mirror: new Federation(full) as unknown as Internals, store };
@@ -209,7 +209,7 @@ it('a mirror maps mentions both ways, through the users\' IDs on the owner, and 
 		await mirror.apply(OWNER, { method: 'message', params: { message_id: 'c1', log_id: '3001', room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, body: { text: 'hi' } } });
 		const fetched = vi.spyOn(globalThis, 'fetch');
 		try {
-			const params = await mirror.mapOut(OWNER, { id: 'x', method: 'message', params: { room_id: 'general', body: { text: '@bob @dave @carol@a.example see apron:?room=general', mentions: ['bob', 'dave', 'carol@a.example'] } } }, 'ops', 'bob');
+			const params = await mirror.mapOut(OWNER, { id: 'x', method: 'message', params: { room_id: 'general', body: { text: '@bob @dave @carol@a.example see apron:?room=general', mentions: ['bob', 'dave', 'carol@a.example'] } } }, 'ops', { userId: 'bob', tier: 'registered', ipKey: 'ip' });
 			// The text goes as Bob wrote it, references read relative to this server; only `mentions` is mapped.
 			expect(params.body).toEqual({
 				text: '@bob @dave @carol@a.example see apron:?room=general',
@@ -673,4 +673,48 @@ it('a mirror forgets a copy that history retention discards', async () => {
 		expect(again).not.toBe(first);
 		expect(snapshotOf(state, again)?.body?.text).toBe('old one, edited');
 	}, {}, 0, 0, { historyHotRecords: 0, retentionMs: 30 * 86_400_000 });
+});
+
+it('a mirror keeps a copy\'s reply, and maps its user\'s reply, to a copy that left this SQLite, as history serves it', async () => {
+	const below = new Map<string, { server: string; originalId: string }>();
+	const asked: string[] = [];
+	await mirrorOf('mirror-older-reply', async (mirror, store, state) => {
+		addUser(state, 'bob', 'Bob');
+		let logId = 8_000;
+		const owner = (messageId: string, fields: Record<string, unknown>) => mirror.copyMessage(OWNER, {
+			message_id: messageId, log_id: String(++logId), room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, ...fields,
+		} as unknown as MessageSnapshot);
+		const copyOf = (messageId: string) => store.remote!.copyOf(OWNER, messageId)!.messageId;
+		const replyOf = (messageId: string) => snapshotOf(state, copyOf(messageId))!.reply_to?.message_id;
+		await owner('old', { body: { text: 'old one' } });
+		await owner('other', { body: { text: 'another' } });
+		await owner('re', { body: { text: 'about that' }, reply_to: { message_id: 'old' } });
+		await owner('re-2', { body: { text: 'about the other' }, reply_to: { message_id: 'other' } });
+		const old = copyOf('old');
+		expect(replyOf('re')).toBe(old);
+		// The copy of `old` leaves this SQLite for D1: its row goes with its state (forgetCopy), history still serves it.
+		state.storage.sql.exec('DELETE FROM remote_copies WHERE message_id = ?', old);
+		below.set(old, { server: OWNER, originalId: 'old' });
+
+		// The owner's edit of the reply keeps its reply_to, as a save resubmitting it unchanged does.
+		await owner('re', { body: { text: 'about that, edited' }, reply_to: { message_id: 'old' } });
+		expect(snapshotOf(state, copyOf('re'))!.body?.text).toBe('about that, edited');
+		expect(replyOf('re')).toBe(old);
+		// A reply that changed to a message with no copy here is copied without it: its old target still has its row.
+		await owner('re-2', { body: { text: 'about something else' }, reply_to: { message_id: 'old' } });
+		expect(replyOf('re-2')).toBeUndefined();
+		// A new copy replying to it has none either: no row says which copy is its.
+		await owner('re-3', { body: { text: 'late reply' }, reply_to: { message_id: 'old' } });
+		expect(replyOf('re-3')).toBeUndefined();
+
+		// Bob's reply here to the copy that left: its original, found below, goes to the owner.
+		const out = (replyTo: string) => mirror.mapOut(OWNER, { id: 'x', method: 'message', params: { room_id: 'general', body: { text: 'me too' }, reply_to: { message_id: replyTo } } }, 'ops', { userId: 'bob', tier: 'registered', ipKey: 'ip' });
+		expect((await out(old)).reply_to).toEqual({ message_id: 'old' });
+		// A copy with its row needs no look below; a message found below that is another server's copy, or none, maps to nothing.
+		expect((await out(copyOf('other'))).reply_to).toEqual({ message_id: 'other' });
+		below.set('77', { server: 'ws://c.example/ws', originalId: 'c-1' });
+		expect((await out('77')).reply_to).toBeUndefined();
+		expect((await out('78')).reply_to).toBeUndefined();
+		expect(asked).toEqual([old, '77', '78']);
+	}, { olderOriginal: async (_client, messageId) => { asked.push(messageId); return below.get(messageId); } });
 });

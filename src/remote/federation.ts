@@ -86,6 +86,14 @@ export interface FederationHost {
 	pushFor(message: MessageSnapshot): void;
 	/** Whether the server may dial out now: not paused, not out of capacity. */
 	mayDial(): boolean;
+	/**
+	 * The original of a copy that left this SQLite for a tier below, from its
+	 * `ext.remote` as history serves it, for `client`'s reply to it: looked up
+	 * as a post's `reply_to` is (Messages.needsOlderReference), charged to the
+	 * client's history limits; undefined where there is nothing to look up or
+	 * it is no copy.
+	 */
+	olderOriginal(client: FederationClient, messageId: string): Promise<{ server: string; originalId: string } | undefined>;
 }
 
 /** Error names by code (§1.1), to pass an owner's error on to the mirror's user. */
@@ -1293,7 +1301,7 @@ export class Federation {
 		if (!copy && this.remote.left(author.userId, target.roomId, this.now())) return;
 		const body = await this.mapIn(server, snapshot.body);
 		let sent: SentRequest | undefined;
-		const replyTo = snapshot.reply_to?.message_id ? this.remote.copyOf(server, snapshot.reply_to.message_id, this.now())?.messageId : undefined;
+		const replyTo = this.replyCopy(server, snapshot.reply_to?.message_id, current);
 		// This server's own user: a new message or any save (an edit, a restore, a move) needs the write this mirror sent.
 		if (author.remote === undefined) {
 			sent = this.findSent(server, (entry) => entry.method === "message" && entry.user_id === author.userId &&
@@ -1313,6 +1321,22 @@ export class Federation {
 			...(replyTo && replyTo !== copy?.messageId ? { reply_to: { message_id: replyTo } } : {}),
 		}, server, snapshot);
 		if (sent) this.dropSent(server, sent.id);
+	}
+
+	/**
+	 * The copy here of the message an owner's snapshot replies to (`original`),
+	 * by its `remote_copies` row. A copy that left this SQLite for a tier below
+	 * has none any more (forgetCopy): then a save of a copy keeps the reply it
+	 * has, when that copy's row went too, as a save that resubmits its
+	 * `reply_to` unchanged is accepted after its target leaves (SPEC.md §4,
+	 * `reply_to`); a new copy is made without it.
+	 */
+	private replyCopy(server: string, original: string | undefined, current: { replyTo?: string } | undefined): string | undefined {
+		if (!original) return undefined;
+		const copy = this.remote.copyOf(server, original, this.now())?.messageId;
+		if (copy !== undefined) return copy;
+		const kept = current?.replyTo;
+		return kept !== undefined && !this.remote.originalOf(kept, this.now()) ? kept : undefined;
 	}
 
 	private async write(author: { userId: string; remote?: Remote }, params: Record<string, unknown>, server: string, original: MessageSnapshot): Promise<void> {
@@ -1459,7 +1483,7 @@ export class Federation {
 			const userId = client.userId;
 			// The user's remote user has its name on the owner before their first write.
 			if (!await this.sendProfile(connection, server, userId)) throw unreachable(server);
-			const params = await this.mapOut(server, request, mirror.ownerRoom, userId);
+			const params = await this.mapOut(server, request, mirror.ownerRoom, client);
 			const id = await requestId(`${userId}:${request.id ?? this.now()}`);
 			// Kept before it goes, so its record writes as the user however soon it comes, also after a restart.
 			const sent = sentRequest(request.method, params, userId, id, this.now());
@@ -1498,8 +1522,15 @@ export class Federation {
 		return { name: ERROR_NAMES[error.code] ?? "internal_error", message: (error.message ?? "Owner refused the request").slice(0, 200), ...(error.data ? { data: error.data } : {}) };
 	}
 
-	/** A local request's params with its IDs mapped to the owner's: rooms, messages (from the copies), users; never its text. */
-	private async mapOut(server: string, request: RequestFrame, ownerRoom: string, userId: string): Promise<Record<string, unknown>> {
+	/**
+	 * A local request's params with its IDs mapped to the owner's: rooms,
+	 * messages (from the copies), users; never its text. A `reply_to` naming
+	 * a copy that left this SQLite for a tier below, whose `remote_copies` row
+	 * went with it, is found there as history serves it (olderOriginal), as a
+	 * reply to any message there is.
+	 */
+	private async mapOut(server: string, request: RequestFrame, ownerRoom: string, client: FederationClient): Promise<Record<string, unknown>> {
+		const userId = client.userId!;
 		const params = request.params;
 		const ext = { remote: { user_id: userId } };
 		// From the copy's row, not its `ext`, which a tombstone lacks (a restore of the user's deleted message).
@@ -1525,7 +1556,12 @@ export class Federation {
 			out.message_id = messageId;
 		}
 		if (params.deleted !== undefined) out.deleted = params.deleted;
-		const replyOriginal = original((params.reply_to as Record<string, unknown> | undefined)?.message_id);
+		const replyId = (params.reply_to as Record<string, unknown> | undefined)?.message_id;
+		let replyOriginal = original(replyId);
+		if (!replyOriginal && typeof replyId === "string") {
+			const below = await this.host.olderOriginal(client, replyId);
+			if (below?.server === server) replyOriginal = below.originalId;
+		}
 		if (replyOriginal) out.reply_to = { message_id: replyOriginal };
 		const body = params.body as Record<string, unknown> | undefined;
 		if (body && typeof body === "object") {
