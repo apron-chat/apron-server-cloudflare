@@ -248,22 +248,25 @@ export interface Credentials {
    * write at most.
    */
   ensureHandle(userId: string, candidate: string, now?: number): string | null;
-  /** An identity's passkeys, oldest first: at most MAX_PASSKEYS_PER_USER, for `/passkeys`. Never its external sign-ins. */
+  /** An identity's passkeys, oldest first: at most MAX_PASSKEYS_PER_USER. Never its external sign-ins. */
   passkeys(userId: string, now?: number): Array<{ credentialId: string; createdMs: number; usedMs: number }>;
   /**
    * An identity's external sign-ins (StoredCredential.external: Ethereum
-   * addresses and AT Protocol accounts), oldest first, for `/passkeys`. They
-   * share MAX_PASSKEYS_PER_USER with its passkeys.
+   * addresses and AT Protocol accounts), oldest first. They share
+   * MAX_PASSKEYS_PER_USER with its passkeys.
    */
   externalSignIns(userId: string, now?: number): Array<{ credentialId: string; createdMs: number; usedMs: number }>;
+  /** Every way an identity signs in, for `/logins`: its passkeys, oldest first, then its external sign-ins, oldest first; one read. */
+  signIns(userId: string, now?: number): Array<{ credentialId: string; createdMs: number; usedMs: number }>;
   /** The account an external sign-in belongs to, by its credential ID (externalCredentialId), or null. */
   externalOwner(credentialId: string): string | null;
   /**
-   * Removes one of an identity's passkeys, for `/passkeys remove`. Not the
-   * last one, which would leave a passkey user no way back in once their
-   * session ends. Returns whether it was removed.
+   * Removes one of the ways an identity signs in (a passkey or an external
+   * sign-in), for `/logins remove`. Not the last one, which would leave the
+   * user no way back in once their session ends. Returns whether it was
+   * removed.
    */
-  removePasskey(input: { userId: string; credentialId: string; now?: number }): boolean;
+  removeSignIn(input: { userId: string; credentialId: string; now?: number }): boolean;
   /**
    * Removes every passkey of an identity and clears its WebAuthn user
    * handle, for `/invite-reset`: the passkey sessions issued under the old

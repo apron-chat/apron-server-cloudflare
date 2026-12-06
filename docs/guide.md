@@ -584,8 +584,8 @@ differs from production in:
   [passkey page](policy.md#passkey-page) on the Preview's host, which warns
   that the host has not verified the app. `EXTERNAL_SIGN_IN` is on too, so
   Previews exercise the `external` scheme, which production leaves off, with
-  `SIWE_SIGN_IN` and `BLUESKY_SIGN_IN`: Ethereum wallets that sign with a key
-  (no `ETH_RPC_URL`, so no ENS names or contract wallets) and Bluesky.
+  `SIWE_SIGN_IN` and `BLUESKY_SIGN_IN`: Ethereum wallets, with ENS names and
+  contract wallets through the public `ETH_RPC_URL`, and Bluesky.
   `SIGNAL_UNKNOWN_PASSKEYS` is off, as everywhere by default (WebKit can
   delete other accounts' passkeys with it; see
   [configuration](configuration.md)), and set off explicitly: every Preview

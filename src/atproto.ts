@@ -85,6 +85,32 @@ export function blueskyClientMetadata(origin: string, title: string): Record<str
 }
 
 /**
+ * This server's client identity at an account's authorization server, by
+ * the page's origin: on `https`, the metadata document served at its
+ * `client_id`, with the callback on the same origin; on `http://localhost`
+ * (`wrangler dev`), AT Protocol's loopback client for development, whose
+ * `client_id` is `http://localhost` with its redirect and scope in the query
+ * and whose callback must be on `127.0.0.1` (the Worker sends it back to
+ * `localhost`). Undefined anywhere else.
+ */
+export function blueskyClient(origin: string): { clientId: string; redirectUri: string } | undefined {
+	let url: URL;
+	try {
+		url = new URL(origin);
+	} catch {
+		return undefined;
+	}
+	if (url.origin !== origin) return undefined;
+	if (url.protocol === "https:") return { clientId: `${origin}${BLUESKY_CLIENT_METADATA_PATH}`, redirectUri: `${origin}${BLUESKY_CALLBACK_PATH}` };
+	if (url.protocol !== "http:" || url.hostname !== "localhost") return undefined;
+	const redirectUri = `http://${LOOPBACK_CALLBACK_HOST}${url.port ? `:${url.port}` : ""}${BLUESKY_CALLBACK_PATH}`;
+	return { clientId: `http://localhost?${new URLSearchParams({ redirect_uri: redirectUri, scope: "atproto" })}`, redirectUri };
+}
+
+/** Where a loopback client's callback lands (atproto.com/specs/oauth: not `localhost`). */
+export const LOOPBACK_CALLBACK_HOST = "127.0.0.1";
+
+/**
  * Resolves what the person typed to an account and its authorization
  * server: a handle to its DID (DNS, then HTTPS), the DID to its document and
  * PDS, the PDS to its authorization server, and that server's metadata.

@@ -53,6 +53,9 @@ RP_ID = "server.apron.chat"
 LEGACY_RP_ID = "apron.chat"
 RP_ORIGINS = "https://web.apron.chat"
 ALLOWED_ORIGINS = "*"
+# For Ethereum sign-in (SIWE_SIGN_IN, off here): ENS names and contract
+# wallets, through a public mainnet JSON-RPC endpoint without a key.
+ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
 
 # ---- Server identity ----
 # The server frame's title, description and avatar (the Apron icon, square at
@@ -223,11 +226,14 @@ RP_ORIGINS = "https://previews.apron.chat"
 ALLOWED_ORIGINS = "*"
 SIGNAL_UNKNOWN_PASSKEYS = "false"
 # Off in production; on here so Previews exercise external sign-in too,
-# with Ethereum (EOA wallets only: no ETH_RPC_URL, so no ENS names or
-# contract wallets) and Bluesky.
+# with Ethereum and Bluesky.
 EXTERNAL_SIGN_IN = "true"
 SIWE_SIGN_IN = "true"
 BLUESKY_SIGN_IN = "true"
+# Ethereum sign-in's ENS names and contract wallets (SIWE_SIGN_IN): a public
+# mainnet JSON-RPC endpoint, free and without a key; replace it with your own
+# provider's for more reliability.
+ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
 
 # ---- Server identity ----
 SERVER_TITLE = "Apron Demo (preview)"

@@ -59,6 +59,10 @@ RP_ID = "localhost"
 RP_ORIGINS = "http://localhost:5173,http://localhost:8787"
 ALLOWED_ORIGINS = "http://localhost:5173,http://localhost:8787"
 SIGNAL_UNKNOWN_PASSKEYS = "false"
+# Ethereum sign-in's ENS names and contract wallets (SIWE_SIGN_IN): a public
+# mainnet JSON-RPC endpoint, free and without a key; replace it with your own
+# provider's for more reliability.
+ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
 
 # ---- History and backups ----
 # The plan's own history limits written out, as in production (History

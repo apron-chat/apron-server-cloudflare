@@ -146,10 +146,12 @@ it('signs in with Ethereum: a new account named on the page, then the same accou
 	try {
 		expect(signedUp.result.you.name).toBe('Satoshi');
 		expect(signedUp.result.token).toMatch(/^apron_session_/);
-		// `/passkeys` lists the address among the account's sign-ins.
-		const { skipped } = await exchange(signedUp.peer, 'list', 'command', { room_id: 'general', body: { text: '/passkeys' } });
+		// `/logins` lists the address, the account's only sign-in, which can't be removed.
+		const today = new Date().toISOString().slice(0, 10);
+		const { skipped } = await exchange(signedUp.peer, 'list', 'command', { room_id: 'general', body: { text: '/logins' } });
 		const notice = skipped.find((frame) => frame.method === 'message' && frame.params.from.user_id === '~private')!;
-		expect(notice.params.body.text).toBe(`Your account has no passkey. Register one while signed in to add it.\n\nYou also sign in with:\n- Ethereum \`${first.message.split('\n')[1]}\`, added ${new Date().toISOString().slice(0, 10)}, last used ${new Date().toISOString().slice(0, 10)}`);
+		expect(notice.params.body.text).toBe(`Your sign-ins:\n1. Ethereum account \`${first.message.split('\n')[1]}\`, added ${today}, last used ${today}`);
+		expect((await request(signedUp.peer, 'remove', 'command', { room_id: 'general', body: { text: '/logins remove 1' } })).error).toMatchObject({ code: -32001, message: "Your only way to sign in can't be removed. Add another first" });
 	} finally { signedUp.peer.close(); }
 
 	// The same address signs in to the same account, straight back to the client.
@@ -253,6 +255,14 @@ it('adds an Ethereum account to a signed-in account, and never another account\'
 		const signedIn = await redeemOnNewConnection(later, later.code(back.body.redirect));
 		signedIn.peer.close();
 		expect(signedIn.result.you.user_id).toBe(result.you.user_id);
+
+		// `/logins` lists both, and the first can go now that the second signs in.
+		const { skipped } = await exchange(peer, 'list', 'command', { room_id: 'general', body: { text: '/logins list' } });
+		const listed = skipped.find((frame) => frame.method === 'message' && frame.params.from.user_id === '~private')!.params.body.text as string;
+		expect(listed).toMatch(new RegExp(`^Your sign-ins:\\n1\\. Ethereum account \`${first.address}\`, .*\\n2\\. Ethereum account \`${second.address}\`, `, 'i'));
+		expect((await request(peer, 'remove', 'command', { room_id: 'general', body: { text: '/logins remove 1' } })).result).toEqual({});
+		const gone = await client();
+		expect((await signInWithEthereum(gone, first)).body.create).toBeDefined();
 	} finally { peer.close(); }
 });
 
@@ -356,4 +366,17 @@ it('refuses an addition\'s code at the token endpoint', async () => {
 		}), withSwitches());
 		expect(await response.json()).toEqual({ error: 'invalid_grant' });
 	} finally { peer.close(); }
+});
+
+it('signs in with Bluesky on http://localhost too, as a loopback client whose callback comes back through 127.0.0.1', async () => {
+	await configure({ blueskySignIn: true }, async () => new Response('not found', { status: 404 }));
+	const app = await client();
+	const local = (path: string) => fetchEntry(new Request(`http://localhost:8787${path}`, { headers: { 'CF-Connecting-IP': ip() } }), withSwitches());
+	expect(await (await local(`/oauth/authorize?${app.query().replaceAll(encodeURIComponent(ORIGIN), encodeURIComponent('http://localhost:8787'))}`)).text()).toContain('<input id="bluesky-handle"');
+	const back = await fetchEntry(new Request('http://127.0.0.1:8787/oauth/bluesky/callback?code=c1&state=s1&iss=https%3A%2F%2Fauth.example.com', { headers: { 'CF-Connecting-IP': ip() } }), withSwitches());
+	expect(back.status).toBe(303);
+	expect(back.headers.get('Location')).toBe('http://localhost:8787/oauth/bluesky/callback?code=c1&state=s1&iss=https%3A%2F%2Fauth.example.com');
+	// Only the callback, and only with Bluesky on.
+	expect((await fetchEntry(new Request('http://127.0.0.1:8787/oauth/authorize', { headers: { 'CF-Connecting-IP': ip() } }), withSwitches())).status).not.toBe(303);
+	expect((await fetchEntry(new Request('http://127.0.0.1:8787/oauth/bluesky/callback?state=s1', { headers: { 'CF-Connecting-IP': ip() } }), { ...withSwitches(), BLUESKY_SIGN_IN: 'false' } as unknown as Env)).status).not.toBe(303);
 });

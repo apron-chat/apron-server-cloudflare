@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { checksumAddress, namehash, parseAddress, parseChainId, recoverAddress, shortAddress, toHex } from '../src/ethereum';
-import { blueskyClientMetadata, parseAccountInput } from '../src/atproto';
+import { blueskyClient, blueskyClientMetadata, parseAccountInput } from '../src/atproto';
 import { externalCredentialId, externalSubject, isExternalCredentialId } from '../src/domain';
 
 describe('Ethereum helpers', () => {
@@ -43,6 +43,16 @@ describe('AT Protocol helpers', () => {
 			redirect_uris: ['https://chat.example/oauth/bluesky/callback'], scope: 'atproto', grant_types: ['authorization_code'],
 			response_types: ['code'], token_endpoint_auth_method: 'none', application_type: 'web', dpop_bound_access_tokens: true,
 		});
+	});
+
+	it('is a loopback client on http://localhost, for development, and no client elsewhere off https', () => {
+		expect(blueskyClient('https://chat.example')).toEqual({ clientId: 'https://chat.example/oauth/bluesky/client-metadata.json', redirectUri: 'https://chat.example/oauth/bluesky/callback' });
+		expect(blueskyClient('http://localhost:8787')).toEqual({
+			clientId: 'http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%3A8787%2Foauth%2Fbluesky%2Fcallback&scope=atproto',
+			redirectUri: 'http://127.0.0.1:8787/oauth/bluesky/callback',
+		});
+		expect(blueskyClient('http://localhost')?.redirectUri).toBe('http://127.0.0.1/oauth/bluesky/callback');
+		for (const origin of ['http://chat.example', 'http://127.0.0.1:8787', 'https://chat.example/', 'not a url']) expect(blueskyClient(origin)).toBeUndefined();
 	});
 });
 

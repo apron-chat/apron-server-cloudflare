@@ -3382,14 +3382,20 @@ export class SqliteStore {
     }));
   }
 
-  /** An identity's passkeys, oldest first: at most MAX_PASSKEYS_PER_USER, for `/passkeys`. Never its external sign-ins (externalSignIns). */
+  /** An identity's passkeys, oldest first: at most MAX_PASSKEYS_PER_USER. Never its external sign-ins (externalSignIns). */
   passkeys(userId: string, now = this.clock.now()): Array<{ credentialId: string; createdMs: number; usedMs: number }> {
     return this.userCredentials(userId, now).filter((row) => !isExternalCredentialId(row.credentialId));
   }
 
-  /** An identity's external sign-ins (StoredCredential.external), oldest first, for `/passkeys`. */
+  /** An identity's external sign-ins (StoredCredential.external), oldest first. */
   externalSignIns(userId: string, now = this.clock.now()): Array<{ credentialId: string; createdMs: number; usedMs: number }> {
     return this.userCredentials(userId, now).filter((row) => isExternalCredentialId(row.credentialId));
+  }
+
+  /** Every way an identity signs in, for `/logins`: its passkeys, then its external sign-ins, each oldest first. */
+  signIns(userId: string, now = this.clock.now()): Array<{ credentialId: string; createdMs: number; usedMs: number }> {
+    const rows = this.userCredentials(userId, now);
+    return [...rows.filter((row) => !isExternalCredentialId(row.credentialId)), ...rows.filter((row) => isExternalCredentialId(row.credentialId))];
   }
 
   /** Every credential of an identity, passkeys and external sign-ins, oldest first: at most MAX_PASSKEYS_PER_USER, which bounds both together. */
@@ -3402,18 +3408,19 @@ export class SqliteStore {
   }
 
   /**
-   * Removes one of an identity's passkeys, for `/passkeys remove`. Not the
-   * last one, which would leave a passkey user no way back in once their
-   * session ends. Returns whether it was removed.
+   * Removes one of the ways an identity signs in (a passkey or an external
+   * sign-in), for `/logins remove`. Not the last one, which would leave the
+   * user no way back in once their session ends. Returns whether it was
+   * removed.
    */
-  removePasskey(input: { userId: string; credentialId: string; now?: number }): boolean {
+  removeSignIn(input: { userId: string; credentialId: string; now?: number }): boolean {
     this.ensureReady();
-    return this.reserved("removePasskey", { reads: 8 + 2 * MAX_PASSKEYS_PER_USER, writes: 16 }, false, input.now ?? this.clock.now(), () => this.transaction(() => {
+    return this.reserved("removeSignIn", { reads: 8 + 2 * MAX_PASSKEYS_PER_USER, writes: 16 }, false, input.now ?? this.clock.now(), () => this.transaction(() => {
       const count = integerColumn(this.rawRows<{ count: number }>(
         "SELECT COUNT(*) AS count FROM (SELECT 1 FROM credentials WHERE user_id = ? LIMIT ?)", input.userId, MAX_PASSKEYS_PER_USER + 1,
       )[0]?.count);
       if (!this.rawRows("SELECT 1 FROM credentials WHERE credential_id = ? AND user_id = ? LIMIT 1", input.credentialId, input.userId).length) return false;
-      if (count <= 1) throw new StoreError("denied", "You can't remove your only passkey. Add another sign-in first");
+      if (count <= 1) throw new StoreError("denied", "Your only way to sign in can't be removed. Add another first");
       this.rawExec("DELETE FROM credentials WHERE credential_id = ? AND user_id = ?", input.credentialId, input.userId);
       return true;
     }));

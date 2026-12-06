@@ -126,8 +126,8 @@ it('ext:command_list lists each form the user may run, with its hint, uses and r
 		expect(byName.get('server avatar')!.requires).toBeUndefined();
 		expect(byName.get('toggle')!.hint).toBe('activity|uploads|presence|addmember|livetext');
 		expect(byName.get('server title')!.hint).toBe('[<text>]');
-		// The admin user never holds a passkey, so it is offered neither form of /passkeys.
-		expect(all.map((form) => form.name).filter((name) => name.startsWith('passkeys'))).toEqual([]);
+		// The admin user never holds a passkey, so it is offered neither form of /logins; /passkeys, deprecated, is offered to no one.
+		expect(all.map((form) => form.name).filter((name) => name.startsWith('passkeys') || name.startsWith('logins'))).toEqual([]);
 		// The admin user holds no device tokens, so it is offered only the list.
 		expect(all.map((form) => form.name).filter((name) => name.startsWith('invite-device'))).toEqual(['invite-device list']);
 		expect(['history export', 'history import', 'history status'].map((name) => byName.get(name)?.hint)).toEqual(['[<room_id>...]', '<key> [dry-run] [match|new] [renumber] [restart]', undefined]);
@@ -144,9 +144,9 @@ it('ext:command_list lists each form the user may run, with its hint, uses and r
 		// A registered user gets their own, and none of the admins'.
 		const own = await list(alice, 'alice-list');
 		expect(own.map(usage)).toEqual(await helped(alice, 'alice-help'));
-		expect(own.map((form) => form.name)).toEqual(['avatar', 'embed-append', 'embed-terminal', 'help', 'invite-bot', 'invite-device add', 'invite-device list', 'invite-device remove', 'passkeys', 'passkeys remove', 'webhook', 'webhook add', 'webhook pause', 'webhook remove', 'webhook resume']);
+		expect(own.map((form) => form.name)).toEqual(['avatar', 'embed-append', 'embed-terminal', 'help', 'invite-bot', 'invite-device add', 'invite-device list', 'invite-device remove', 'logins list', 'logins remove', 'webhook', 'webhook add', 'webhook pause', 'webhook remove', 'webhook resume']);
 		expect(own.filter((form) => form.name.startsWith('invite-device')).map((form) => form.hint)).toEqual(['[<id>]', undefined, '<id>']);
-		expect(own.find((form) => form.name === 'passkeys remove')).toEqual({ name: 'passkeys remove', group: 'member', description: 'Remove one of your account\'s passkeys', hint: '<n>' });
+		expect(own.find((form) => form.name === 'logins remove')).toEqual({ name: 'logins remove', group: 'member', description: 'Remove one of the ways you sign in, but not the last', hint: '<n>' });
 
 		// It changes with the user's roles: /emoji for a friend.
 		expect((await command(admin, 'friend', `/role ${aliceId} friend`)).frame.result).toEqual({});
@@ -197,7 +197,7 @@ it('ext:command_list follows who may run each command: bots, guests, mods, and b
 
 		// A mod: the owners' commands and /emoji, none of the admins'.
 		await command(admin, 'mod', `/role ${modId} mod`);
-		expect(await listed(mod, 'mod-list')).toEqual(['avatar', 'embed-append', 'embed-terminal', 'emoji add', 'emoji remove', 'help', 'invite-bot', 'invite-device add', 'invite-device list', 'invite-device remove', 'passkeys', 'passkeys remove', 'webhook', 'webhook add', 'webhook pause', 'webhook remove', 'webhook resume']);
+		expect(await listed(mod, 'mod-list')).toEqual(['avatar', 'embed-append', 'embed-terminal', 'emoji add', 'emoji remove', 'help', 'invite-bot', 'invite-device add', 'invite-device list', 'invite-device remove', 'logins list', 'logins remove', 'webhook', 'webhook add', 'webhook pause', 'webhook remove', 'webhook resume']);
 
 		// A guest who may only read: /help alone; one who may post also gets live text.
 		await guest.next();
@@ -1421,14 +1421,18 @@ it('adds a passkey to the signed-in account (§4.10); a guest\'s registration ma
 		expect((await passkeyLogin(added.passkey, ({ clientExtensionResults: _, ...rest }) => rest, 2)).result.you.user_id).toBe(userId);
 		expect((await passkeyLogin(added.passkey, (credential) => ({ ...credential, clientExtensionResults: null }), 3)).result.you.user_id).toBe(userId);
 		expect((await passkeyLogin(added.passkey, (credential) => ({ ...credential, clientExtensionResults: [] }), 4)).error.message).toBe('clientExtensionResults must be an object');
-		// /passkeys lists both; removing one tells the other connections, and the last cannot go.
-		const listed = await command(user, 'list', '/passkeys');
-		expect(listed.notice!.params.body.text).toMatch(/^Your passkeys:\n1\. .*\n2\. /);
-		const removed = await command(user, 'remove', '/passkeys remove 2');
+		// /logins lists both; removing one tells the other connections, and the last cannot go.
+		const listed = await command(user, 'list', '/logins');
+		expect(listed.notice!.params.body.text).toMatch(/^Your sign-ins:\n1\. Passkey `.{8}…`, added .*\n2\. Passkey /);
+		expect((await command(user, 'list-again', '/logins list')).notice!.params.body.text).toBe(listed.notice!.params.body.text);
+		// /passkeys, deprecated, runs /logins, saying so first.
+		expect((await command(user, 'old-list', '/passkeys')).notice!.params.body.text).toBe(`\`/passkeys\` is now \`/logins\`, which lists every way you sign in.\n\n${listed.notice!.params.body.text}`);
+		const removed = await command(user, 'remove', '/logins remove 2');
 		expect(removed.frame.result).toEqual({});
-		expect((await until(other, (frame) => frame.method === 'message' && /Removed the passkey/.test(frame.params.body?.text ?? ''))).frame.params.from.user_id).toBe('~private');
+		expect((await until(other, (frame) => frame.method === 'message' && /Removed the passkey `.{8}…` from your account's sign-ins/.test(frame.params.body?.text ?? ''))).frame.params.from.user_id).toBe('~private');
 		expect((await passkeyLogin(added.passkey)).error.code).toBe(-32001);
-		expect((await command(user, 'remove-last', '/passkeys remove 1')).frame.error).toMatchObject({ code: -32001, message: expect.stringMatching(/only passkey/) });
+		expect((await command(user, 'remove-last', '/logins remove 1')).frame.error).toMatchObject({ code: -32001, message: "Your only way to sign in can't be removed. Add another first" });
+		expect((await command(user, 'remove-none', '/logins remove 2')).frame.error).toMatchObject({ message: 'You have 1 sign-in; see /logins' });
 		other.close();
 		// Signing in as someone else on a signed-in connection still takes a reconnect.
 		expect((await request(user, 'login', 'auth', { scheme: 'webauthn', action: 'login', step: 'begin' })).error.code).toBe(-32001);

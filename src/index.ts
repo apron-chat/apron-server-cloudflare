@@ -139,7 +139,7 @@ import {
 	SIWE_TTL_MS, siweMessage, wellFormedSignature,
 } from "./ethereum";
 import {
-	BLUESKY_CALLBACK_PATH, BLUESKY_CLIENT_METADATA_PATH, BLUESKY_FLOW_TTL_MS, BlueskyError, blueskyClientMetadata, newDpopKey, parseAccountInput,
+	BLUESKY_CALLBACK_PATH, BLUESKY_CLIENT_METADATA_PATH, BLUESKY_FLOW_TTL_MS, BlueskyError, blueskyClient, blueskyClientMetadata, LOOPBACK_CALLBACK_HOST, newDpopKey, parseAccountInput,
 	pushAuthorization, redeemAuthorization, resolveAccount, type Fetcher,
 } from "./atproto";
 import { arity, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, requiredUserId, roomIdArgs, stripMention, userIdArg, usageError, type InviteUses, type IssuableUserId, type PasskeyNumber, type RoomIdArg, type UserIdArg } from "./commands/args";
@@ -788,14 +788,26 @@ function webhookArgs(words: readonly string[], usage: string): WebhookArgs {
 	throw usageError(`Usage: ${usage}`);
 }
 
-/** `/passkeys`' arguments: list the sender's passkeys, or remove the one numbered `remove`. */
-type PasskeysArgs = { remove?: PasskeyNumber };
+/** `/logins`' arguments: list the sender's sign-ins, or remove the one numbered `remove`. `/passkeys`, deprecated, takes the same but `list`. */
+type LoginsArgs = { remove?: PasskeyNumber };
 
-function passkeysArgs(words: readonly string[], usage: string): PasskeysArgs {
+function loginsArgs(words: readonly string[], usage: string, list: boolean): LoginsArgs {
 	const args = words.slice(1);
-	if (args.length === 0) return {};
+	if (args.length === 0 || (list && args.length === 1 && args[0] === "list")) return {};
 	if (args.length !== 2 || args[0] !== "remove") throw usageError(`Usage: ${usage}`);
 	return { remove: passkeyNumber(args[1], usageError(`Usage: ${usage}`)) };
+}
+
+/**
+ * A sign-in as `/logins` names it: a passkey by the start of its ID, an
+ * Ethereum address checksummed, a Bluesky account by its DID. `removed`
+ * gives it an article, for "Removed … from your account's sign-ins".
+ */
+function signInName(credentialId: string, removed = false): string {
+	const external = externalSubject(credentialId);
+	if (external?.kind === "ethereum") return `${removed ? "the " : ""}Ethereum account \`${checksumAddress(external.subject)}\``;
+	if (external?.kind === "bluesky") return `${removed ? "the " : ""}Bluesky account \`${external.subject}\``;
+	return `${removed ? "the p" : "P"}asskey \`${credentialId.slice(0, 8)}…\``;
 }
 
 /** `/emoji`'s arguments: add (with its image attached) or remove the custom emoji `key`, written `:name:`. */
@@ -2982,6 +2994,14 @@ async function handleSignIn(request: Request, env: Env, url: URL): Promise<Respo
 		return null;
 	}
 	const origin = url.origin;
+	// A loopback Bluesky client's callback (`wrangler dev`) comes back on 127.0.0.1, which has no
+	// pages: on to the same path on localhost, where the sign-in began.
+	if (route === "bsky-callback" && url.protocol === "http:" && url.hostname === LOOPBACK_CALLBACK_HOST && config.blueskySignIn) {
+		const local = `http://localhost${url.port ? `:${url.port}` : ""}`;
+		if (config.passkeyPage && config.externalSignIn && pageOriginServes(local, config.rpId)) {
+			return new Response(null, { status: 303, headers: { Location: `${local}${url.pathname}${url.search}`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+		}
+	}
 	if (!config.passkeyPage || !pageOriginServes(origin, config.rpId)) return null;
 	if (EXTERNAL_ROUTES.has(route) && !config.externalSignIn) return null;
 	if ((ETHEREUM_ROUTES.has(route) && !config.siweSignIn) || (BLUESKY_ROUTES.has(route) && !config.blueskySignIn)) return null;
@@ -4635,8 +4655,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// Adding: the account's passkeys are excluded, and its user handle reused.
 			const stored = adding ? this.store.accounts.get(attachment.userId!) : null;
 			if (adding && !stored) throw { name: "denied", message: "Only a registered user can add a passkey" } satisfies ProtocolError;
-			const held = adding ? this.store.credentials.idsForUser(attachment.userId!) : [];
-			if (held.length >= MAX_PASSKEYS_PER_USER) throw { name: "denied", message: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys` } satisfies ProtocolError;
+			// Passkeys and external sign-ins share the cap.
+			const held = adding ? this.store.credentials.signIns(attachment.userId!) : [];
+			if (held.length >= MAX_PASSKEYS_PER_USER) throw { name: "denied", message: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys and other sign-ins` } satisfies ProtocolError;
 			const existing = adding && local ? await this.excludedPasskeys(attachment.userId!) : [];
 			// An account without a handle yet (an invited user) gets one now, so
 			// concurrent ceremonies for it share it.
@@ -4776,10 +4797,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (options.adds) {
 			// The connection stays signed in as it was, now with one more passkey.
 			// The account's other connections are told, so an unexpected passkey
-			// can be spotted and removed with /passkeys.
+			// can be spotted and removed with /logins.
 			const text = options.added
-				? `${options.added === "ethereum" ? "An Ethereum account" : "A Bluesky account"} was added to your account's sign-ins from another connection. If it wasn't you, see \`/passkeys\`.`
-				: "A passkey was added to your account from another connection. If it wasn't you, remove it with `/passkeys`.";
+				? `${options.added === "ethereum" ? "An Ethereum account" : "A Bluesky account"} was added to your account's sign-ins from another connection. If it wasn't you, remove it with \`/logins\`.`
+				: "A passkey was added to your account from another connection. If it wasn't you, remove it with `/logins`.";
 			for (const peer of this.connectionsOf(finished.identity.user_id, socket)) {
 				this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text, format: "markdown" } } });
 			}
@@ -5143,7 +5164,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			query,
 			deny: redirectWith(value.redirectUri, { error: "access_denied", state: value.state, iss: origin }),
 			...(page === "authorize" ? {
-				ways: { ethereum: this.config.siweSignIn, bluesky: this.config.blueskySignIn && origin.startsWith("https://") },
+				ways: { ethereum: this.config.siweSignIn, bluesky: this.config.blueskySignIn && blueskyClient(origin) !== undefined },
 				maxName: this.config.limits.maxNameCodePoints,
 			} : {}),
 			...(extra.create ? { create: extra.create } : {}),
@@ -5220,7 +5241,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		} else if (value.request) {
 			const found = await this.readRequestHandle(value.request, now);
 			if (!found) return pageJson(400, { error: "This link to add a passkey has expired. Start again from the app." });
-			if (this.store.credentials.idsForUser(found.identity.userId).length >= MAX_PASSKEYS_PER_USER) return pageJson(400, { error: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys.` });
+			if (this.store.credentials.signIns(found.identity.userId).length >= MAX_PASSKEYS_PER_USER) return pageJson(400, { error: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys and other sign-ins.` });
 			const existing = await this.excludedPasskeys(found.identity.userId);
 			adds = { userId: found.identity.userId, name: found.identity.name || found.identity.userId, existing, ...(found.record.userHandle ? { userHandle: found.record.userHandle } : {}) };
 		}
@@ -5399,7 +5420,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			tellAdded: (userId) => {
 				for (const peer of this.connectionsOf(userId)) {
 					this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: {
-						text: "A passkey was added to your account on the passkey page. If it wasn't you, remove it with `/passkeys`.", format: "markdown",
+						text: "A passkey was added to your account on the passkey page. If it wasn't you, remove it with `/logins`.", format: "markdown",
 					} } });
 				}
 			},
@@ -5515,7 +5536,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const what = who.kind === "ethereum" ? "Ethereum account" : "Bluesky account";
 		if (context.addsUserId) {
 			if (owner && owner !== context.addsUserId) return { error: `This ${what} already signs in to another account here. Sign in to that account instead, or use another.` };
-			if (!owner && this.store.credentials.idsForUser(context.addsUserId).length + this.store.credentials.externalSignIns(context.addsUserId).length >= MAX_PASSKEYS_PER_USER) {
+			if (!owner && this.store.credentials.signIns(context.addsUserId).length >= MAX_PASSKEYS_PER_USER) {
 				return { error: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys and other sign-ins.` };
 			}
 			const redirect = await this.issuePageCode(owner ? { ...fields, action: "login", userId: owner } : { ...fields, action: "register", userId: context.addsUserId, adds: true }, origin);
@@ -5624,13 +5645,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * the page goes next. Kept under the request's `state` until the callback.
 	 */
 	private async blueskyBegin(body: Record<string, unknown>, origin: string, ipKey: string): Promise<Response> {
-		if (!origin.startsWith("https://")) return pageJson(400, { error: "Bluesky sign-in needs this server on https." });
+		const client = blueskyClient(origin);
+		if (!client) return pageJson(400, { error: "Bluesky sign-in needs this server on https." });
 		const input = parseAccountInput(body.handle);
 		if (!input) return pageJson(400, { error: "That isn't a handle. Enter one such as alice.bsky.social." });
 		const found = await this.authorizeContext(body, origin, ipKey);
 		if ("refused" in found) return found.refused;
-		const clientId = `${origin}${BLUESKY_CLIENT_METADATA_PATH}`;
-		const redirectUri = `${origin}${BLUESKY_CALLBACK_PATH}`;
+		const { clientId, redirectUri } = client;
 		const codeVerifier = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const codeChallenge = bytesToBase64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier))));
 		const state = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
@@ -10605,14 +10626,24 @@ export class ApronDemoServer extends DurableObject<Env> {
 			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.kick(cap, socket, attachment, request, roomId, userId),
 		}),
 		ownerCommand({
+			name: "logins", usageErrors: "reply",
+			forms: [
+				// Admin user signs in with APRON_ADMIN_TOKEN only, so it never holds a passkey or another sign-in.
+				{ words: "list", description: "List the ways you sign in: passkeys, and Ethereum or Bluesky accounts", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
+				{ words: "remove", hint: "<n>", description: "Remove one of the ways you sign in, but not the last", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
+			],
+			parse: ({ words, usage }) => loginsArgs(words, usage, true),
+			run: ({ runtime, socket, attachment, request, roomId }, args) => runtime.loginsCommand(socket, attachment, request, roomId, args),
+		}),
+		ownerCommand({
+			// Deprecated for /logins, which it runs, saying so; offered to no one, so /help and the command list leave it out.
 			name: "passkeys", usageErrors: "reply",
 			forms: [
-				// Admin user signs in with APRON_ADMIN_TOKEN only, so it never holds a passkey.
-				{ description: "List your account's passkeys", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
-				{ words: "remove", hint: "<n>", description: "Remove one of your account's passkeys", offered: (_runtime, identity) => identity.userId !== ADMIN_USER_ID },
+				{ description: "List the ways you sign in (now /logins list)", offered: () => false },
+				{ words: "remove", hint: "<n>", description: "Remove one of the ways you sign in (now /logins remove)", offered: () => false },
 			],
-			parse: ({ words, usage }) => passkeysArgs(words, usage),
-			run: ({ runtime, socket, attachment, request, roomId }, args) => runtime.passkeysCommand(socket, attachment, request, roomId, args),
+			parse: ({ words, usage }) => loginsArgs(words, usage, false),
+			run: ({ runtime, socket, attachment, request, roomId }, args) => runtime.loginsCommand(socket, attachment, request, roomId, args, true),
 		}),
 		adminCommand({
 			name: "purge", usageErrors: "reply",
@@ -10892,43 +10923,40 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * `/passkeys`: lists the sender's passkeys, oldest first, numbered, with
-	 * when each was added and last used; `/passkeys remove <n>` removes one,
-	 * though never the last. Both answer with a `~private` notice before the
-	 * result, and a removal is also told to the account's other connections.
-	 * Sessions a removed passkey started stay valid until they expire.
+	 * `/logins` (or `/logins list`): every way the sender signs in, numbered,
+	 * with when each was added and last used: passkeys first, oldest first,
+	 * then external sign-ins (an Ethereum address, a Bluesky account), so a
+	 * passkey keeps the number `/passkeys` gave it. `/logins remove <n>`
+	 * removes one, though never the last. Both answer with a `~private`
+	 * notice before the result, and a removal is also told to the account's
+	 * other connections. Sessions a removed sign-in started stay valid until
+	 * they expire. `/passkeys` (`deprecated`) runs the same, saying so first.
 	 */
-	private passkeysCommand(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, args: PasskeysArgs): void {
+	private loginsCommand(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, args: LoginsArgs, deprecated = false): void {
 		const userId = attachment.userId!;
-		const passkeys = this.store.credentials.passkeys(userId, nowMs());
+		const signIns = this.store.credentials.signIns(userId, nowMs());
 		const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+		const note = deprecated ? ["`/passkeys` is now `/logins`, which lists every way you sign in.", ""] : [];
 		if (args.remove === undefined) {
-			// The account's other sign-ins (an Ethereum address, a Bluesky account), which `/oauth/authorize` adds.
-			const others = this.store.credentials.externalSignIns(userId, nowMs()).flatMap((entry) => {
-				const found = externalSubject(entry.credentialId);
-				if (!found) return [];
-				const what = found.kind === "ethereum" ? `Ethereum \`${checksumAddress(found.subject)}\`` : `Bluesky \`${found.subject}\``;
-				return [`- ${what}, added ${day(entry.createdMs)}, last used ${day(entry.usedMs)}`];
-			});
-			const lines = passkeys.length
-				? ["Your passkeys:", ...passkeys.map((key, index) => `${index + 1}. \`${key.credentialId.slice(0, 8)}…\`, added ${day(key.createdMs)}, last used ${day(key.usedMs)}`)]
-				: ["Your account has no passkey. Register one while signed in to add it."];
-			this.sendNotice(socket, roomId, [...lines, ...(others.length ? ["", "You also sign in with:", ...others] : [])].join("\n"));
+			const lines = signIns.length
+				? ["Your sign-ins:", ...signIns.map((entry, index) => `${index + 1}. ${signInName(entry.credentialId)}, added ${day(entry.createdMs)}, last used ${day(entry.usedMs)}`)]
+				: ["Your account has no way to sign in but this session. Add a passkey while signed in."];
+			this.sendNotice(socket, roomId, [...note, ...lines].join("\n"));
 			this.reply(socket, request, {});
 			return;
 		}
-		const chosen = passkeys[args.remove - 1];
-		if (!chosen) throw { name: "invalid_params", message: `You have ${passkeys.length} passkey${passkeys.length === 1 ? "" : "s"}; see /passkeys` } satisfies ProtocolError;
-		if (!this.store.credentials.removePasskey({ userId, credentialId: chosen.credentialId, now: nowMs() })) throw { name: "invalid_params", message: "That passkey is already gone; see /passkeys" } satisfies ProtocolError;
-		// A device that held the removed passkey must not keep getting the
+		const chosen = signIns[args.remove - 1];
+		if (!chosen) throw { name: "invalid_params", message: `You have ${signIns.length} sign-in${signIns.length === 1 ? "" : "s"}; see /logins` } satisfies ProtocolError;
+		if (!this.store.credentials.removeSignIn({ userId, credentialId: chosen.credentialId, now: nowMs() })) throw { name: "invalid_params", message: "That sign-in is already gone; see /logins" } satisfies ProtocolError;
+		// A device that held the removed sign-in must not keep getting the
 		// user's messages by push; the user's other devices register again on
 		// their next connection.
 		this.store.push?.clearSubscriptions(userId, nowMs());
-		const text = `Removed the passkey \`${chosen.credentialId.slice(0, 8)}…\` from your account.`;
+		const text = `Removed ${signInName(chosen.credentialId, true)} from your account's sign-ins.`;
 		for (const peer of this.connectionsOf(userId, socket)) {
 			this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text, format: "markdown" } } });
 		}
-		this.sendNotice(socket, roomId, text);
+		this.sendNotice(socket, roomId, [...note, text].join("\n"));
 		this.reply(socket, request, {});
 	}
 

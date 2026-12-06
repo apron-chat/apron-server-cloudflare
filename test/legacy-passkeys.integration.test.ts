@@ -179,7 +179,7 @@ it('signs in on the passkey page with a passkey made for the legacy RP ID, then 
 		const excluded = await runInDurableObject(stub(), (instance) => (instance as unknown as { excludedPasskeys(userId: string): Promise<string[]> }).excludedPasskeys(userId));
 		expect(excluded).toEqual([fresh.id]);
 		const told = await until(peer, (frame) => frame.method === 'message' && frame.params?.from?.user_id === '~private');
-		expect(told.frame.params.body.text).toBe('A passkey was added to your account on the passkey page. If it wasn\'t you, remove it with `/passkeys`.');
+		expect(told.frame.params.body.text).toBe('A passkey was added to your account on the passkey page. If it wasn\'t you, remove it with `/logins`.');
 		expect(await redeem(NEW, added.body.redirect!, app)).toBe(userId);
 
 		// The token is used up.

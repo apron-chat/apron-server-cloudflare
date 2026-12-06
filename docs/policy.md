@@ -113,7 +113,8 @@ within it:
 - Commands: `/help` replies with a `~private` notice listing the commands the
   sender may run. Registered users other than bots have `/invite-bot` (a bot
   token), `/invite-device add [<id>]`, `/invite-device list` and
-  `/invite-device remove <id>` (tokens for other devices), `/passkeys`, and
+  `/invite-device remove <id>` (tokens for other devices), `/logins` (the
+  ways they sign in; `/passkeys` before, which still works), and
   with webhooks `/webhook [pause|resume|remove]` and `/webhook add <url>
   [mentions,replies,private,joined] [full|thin]` (their bot's webhooks),
   and all registered users, bots included, have `/avatar` with uploads (all
@@ -410,8 +411,8 @@ registration on a connection already signed in as a registered user (a
 passkey user or an invited user, but not a bot or the `admin` user) instead
 adds the passkey to that account (protocol §4.10), at most 8 per account,
 each charged as a registration against the per-IP and daily caps. The
-account's other connections are told, and `/passkeys` lists the account's
-passkeys and removes any but the last. A registered
+account's other connections are told, and `/logins` lists the account's
+passkeys and other sign-ins and removes any but the last. A registered
 identity must reconnect before signing in as another.
 
 `server.signup` lists the schemes that create accounts: `webauthn` where
