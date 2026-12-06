@@ -39,19 +39,17 @@ During an authorized deployment:
    server hostname, `GET` and `HEAD` of `/.well-known/webauthn`, the
    passkey [related origins](guide.md#passkeys-on-your-own-server), and
    where the server hostname is `AUTH_PASSKEY_RP_ID` or under it with `AUTH_PASSKEY_PAGE` on
-   (the default, unless `AUTH_PASSKEY` is off), the [passkey page](policy.md#passkey-page): `GET
-   /passkey`, and `POST` of `/passkey/begin` and `/passkey/finish`. With
-   `AUTH_EXTERNAL` it also lets through `GET /oauth/authorize`, `POST` and
-   `OPTIONS` of `/oauth/token`, and `GET`, `HEAD` and `OPTIONS` of
-   `/.well-known/oauth-authorization-server`; with `AUTH_SIWE` `POST` of
-   `/oauth/ethereum/begin` and `/oauth/ethereum/finish`, with
-   `AUTH_BLUESKY` `POST` of `/oauth/bluesky/begin`, `GET` of
-   `/oauth/bluesky/callback` and `GET` and `HEAD` of
-   `/oauth/bluesky/client-metadata.json`, and with either `POST` of
-   `/oauth/create`. With Previews, the same rule
+   (the default, unless `AUTH_PASSKEY` is off), the [passkey page](policy.md#passkey-page): `GET`,
+   `HEAD` and `POST` of `/passkey`, `/passkey/begin` and `/passkey/finish`. With
+   `AUTH_EXTERNAL` it also lets through `GET`, `HEAD`, `POST` and `OPTIONS`
+   of every path under `/oauth/` and of `/.well-known/oauth-authorization-server`:
+   by prefix rather than path by path, so turning `AUTH_SIWE` or
+   `AUTH_BLUESKY` on or off needs no change to the rule, and the Worker
+   answers a sign-in path or method it doesn't serve with a 404 or 405,
+   reading no storage. With Previews, the same rule
    covers the Preview hosts, each host with what its own configuration
-   serves: both turn `AUTH_EXTERNAL`, `AUTH_SIWE` and `AUTH_BLUESKY` on, so
-   both let the `external` paths through, and the Preview hosts, which have
+   serves, what both let through listed once: both turn `AUTH_EXTERNAL` on, so
+   both let the sign-in paths through, and the Preview hosts, which have
    no uploads or live text, never let `/w/` or `/live/` through. Both share one rule, as a Free zone has five custom rules. The
    sign-in pages are counted
    against the same per-address and per-location attempt limiters as

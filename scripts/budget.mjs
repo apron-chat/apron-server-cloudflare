@@ -125,15 +125,13 @@ simple = { limit = ${admission.liveReadsPerLocationMinute}, period = ${admission
  * first bytes, such as typed keys, until more arrive.
  * With `signIn`, where the server's hostname is its `AUTH_PASSKEY_RP_ID` or under it, the
  * sign-in pages are allowed too: with `signIn.passkey` (unless false; the
- * passkey page, `AUTH_PASSKEY_PAGE`) `GET` of `/passkey` and `POST` of its
- * begin and finish, and with
- * `signIn.external` (`AUTH_EXTERNAL`) `GET` of `/oauth/authorize`, the
- * token endpoint (`POST` and its preflight) and the authorization server
- * metadata (`GET`, `HEAD` and a preflight); with `signIn.ethereum`
- * (`AUTH_SIWE`) `POST` of `/oauth/ethereum/begin` and `/finish`, with
- * `signIn.bluesky` (`AUTH_BLUESKY`) `POST` of `/oauth/bluesky/begin`,
- * `GET` of its callback and `GET` and `HEAD` of its client metadata, and
- * with either `POST` of `/oauth/create`, a new account's name.
+ * passkey page, `AUTH_PASSKEY_PAGE`) `GET`, `HEAD` and `POST` of `/passkey`
+ * and its begin and finish, and with `signIn.external` (`AUTH_EXTERNAL`)
+ * `GET`, `HEAD`, `POST` and `OPTIONS` under `/oauth/` and of the
+ * authorization server metadata: by prefix, whichever ways it goes
+ * (`AUTH_SIWE`, `AUTH_BLUESKY`), so switching one needs no new rule; a
+ * path or method the Worker doesn't serve is a 404 or 405 there, which
+ * reads no storage.
  * With `webClient`, a web client's URL, a redirect rule sends a browser that
  * opens the server's address as a page (a `GET /` that is neither a WebSocket
  * handshake nor a connection status probe, which `apron_invalid_request`
@@ -144,7 +142,8 @@ simple = { limit = ${admission.liveReadsPerLocationMinute}, period = ${admission
  * scoped to the server's hostname covers the Preview hosts too, so a
  * Preview is no less protected than production: `apron_invalid_request`
  * lets through on them what their own configuration serves
- * (`previews.liveText`, `previews.signIn`, as above), and the admission
+ * (`previews.liveText`, `previews.signIn`, as above; what both hosts let
+ * through once, and the rest under its host), and the admission
  * shutdown, the budget stop and the browser redirect take them as well.
  */
 export function renderEdgeRules(hostname, admission = ADMISSION_BUDGET, mediaHostname = undefined, liveText = false, relatedOrigins = false, webClient = undefined, signIn = undefined, previews = undefined) {
@@ -155,11 +154,16 @@ export function renderEdgeRules(hostname, admission = ADMISSION_BUDGET, mediaHos
 	const everyHost = previewHost ? `${host} or ${previewHost}` : host;
 	const handshake = 'any(lower(http.request.headers["upgrade"][*])[*] eq "websocket")';
 	const probe = 'any(http.request.uri.args["apron_connection_status"][*] eq "1")';
-	const { writes, allowed } = edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn });
+	const { clauses, allowed } = edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn });
 	const previewAllowances = previews && edgeAllowances({ liveText: previews.liveText, signIn: previews.signIn });
-	// Each host with what it lets through, both in one rule: a Free zone has five custom rules.
-	const scoped = (hostExpression, hostWrites) => hostWrites ? `((${hostExpression})${hostWrites})` : `(${hostExpression})`;
-	const scope = previews ? `(${scoped(host, writes)} or ${scoped(previewHost, previewAllowances.writes)})` : `(${host})${writes}`;
+	// Both hosts in one rule (a Free zone has five custom rules): what both let through once, and what only one does under its host.
+	const shared = previewAllowances ? clauses.filter((clause) => previewAllowances.clauses.includes(clause)) : clauses;
+	const under = (hostExpression, own) => {
+		const left = own.filter((clause) => !shared.includes(clause));
+		return left.length ? [`(${hostExpression} and ${left.length > 1 ? `(${left.join(' or ')})` : left[0]})`] : [];
+	};
+	const passes = previewAllowances ? [...under(host, clauses), ...under(previewHost, previewAllowances.clauses), ...shared] : clauses;
+	const scope = `(${everyHost})${passes.length ? ` and not ${passes.length > 1 ? `(${passes.join(' or ')})` : passes[0]}` : ''}`;
 	const list = (names) => `${names.slice(0, -1).join(', ')}${names.length > 2 ? ',' : ''} and ${names[names.length - 1]}`;
 	const stopped = (mediaHostname ? `http.host in {${JSON.stringify(hostname)} ${JSON.stringify(mediaHostname)}}` : host) + (previewHost ? ` or ${previewHost}` : '');
 	return {
@@ -255,19 +259,23 @@ export function renderEdgeRules(hostname, admission = ADMISSION_BUDGET, mediaHos
 }
 
 /**
- * What `apron_invalid_request` lets through on a host, as `and not (...)`
- * clauses (`writes`), and their names for its description (`allowed`).
+ * What `apron_invalid_request` lets through on a host, as `(...)` clauses
+ * to be or'd (`clauses`), and their names for its description (`allowed`).
+ * Sign-in is matched by its paths' prefix and every method it uses, not
+ * path by path: what a switch turns off answers 404 at the Worker, and the
+ * rule needn't change with AUTH_SIWE or AUTH_BLUESKY.
  */
 function edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn }) {
-	const writes = (mediaHostname || liveText ? ' and not (http.request.method in {"PUT" "OPTIONS"} and starts_with(http.request.uri.path, "/w/"))' : '') +
-		(liveText ? ' and not (http.request.method in {"GET" "HEAD" "OPTIONS"} and starts_with(http.request.uri.path, "/live/"))' : '') +
-		(relatedOrigins ? ' and not (http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/.well-known/webauthn")' : '') +
-		(signIn && signIn.passkey !== false ? ' and not (http.request.method eq "GET" and http.request.uri.path eq "/passkey") and not (http.request.method eq "POST" and http.request.uri.path in {"/passkey/begin" "/passkey/finish"})' : '') +
-		(signIn?.external ? ' and not (http.request.method eq "GET" and http.request.uri.path eq "/oauth/authorize") and not (http.request.method in {"POST" "OPTIONS"} and http.request.uri.path eq "/oauth/token") and not (http.request.method in {"GET" "HEAD" "OPTIONS"} and http.request.uri.path eq "/.well-known/oauth-authorization-server")' : '') +
-		(signIn?.external && (signIn.ethereum || signIn.bluesky) ? ` and not (http.request.method eq "POST" and http.request.uri.path in {${[...(signIn.ethereum ? ['"/oauth/ethereum/begin"', '"/oauth/ethereum/finish"'] : []), ...(signIn.bluesky ? ['"/oauth/bluesky/begin"'] : []), '"/oauth/create"'].join(' ')}})` : '') +
-		(signIn?.external && signIn.bluesky ? ' and not (http.request.method eq "GET" and http.request.uri.path eq "/oauth/bluesky/callback") and not (http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/oauth/bluesky/client-metadata.json")' : '');
-	const allowed = ['WebSocket handshakes', 'connection status probes', ...(mediaHostname ? ['upload writes'] : []), ...(liveText ? ['live text'] : []), ...(relatedOrigins ? ['passkey related origins'] : []), ...(signIn && signIn.passkey !== false ? ['the passkey page'] : []), ...(signIn?.external ? ['external sign-in'] : [])];
-	return { writes, allowed };
+	const passkeyPage = signIn && signIn.passkey !== false;
+	const clauses = [
+		...(mediaHostname || liveText ? ['(http.request.method in {"PUT" "OPTIONS"} and starts_with(http.request.uri.path, "/w/"))'] : []),
+		...(liveText ? ['(http.request.method in {"GET" "HEAD" "OPTIONS"} and starts_with(http.request.uri.path, "/live/"))'] : []),
+		...(relatedOrigins ? ['(http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/.well-known/webauthn")'] : []),
+		...(passkeyPage ? ['(http.request.method in {"GET" "HEAD" "POST"} and http.request.uri.path in {"/passkey" "/passkey/begin" "/passkey/finish"})'] : []),
+		...(signIn?.external ? ['(http.request.method in {"GET" "HEAD" "POST" "OPTIONS"} and (starts_with(http.request.uri.path, "/oauth/") or http.request.uri.path eq "/.well-known/oauth-authorization-server"))'] : []),
+	];
+	const allowed = ['WebSocket handshakes', 'connection status probes', ...(mediaHostname ? ['upload writes'] : []), ...(liveText ? ['live text'] : []), ...(relatedOrigins ? ['passkey related origins'] : []), ...(passkeyPage ? ['the passkey page'] : []), ...(signIn?.external ? ['external sign-in'] : [])];
+	return { clauses, allowed };
 }
 
 /**
@@ -468,8 +476,8 @@ export function wranglerSwitch(source, name, fallback) {
  * The sign-in pages the Worker serves on `hostname` (src/index.ts,
  * handleSignIn), where the hostname is the RP ID or under it: `passkey`,
  * the passkey page (AUTH_PASSKEY and AUTH_PASSKEY_PAGE, both on by
- * default); `external` with AUTH_EXTERNAL, and with it `ethereum`
- * (AUTH_SIWE) and `bluesky` (AUTH_BLUESKY). Undefined for none.
+ * default); `external` with AUTH_EXTERNAL, whatever ways it goes.
+ * Undefined for none.
  */
 export function signInPages(source, hostname) {
 	const rpId = relyingPartyId(source);
@@ -478,7 +486,7 @@ export function signInPages(source, hostname) {
 	const passkey = passkeys && wranglerSwitch(source, 'AUTH_PASSKEY_PAGE', passkeys);
 	const external = wranglerSwitch(source, 'AUTH_EXTERNAL', false);
 	if (!passkey && !external) return undefined;
-	return { passkey, external, ethereum: external && wranglerSwitch(source, 'AUTH_SIWE', false), bluesky: external && wranglerSwitch(source, 'AUTH_BLUESKY', false) };
+	return { passkey, external };
 }
 
 function main() {

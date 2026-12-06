@@ -205,7 +205,7 @@ test('with uploads, write URLs pass the invalid-request rule and the budget stop
 test('with live text, write URLs and live reads pass the invalid-request rule', () => {
 	const edge = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, 'media.example.test', true);
 	const rule = edge.custom.rules[0];
-	assert.match(rule.expression, /and not \(http\.request\.method in \{"PUT" "OPTIONS"\} and starts_with\(http\.request\.uri\.path, "\/w\/"\)\) and not \(http\.request\.method in \{"GET" "HEAD" "OPTIONS"\} and starts_with\(http\.request\.uri\.path, "\/live\/"\)\) and /);
+	assert.match(rule.expression, /and not \(\(http\.request\.method in \{"PUT" "OPTIONS"\} and starts_with\(http\.request\.uri\.path, "\/w\/"\)\) or \(http\.request\.method in \{"GET" "HEAD" "OPTIONS"\} and starts_with\(http\.request\.uri\.path, "\/live\/"\)\)\) and /);
 	assert.equal(rule.description, 'Apron: allow WebSocket handshakes, connection status probes, upload writes, and live text');
 	// Without uploads, live text still needs its writes.
 	assert.match(renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true).custom.rules[0].expression, /"\/w\/"/);
@@ -229,7 +229,7 @@ test('where the server hostname is its RP ID, passkey related origins pass the i
 	assert.doesNotMatch(plain.custom.rules[0].expression, /well-known/);
 	const edge = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, 'media.example.test', true, true);
 	const rule = edge.custom.rules[0];
-	assert.equal(rule.expression, plain.custom.rules[0].expression.replace(' and (http.request.method ne "GET"', ' and not (http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/.well-known/webauthn") and (http.request.method ne "GET"'));
+	assert.equal(rule.expression, plain.custom.rules[0].expression.replace(')) and (http.request.method ne "GET"', ') or (http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/.well-known/webauthn")) and (http.request.method ne "GET"'));
 	assert.equal(rule.description, 'Apron: allow WebSocket handshakes, connection status probes, upload writes, live text, and passkey related origins');
 	assert.deepEqual(edge.custom.rules.slice(1), plain.custom.rules.slice(1));
 	assert.equal(relyingPartyId('[vars]\nAUTH_PASSKEY_RP_ID = "Chat.Example.Test" # the server\n'), 'chat.example.test');
@@ -240,39 +240,32 @@ test('where the server hostname serves the passkey page, its paths pass the inva
 	const plain = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true);
 	assert.doesNotMatch(plain.custom.rules[0].expression, /passkey|oauth/);
 	const page = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true, false, undefined, { external: false });
-	const passkey = ' and not (http.request.method eq "GET" and http.request.uri.path eq "/passkey") and not (http.request.method eq "POST" and http.request.uri.path in {"/passkey/begin" "/passkey/finish"})';
-	assert.equal(page.custom.rules[0].expression, plain.custom.rules[0].expression.replace(' and (http.request.method ne "GET"', `${passkey} and (http.request.method ne "GET"`));
+	const passkey = ' or (http.request.method in {"GET" "HEAD" "POST"} and http.request.uri.path in {"/passkey" "/passkey/begin" "/passkey/finish"})';
+	assert.equal(page.custom.rules[0].expression, plain.custom.rules[0].expression.replace(')) and (http.request.method ne "GET"', `)${passkey}) and (http.request.method ne "GET"`));
 	assert.equal(page.custom.rules[0].description, 'Apron: allow WebSocket handshakes, connection status probes, live text, and the passkey page');
 	assert.doesNotMatch(page.custom.rules[0].expression, /oauth/);
+	// External sign-in by its prefix and every method it uses, whichever ways it goes: switching one needs no new rule.
 	const external = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true, false, undefined, { external: true });
-	assert.match(external.custom.rules[0].expression, /"\/oauth\/authorize"/);
-	assert.match(external.custom.rules[0].expression, /\{"POST" "OPTIONS"\} and http\.request\.uri\.path eq "\/oauth\/token"/);
-	assert.match(external.custom.rules[0].expression, /"\/\.well-known\/oauth-authorization-server"/);
+	const oauth = ' or (http.request.method in {"GET" "HEAD" "POST" "OPTIONS"} and (starts_with(http.request.uri.path, "/oauth/") or http.request.uri.path eq "/.well-known/oauth-authorization-server"))';
+	assert.equal(external.custom.rules[0].expression, page.custom.rules[0].expression.replace(')) and (http.request.method ne "GET"', `)${oauth}) and (http.request.method ne "GET"`));
 	assert.match(external.custom.rules[0].description, /the passkey page, and external sign-in$/);
 	assert.deepEqual(external.custom.rules.slice(1), plain.custom.rules.slice(1));
 	assert.doesNotMatch(external.custom.rules[0].expression, /ethereum|bluesky|create/);
-	const ways = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true, false, undefined, { passkey: true, external: true, ethereum: true, bluesky: true });
-	assert.match(ways.custom.rules[0].expression, /http\.request\.method eq "POST" and http\.request\.uri\.path in \{"\/oauth\/ethereum\/begin" "\/oauth\/ethereum\/finish" "\/oauth\/bluesky\/begin" "\/oauth\/create"\}/);
-	assert.match(ways.custom.rules[0].expression, /method eq "GET" and http\.request\.uri\.path eq "\/oauth\/bluesky\/callback"/);
-	assert.match(ways.custom.rules[0].expression, /\{"GET" "HEAD"\} and http\.request\.uri\.path eq "\/oauth\/bluesky\/client-metadata\.json"/);
-	const ethereumOnly = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true, false, undefined, { external: true, ethereum: true, bluesky: false });
-	assert.match(ethereumOnly.custom.rules[0].expression, /in \{"\/oauth\/ethereum\/begin" "\/oauth\/ethereum\/finish" "\/oauth\/create"\}/);
-	assert.doesNotMatch(ethereumOnly.custom.rules[0].expression, /bluesky/);
 	// The production host is under AUTH_PASSKEY_RP_ID: the page is on unless AUTH_PASSKEY_PAGE says otherwise.
 	const production = '[vars]\nAUTH_PASSKEY_RP_ID = "example.test"\n';
-	assert.deepEqual(signInPages(production, 'chat.example.test'), { passkey: true, external: false, ethereum: false, bluesky: false });
-	assert.deepEqual(signInPages(production, 'example.test'), { passkey: true, external: false, ethereum: false, bluesky: false });
-	assert.deepEqual(signInPages(`${production}AUTH_EXTERNAL = "true"\n`, 'chat.example.test'), { passkey: true, external: true, ethereum: false, bluesky: false });
-	assert.deepEqual(signInPages(`${production}AUTH_EXTERNAL = "true"\nAUTH_SIWE = "true"\nAUTH_BLUESKY = "true"\n`, 'chat.example.test'), { passkey: true, external: true, ethereum: true, bluesky: true });
-	assert.deepEqual(signInPages(`${production}AUTH_SIWE = "true"\n`, 'chat.example.test'), { passkey: true, external: false, ethereum: false, bluesky: false });
+	assert.deepEqual(signInPages(production, 'chat.example.test'), { passkey: true, external: false });
+	assert.deepEqual(signInPages(production, 'example.test'), { passkey: true, external: false });
+	assert.deepEqual(signInPages(`${production}AUTH_EXTERNAL = "true"\n`, 'chat.example.test'), { passkey: true, external: true });
+	assert.deepEqual(signInPages(`${production}AUTH_EXTERNAL = "true"\nAUTH_SIWE = "true"\nAUTH_BLUESKY = "true"\n`, 'chat.example.test'), { passkey: true, external: true });
+	assert.deepEqual(signInPages(`${production}AUTH_SIWE = "true"\n`, 'chat.example.test'), { passkey: true, external: false });
 	assert.equal(signInPages(`${production}AUTH_PASSKEY_PAGE = "false"\n`, 'chat.example.test'), undefined);
 	// Without passkeys, external sign-in's page alone, and none of the passkey page's paths.
 	assert.equal(signInPages(`${production}AUTH_PASSKEY = "false"\n`, 'chat.example.test'), undefined);
 	const noPasskeys = signInPages(`${production}AUTH_PASSKEY = "false"\nAUTH_EXTERNAL = "true"\nAUTH_BLUESKY = "true"\n`, 'chat.example.test');
-	assert.deepEqual(noPasskeys, { passkey: false, external: true, ethereum: false, bluesky: true });
+	assert.deepEqual(noPasskeys, { passkey: false, external: true });
 	const externalOnly = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true, false, undefined, noPasskeys);
 	assert.doesNotMatch(externalOnly.custom.rules[0].expression, /passkey/);
-	assert.match(externalOnly.custom.rules[0].expression, /"\/oauth\/authorize"/);
+	assert.match(externalOnly.custom.rules[0].expression, /"\/oauth\/"/);
 	assert.match(externalOnly.custom.rules[0].description, /live text, and external sign-in$/);
 	assert.equal(signInPages(production, 'chat.other.test'), undefined);
 	assert.equal(signInPages(production, 'badexample.test'), undefined);
@@ -322,13 +315,14 @@ test('with Previews, every rule scoped to the server hostname covers the Preview
 	const preview = 'ends_with(http.host, ".previews.example.test")';
 	const [invalid, off, media, stop] = edge.custom.rules;
 	// Each host lets through what it serves: production its writes, live text and passkey page; Previews their passkey page and external sign-in.
+	// What both serve is listed once, and what one serves under its host.
 	const tail = ' and (http.request.method ne "GET"';
-	const productionPart = plain.custom.rules[0].expression.slice(0, plain.custom.rules[0].expression.indexOf(tail));
-	assert.ok(invalid.expression.startsWith(`((${productionPart}) or ((${preview}) and not (http.request.method eq "GET" and http.request.uri.path eq "/passkey")`));
-	assert.ok(invalid.expression.endsWith(plain.custom.rules[0].expression.slice(productionPart.length)));
-	assert.equal(productionPart.match(/oauth/g), null);
-	assert.match(invalid.expression.slice(invalid.expression.indexOf(preview)), /"\/oauth\/authorize"/);
-	assert.doesNotMatch(invalid.expression.slice(invalid.expression.indexOf(preview)), /"\/w\/"|"\/live\/"/);
+	const writes = '(http.request.method in {"PUT" "OPTIONS"} and starts_with(http.request.uri.path, "/w/")) or (http.request.method in {"GET" "HEAD" "OPTIONS"} and starts_with(http.request.uri.path, "/live/"))';
+	const oauth = '(http.request.method in {"GET" "HEAD" "POST" "OPTIONS"} and (starts_with(http.request.uri.path, "/oauth/") or http.request.uri.path eq "/.well-known/oauth-authorization-server"))';
+	const passkeyPage = '(http.request.method in {"GET" "HEAD" "POST"} and http.request.uri.path in {"/passkey" "/passkey/begin" "/passkey/finish"})';
+	assert.equal(invalid.expression.slice(0, invalid.expression.indexOf(tail)), `(http.host eq "chat.example.test" or ${preview}) and not ((http.host eq "chat.example.test" and (${writes})) or (${preview} and ${oauth}) or ${passkeyPage})`);
+	assert.ok(invalid.expression.endsWith(plain.custom.rules[0].expression.slice(plain.custom.rules[0].expression.indexOf(tail))));
+	assert.equal(plain.custom.rules[0].expression.match(/oauth/g), null);
 	assert.equal(invalid.description, `${plain.custom.rules[0].description}; on Previews, WebSocket handshakes, connection status probes, the passkey page, and external sign-in`);
 	assert.equal(off.expression, `http.host eq "chat.example.test" or ${preview}`);
 	assert.deepEqual(media, plain.custom.rules[2]);
@@ -376,8 +370,8 @@ test('a Wrangler config\'s Previews are read apart from production\'s settings',
 	assert.deepEqual(wranglerVars(previews), { AUTH_PASSKEY_RP_ID: 'previews.example.test', AUTH_EXTERNAL: 'true' });
 	assert.deepEqual(wranglerVars(production), { AUTH_PASSKEY_RP_ID: 'example.test' });
 	// Production's switches are its own: the Previews' AUTH_EXTERNAL does not reach its rule.
-	assert.deepEqual(signInPages(production, 'chat.example.test'), { passkey: true, external: false, ethereum: false, bluesky: false });
-	assert.deepEqual(signInPages(previews, 'previews.example.test'), { passkey: true, external: true, ethereum: false, bluesky: false });
+	assert.deepEqual(signInPages(production, 'chat.example.test'), { passkey: true, external: false });
+	assert.deepEqual(signInPages(previews, 'previews.example.test'), { passkey: true, external: true });
 	assert.equal(relyingPartyId(production), 'example.test');
 	assert.deepEqual(customDomains(source), [
 		{ pattern: 'chat.example.test', enabled: true, previews: false },
