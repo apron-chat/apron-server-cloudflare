@@ -39,21 +39,24 @@ During an authorized deployment:
    server hostname, `GET` and `HEAD` of `/.well-known/webauthn`, the
    passkey [related origins](guide.md#passkeys-on-your-own-server), and
    where the server hostname is `AUTH_PASSKEY_RP_ID` or under it with `AUTH_PASSKEY_PAGE` on
-   (the default, unless `AUTH_PASSKEY` is off), the [passkey page](policy.md#passkey-page): `GET`,
-   `HEAD` and `POST` of `/passkey`, `/passkey/begin` and `/passkey/finish`. With
+   (the default, unless `AUTH_PASSKEY` is off), the [passkey page](policy.md#passkey-page)
+   (`GET /passkey`, and `POST` of `/passkey/begin` and `/passkey/finish`),
+   which the rule lets through as `GET`, `HEAD` and `POST` of all three. With
    `AUTH_EXTERNAL` it also lets through `GET`, `HEAD`, `POST` and `OPTIONS`
    of every path under `/oauth/` and of `/.well-known/oauth-authorization-server`:
    by prefix rather than path by path, so turning `AUTH_SIWE` or
-   `AUTH_BLUESKY` on or off needs no change to the rule, and the Worker
-   answers a sign-in path or method it doesn't serve with a 404 or 405,
-   reading no storage. With Previews, the same rule
+   `AUTH_BLUESKY` on or off needs no change to the rule. The Worker answers
+   a sign-in path or method it doesn't serve with a 404 or 405, before any
+   limiter or storage read: a billed request, and no more. With Previews, the same rule
    covers the Preview hosts, each host with what its own configuration
    serves, what both let through listed once: both turn `AUTH_EXTERNAL` on, so
    both let the sign-in paths through, and the Preview hosts, which have
    no uploads or live text, never let `/w/` or `/live/` through. Both share one rule, as a Free zone has five custom rules. The
    sign-in pages are counted
    against the same per-address and per-location attempt limiters as
-   connections, except the metadata, which is answered from configuration. Probes
+   connections, except what is answered from configuration (the
+   authorization server and Bluesky client metadata, and preflights) and
+   those 404s and 405s. Probes
    retain Worker rate limiting and origin checks; live text requests are
    counted against the same per-address and per-location attempt limiters
    as connections. The related origins are answered from configuration
@@ -134,10 +137,13 @@ After applying rules, use a handful of requests, not a quota-exhaustion load tes
   work" (400), with `X-Frame-Options: DENY`.
 - With uploads, confirm an uploaded image loads from the media hostname, and
   a query string or a path outside `/f/`, `/a/` and `/e/` there is blocked.
+- With `AUTH_EXTERNAL`, confirm `GET /oauth/authorize` reaches the Worker
+  (its sign-in page, or "This sign-in link doesn't work" without the OAuth
+  parameters), and an unknown path such as `GET /oauth/x` gets the Worker's
+  404, not the edge's block page.
 - With Previews, confirm a handshake to `wss://<preview>.previews.apron.chat/`
-  succeeds, `GET /oauth/authorize` there reaches the Worker, and a `POST /`
-  there is blocked; and that `GET /oauth/authorize` on the server hostname is
-  still blocked at the edge.
+  succeeds, the same `/oauth/` paths reach the Worker there, and a `POST /`
+  and a `PUT /w/x` there are blocked.
 - Confirm the web and documentation hosts are unaffected by the custom rules.
 - Review aggregate Worker/DO metrics and active edge definitions against the
   generated policy. Local tests verify admission behavior, not live WAF billing.

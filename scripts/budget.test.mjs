@@ -323,6 +323,13 @@ test('with Previews, every rule scoped to the server hostname covers the Preview
 	assert.equal(invalid.expression.slice(0, invalid.expression.indexOf(tail)), `(http.host eq "chat.example.test" or ${preview}) and not ((http.host eq "chat.example.test" and (${writes})) or (${preview} and ${oauth}) or ${passkeyPage})`);
 	assert.ok(invalid.expression.endsWith(plain.custom.rules[0].expression.slice(plain.custom.rules[0].expression.indexOf(tail))));
 	assert.equal(plain.custom.rules[0].expression.match(/oauth/g), null);
+	// Nothing shared: each host's own under it; one side with nothing; neither.
+	const apart = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, false, false, undefined, { passkey: true, external: false }, { hostname: 'previews.example.test', liveText: false, signIn: { passkey: false, external: true } });
+	assert.ok(apart.custom.rules[0].expression.startsWith(`(http.host eq "chat.example.test" or ${preview}) and not ((http.host eq "chat.example.test" and ${passkeyPage}) or (${preview} and ${oauth})) and (`));
+	const oneSide = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, false, false, undefined, undefined, { hostname: 'previews.example.test', liveText: false, signIn: { passkey: true, external: false } });
+	assert.ok(oneSide.custom.rules[0].expression.startsWith(`(http.host eq "chat.example.test" or ${preview}) and not (${preview} and ${passkeyPage}) and (`));
+	const neither = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, false, false, undefined, undefined, { hostname: 'previews.example.test', liveText: false, signIn: undefined });
+	assert.ok(neither.custom.rules[0].expression.startsWith(`(http.host eq "chat.example.test" or ${preview}) and (http.request.method ne "GET"`));
 	assert.equal(invalid.description, `${plain.custom.rules[0].description}; on Previews, WebSocket handshakes, connection status probes, the passkey page, and external sign-in`);
 	assert.equal(off.expression, `http.host eq "chat.example.test" or ${preview}`);
 	assert.deepEqual(media, plain.custom.rules[2]);

@@ -126,7 +126,7 @@ simple = { limit = ${admission.liveReadsPerLocationMinute}, period = ${admission
  * With `signIn`, where the server's hostname is its `AUTH_PASSKEY_RP_ID` or under it, the
  * sign-in pages are allowed too: with `signIn.passkey` (unless false; the
  * passkey page, `AUTH_PASSKEY_PAGE`) `GET`, `HEAD` and `POST` of `/passkey`
- * and its begin and finish, and with `signIn.external` (`AUTH_EXTERNAL`)
+ * and its begin and finish (the page is a `GET`, the others `POST`s), and with `signIn.external` (`AUTH_EXTERNAL`)
  * `GET`, `HEAD`, `POST` and `OPTIONS` under `/oauth/` and of the
  * authorization server metadata: by prefix, whichever ways it goes
  * (`AUTH_SIWE`, `AUTH_BLUESKY`), so switching one needs no new rule; a
