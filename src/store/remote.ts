@@ -107,9 +107,9 @@ export interface QueuedMembership {
 
 /**
  * A write this mirror sent the owner for one of its users, kept until the
- * owner's record of it arrives (the recipe's Users row): only such a record,
- * or one that deletes or restores a copy of the user's message, writes as
- * this server's own user. Its fields name what the record will be of.
+ * owner's record of it arrives (the recipe's Attribution): only such a
+ * record, or one that deletes a copy of the user's message, writes as this
+ * server's own user. Its fields name what the record will be of.
  */
 export interface SentRequest {
   /** The request `id` sent: a resend replaces it. */
@@ -365,14 +365,16 @@ export class RemoteModule {
     });
   }
 
-  /** A retained message's room now, its author, whether it is deleted, and its text, whoever may see it, or undefined: one lookup. */
-  message(messageId: string, now = this.core.clock.now()): { roomId: string; authorId: string; deleted: boolean; text?: string } | undefined {
+  /** A retained message's room now, its author, whether it is deleted, its body and the message it replies to, whoever may see it, or undefined: one lookup. */
+  message(messageId: string, now = this.core.clock.now()): { roomId: string; authorId: string; deleted: boolean; body?: Record<string, unknown>; replyTo?: string } | undefined {
     this.core.ensureReady();
     return this.core.reserved("remoteMessage", { reads: 8 }, false, now, (sql) => {
       const row = sql.currentMessage(messageId, sql.logState().history_floor);
       if (!row) return undefined;
-      const snapshot = parseJson<{ deleted?: unknown; body?: { text?: unknown } }>(row.snapshot_json, {});
-      return { roomId: row.room_id, authorId: row.author_id, deleted: snapshot.deleted === true, ...(typeof snapshot.body?.text === "string" ? { text: snapshot.body.text } : {}) };
+      const snapshot = parseJson<{ deleted?: unknown; body?: unknown; reply_to?: { message_id?: unknown } }>(row.snapshot_json, {});
+      const body = snapshot.body !== null && typeof snapshot.body === "object" && !Array.isArray(snapshot.body) ? snapshot.body as Record<string, unknown> : undefined;
+      const replyTo = snapshot.reply_to?.message_id;
+      return { roomId: row.room_id, authorId: row.author_id, deleted: snapshot.deleted === true, ...(body ? { body } : {}), ...(typeof replyTo === "string" ? { replyTo } : {}) };
     });
   }
 

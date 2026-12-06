@@ -399,7 +399,7 @@ function ownerTakingWrites(nextLogId: () => number): { requests: Array<Record<st
 				owner.close();
 				return undefined;
 			}
-			send({ method: 'message', params: { message_id: messageId, log_id: String(nextLogId()), room_id: 'ops', from: BOB_THERE, ...(params.deleted ? { deleted: true } : { body: params.body }) } });
+			send({ method: 'message', params: { message_id: messageId, log_id: String(nextLogId()), room_id: params.room_id ?? 'ops', from: BOB_THERE, ...(params.deleted ? { deleted: true } : { body: params.body }) } });
 			return { message_id: messageId };
 		}
 		if (frame.method === 'reactions') {
@@ -411,7 +411,7 @@ function ownerTakingWrites(nextLogId: () => number): { requests: Array<Record<st
 	return owner;
 }
 
-it('a mirror writes as its own users only what it sent, and a delete or restore of their copies', async () => {
+it('a mirror writes as its own users only what it sent, and an owner\'s delete of their copies', async () => {
 	const replies: Array<Record<string, unknown>> = [];
 	await mirrorOf('mirror-attribution', async (mirror, store, state) => {
 		addUser(state, 'bob', 'Bob', ['admin']);
@@ -453,20 +453,40 @@ it('a mirror writes as its own users only what it sent, and a delete or restore 
 			await mirror.apply(OWNER, { method: 'reactions', params: { message_id: 'sent-1', room_id: 'ops', log_id: String(++logId), reactions: [{ from: BOB_THERE, emojis: ['👍'] }] } });
 			expect(leftOut()).toHaveLength(4);
 
-			// The owner's moderator deletes Bob's message, and restores it: both reach the copy without a write of Bob's.
+			// A record read again changes nothing, and is not logged.
+			await forged({ message_id: 'sent-1', from: BOB_THERE, body: { text: 'edited by Bob' } });
+			expect(leftOut()).toHaveLength(4);
+			// What Bob did not send changes nothing, even with no new words: a change of format or mentions alone,
+			// and a move into a thread of the room, all the owner writing as him.
+			await mirror.apply(OWNER, { method: 'room_update', params: { updated: [{ room_id: '5000', parent_room_id: 'ops', title: 'Plans', log_id: String(++logId) }] } });
+			const thread = store.remote!.mirror().rooms[0].threads['5000'];
+			await forged({ message_id: 'sent-1', from: BOB_THERE, body: { text: 'edited by Bob', format: 'markdown' } });
+			await forged({ message_id: 'sent-1', from: BOB_THERE, body: { text: 'edited by Bob', mentions: ['carol'] } });
+			await forged({ message_id: 'sent-1', room_id: '5000', from: BOB_THERE, body: { text: 'edited by Bob' } });
+			expect(snapshotOf(state, copy)).toMatchObject({ room_id: 'general', body: { text: 'edited by Bob', format: 'plain' } });
+			expect(snapshotOf(state, copy)!.body!.mentions).toBeUndefined();
+			expect(leftOut()).toHaveLength(7);
+
+			// The owner's moderator deletes Bob's message: moderation there, which reaches the copy without a write of Bob's.
 			await forged({ message_id: 'sent-1', from: BOB_THERE, deleted: true });
 			expect(text(copy)).toBe('deleted');
+			// A restore (a save onto the tombstone) Bob did not send is left out, and logged.
 			await forged({ message_id: 'sent-1', from: BOB_THERE, body: { text: 'edited by Bob' } });
-			expect(text(copy)).toBe('edited by Bob');
-			// A record read again changes nothing, and is no forgery.
-			await forged({ message_id: 'sent-1', from: BOB_THERE, body: { text: 'edited by Bob' } });
-			expect(leftOut()).toHaveLength(4);
-			// Bob's own delete and restore, sent through the link.
-			await mirror.forward({}, bob, { id: 'delete', method: 'message', params: { room_id: 'general', message_id: copy, deleted: true } }, () => true);
 			expect(text(copy)).toBe('deleted');
+			expect(leftOut()).toHaveLength(8);
+			// Bob's own restore and move, sent through the link, apply, each once.
 			await mirror.forward({}, bob, { id: 'restore', method: 'message', params: { room_id: 'general', message_id: copy, body: { text: 'back again' } } }, () => true);
 			expect(text(copy)).toBe('back again');
-			expect(leftOut()).toHaveLength(4);
+			await mirror.forward({}, bob, { id: 'move', method: 'message', params: { room_id: thread, message_id: copy, body: { text: 'back again' } } }, () => true);
+			expect(snapshotOf(state, copy)).toMatchObject({ room_id: thread, body: { text: 'back again' } });
+			expect(store.remote!.mirror().servers[OWNER].sent).toBeUndefined();
+			await forged({ message_id: 'sent-1', room_id: 'ops', from: BOB_THERE, body: { text: 'back again' } });
+			expect(snapshotOf(state, copy)!.room_id).toBe(thread);
+			expect(leftOut()).toHaveLength(9);
+			// Bob's own delete, sent through the link.
+			await mirror.forward({}, bob, { id: 'delete', method: 'message', params: { room_id: thread, message_id: copy, deleted: true } }, () => true);
+			expect(text(copy)).toBe('deleted');
+			expect(leftOut()).toHaveLength(9);
 			expect(store.remote!.mirror().servers[OWNER].sent).toBeUndefined();
 		} finally {
 			(mirror.sessions.get(OWNER) as { connection?: LinkConnection } | undefined)?.connection?.close();

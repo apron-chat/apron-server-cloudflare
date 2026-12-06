@@ -1245,10 +1245,13 @@ export class Federation {
 	 * move out of the mirrored rooms deletes the copy, and a later snapshot
 	 * restores it; a copy hidden here takes nothing more, nor does a remote
 	 * user removed from the room here. One by this server's own user is
-	 * written only when this mirror sent the write that made it (its
-	 * SentRequest), or when it deletes or restores the user's copy, or keeps
-	 * its text (a move, or a record read again): the owner does not write as
-	 * this server's users (the recipe's Users row).
+	 * written only when it deletes the user's copy (moderation on the
+	 * owner), or when this mirror sent the write that made it (its
+	 * SentRequest): an edit, a restore, a move, a change of format or
+	 * mentions alike. Only the author saves a message there, so any other
+	 * is the owner writing as this server's user (the recipe's
+	 * Attribution), and is left out; one that changes nothing (a record
+	 * read again) is not logged.
 	 */
 	private async copyMessage(server: string, snapshot: MessageSnapshot): Promise<void> {
 		if (typeof snapshot.message_id !== "string") return;
@@ -1273,16 +1276,19 @@ export class Federation {
 		if (!copy && this.remote.left(author.userId, target.roomId, this.now())) return;
 		const body = await this.mapIn(server, snapshot.body);
 		let sent: SentRequest | undefined;
-		// This server's own user: a new message or a save needs the write this mirror sent; a restore (a save onto a deletion) does not.
+		const replyTo = snapshot.reply_to?.message_id ? this.remote.copyOf(server, snapshot.reply_to.message_id, this.now())?.messageId : undefined;
+		// This server's own user: a new message or any save (an edit, a restore, a move) needs the write this mirror sent.
 		if (author.remote === undefined) {
 			sent = this.findSent(server, (entry) => entry.method === "message" && entry.user_id === author.userId &&
 				(copy ? entry.message_id === snapshot.message_id : entry.message_id === undefined && entry.owner_room === snapshot.room_id));
-			if (!sent && !current?.deleted && !(copy && current && current.text === body.text)) {
-				console.warn(JSON.stringify({ event: "remote_unsent_left_out", server, kind: copy ? "save" : "message", user_id: author.userId, owner_room: snapshot.room_id, message_id: snapshot.message_id, log_id: snapshot.log_id }));
+			if (!sent) {
+				// The copy as it is here again (a record read again) is no change.
+				if (!current || !sameCopy(current, target.roomId, body, replyTo === copy?.messageId ? undefined : replyTo)) {
+					console.warn(JSON.stringify({ event: "remote_unsent_left_out", server, kind: copy ? "save" : "message", user_id: author.userId, owner_room: snapshot.room_id, message_id: snapshot.message_id, log_id: snapshot.log_id }));
+				}
 				return;
 			}
 		}
-		const replyTo = snapshot.reply_to?.message_id ? this.remote.copyOf(server, snapshot.reply_to.message_id, this.now())?.messageId : undefined;
 		await this.write(author, {
 			...(copy ? { message_id: copy.messageId } : {}),
 			room_id: target.roomId,
@@ -1662,6 +1668,14 @@ function sentRequest(method: string, params: Record<string, unknown>, userId: st
 	}
 	if (method === "reactions" && typeof params.message_id === "string") return { ...base, method, message_id: params.message_id };
 	return undefined;
+}
+
+/** Whether a copy is already what an owner's snapshot would make of it: in its room, not deleted, with the same body and reply. */
+function sameCopy(current: { roomId: string; deleted: boolean; body?: Record<string, unknown>; replyTo?: string }, roomId: string, body: Record<string, unknown>, replyTo: string | undefined): boolean {
+	const mentions = (value: unknown) => JSON.stringify(Array.isArray(value) ? value : []);
+	const here = current.body ?? {};
+	return !current.deleted && current.roomId === roomId && current.replyTo === replyTo &&
+		here.text === body.text && (here.format ?? "plain") === (body.format ?? "plain") && mentions(here.mentions) === mentions(body.mentions);
 }
 
 /** Whether two reaction sets hold the same keys, but the custom ones (which a copy may leave out). */
