@@ -324,6 +324,12 @@ export interface Rooms {
    */
   privateOf(userId: string, now?: number): RoomRecord[];
   /**
+   * Room records by room_id, for the joined rooms a listing does not name
+   * (`list` names only the threads most recently active): at most
+   * MAX_LISTED_USER_ROOMS, each a primary-key lookup, unknown ones left out.
+   */
+  byIds(roomIds: readonly string[], now?: number): RoomRecord[];
+  /**
    * The top-level rooms' IDs, `general` first, for `room_list`'s shortcut.
    * At most MAX_CREATED_ROOMS + 1, and they are never removed. No index
    * holds `parent_room_id`, so the scan reads every public row, threads

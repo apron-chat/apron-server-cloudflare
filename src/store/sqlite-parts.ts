@@ -68,6 +68,7 @@ export function sqliteRooms(sqlite: SqliteStore): Rooms {
     creator: (roomId, now) => sqlite.roomCreator(roomId, now),
     counts: (now) => sqlite.caps.roomCounts(now),
     privateOf: (userId, now) => sqlite.privateRoomsOf(userId, now),
+    byIds: (roomIds, now) => sqlite.roomsById(roomIds, now),
     topLevelIds: (now) => sqlite.topLevelRoomIds(now),
     changeMembership: (input) => sqlite.changeMembership(input),
     chargeGuestMembership: (input) => sqlite.chargeGuestMembership(input),

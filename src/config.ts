@@ -596,16 +596,16 @@ function validateLimits(limits: Limits): void {
 	if (limits.cleanupBatch > budget.MAX_CLEANUP_BATCH || limits.roomMetadataBytes > budget.MAX_ROOM_METADATA_LIMIT) {
 		fail("metadata or cleanup exceeds calibrated bounds");
 	}
-	// The thread limit has no fixed ceiling: the listing it sizes must fit (budget.ts).
-	if (budget.roomListingWorstBytes(limits) > budget.MAX_ROOM_LISTING_BYTES) {
-		fail("threads (the thread limit) is too large for a room listing with these room metadata limits; lower it, roomMetadataMinBytes or roomMetadataTotalBytes");
-	}
 	// A room_set carries the fields in one frame, with its envelope.
 	if (limits.roomMetadataBytes + 1024 > limits.maxFrameBytes) fail("roomMetadataBytes must fit one frame");
 	if (limits.roomMetadataMinBytes > limits.roomMetadataBytes) fail("roomMetadataMinBytes cannot exceed roomMetadataBytes");
 	// One room filled to its limit fits the total.
 	if (limits.roomMetadataTotalBytes > budget.MAX_ROOM_METADATA_TOTAL_LIMIT || limits.roomMetadataTotalBytes < limits.roomMetadataBytes - limits.roomMetadataMinBytes) {
 		fail("roomMetadataTotalBytes must be between roomMetadataBytes less roomMetadataMinBytes and the calibrated ceiling");
+	}
+	// The thread limit has no fixed ceiling: the listing it sizes must fit (budget.ts).
+	if (budget.roomListingWorstBytes(limits) > budget.MAX_ROOM_LISTING_BYTES) {
+		fail("threads (the thread limit) is too large for a room listing with these room metadata limits; lower it, roomMetadataMinBytes or roomMetadataTotalBytes");
 	}
 	if (!Number.isSafeInteger(limits.threadsPerUser) || limits.threadsPerUser < 1 || limits.threadsPerUser > limits.threads) {
 		fail("threadsPerUser must be between 1 and the thread limit (threads)");

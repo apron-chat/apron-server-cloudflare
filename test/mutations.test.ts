@@ -713,6 +713,64 @@ it("bounds every room's client fields past the minimum together, refusing only a
 	});
 });
 
+it("counts every room's client fields past the minimum as rooms are made, saved and removed, those no listing names included", async () => {
+	const floor = 200;
+	const config = { ...ROOMY, roomMetadataBytes: 1_000, roomMetadataMinBytes: floor, roomMetadataTotalBytes: 1_000 };
+	await withStore("room-fields-every", (store, clock, state) => {
+		const sql = state.storage.sql;
+		const counted = () => Number((sql.exec("SELECT value FROM _meta WHERE key = 'room_fields_excess'").one() as { value: string }).value);
+		const recount = (min = floor) => Number((sql.exec(
+			"SELECT COALESCE(SUM(MAX(0, length(CAST(json_remove(fields_json, '$.creator_id') AS BLOB)) - ?)), 0) AS total FROM rooms", min,
+		).one() as { total: number }).total);
+		const bytes = (fields: Record<string, unknown>) => new TextEncoder().encode(JSON.stringify(fields)).length;
+		// Quotes, a newline and a non-ASCII letter, as in JavaScript (checkRoomFieldsTotal), and the creator not at all.
+		const fields = (length: number) => ({ title: "Notes", description: `"é"\n${"x".repeat(length - 6)}` });
+		// The object's own store was made with the default minimum: cleanup counts every room again for this one.
+		store.lifecycle.runCleanup(clock.value);
+		expect((sql.exec("SELECT value FROM _meta WHERE key = 'room_fields_min'").one() as { value: string }).value).toBe(String(floor));
+		const old = String(store.messages.mutate(op(clock, "alice", "old", "room_set", { parent_room_id: "general", ...fields(900) })).result.room_id);
+		expect(counted()).toBe(recount());
+		expect(counted()).toBe(bytes(fields(900)) - floor);
+		store.messages.mutate(op(clock, "alice", "shrink", "room_set", { room_id: old, ...fields(700) }));
+		expect(counted()).toBe(bytes(fields(700)) - floor);
+		// A creator moved or removed (/rename, /purge) leaves the client fields, and the count, as they were.
+		sql.exec("UPDATE rooms SET fields_json = json_set(fields_json, '$.creator_id', 'someone') WHERE room_id = ?", old);
+		sql.exec("UPDATE rooms SET fields_json = json_remove(fields_json, '$.creator_id') WHERE room_id = ?", old);
+		expect(counted()).toBe(bytes(fields(700)) - floor);
+
+		// 200 busier threads: no listing names it now (listedRoomRows), and its fields still count.
+		const row = sql.exec("SELECT * FROM rooms WHERE room_id = ?", old).one() as Record<string, unknown>;
+		for (let i = 0; i < 200; i += 1) {
+			const id = Number(row.latest_log_id) + 1_000 + i;
+			sql.exec(
+				"INSERT INTO rooms (room_id, parent_room_id, created_log_id, record_log_id, latest_log_id, fields_json, created_ms, updated_ms, member_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+				// Created long ago, so they take no thread slot in the creation window.
+				String(id), "general", 1 + i, id, id, JSON.stringify({ title: "Busy" }), row.created_ms, row.updated_ms,
+			);
+		}
+		expect(counted()).toBe(recount());
+		expect(errorCode(() => store.messages.mutate(op(clock, "alice", "over", "room_set", { parent_room_id: "general", ...fields(800) })))).toBe("too_large");
+		expect(sqliteOf(store).takeRoomNotesCheck()).toMatchObject({ full: true, total: counted(), rooms: [{ room_id: old, title: "Notes", bytes: bytes(fields(700)) - floor }] });
+		const fits = String(store.messages.mutate(op(clock, "alice", "fits", "room_set", { parent_room_id: "general", ...fields(1_000 - (bytes(fields(700)) - floor) - 6) })).result.room_id);
+		expect(counted()).toBe(recount());
+
+		// Removed rooms stop counting.
+		sql.exec("DELETE FROM rooms WHERE room_id IN (?, ?)", old, fits);
+		expect(counted()).toBe(recount());
+		expect(counted()).toBe(0);
+
+		// A new minimum: the count stands for the old one until cleanup counts every room again.
+		store.messages.mutate(op(clock, "alice", "again", "room_set", { parent_room_id: "general", ...fields(600) }));
+		const lowered = openStore(state, { ...config, roomMetadataMinBytes: 100 }, clock.clock);
+		lowered.lifecycle.initialize();
+		expect(counted()).toBe(recount(floor));
+		lowered.lifecycle.runCleanup(clock.value);
+		expect((sql.exec("SELECT value FROM _meta WHERE key = 'room_fields_min'").one() as { value: string }).value).toBe("100");
+		expect(counted()).toBe(recount(100));
+		expect(counted()).toBe(bytes(fields(600)) - 100);
+	}, config);
+});
+
 it("answers count limits with denied and size limits with too_large (§1.1)", async () => {
 	await withStore("limit-codes", (store, clock) => {
 		const embeds = Array.from({ length: 5 }, () => ({ kind: "link", url: "https://example.com" }));

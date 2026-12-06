@@ -1,12 +1,12 @@
 {
-	"version": "56f4a88-dirty",
-	"commit": "56f4a88af65514b7df3e1a1e5566083176d7ce60",
+	"version": "19b813b-dirty",
+	"commit": "19b813b239fb71f3058ca144e95132015ebdcb2e",
 	"heldAlarms": 0,
 	"steps": [
 		{
 			"step": "object.wake (construct, schema ready)",
-			"reads": 53,
-			"writes": 70,
+			"reads": 57,
+			"writes": 78,
 			"reservedReads": 512,
 			"reservedWrites": 512
 		},
@@ -125,8 +125,8 @@
 		},
 		{
 			"step": "room_set (create thread)",
-			"reads": 16,
-			"writes": 17,
+			"reads": 18,
+			"writes": 19,
 			"reservedReads": 4472,
 			"reservedWrites": 120
 		},
@@ -266,8 +266,8 @@
 		},
 		{
 			"step": "room_set (create private room)",
-			"reads": 17,
-			"writes": 21,
+			"reads": 19,
+			"writes": 23,
 			"reservedReads": 5340,
 			"reservedWrites": 120
 		},
@@ -301,10 +301,10 @@
 		},
 		{
 			"step": "alarm (full: maintenance due)",
-			"reads": 60,
-			"writes": 28,
-			"reservedReads": 321854,
-			"reservedWrites": 6598
+			"reads": 65,
+			"writes": 29,
+			"reservedReads": 321870,
+			"reservedWrites": 6606
 		},
 		{
 			"step": "alarm (again: nothing due)",

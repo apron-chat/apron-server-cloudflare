@@ -125,7 +125,7 @@ it("names each operation's reservations as before", async () => {
 			"withMeter": ["unknown"],
 			"meter.foreground": ["unknown"],
 			"lifecycle.cleanupDue": ["cleanupDue"],
-			"lifecycle.runCleanup": ["runCleanup"],
+			"lifecycle.runCleanup": ["runCleanup", "roomFieldsTotalCheck"],
 			"accounts.pruneIdle": ["pruneIdleIdentities"],
 		});
 	});
