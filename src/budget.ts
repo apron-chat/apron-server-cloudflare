@@ -683,7 +683,10 @@ export const ROOM_LISTING_ENTRY_BYTES = 256;
  * 550 KiB; with them, `threads` may go up to 288.
  */
 export function roomListingWorstBytes(limits: Pick<Limits, "threads" | "privateMembershipsPerUser" | "roomMetadataMinBytes" | "roomMetadataTotalBytes">): number {
-	const rooms = 1 + MAX_CREATED_ROOMS + listedThreads(limits.threads) + limits.privateMembershipsPerUser;
+	// The rooms a listing names, and the caller's own that it does not, read by
+	// their room_id so `joined` is complete (§4.2.1): at most what their
+	// connection's attachment carries.
+	const rooms = 1 + MAX_CREATED_ROOMS + listedThreads(limits.threads) + limits.privateMembershipsPerUser + MAX_LISTED_USER_ROOMS;
 	return rooms * (limits.roomMetadataMinBytes + ROOM_LISTING_ENTRY_BYTES) + limits.roomMetadataTotalBytes;
 }
 // A room's client fields must fit one frame (validateLimits). What rooms hold
@@ -697,6 +700,17 @@ export const MAX_ROOM_METADATA_TOTAL_LIMIT = MAX_HISTORY_RESPONSE_BYTES;
 // the private range, and the per-user ceiling the rooms one user can be in.
 export const MAX_PRIVATE_ROOM_LIMIT = 200;
 export const MAX_PRIVATE_MEMBERSHIPS_PER_USER = 50;
+/**
+ * Most rooms one registered user's listing names as joined (userRooms), the
+ * most recently active: the public rooms and threads a listing names at
+ * CALIBRATED_THREAD_LIMIT, and their share of private ones. Fixed whatever
+ * `threads` is: it is what a connection's attachment carries
+ * (MAX_LISTED_USER_ROOMS), which has a fixed size, so a user in more rooms
+ * is delivered to in the most recently active of them.
+ */
+export const MAX_USER_ROOMS = 3 * CALIBRATED_THREAD_LIMIT + 1 + MAX_PRIVATE_MEMBERSHIPS_PER_USER;
+/** Most rooms userRooms lists: MAX_USER_ROOMS, the top-level rooms, and a room just joined. What a connection's attachment carries. */
+export const MAX_LISTED_USER_ROOMS = MAX_USER_ROOMS + MAX_CREATED_ROOMS + 2;
 // The most rooms one registered user may be a member of, private ones
 // included (src/store/limits.ts, MEMBERSHIP_LIMIT_MESSAGE). Rooms are kept as long as
 // their history, so without it the reads of a user's own rooms (their
