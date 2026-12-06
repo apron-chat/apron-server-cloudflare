@@ -8,7 +8,7 @@
 /** The longest address kept, in characters. */
 const MAX_ADDRESS_CHARS = 256;
 /** The longest exact remote user ID (`ext.remote.user_id`), in UTF-8 bytes. */
-export const MAX_REMOTE_ID_BYTES = 256;
+const MAX_REMOTE_ID_BYTES = 256;
 /** The longest request `id` a mirror sends, in UTF-8 bytes (the recipe's suggested convention). */
 const MAX_REQUEST_ID_BYTES = 128;
 
@@ -56,7 +56,7 @@ export function addressAuthority(address: string): string {
  * link's webhook `url` with its server (the recipe: `wss` and `https` on
  * 443 by default, `ws` and `http` on 80): `host:port`, lowercased.
  */
-export function httpHostPort(url: string): string | undefined {
+function httpHostPort(url: string): string | undefined {
 	const match = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]+)/i.exec(url);
 	if (!match) return undefined;
 	const scheme = match[1].toLowerCase();
@@ -70,7 +70,7 @@ export function httpHostPort(url: string): string | undefined {
 }
 
 /** Whether a host is a loopback one (development): `localhost`, `127.x.x.x`, `[::1]`. */
-export function loopbackHost(host: string): boolean {
+function loopbackHost(host: string): boolean {
 	const bare = host.toLowerCase();
 	return bare === "localhost" || bare === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(bare);
 }
@@ -110,7 +110,7 @@ export function remoteIdError(value: unknown): string | undefined {
  * one): the ID, case kept, with each character Appendix A.3 does not let
  * an ID hold as `_`, and a first character that may not start one too.
  */
-export function remoteLocalPart(exact: string): string {
+function remoteLocalPart(exact: string): string {
 	let out = "";
 	for (const char of exact) {
 		const ok = /^[A-Za-z0-9_]$/.test(char) || (out.length > 0 && /^[.+:-]$/.test(char));
