@@ -2026,7 +2026,8 @@ function hasRole(attachment: ConnectionAttachment, role: string): boolean {
  * Whether a connection's user may move others' messages (`move_any`), as
  * the store checks it: a moderator role (MODERATOR_ROLES), or for an
  * owner's bot only those it acts on (BOT_MODERATOR_ROLES). They may also
- * add anyone to a thread (assertMayManage).
+ * move threads into other rooms (`move_rooms`, Store.commitRoom) and add
+ * anyone to a thread (assertMayManage).
  */
 function mayMoveAny(attachment: ConnectionAttachment): boolean {
 	return (isBotId(attachment.userId) ? BOT_MODERATOR_ROLES : MODERATOR_ROLES).some((role) => hasRole(attachment, role));
@@ -6898,7 +6899,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * creator's connections `room_update` `joined` with the room's members,
 	 * then a registered creator's logged membership, and the parent's other
 	 * members `updated`. A save sends `updated` to the members of the room and
-	 * of its parent, and to the saver. Both come before the result (§1).
+	 * of its parent, and to the saver; a save that moves a thread to another
+	 * parent, to the previous parent's members too. Both come before the
+	 * result (§1).
 	 */
 	private async handleRoomSet(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
 		const identity = identityOf(attachment);
@@ -6925,7 +6928,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const room = result.room;
 			if (room && !result.deduplicated) {
 				this.noteRoom(room.room_id, true);
-				const scope = [room.room_id, ...(room.parent_room_id !== undefined ? [room.parent_room_id] : [])];
+				// A move also goes to the previous parent's members: its record is in that log too (§4.3.1).
+				const scope = [room.room_id, ...(room.parent_room_id !== undefined ? [room.parent_room_id] : []), ...(result.movedFrom !== undefined ? [result.movedFrom] : [])];
 				if (result.created) {
 					if (room.parent_room_id === undefined && !room.private) this.topLevelRooms?.push(room.room_id);
 					this.setRooms(identity.user_id, [...(this.liveRoomsOf(identity.user_id) ?? []), room.room_id]);
@@ -7673,7 +7677,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * moving others' messages between rooms, for a registered user with a
 	 * moderator role (MODERATOR_ROLES, which the store checks), and for an
 	 * owner's bot, whose identity tier is `bot`, only with `threader`
-	 * (BOT_MODERATOR_ROLES). Who may push for trigger `joined` is
+	 * (BOT_MODERATOR_ROLES); and `move_rooms`, moving threads into other
+	 * rooms, for the same users (Store.commitRoom). Who may push for trigger `joined` is
 	 * in the connection's `server` frame instead (wakesJoined). Adding one's
 	 * own bot, and adding others to a private room one is in, needs no
 	 * permission. Every `you` carries it,
@@ -7684,7 +7689,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (attachment.tier !== "registered") return this.config.guestPosting ? {} : { write: false };
 		return {
 			...(!hasRole(attachment, "bot") && (hasRole(attachment, "admin") || this.addMemberOn()) ? { add_members: true } : {}),
-			...(mayMoveAny(attachment) ? { move_any: true } : {}),
+			...(mayMoveAny(attachment) ? { move_any: true, move_rooms: true } : {}),
 		};
 	}
 

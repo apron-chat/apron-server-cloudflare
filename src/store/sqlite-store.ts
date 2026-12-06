@@ -5011,7 +5011,9 @@ export class SqliteStore {
    * merging `ext` into the current one (§4.13).
    * Demo policy: anyone may create a thread under a public top-level room and
    * save any public thread; only an admin or mod (ROOM_CREATOR_ROLES) may
-   * create a public top-level room or save one. Threads cannot be nested, and
+   * create a public top-level room or save one. A save with another
+   * `parent_room_id` moves a thread (threadMove), for those who may move
+   * others' messages. Threads cannot be nested, and
    * the permanent `general` room is fixed. Every public room created counts
    * against maxThreads, which bounds the rooms table's public range.
    * A registered user may also create a private room with `private: true`
@@ -5025,7 +5027,7 @@ export class SqliteStore {
     const roomIdParam = params.room_id;
     if (roomIdParam !== undefined && (typeof roomIdParam !== "string" || roomIdParam.length === 0)) throw new StoreError("invalid_params", "room_id must be a non-empty string");
     if (params.private !== undefined && typeof params.private !== "boolean") throw new StoreError("invalid_params", "private must be a boolean");
-    // `private` is fixed at creation; on a save it is ignored like parent_room_id.
+    // `private` is fixed at creation (§4.2.4: a server may fix it); on a save it is ignored.
     const makePrivate = roomIdParam === undefined && params.private === true;
     // A store without private rooms (maxPrivateRooms 0) says so, as §4.2.4 requires. A
     // deployment's privateRooms is always positive (loadConfig), so only tests use it.
@@ -5066,6 +5068,8 @@ export class SqliteStore {
 
     let row: RawRoomRow;
     let logId: number;
+    // The parent a save moved the thread out of (§4.2.4).
+    let moved: string | undefined;
     if (roomIdParam === undefined) {
       const parentId = params.parent_room_id;
       let parentRoomId: string | null = null;
@@ -5132,7 +5136,8 @@ export class SqliteStore {
       } else if (!serverSave && existing.parent_room_id === null && !isPrivate && (!registered || !this.holdsRole(input.userId, ROOM_CREATOR_ROLES))) {
         throw new StoreError("denied", "Only an admin or mod may edit a room; anyone may edit a thread");
       }
-      // parent_room_id is fixed at creation; a submitted value is ignored.
+      // A different parent_room_id moves the thread (§4.2.4); the same one is an ordinary save.
+      const movedFrom = this.threadMove(input, existing);
       const fields = roomFields(parseJson<{ ext?: unknown }>(existing.fields_json, {}).ext);
       this.checkRoomFields(fields);
       this.checkRoomFieldsTotal(fields, existing);
@@ -5140,20 +5145,27 @@ export class SqliteStore {
       // A save merges into the client fields; the creator stays.
       const creator = storedCreator(existing.fields_json);
       const fieldsJson = JSON.stringify(creator === undefined ? fields : { ...fields, creator_id: creator });
+      const parentRoomId = movedFrom === undefined ? existing.parent_room_id : params.parent_room_id as string;
       this.rawExec(
-        "UPDATE rooms SET record_log_id = ?, latest_log_id = ?, fields_json = ?, updated_ms = ? WHERE room_id = ?",
-        logId, logId, fieldsJson, context.commitMs, existing.room_id,
+        "UPDATE rooms SET parent_room_id = ?, record_log_id = ?, latest_log_id = ?, fields_json = ?, updated_ms = ? WHERE room_id = ?",
+        parentRoomId, logId, logId, fieldsJson, context.commitMs, existing.room_id,
       );
-      row = { ...existing, record_log_id: logId, latest_log_id: logId, fields_json: fieldsJson, updated_ms: context.commitMs };
+      row = { ...existing, parent_room_id: parentRoomId, record_log_id: logId, latest_log_id: logId, fields_json: fieldsJson, updated_ms: context.commitMs };
+      moved = movedFrom;
     }
     const created = roomIdParam === undefined;
     // Delivery fields describe a client's view and are not logged.
     const { latest_log_id: _latest, history_log_id: _history, ...logged } = this.roomRecord(row, floor);
     void _latest; void _history;
+    const json = JSON.stringify(logged);
     this.rawExec(
       "INSERT INTO records (room_id, log_id, commit_ms, kind, record_json) VALUES (?, ?, ?, 'room', ?)",
-      row.room_id, logId, context.commitMs, JSON.stringify(logged),
+      row.room_id, logId, context.commitMs, json,
     );
+    // A move's room record is also in the previous and the new parent's logs
+    // (§4.3.1), as a moved message's snapshot is in both rooms': catching up
+    // on either parent brings it, and it raises both parents' heads.
+    if (moved !== undefined) this.appendRecord(context, [moved, row.parent_room_id!], "room", logId, json);
     // Creating a room joins its creator (§4.2.4). A registered creator keeps
     // the room, and the join is logged after the room record; a guest's lives
     // in its connection.
@@ -5167,7 +5179,37 @@ export class SqliteStore {
     }
     const record = this.roomRecord(row, floor);
     // Room records are not broadcast: the caller sends room_update (§4.2.3).
-    return { result: { room_id: row.room_id }, broadcasts: [], room: record, created, ...(membership ? { membership } : {}) };
+    return { result: { room_id: row.room_id }, broadcasts: [], room: record, created, ...(membership ? { membership } : {}), ...(moved !== undefined ? { movedFrom: moved } : {}) };
+  }
+
+  /**
+   * Whether a save of `existing` moves it (§4.2.4), and from which parent:
+   * a `parent_room_id` other than its own. The same parent, or none sent, is
+   * an ordinary save (undefined). A save never adds or clears a parent: a
+   * top-level room stays one, a thread stays a thread (`invalid_params`).
+   * Only who may move others' messages (isModerator: `move_any`, and
+   * `move_rooms` in `you.ext.permissions`) moves a thread, and only into a
+   * public top-level room it can see other than its own: this server has no
+   * nested threads, and nothing moves into or out of a private room, whose
+   * threads do not exist here either (`denied`). An unknown or hidden
+   * destination, or the thread itself, is `invalid_params`.
+   */
+  private threadMove(input: StoreMutationInput, existing: RawRoomRow): string | undefined {
+    const parentId = input.params.parent_room_id;
+    if (parentId === undefined || parentId === existing.parent_room_id) return undefined;
+    if (existing.parent_room_id === null) throw new StoreError("invalid_params", "Top-level rooms cannot become threads");
+    if (parentId === null || parentId === "") throw new StoreError("invalid_params", "parent_room_id cannot be cleared: threads stay threads");
+    if (typeof parentId !== "string") throw new StoreError("invalid_params", "parent_room_id must be a non-empty string");
+    // Never reached here (private rooms are top-level, and have no threads), but a private thread would not move.
+    if (isPrivateRoomId(existing.room_id)) throw new StoreError("denied", "Private threads cannot be moved");
+    if (!this.isModerator(input.userId)) throw new StoreError("denied", "Only admins, mods and threaders may move threads");
+    if (parentId === existing.room_id) throw new StoreError("invalid_params", "Threads cannot be moved into themselves");
+    const parent = this.visibleRoomRow(parentId, input.userId);
+    if (!parent) throw new StoreError("invalid_params", "Unknown parent_room_id");
+    if (isPrivateRoomId(parent.room_id)) throw new StoreError("denied", "Threads cannot be moved into a private room");
+    if (parent.parent_room_id === existing.room_id) throw new StoreError("invalid_params", "Threads cannot be moved into their own threads");
+    if (parent.parent_room_id !== null) throw new StoreError("denied", "Threads cannot be nested on this server");
+    return existing.parent_room_id;
   }
 
   /** Whether a registered user has a membership row in `roomId`. */

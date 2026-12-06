@@ -443,7 +443,7 @@ it('/rename moves a registered user, their passkey, rooms and admin status to a 
 		// A role change is a profile change (§3.3): the new admin and a room-mate hear of it.
 		const granted = await until(dave, (frame) => frame.method === 'user' && frame.params.you !== undefined);
 		// Only their own `you` carries what they may now do (ext:permissions).
-		expect(granted.frame.params).toEqual({ you: { user_id: fromId, name: `Name of ${fromId}`, roles: ['admin'], ext: { permissions: { move_any: true, add_members: true } }, status: 'online' } });
+		expect(granted.frame.params).toEqual({ you: { user_id: fromId, name: `Name of ${fromId}`, roles: ['admin'], ext: { permissions: { move_any: true, move_rooms: true, add_members: true } }, status: 'online' } });
 		const seen = await until(erin, (frame) => frame.method === 'user' && frame.params.new?.user_id === fromId && frame.params.new.roles !== undefined);
 		expect(seen.frame.params).toEqual({ new: { user_id: fromId, name: `Name of ${fromId}`, roles: ['admin'] } });
 		const before = await exchange(dave, 'before', 'message', { room_id: 'general', body: { text: 'before the rename' } });
@@ -454,7 +454,7 @@ it('/rename moves a registered user, their passkey, rooms and admin status to a 
 		expect(renamed.notice!.params.body.text).toBe(`Renamed \`${fromId}\` to \`${toId}\`.`);
 		// The user's connection becomes the new identity; a room-mate learns of the change (§3.3).
 		const you = await until(dave, (frame) => frame.method === 'user' && frame.params.you !== undefined);
-		expect(you.frame.params).toEqual({ you: { user_id: toId, name: `Name of ${fromId}`, roles: ['admin'], ext: { permissions: { move_any: true, add_members: true } }, status: 'online' } });
+		expect(you.frame.params).toEqual({ you: { user_id: toId, name: `Name of ${fromId}`, roles: ['admin'], ext: { permissions: { move_any: true, move_rooms: true, add_members: true } }, status: 'online' } });
 		const change = await until(erin, (frame) => frame.method === 'user' && frame.params.old?.user_id === fromId);
 		// The new user_id carries the status others were shown under the old one (§4.5).
 		expect(change.frame.params).toEqual({ new: { user_id: toId, name: `Name of ${fromId}`, roles: ['admin'], status: 'online' }, old: { user_id: fromId, name: `Name of ${fromId}` } });
@@ -1211,7 +1211,7 @@ it('never gives out a ~ user_id, which the protocol reserves for system identiti
 			expect((await command(admin, text, text)).frame.error.code).toBe(-32602);
 		}
 		// `roles` are the server's to assign: `me` ignores them.
-		expect((await request(admin, 'me', 'me', { roles: ['moderator'] })).result.you).toEqual({ user_id: 'admin', name: 'Admin', roles: ['admin'], ext: { permissions: { move_any: true, add_members: true } }, status: 'online' });
+		expect((await request(admin, 'me', 'me', { roles: ['moderator'] })).result.you).toEqual({ user_id: 'admin', name: 'Admin', roles: ['admin'], ext: { permissions: { move_any: true, move_rooms: true, add_members: true } }, status: 'online' });
 	} finally { admin.close(); guest.close(); }
 });
 
@@ -1727,7 +1727,7 @@ it('/role shows a user\'s roles and toggles one, any name a label, admin also th
 	} finally { admin.close(); labeled.close(); mate.close(); }
 });
 
-it('tells only a user their own permissions (ext:permissions): admin, mod and threader move others\' messages, admin and mod get push for joined, and an owner\'s bot only moves with threader', async () => {
+it('tells only a user their own permissions (ext:permissions): admin, mod and threader move others\' messages and threads, admin and mod get push for joined, and an owner\'s bot only moves with threader', async () => {
 	const admin = await signedInAdmin();
 	const tiaId = unique('tia');
 	const tia = await signedIn(tiaId);
@@ -1744,7 +1744,7 @@ it('tells only a user their own permissions (ext:permissions): admin, mod and th
 		expect((await move(tia, 'before', threadId)).error.code).toBe(-32001);
 		for (const role of ['threader', 'mod', 'admin']) {
 			await command(admin, `give-${role}`, `/role ${tiaId} ${role}`);
-			expect((await ownYou(tia)).ext).toEqual({ permissions: { move_any: true, add_members: true } });
+			expect((await ownYou(tia)).ext).toEqual({ permissions: { move_any: true, move_rooms: true, add_members: true } });
 			// Others' objects for her never carry it.
 			expect(await theirNew(mate, tiaId)).not.toHaveProperty('ext');
 			// What it says is so: she moves the message into the thread, and back.
@@ -1769,7 +1769,7 @@ it('tells only a user their own permissions (ext:permissions): admin, mod and th
 			expect((await move(bot, 'bot-move', threadId)).error.code).toBe(-32001);
 			// With `threader` it may re-thread others' messages, and is told so.
 			await command(admin, 'bot-threader', `/role bot_${tiaId} threader`);
-			expect((await ownYou(bot)).ext).toEqual({ permissions: { move_any: true } });
+			expect((await ownYou(bot)).ext).toEqual({ permissions: { move_any: true, move_rooms: true } });
 			expect((await move(bot, 'bot-threader-in', threadId)).result).toBeDefined();
 			expect((await move(bot, 'bot-threader-out', 'general')).result).toBeDefined();
 			await command(admin, 'bot-unthreader', `/role bot_${tiaId} threader`);
@@ -2006,4 +2006,49 @@ it('lets an admin or mod delete anyone\'s message they can see, but not change i
 		expect((await request(other, 'try', 'message', { message_id: second.result.message_id, room_id: 'general', deleted: true })).error.code).toBe(-32001);
 		other.close();
 	} finally { admin.close(); author.close(); }
+});
+
+// Last: the top-level rooms it makes stay, and would show in the listings of the tests above.
+it('moves a thread for a threader: the move goes to the thread\'s members, both parents\' and the mover, and is in either parent\'s history', async () => {
+	const admin = await signedInAdmin();
+	const ids = { tia: unique('tia'), ana: unique('ana'), ben: unique('ben'), tom: unique('tom'), mate: unique('mate') };
+	const [tia, ana, ben, tom, mate] = await Promise.all([ids.tia, ids.ana, ids.ben, ids.tom, ids.mate].map(signedIn));
+	try {
+		const from = (await request(admin, unique('from'), 'room_set', { title: 'From' })).result.room_id;
+		const into = (await request(admin, unique('into'), 'room_set', { title: 'Into' })).result.room_id;
+		const threadId = (await request(mate, unique('thread'), 'room_set', { parent_room_id: from, title: 'Wandering' })).result.room_id;
+		// Ana is in the previous parent, Ben in the new one, Tom in the thread; Mate, who made it, left it, and is in general only.
+		expect((await request(ana, 'join-from', 'room_join', { room_id: from })).result).toEqual({});
+		expect((await request(ben, 'join-into', 'room_join', { room_id: into })).result).toEqual({});
+		expect((await request(tom, 'join-thread', 'room_join', { room_id: threadId })).result).toEqual({});
+		expect((await request(mate, 'leave-thread', 'room_leave', { room_id: threadId })).result).toEqual({});
+		await command(admin, 'tia-threader', `/role ${ids.tia} threader`);
+		expect((await until(tia, (frame) => frame.method === 'user' && frame.params.you !== undefined)).frame.params.you.ext.permissions).toMatchObject({ move_any: true, move_rooms: true });
+
+		// Without the role, refused, and nothing moves.
+		expect((await request(mate, 'mate-move', 'room_set', { room_id: threadId, parent_room_id: into })).error).toMatchObject({ code: -32001, message: 'Only admins, mods and threaders may move threads' });
+		expect((await request(tia, 'clear', 'room_set', { room_id: threadId, parent_room_id: '' })).error.code).toBe(-32602);
+		expect((await request(tia, 'under-general', 'room_set', { room_id: into, parent_room_id: 'general' })).error.code).toBe(-32001);
+
+		// The move: `updated` with the new parent reaches the mover before the result, and each member.
+		const moved = await exchange(tia, 'move', 'room_set', { room_id: threadId, parent_room_id: into });
+		expect(moved.frame.result).toEqual({ room_id: threadId });
+		const record = moved.skipped.find((frame) => frame.method === 'room_update')!.params.updated[0];
+		expect(record).toMatchObject({ room_id: threadId, parent_room_id: into, title: 'Wandering' });
+		for (const peer of [ana, ben, tom]) {
+			expect((await until(peer, (frame) => frame.method === 'room_update' && frame.params.updated?.[0]?.room_id === threadId)).frame.params).toEqual({ updated: [record] });
+		}
+		// Nobody else hears of it.
+		const after = await exchange(mate, 'mate-after', 'me', {});
+		expect(after.skipped.filter((frame) => frame.method === 'room_update')).toEqual([]);
+		// Catching up on either parent brings the move, as does the thread's own history.
+		for (const [peer, roomId] of [[ana, from], [ben, into], [tom, threadId]] as const) {
+			const page = (await request(peer, unique('history'), 'history', { room_id: roomId, after: '0' })).result;
+			expect(page.rooms.find((room: { log_id: string }) => room.log_id === record.log_id)).toMatchObject({ room_id: threadId, parent_room_id: into });
+		}
+		// Listings follow it.
+		const listing = (await request(ben, 'list', 'room_list', { parent_room_id: into })).result;
+		expect(listing.not_joined.map((room: { room_id: string }) => room.room_id)).toEqual([threadId]);
+		expect((await request(ana, 'list-from', 'room_list', { parent_room_id: from })).result.not_joined).toEqual([]);
+	} finally { for (const peer of [admin, tia, ana, ben, tom, mate]) peer.close(); }
 });
