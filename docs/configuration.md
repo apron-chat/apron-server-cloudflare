@@ -258,7 +258,7 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   active users; the dataset is internal, read only with the account's API
   token), each registered user's logged leave of a room (`membership_left`:
   how, `self` for a `room_leave` from one of their own connections,
-  `removed` for `/kick` or a `room_leave` with their `user_id`, or
+  `removed` for `/kick` or a `room_leave` with another user's `user_id`, or
   `bot_sweep`; the room_id; the user_id; the remover's user_id, empty
   unless `removed`; the acting connection's origin, `none` without one;
   and the membership record's log_id, so a "left" line can be traced to
