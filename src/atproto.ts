@@ -208,7 +208,7 @@ async function dpopPost(fetcher: Fetcher, url: string, form: Record<string, stri
 			body: new URLSearchParams(form).toString(),
 		});
 		const next = response.headers.get("DPoP-Nonce") ?? current;
-		const text = await boundedText(response, MAX_RESPONSE_BYTES);
+		const text = response.text;
 		let body: Record<string, unknown> = {};
 		try {
 			const parsed: unknown = text ? JSON.parse(text) : {};
@@ -265,13 +265,20 @@ function httpsOrigin(value: unknown): string | undefined {
 	return parsed.pathname === "/" && !parsed.search ? parsed.origin : undefined;
 }
 
-/** A request to another host: `https` only, no redirects, bounded in time. */
-async function bounded(fetcher: Fetcher, url: string, init: RequestInit = {}): Promise<Response> {
+/**
+ * A request to another host: `https` only, no redirects, its answer read
+ * whole (at most `MAX_RESPONSE_BYTES`, else `text` is undefined) within
+ * `FETCH_TIMEOUT_MS`, the body's bytes included, so a host that answers
+ * slowly can't hold the sign-in open.
+ */
+async function bounded(fetcher: Fetcher, url: string, init: RequestInit = {}): Promise<{ status: number; ok: boolean; headers: Headers; text: string | undefined }> {
 	if (!httpsUrl(url)) throw new BlueskyError("That account's server isn't on a public https address");
 	const deadline = new AbortController();
 	const timer = setTimeout(() => deadline.abort(), FETCH_TIMEOUT_MS);
 	try {
-		return await fetcher(url, { ...init, redirect: "manual", signal: deadline.signal });
+		const response = await fetcher(url, { ...init, redirect: "manual", signal: deadline.signal });
+		// An error's body too: a token endpoint's says what it wants (`use_dpop_nonce`).
+		return { status: response.status, ok: response.ok, headers: response.headers, text: await boundedText(response, MAX_RESPONSE_BYTES) };
 	} catch {
 		throw new BlueskyError("Couldn't reach that account's server");
 	} finally {
@@ -281,13 +288,9 @@ async function bounded(fetcher: Fetcher, url: string, init: RequestInit = {}): P
 
 async function text_(fetcher: Fetcher, url: string, headers: Record<string, string> = {}): Promise<string> {
 	const response = await bounded(fetcher, url, { headers });
-	if (!response.ok) {
-		await response.body?.cancel().catch(() => {});
-		throw new BlueskyError("Couldn't find that account");
-	}
-	const text = await boundedText(response, MAX_RESPONSE_BYTES);
-	if (text === undefined) throw new BlueskyError("That account's server answered with too much");
-	return text;
+	if (!response.ok) throw new BlueskyError("Couldn't find that account");
+	if (response.text === undefined) throw new BlueskyError("That account's server answered with too much");
+	return response.text;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

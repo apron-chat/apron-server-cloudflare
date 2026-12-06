@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { checksumAddress, parseAddress, parseChainId, shortAddress, siweMessage, wellFormedSignature } from '../src/ethereum';
-import { blueskyClient, blueskyClientMetadata, parseAccountInput } from '../src/atproto';
+import { describe, expect, it, vi } from 'vitest';
+import { checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, siweMessage, wellFormedSignature } from '../src/ethereum';
+import { blueskyClient, blueskyClientMetadata, BlueskyError, parseAccountInput, resolveHandle } from '../src/atproto';
 import { externalCredentialId, externalSubject, isExternalCredentialId } from '../src/domain';
 import { externalUserId, issuableShape } from '../src/user-ids';
 
@@ -81,5 +81,64 @@ describe('a sign-in\'s own name as a user_id', () => {
 		expect(issuableShape('alice.bsky.social')).toBe(true);
 		expect(issuableShape('vitalik.eth')).toBe(true);
 		expect(issuableShape('alice.')).toBe(false);
+	});
+});
+
+describe('Bluesky requests to other hosts', () => {
+	it('give up on a host that sends its headers and then stalls, within the deadline', async () => {
+		vi.useFakeTimers();
+		try {
+			let reads = 0;
+			// Headers at once, then a body that never ends, until the request is aborted.
+			const stalls = async (_url: string, init?: RequestInit) => new Response(new ReadableStream({
+				start(controller) {
+					reads++;
+					init?.signal?.addEventListener('abort', () => controller.error(new DOMException('aborted', 'AbortError')));
+				},
+			}), { status: 200 });
+			const outcome = resolveHandle('alice.example.com', stalls as unknown as typeof fetch).then(() => 'resolved', (error: unknown) => error instanceof BlueskyError ? 'gave up' : String(error));
+			// DNS over HTTPS, then the handle's own host: each given 5 seconds, body included.
+			await vi.advanceTimersByTimeAsync(5_000);
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(await outcome).toBe('gave up');
+			expect(reads).toBe(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
+
+describe('ENS lookups', () => {
+	it('give up after their deadline, however far they got', async () => {
+		const never = () => new Promise<Response>(() => {});
+		const client = ethereumClient('https://rpc.example.com/', never as unknown as typeof fetch);
+		expect(await ensName(client, '0x' + '11'.repeat(20), 20)).toBeUndefined();
+	});
+
+	it('try at most 3 gateways a lookup, and 8 gateway requests a sign-in', async () => {
+		const asked: string[] = [];
+		const failing = async (url: string) => {
+			asked.push(url);
+			return new Response('nope', { status: 500 });
+		};
+		const client = ethereumClient('https://rpc.example.com/', failing as unknown as typeof fetch);
+		const request = client.ccipRead && client.ccipRead.request;
+		if (!request) throw new Error('no CCIP-Read handler');
+		const urls = Array.from({ length: 10 }, (_, i) => `https://gw${i}.example.com/{sender}/{data}.json`);
+		const lookup = () => request({ data: '0x12', sender: '0x' + '22'.repeat(20) as `0x${string}`, urls });
+		await expect(lookup()).rejects.toThrow();
+		expect(asked).toHaveLength(3);
+		await expect(lookup()).rejects.toThrow();
+		await expect(lookup()).rejects.toThrow();
+		expect(asked).toHaveLength(8);
+		await expect(lookup()).rejects.toThrow();
+		expect(asked).toHaveLength(8);
+	});
+});
+
+describe('the SIWE statement', () => {
+	it('is one line whatever the server title holds', () => {
+		const message = siweMessage({ domain: 'chat.example.com', address: '0x' + '33'.repeat(20), statement: 'Sign in to A\u2028B\u2029C\nD.', uri: 'https://chat.example.com', chainId: 1, nonce: 'abcdefgh1234', issuedAt: new Date(0), expirationTime: new Date(600_000) });
+		expect(message).toContain('\n\nSign in to A B C D.\n\n');
 	});
 });

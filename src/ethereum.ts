@@ -31,6 +31,11 @@ const MAX_ENS_NAME_CHARS = 255;
 const REQUEST_TIMEOUT_MS = 5_000;
 /** The most of an answer read: RPC results and gateway answers here are small. */
 const MAX_RESPONSE_BYTES = 64 * 1024;
+/** An ENS lookup's gateway requests (CCIP-Read) for one sign-in, and the URLs of each lookup tried. */
+const MAX_GATEWAY_REQUESTS = 8;
+const MAX_GATEWAY_URLS = 3;
+/** How long a new account's ENS name is looked for, in all. */
+const ENS_NAME_DEADLINE_MS = 10_000;
 
 /** A viem client for Ethereum mainnet (`ethereumClient`). */
 export type EthereumClient = Client<CustomTransport, typeof mainnet>;
@@ -50,9 +55,13 @@ export interface SiweFields {
 	expirationTime: Date;
 }
 
-/** The EIP-4361 message for `fields`, exactly as the wallet shows and signs it. */
+/**
+ * The EIP-4361 message for `fields`, exactly as the wallet shows and signs it.
+ * The statement is one line: a line break in it (a server title's U+2028,
+ * say), which EIP-4361 doesn't allow, is a space.
+ */
 export function siweMessage(fields: SiweFields): string {
-	return createSiweMessage({ ...fields, address: getAddress(fields.address), version: "1" });
+	return createSiweMessage({ ...fields, statement: fields.statement.replace(/[\r\n\u2028\u2029]+/g, " "), address: getAddress(fields.address), version: "1" });
 }
 
 /** `value` as a lowercase address, or undefined. */
@@ -87,9 +96,13 @@ export function wellFormedSignature(signature: unknown): signature is Hex {
  * (AUTH_SIWE_ETH_RPC_URL) and whose ENS gateway requests (CCIP-Read, EIP-3668) go to
  * public `https` names only, each through `fetcher` with no redirects,
  * within 5 seconds and 64 KB. Without `rpcUrl`, every request fails, so only
- * what needs none works: a key's signature.
+ * what needs none works: a key's signature. A client is made for one
+ * sign-in: its gateway requests are `MAX_GATEWAY_REQUESTS` at most, the
+ * first `MAX_GATEWAY_URLS` URLs of each lookup, as a name's own resolver
+ * chooses the gateways (and how many lookups) and may be anyone's.
  */
 export function ethereumClient(rpcUrl: string | undefined, fetcher: Fetcher): EthereumClient {
+	let gatewayRequests = 0;
 	const transport = custom({
 		async request({ method, params }: { method: string; params?: unknown }) {
 			if (!rpcUrl) throw new Error("No Ethereum JSON-RPC endpoint is configured");
@@ -113,9 +126,10 @@ export function ethereumClient(rpcUrl: string | undefined, fetcher: Fetcher): Et
 		chain: mainnet, transport, batch: { multicall: false },
 		ccipRead: {
 			async request({ data, sender, urls }) {
-				for (const url of urls) {
+				for (const url of urls.slice(0, MAX_GATEWAY_URLS)) {
 					const target = publicHttpsUrl(url.replace("{sender}", sender.toLowerCase()).replace("{data}", data));
 					if (!target) continue;
+					if (++gatewayRequests > MAX_GATEWAY_REQUESTS) throw new Error("Too many ENS gateway requests");
 					const get = url.includes("{data}");
 					try {
 						const text = await boundedRequest(fetcher, target, get ? { method: "GET" } : {
@@ -153,15 +167,28 @@ export async function siweSignatureValid(client: EthereumClient, input: { messag
 /**
  * The primary ENS name of `address`, which ENS's Universal Resolver returns
  * only where it resolves back to the address, if it is already normalized
- * (ENSIP-15), as a name shown to people should be; else undefined.
+ * (ENSIP-15), as a name shown to people should be; else undefined, and
+ * undefined after `ENS_NAME_DEADLINE_MS` however far it got: a name is a
+ * suggestion, never worth holding a sign-in for.
  */
-export async function ensName(client: EthereumClient, address: string): Promise<string | undefined> {
+export async function ensName(client: EthereumClient, address: string, deadlineMs = ENS_NAME_DEADLINE_MS): Promise<string | undefined> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const late = new Promise<undefined>((resolve) => {
+		timer = setTimeout(() => resolve(undefined), deadlineMs);
+	});
+	const lookup = (async () => {
+		try {
+			const name = await getEnsName(client, { address: getAddress(address.toLowerCase()) });
+			if (!name || name.length > MAX_ENS_NAME_CHARS || normalize(name) !== name) return undefined;
+			return name;
+		} catch {
+			return undefined;
+		}
+	})();
 	try {
-		const name = await getEnsName(client, { address: getAddress(address.toLowerCase()) });
-		if (!name || name.length > MAX_ENS_NAME_CHARS || normalize(name) !== name) return undefined;
-		return name;
-	} catch {
-		return undefined;
+		return await Promise.race([lookup, late]);
+	} finally {
+		clearTimeout(timer);
 	}
 }
 

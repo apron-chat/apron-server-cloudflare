@@ -630,7 +630,7 @@ anywhere.
 
 The RP ID is `server.apron.chat`, the server's own host. Passkeys made
 before for `apron.chat` still sign in on the passkey page (`AUTH_PASSKEY_LEGACY_RP_ID`,
-[Moving `AUTH_PASSKEY_RP_ID`](#moving-rp_id)).
+[Moving `AUTH_PASSKEY_RP_ID`](#moving-auth_passkey_rp_id)).
 Guest connections accept every origin, including localhost, LAN frontends,
 local files (opaque origins), and clients without Origin. Passkey
 verification allows only the exact `https://web.apron.chat` origin.
