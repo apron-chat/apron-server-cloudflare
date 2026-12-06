@@ -51,6 +51,8 @@ export function sqliteCredentials(sqlite: SqliteStore): Credentials {
     add: (input) => sqlite.addCredential(input),
     ensureHandle: (userId, candidate, now) => sqlite.ensureUserHandle(userId, candidate, now),
     passkeys: (userId, now) => sqlite.passkeys(userId, now),
+    externalSignIns: (userId, now) => sqlite.externalSignIns(userId, now),
+    externalOwner: (credentialId) => sqlite.externalOwner(credentialId),
     removePasskey: (input) => sqlite.removePasskey(input),
     resetAuth: (input) => sqlite.resetAuth(input),
     idsForUser: (userId) => sqlite.credentialIdsForUser(userId),

@@ -505,6 +505,18 @@ on a signed-in connection answers `you` for the same account and is
 `denied` for another; on a guest connection, it may only create a new
 account (`external` never signs in to another account).
 
+`SIWE_SIGN_IN=true` and `BLUESKY_SIGN_IN=true` add "Continue with Ethereum"
+and "Continue with Bluesky" to that page. Ethereum signs a Sign-In with
+Ethereum message (EIP-4361) with the browser's wallet; the account is its
+address. Bluesky sends the person to their own account's sign-in server
+(AT Protocol OAuth); the account is its DID. Someone new is asked the name
+others will see, filled in with the address's ENS name (where `ETH_RPC_URL`
+can find one) or the Bluesky handle, before the account is made. Someone
+signed in can add either to their account from the same page ("Add a
+sign-in"), and an account's sign-ins count toward the 8 it may hold. Neither
+proves one human per account. See [the specification](../SPEC.md), section
+5, Passkey page.
+
 Guests only read unless the deployment sets `GUEST_POSTING=true` (a guest's
 own `you` says which, with `ext.permissions` `{"write": false}`): they can list rooms, read any room's
 history without joining it, and run `/help`, and stay in `general`, where

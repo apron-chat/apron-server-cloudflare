@@ -228,7 +228,7 @@ export interface Accounts {
 
 /** Passkeys: the WebAuthn credentials and user handles identities sign in with. */
 export interface Credentials {
-  /** A passkey by credential ID, or null. */
+  /** A passkey by credential ID, or null: never an external sign-in, which WebAuthn must not match. */
   get(credentialId: string): StoredCredential | null;
   /**
    * Adds a passkey to a registered identity that is signed in (§4.10): a
@@ -248,8 +248,16 @@ export interface Credentials {
    * write at most.
    */
   ensureHandle(userId: string, candidate: string, now?: number): string | null;
-  /** An identity's passkeys, oldest first: at most MAX_PASSKEYS_PER_USER, for `/passkeys`. */
+  /** An identity's passkeys, oldest first: at most MAX_PASSKEYS_PER_USER, for `/passkeys`. Never its external sign-ins. */
   passkeys(userId: string, now?: number): Array<{ credentialId: string; createdMs: number; usedMs: number }>;
+  /**
+   * An identity's external sign-ins (StoredCredential.external: Ethereum
+   * addresses and AT Protocol accounts), oldest first, for `/passkeys`. They
+   * share MAX_PASSKEYS_PER_USER with its passkeys.
+   */
+  externalSignIns(userId: string, now?: number): Array<{ credentialId: string; createdMs: number; usedMs: number }>;
+  /** The account an external sign-in belongs to, by its credential ID (externalCredentialId), or null. */
+  externalOwner(credentialId: string): string | null;
   /**
    * Removes one of an identity's passkeys, for `/passkeys remove`. Not the
    * last one, which would leave a passkey user no way back in once their

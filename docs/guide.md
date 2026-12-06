@@ -26,7 +26,9 @@ It speaks protocol 9 and advertises:
 - `status` and push when VAPID keys are set;
 - `external` and `ext:oauth` (its token endpoint, which takes a public
   client's `client_id` in the form or with HTTP Basic and an empty password,
-  and its metadata) with `EXTERNAL_SIGN_IN`, on the passkey page's host.
+  and its metadata) with `EXTERNAL_SIGN_IN`, on the passkey page's host;
+  its sign-in page also offers Ethereum (`SIWE_SIGN_IN`) and Bluesky
+  (`BLUESKY_SIGN_IN`) where those are on.
 
 See [authentication and policy](policy.md) and [the implementation
 specification](../SPEC.md).
@@ -581,7 +583,9 @@ differs from production in:
   client, `web.apron.chat` included, signs in through the
   [passkey page](policy.md#passkey-page) on the Preview's host, which warns
   that the host has not verified the app. `EXTERNAL_SIGN_IN` is on too, so
-  Previews exercise the `external` scheme, which production leaves off.
+  Previews exercise the `external` scheme, which production leaves off, with
+  `SIWE_SIGN_IN` and `BLUESKY_SIGN_IN`: Ethereum wallets that sign with a key
+  (no `ETH_RPC_URL`, so no ENS names or contract wallets) and Bluesky.
   `SIGNAL_UNKNOWN_PASSKEYS` is off, as everywhere by default (WebKit can
   delete other accounts' passkeys with it; see
   [configuration](configuration.md)), and set off explicitly: every Preview

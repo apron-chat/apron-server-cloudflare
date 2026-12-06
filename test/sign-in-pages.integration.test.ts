@@ -580,10 +580,13 @@ it('offers external with EXTERNAL_SIGN_IN: metadata, /oauth/authorize with a pas
 		expect(shown.status).toBe(200);
 		expect(shown.headers.get('X-Frame-Options')).toBe('DENY');
 		const html = await shown.text();
-		// The same one screen as the passkey page, with "Create an account" running a new passkey from it.
+		// The same first screen as the passkey page, with "Create an account" asking a name before a new passkey.
 		expect(html).toContain('<h1>Sign in to Apron Demo on an app on this device (com.example.myapp)?</h1>');
 		expect(html).toContain('<button type="button" class="primary" data-passkey>Continue with passkey</button><button type="button" data-cancel>Cancel</button>');
-		expect(html).toContain('New here? <button type="button" class="link" data-passkey="register">Create an account</button>');
+		expect(html).toContain('New here? <button type="button" class="link" data-screen="register">Create an account</button>');
+		expect(html).toContain('<input id="register-name" type="text" autocomplete="nickname" maxlength="80">');
+		// Without SIWE_SIGN_IN or BLUESKY_SIGN_IN, passkeys only.
+		for (const other of ['<button type="button" data-ethereum>', '<button type="button" data-bluesky>']) expect(html).not.toContain(other);
 		expect(html.match(/<h1>/g)).toHaveLength(1);
 		for (const gone of ['Allow access', '>Allow<', 'Not you?', 'Already have an account?']) expect(html).not.toContain(gone);
 		const passkey = await softPasskey(ORIGIN);

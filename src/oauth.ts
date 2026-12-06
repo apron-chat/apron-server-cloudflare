@@ -29,6 +29,13 @@ export const METADATA_PATH = "/.well-known/oauth-authorization-server";
 /** The page script's own requests: begin and finish a ceremony on the page. */
 export const PAGE_BEGIN_PATH = "/passkey/begin";
 export const PAGE_FINISH_PATH = "/passkey/finish";
+/** `/oauth/authorize`'s script's requests for its other sign-ins (src/ethereum.ts, src/atproto.ts), and a new account's name for one. */
+export const ETHEREUM_BEGIN_PATH = "/oauth/ethereum/begin";
+export const ETHEREUM_FINISH_PATH = "/oauth/ethereum/finish";
+export const BLUESKY_BEGIN_PATH = "/oauth/bluesky/begin";
+export const CREATE_ACCOUNT_PATH = "/oauth/create";
+/** How long a new account's name may wait on the page, from the sign-in that found no account. */
+export const NEW_ACCOUNT_TTL_MS = 15 * 60_000;
 /**
  * How long a sign-in page's ceremony lasts on the server. The page begins
  * one as it shows, before the tap, and the browser's `timeout` only starts
@@ -222,6 +229,20 @@ export function parsePasskeyPageRequest(query: URLSearchParams, origin: string):
 	if (request !== undefined && (!REQUEST_HANDLE_PATTERN.test(request) || name !== undefined)) return { ok: false, error: "This link to add a passkey is not valid. Start again from the app." };
 	if (name !== undefined && (name.trim().length === 0 || name.length > MAX_NAME_CHARS)) return { ok: false, error: "The name for the new account is not valid." };
 	return { ok: true, value: { ...parsed.value, action, ...(name !== undefined ? { name: name.trim() } : {}), ...(request !== undefined ? { request } : {}) } };
+}
+
+/**
+ * `/oauth/authorize`'s request: the client's part, and `request`, an
+ * addition's handle, which begin puts in `external.url` on a signed-in
+ * connection (protocol §4.12.4: the sign-in is added to that account).
+ */
+export function parseAuthorizePageRequest(query: URLSearchParams, origin: string): Parsed<AuthorizationRequest & { request?: string }> {
+	const parsed = parseAuthorizationRequest(query, origin);
+	if (!parsed.ok) return parsed;
+	const request = single(query, "request");
+	if (request === null) return { ok: false, error: "The sign-in request repeats a parameter." };
+	if (request !== undefined && !REQUEST_HANDLE_PATTERN.test(request)) return { ok: false, error: "This link to add a sign-in is not valid. Start again from the app." };
+	return { ok: true, value: { ...parsed.value, ...(request !== undefined ? { request } : {}) } };
 }
 
 /**

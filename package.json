@@ -25,6 +25,8 @@
 	},
 	"dependencies": {
 		"@apron/archive": "*",
+		"@noble/curves": "^2.4.0",
+		"@noble/hashes": "^2.4.0",
 		"@simplewebauthn/server": "^14.0.0"
 	},
 	"devDependencies": {

@@ -17,6 +17,45 @@ export interface StoredCredential {
 	deviceType?: string;
 	backedUp?: boolean;
 	transports?: string[];
+	/**
+	 * Set for a sign-in on the `/oauth/authorize` page that is not a passkey
+	 * (externalCredentialId): kept in the passkeys' table so that a rename,
+	 * `/purge`, `/invite-reset`, idle pruning and a reset's carry treat it as
+	 * they treat a passkey, but never offered to, or matched by, WebAuthn.
+	 */
+	external?: ExternalKind;
+}
+
+/** The sign-ins the `/oauth/authorize` page offers besides passkeys: Sign-In with Ethereum, and an AT Protocol (Bluesky) account. */
+export type ExternalKind = "ethereum" | "bluesky";
+/**
+ * Prefix of an external sign-in's credential ID (StoredCredential.external).
+ * WebAuthn credential IDs are base64url, which has no `:`, so the two never
+ * meet.
+ */
+export const EXTERNAL_CREDENTIAL_PREFIX = "ext:";
+/**
+ * The credential ID of an external sign-in: `ext:eth:` and the lowercase
+ * address for Ethereum, `ext:` and the DID for an AT Protocol account. An
+ * account is named by what its issuer assigns and never changes (protocol
+ * §4.12.4): the address, the DID; never an ENS name or a handle.
+ */
+export function externalCredentialId(kind: ExternalKind, subject: string): string {
+	return kind === "ethereum" ? `${EXTERNAL_CREDENTIAL_PREFIX}eth:${subject.toLowerCase()}` : `${EXTERNAL_CREDENTIAL_PREFIX}${subject}`;
+}
+
+/** Whether a credential ID is an external sign-in's, not a passkey's. */
+export function isExternalCredentialId(credentialId: string): boolean {
+	return credentialId.startsWith(EXTERNAL_CREDENTIAL_PREFIX);
+}
+
+/** An external sign-in's kind and subject (the address or the DID), from its credential ID. */
+export function externalSubject(credentialId: string): { kind: ExternalKind; subject: string } | undefined {
+	if (!isExternalCredentialId(credentialId)) return undefined;
+	const rest = credentialId.slice(EXTERNAL_CREDENTIAL_PREFIX.length);
+	if (rest.startsWith("eth:")) return { kind: "ethereum", subject: rest.slice(4) };
+	if (rest.startsWith("did:")) return { kind: "bluesky", subject: rest };
+	return undefined;
 }
 
 export interface StoredIdentity {

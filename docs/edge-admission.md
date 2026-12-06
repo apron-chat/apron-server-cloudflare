@@ -43,7 +43,12 @@ During an authorized deployment:
    /passkey`, and `POST` of `/passkey/begin` and `/passkey/finish`. With
    `EXTERNAL_SIGN_IN` it also lets through `GET /oauth/authorize`, `POST` and
    `OPTIONS` of `/oauth/token`, and `GET`, `HEAD` and `OPTIONS` of
-   `/.well-known/oauth-authorization-server`. With Previews, the same rule
+   `/.well-known/oauth-authorization-server`; with `SIWE_SIGN_IN` `POST` of
+   `/oauth/ethereum/begin` and `/oauth/ethereum/finish`, with
+   `BLUESKY_SIGN_IN` `POST` of `/oauth/bluesky/begin`, `GET` of
+   `/oauth/bluesky/callback` and `GET` and `HEAD` of
+   `/oauth/bluesky/client-metadata.json`, and with either `POST` of
+   `/oauth/create`. With Previews, the same rule
    covers the Preview hosts, each host with what its own configuration
    serves: production's `EXTERNAL_SIGN_IN` is off and the Previews' on, so
    only the Preview hosts let the `external` paths through, and the Preview

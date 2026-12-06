@@ -130,7 +130,18 @@ import {
 	type StoredIdentity,
 	MESSAGE_WAKE,
 	WAKE_SCOPES,
+	externalCredentialId,
+	externalSubject,
+	type ExternalKind,
 } from "./domain";
+import {
+	checksumAddress, contractSignatureValid, ensName, parseAddress, parseChainId, personalMessageHash, recoverAddress, rpcEthCall, shortAddress,
+	SIWE_TTL_MS, siweMessage, wellFormedSignature,
+} from "./ethereum";
+import {
+	BLUESKY_CALLBACK_PATH, BLUESKY_CLIENT_METADATA_PATH, BLUESKY_FLOW_TTL_MS, BlueskyError, blueskyClientMetadata, newDpopKey, parseAccountInput,
+	pushAuthorization, redeemAuthorization, resolveAccount, type Fetcher,
+} from "./atproto";
 import { arity, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, requiredUserId, roomIdArgs, stripMention, userIdArg, usageError, type InviteUses, type IssuableUserId, type PasskeyNumber, type RoomIdArg, type UserIdArg } from "./commands/args";
 import { noAuditSink, type AuditSink } from "./commands/audit";
 import { type AdminCapability, assertAdmin, assertRoles, type RoleCapability } from "./commands/capability";
@@ -138,6 +149,12 @@ import { commandList, defineCommands, dispatchCommand, helpText, type OfferedCom
 import {
 	authorizationServerMetadata,
 	AUTHORIZE_PATH,
+	BLUESKY_BEGIN_PATH,
+	CREATE_ACCOUNT_PATH,
+	ETHEREUM_BEGIN_PATH,
+	ETHEREUM_FINISH_PATH,
+	NEW_ACCOUNT_TTL_MS,
+	parseAuthorizePageRequest,
 	clientLabel,
 	CODE_TTL_MS,
 	METADATA_PATH,
@@ -160,7 +177,7 @@ import {
 	type PasskeyPageRequest,
 	type SignInPage,
 } from "./oauth";
-import { pageHeaders, renderErrorPage, renderSignInPage, type SignInPageView } from "./sign-in-page";
+import { pageHeaders, renderErrorPage, renderSignInPage, type NewAccountView, type SignInPageView } from "./sign-in-page";
 import { Deadline } from "./deadline";
 
 const OBJECT_NAME = "public-demo-v1";
@@ -207,6 +224,10 @@ const REQUEST_HANDLE_KEY_PREFIX = "signin-request:";
 const PENDING_CREDENTIAL_KEY_PREFIX = "signin-pending:";
 /** A page finish's answer, kept for a retry of it (`pageFinish`). */
 const PAGE_FINISHED_KEY_PREFIX = "signin-finished:";
+/** `/oauth/authorize`'s other sign-ins: a Sign-In with Ethereum message, under its challenge ID; a Bluesky sign-in, under its `state`; and a new account's name, under its ticket. */
+const ETHEREUM_KEY_PREFIX = "signin-eth:";
+const BLUESKY_KEY_PREFIX = "signin-bsky:";
+const NEW_ACCOUNT_KEY_PREFIX = "signin-new:";
 /**
  * How long a pending passkey outlasts its code: a redemption takes the code
  * before it writes the passkey, so the passkey is never unknown in between.
@@ -224,7 +245,7 @@ const SIGN_IN_EXPIRY_PREFIX = "signin-expiry:";
  * finish's sealed answer, kept for a code's lifetime) past a version
  * without them.
  */
-const SIGN_IN_RECORD_KEY = /^signin-(code|ceremony|request|pending|upgrade|finished):[0-9a-f]{64}$/;
+const SIGN_IN_RECORD_KEY = /^signin-(code|ceremony|request|pending|upgrade|finished|eth|bsky|new):[0-9a-f]{64}$/;
 /**
  * The path the entry Worker forwards the sign-in pages' requests to the
  * object on, with the route after it, and the header that carries the
@@ -1075,6 +1096,56 @@ interface StoredSignInCode extends AuthorizationRequest {
 	credentialId?: string;
 	register?: { name: string; userHandle: string; credential: StoredCredential };
 	adds?: boolean;
+	/**
+	 * `/oauth/authorize`'s other sign-ins: the Ethereum address or AT
+	 * Protocol DID it verified, which signs in to `userId` (`login`), is
+	 * added to it (`adds`), or creates it (`register`, named on the page).
+	 */
+	external?: { kind: ExternalKind; subject: string };
+	/** A new account whose name the person chose on the page: the redeeming `auth`'s `name` does not replace it. */
+	named?: boolean;
+	expiresMs: number;
+}
+
+/** Where `/oauth/authorize` was opened, for its other sign-ins: the client's request, the page's query, and an addition's account. */
+interface StoredAuthorizeContext {
+	request: AuthorizationRequest;
+	/** The page's query, to open it again where a sign-in comes back without one. */
+	query: string;
+	addsUserId?: string;
+}
+
+/** A Sign-In with Ethereum message, from the page's begin to its finish. */
+interface StoredEthereumSignIn extends StoredAuthorizeContext {
+	v: 1;
+	/** The lowercase address the message names. */
+	address: string;
+	chainId: number;
+	message: string;
+	expiresMs: number;
+}
+
+/** A Bluesky sign-in, from the page's begin to the callback: what redeems its code at the account's server. */
+interface StoredBlueskySignIn extends StoredAuthorizeContext {
+	v: 1;
+	did: string;
+	handle?: string;
+	issuer: string;
+	tokenEndpoint: string;
+	clientId: string;
+	redirectUri: string;
+	codeVerifier: string;
+	/** This sign-in's DPoP key (a private JWK), used once more at the token endpoint. */
+	key: JsonWebKey;
+	nonce?: string;
+	expiresMs: number;
+}
+
+/** An external sign-in that found no account, until the page names the new one (`POST /oauth/create`). */
+interface StoredNewAccount extends StoredAuthorizeContext {
+	v: 1;
+	kind: ExternalKind;
+	subject: string;
 	expiresMs: number;
 }
 
@@ -1088,6 +1159,8 @@ interface StoredPageCeremony {
 	addsUserId?: string;
 	/** An upgrade's key: an addition after a sign-in with a passkey for LEGACY_RP_ID (src/legacy-passkeys.ts). */
 	upgrade?: string;
+	/** `/oauth/authorize`'s new account, named on the page. */
+	named?: boolean;
 	expiresMs: number;
 }
 
@@ -2873,7 +2946,20 @@ const SIGN_IN_ROUTES: ReadonlyMap<string, string> = new Map([
 	[PAGE_FINISH_PATH, "finish"],
 	[AUTHORIZE_PATH, "authorize"],
 	[TOKEN_PATH, "token"],
+	[ETHEREUM_BEGIN_PATH, "eth-begin"],
+	[ETHEREUM_FINISH_PATH, "eth-finish"],
+	[BLUESKY_BEGIN_PATH, "bsky-begin"],
+	[BLUESKY_CALLBACK_PATH, "bsky-callback"],
+	[BLUESKY_CLIENT_METADATA_PATH, "bsky-metadata"],
+	[CREATE_ACCOUNT_PATH, "create"],
 ]);
+/** The routes of `/oauth/authorize`'s other sign-ins, each behind its switch as well as EXTERNAL_SIGN_IN. */
+const ETHEREUM_ROUTES = new Set(["eth-begin", "eth-finish"]);
+const BLUESKY_ROUTES = new Set(["bsky-begin", "bsky-callback", "bsky-metadata"]);
+/** Routes that only `external` serves (EXTERNAL_SIGN_IN). */
+const EXTERNAL_ROUTES = new Set(["metadata", "authorize", "token", "create", ...ETHEREUM_ROUTES, ...BLUESKY_ROUTES]);
+/** The sign-in pages' routes that a browser opens, rather than the page's script posting to. */
+const PAGE_ROUTES = new Set(["passkey", "authorize", "bsky-callback"]);
 /** The most a sign-in page's `POST` may carry: a passkey's answer, or a token request, is far smaller. */
 const MAX_SIGN_IN_BODY_BYTES = 32 * 1024;
 
@@ -2897,7 +2983,14 @@ async function handleSignIn(request: Request, env: Env, url: URL): Promise<Respo
 	}
 	const origin = url.origin;
 	if (!config.passkeyPage || !pageOriginServes(origin, config.rpId)) return null;
-	if ((route === "metadata" || route === "authorize" || route === "token") && !config.externalSignIn) return null;
+	if (EXTERNAL_ROUTES.has(route) && !config.externalSignIn) return null;
+	if ((ETHEREUM_ROUTES.has(route) && !config.siweSignIn) || (BLUESKY_ROUTES.has(route) && !config.blueskySignIn)) return null;
+	// The Bluesky client's metadata document, which the account's sign-in server reads: from configuration, open to any origin.
+	if (route === "bsky-metadata") {
+		if (request.method !== "GET" && request.method !== "HEAD") return responseError(405, "Method not allowed");
+		const headers = new Headers({ "Content-Type": "application/json", "Cache-Control": "public, max-age=300", "Access-Control-Allow-Origin": "*", "X-Content-Type-Options": "nosniff" });
+		return new Response(request.method === "HEAD" ? null : JSON.stringify(blueskyClientMetadata(origin, config.server.title ?? config.rpName)), { headers });
+	}
 	// Open to any origin (`ext:oauth`): the metadata, and the token endpoint,
 	// whose clients may send their `client_id` with HTTP Basic.
 	if (request.method === "OPTIONS" && (route === "metadata" || route === "token")) {
@@ -2913,7 +3006,7 @@ async function handleSignIn(request: Request, env: Env, url: URL): Promise<Respo
 		headers.delete("Pragma");
 		return new Response(request.method === "HEAD" ? null : JSON.stringify(authorizationServerMetadata(origin)), { headers });
 	}
-	const method = route === "passkey" || route === "authorize" ? "GET" : "POST";
+	const method = PAGE_ROUTES.has(route) ? "GET" : "POST";
 	if (request.method !== method) return responseError(405, "Method not allowed");
 	let body: ArrayBuffer | undefined;
 	if (method === "POST") {
@@ -2931,7 +3024,8 @@ async function handleSignIn(request: Request, env: Env, url: URL): Promise<Respo
 	// A token request's client may authenticate with HTTP Basic (ApronDemoServer.tokenEndpoint).
 	const authorization = route === "token" ? request.headers.get("Authorization") : null;
 	if (authorization !== null) headers.set("Authorization", authorization);
-	const forwarded = new Request(`https://signin.internal${SIGN_IN_PATH}${route}${url.search}`, { method, headers, ...(body !== undefined ? { body } : {}) });
+	// `manual`: a page may answer with a redirect to the client (the Bluesky callback), which goes to the browser, not here.
+	const forwarded = new Request(`https://signin.internal${SIGN_IN_PATH}${route}${url.search}`, { method, headers, redirect: "manual", ...(body !== undefined ? { body } : {}) });
 	try {
 		return fromObject(await env.DEMO.getByName(OBJECT_NAME).fetch(forwarded));
 	} catch {
@@ -3056,6 +3150,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private readonly runtimeEnv: Env;
 	private readonly store: Store;
 	private readonly webAuthn: WebAuthnService;
+	/** Requests to other hosts for `/oauth/authorize`'s other sign-ins (an Ethereum RPC endpoint, Bluesky accounts' servers); tests stand in for it. */
+	private outboundFetch: Fetcher = (input, init) => fetch(input, init);
 	/** When this object woke, and LegacyPort.since once read: which passkeys are for LEGACY_RP_ID (src/legacy-passkeys.ts). */
 	private readonly wokeMs = nowMs();
 	private legacySince?: number;
@@ -4674,17 +4770,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async completePasskeySignIn(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame,
 		finished: { identity: { user_id: string; name?: string }; credential?: StoredCredential }, signIn: PasskeySignIn,
-		options: { adds: boolean; newAccount: boolean; origin?: string }): Promise<void> {
+		options: { adds: boolean; newAccount: boolean; origin?: string; added?: ExternalKind }): Promise<void> {
 		const latest = connectionAttachment(socket);
 		if (!latest || latest.closing || !openSocket(socket)) return;
 		if (options.adds) {
 			// The connection stays signed in as it was, now with one more passkey.
 			// The account's other connections are told, so an unexpected passkey
 			// can be spotted and removed with /passkeys.
+			const text = options.added
+				? `${options.added === "ethereum" ? "An Ethereum account" : "A Bluesky account"} was added to your account's sign-ins from another connection. If it wasn't you, see \`/passkeys\`.`
+				: "A passkey was added to your account from another connection. If it wasn't you, remove it with `/passkeys`.";
 			for (const peer of this.connectionsOf(finished.identity.user_id, socket)) {
-				this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: {
-					text: "A passkey was added to your account from another connection. If it wasn't you, remove it with `/passkeys`.", format: "markdown",
-				} } });
+				this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text, format: "markdown" } } });
 			}
 			this.reply(socket, request, { you: this.you(latest) });
 			this.releaseDeliveries(socket);
@@ -4840,6 +4937,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * passkey added to an addition's account.
 	 */
 	private async redeemPasskeyCode(code: StoredSignInCode, repository: CredentialRepository, ipKey: string, requestedName?: string): Promise<{ identity: { user_id: string; name?: string }; credential?: StoredCredential }> {
+		if (code.external) return await this.redeemExternalCode(code, code.external, repository, ipKey);
 		const gone = { name: "denied", message: "This passkey is no longer on the account" } satisfies ProtocolError;
 		if (code.action === "login") {
 			const credential = code.credentialId ? this.store.credentials.get(code.credentialId) : null;
@@ -4850,8 +4948,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const created = code.register;
 		if (!created) throw { name: "denied", message: "Sign-in code is invalid or expired" } satisfies ProtocolError;
-		// A new account takes the name its redeemer asks for, else the page's.
-		const name = code.adds ? created.name : requestedName ?? created.name;
+		// A new account takes the name its redeemer asks for, else the page's; a name chosen on the page stays.
+		const name = code.adds || code.named ? created.name : requestedName ?? created.name;
 		const userId = code.adds || (name === created.name && !this.store.accounts.idTaken(code.userId)) ? code.userId : candidateUserIdFor(name, (candidate) => this.store.accounts.idTaken(candidate));
 		const identity = await repository.registerCredential({
 			userId, name, userHandle: created.userHandle, credential: { ...created.credential, userId }, ipKey, now: nowMs(),
@@ -4861,14 +4959,51 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
+	 * What a code from one of `/oauth/authorize`'s other sign-ins does (an
+	 * Ethereum address, an AT Protocol DID): signs in to its account, if the
+	 * sign-in is still that account's; adds it to an addition's account; or
+	 * creates the account, under the name chosen on the page (a `user_id`
+	 * from it, or a new one if that was taken since). The sign-in is stored
+	 * as a credential (StoredCredential.external), with a WebAuthn user handle
+	 * for its sessions as a passkey account has.
+	 */
+	private async redeemExternalCode(code: StoredSignInCode, external: { kind: ExternalKind; subject: string }, repository: CredentialRepository, ipKey: string): Promise<{ identity: { user_id: string; name?: string } }> {
+		const credentialId = externalCredentialId(external.kind, external.subject);
+		if (code.action === "login") {
+			const gone = { name: "denied", message: "This sign-in is no longer on the account" } satisfies ProtocolError;
+			if (this.store.credentials.externalOwner(credentialId) !== code.userId) throw gone;
+			const identity = await repository.getIdentity!(code.userId);
+			if (!identity) throw gone;
+			// When it was last used, as a passkey's sign-in records (idle accounts are pruned by it).
+			this.store.credentials.updateCounter(credentialId, 0);
+			return { identity };
+		}
+		const credential: StoredCredential = { credentialId, userId: code.userId, publicKey: "", counter: 0, external: external.kind };
+		if (code.adds) {
+			const handle = this.store.accounts.get(code.userId)?.userHandle || this.store.credentials.ensureHandle(code.userId, bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16))), nowMs());
+			if (!handle) throw { name: "denied", message: "Your account changed; reconnect and try again" } satisfies ProtocolError;
+			const identity = await repository.registerCredential({ userId: code.userId, name: "", userHandle: handle, credential, ipKey, now: nowMs(), adds: true });
+			return { identity };
+		}
+		const created = code.register;
+		if (!created) throw { name: "denied", message: "Sign-in code is invalid or expired" } satisfies ProtocolError;
+		const userId = !this.store.accounts.idTaken(code.userId) ? code.userId : candidateUserIdFor(created.name, (candidate) => this.store.accounts.idTaken(candidate));
+		const identity = await repository.registerCredential({
+			userId, name: created.name, userHandle: created.userHandle, credential: { ...credential, userId }, ipKey, now: nowMs(),
+		});
+		return { identity };
+	}
+
+	/**
 	 * `external` (protocol §4.12), with this server as its own authorization
-	 * server: a begin returns `/oauth/authorize`; a `code` from that page signs
-	 * in, or on a signed-in connection adds the identity, which here is the
-	 * account itself, so it answers `you` only for the same account. An
-	 * identity that belongs to another account is `denied`, guests' included:
-	 * `external` never signs in to another account (§4.12.4), and that code
-	 * is kept for a connection that can take it. A new account is named by
-	 * the request's `name` (§3.2), else by the page.
+	 * server: a begin returns `/oauth/authorize`, and on a signed-in
+	 * connection, with an addition's `request` handle for its account; a
+	 * `code` from that page signs in, or on a signed-in connection adds the
+	 * page's sign-in to the account (§4.12.4), or answers `you` for one the
+	 * account already has. A sign-in that belongs to another account is
+	 * `denied`, guests' included: `external` never signs in to another
+	 * account, and that code is kept for a connection that can take it. A new
+	 * account is named on the page, else by the request's `name` (§3.2).
 	 */
 	private async handleExternal(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
 		const origin = this.externalOrigin(attachment);
@@ -4877,7 +5012,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// This server's own access tokens are Apron tokens, for `token` (ext:oauth).
 		if (params.token !== undefined) throw { name: "denied", message: "Sign in with this server's tokens through the token scheme" } satisfies ProtocolError;
 		if (params.code === undefined) {
-			this.reply(socket, request, { external: { url: pageUrl(origin, AUTHORIZE_PATH) } });
+			// Signed in: the page adds a sign-in to this account, which a handle names (as the passkey page's addition does).
+			const stored = attachment.tier === "registered" && attachment.userId ? this.store.accounts.get(attachment.userId) : null;
+			const adds = stored && stored.userId !== ADMIN_USER_ID && !(stored.roles ?? []).includes("bot") && !isBotId(stored.userId);
+			const handle = adds ? await this.createRequestHandle(stored.userId, stored.userHandle || undefined, nowMs()) : undefined;
+			if (handle) await this.rescheduleAlarm();
+			this.reply(socket, request, { external: { url: pageUrl(origin, AUTHORIZE_PATH, handle ? { request: handle } : {}) } });
 			return;
 		}
 		// A new account's name (§3.2), checked before the code is used up.
@@ -4886,12 +5026,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// A code this connection cannot take is refused before it is used up,
 		// so a new account's code still works on a new connection.
 		const code = await this.takeSignInCode(params, "authorize", origin, (record) => {
+			// An addition's code works only on its account's connections, as the passkey page's does.
+			if (record.adds && !(attachment.tier === "registered" && record.userId === attachment.userId)) {
+				throw { name: "denied", message: "That sign-in is for another account's connection" } satisfies ProtocolError;
+			}
 			if (attachment.tier !== "registered" && attachment.tier !== "anonymous") return;
-			same = attachment.tier === "registered" && record.action === "login" && record.userId === attachment.userId &&
-				!!record.credentialId && this.store.credentials.get(record.credentialId)?.userId === record.userId;
+			same = attachment.tier === "registered" && record.action === "login" && record.userId === attachment.userId && (record.external
+				? this.store.credentials.externalOwner(externalCredentialId(record.external.kind, record.external.subject)) === record.userId
+				: !!record.credentialId && this.store.credentials.get(record.credentialId)?.userId === record.userId);
 			// A guest is not an account yet: a new account's code makes it one,
 			// as a passkey registration on a guest connection does (§4.10).
-			if (!same && !(attachment.tier === "anonymous" && record.action === "register")) {
+			if (!same && !record.adds && !(attachment.tier === "anonymous" && record.action === "register")) {
 				throw { name: "denied", message: "That sign-in belongs to another account; sign in on a new connection" } satisfies ProtocolError;
 			}
 		});
@@ -4902,7 +5047,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const signIn = this.passkeySignIn(socket, attachment);
 		this.holdDeliveries(socket);
 		const finished = await this.redeemPasskeyCode(code, signIn.repository, attachment.ipKey, name);
-		await this.completePasskeySignIn(socket, attachment, request, finished, signIn, { adds: false, newAccount: code.action === "register" });
+		await this.completePasskeySignIn(socket, attachment, request, finished, signIn, {
+			adds: code.adds === true, newAccount: code.action === "register" && !code.adds, ...(code.external ? { added: code.external.kind } : {}),
+		});
 	}
 
 	/**
@@ -4915,11 +5062,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const ipKey = trustedIpKey(request);
 		if (!ipKey) return responseError(403, "Trusted client address unavailable");
 		const origin = request.headers.get(SERVER_ORIGIN_HEADER) ?? "";
-		const external = route === "authorize" || route === "token";
-		if (!this.pageServes(origin) || (external && !this.config.externalSignIn)) return responseError(404, "Not found");
+		if (!this.pageServes(origin) || (EXTERNAL_ROUTES.has(route) && !this.config.externalSignIn)) return responseError(404, "Not found");
+		if ((ETHEREUM_ROUTES.has(route) && !this.config.siweSignIn) || (BLUESKY_ROUTES.has(route) && !this.config.blueskySignIn)) return responseError(404, "Not found");
 		const nonce = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)));
 		try {
 			if (route === "passkey" || route === "authorize") return await this.signInPage(new URL(request.url).searchParams, route === "passkey" ? "passkey" : "authorize", origin, nonce);
+			if (route === "bsky-callback") return await this.blueskyCallback(new URL(request.url).searchParams, origin, ipKey, nonce);
 			if (route === "token") return await this.tokenEndpoint(request, origin, ipKey);
 			// The page's own requests come from the page: same origin, JSON.
 			if (request.headers.get("Origin") !== origin) return pageJson(403, { error: "This request must come from the sign-in page." });
@@ -4933,12 +5081,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			if (route === "begin") return await this.pageBegin(body, origin, ipKey);
 			if (route === "finish") return await this.pageFinish(body, origin, ipKey);
+			if (route === "eth-begin") return await this.ethereumBegin(body, origin, ipKey);
+			if (route === "eth-finish") return await this.ethereumFinish(body, origin, ipKey);
+			if (route === "bsky-begin") return await this.blueskyBegin(body, origin, ipKey);
+			if (route === "create") return await this.createAccount(body, origin, ipKey);
 			return responseError(404, "Not found");
 		} catch (error) {
 			const failure = error as { name?: string; code?: string; message?: string; retryAfterMs?: number };
 			const kind = failure instanceof StoreError ? failure.code : failure.name;
 			if (route === "token") return tokenError(kind === "retry_after" ? 429 : 400, kind === "retry_after" ? "slow_down" : "invalid_grant");
-			if (route === "passkey" || route === "authorize") return new Response(renderErrorPage("Try again later", "The server cannot take this sign-in right now.", nonce), { status: 503, headers: pageHeaders(nonce) });
+			if (PAGE_ROUTES.has(route)) return new Response(renderErrorPage("Try again later", "The server cannot take this sign-in right now.", nonce), { status: 503, headers: pageHeaders(nonce) });
 			if (kind === "retry_after") return pageJson(429, { error: "Too many attempts. Wait a minute, then try again." });
 			if (error instanceof AuthError) return pageJson(400, { error: "That passkey didn't work here. Try again, or use another passkey." });
 			return pageJson(kind === "denied" || kind === "invalid_params" || kind === "too_large" ? 400 : 503, {
@@ -4955,20 +5107,31 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async signInPage(query: URLSearchParams, page: SignInPage, origin: string, nonce: string): Promise<Response> {
 		const refuse = (message: string, title = "This sign-in link doesn't work") =>
 			new Response(renderErrorPage(title, message, nonce), { status: 400, headers: pageHeaders(nonce) });
-		const parsed = page === "passkey" ? parsePasskeyPageRequest(query, origin) : parseAuthorizationRequest(query, origin);
+		const parsed = page === "passkey" ? parsePasskeyPageRequest(query, origin) : parseAuthorizePageRequest(query, origin);
 		if (!parsed.ok) return refuse(parsed.error);
 		const value: PasskeyPageRequest = { action: "login", ...parsed.value };
 		let account: { userId: string; name: string } | undefined;
 		if (value.request) {
 			const found = await this.readRequestHandle(value.request, nowMs());
-			if (!found) return refuse("This link to add a passkey has expired. Start again from the app.", "This link has expired");
+			if (!found) return refuse(page === "passkey" ? "This link to add a passkey has expired. Start again from the app." : "This link to add a sign-in has expired. Start again from the app.", "This link has expired");
 			account = { userId: found.identity.userId, name: found.identity.name || found.identity.userId };
 		}
+		return this.renderPage(page, value, query.toString(), origin, nonce, { ...(account ? { account } : {}) });
+	}
+
+	/**
+	 * A sign-in page for a request already checked: the first screen, or on
+	 * `/oauth/authorize`, a new account's name (`create`) or a problem to
+	 * show (`notice`), as a Bluesky sign-in comes back with.
+	 */
+	private async renderPage(page: SignInPage, value: PasskeyPageRequest, query: string, origin: string, nonce: string,
+		extra: { account?: { userId: string; name: string }; create?: NewAccountView; notice?: string }): Promise<Response> {
+		const { account } = extra;
 		const redirect = redirectTarget(value.redirectUri)!;
 		const { who, client, where } = clientLabel(redirect);
 		const view: SignInPageView = {
 			page,
-			start: account ? "add" : value.action,
+			start: extra.create ? "create" : account ? "add" : value.action,
 			title: this.serverMetadata().title ?? this.config.rpName,
 			host: new URL(origin).host,
 			who, client, where,
@@ -4976,9 +5139,15 @@ export class ApronDemoServer extends DurableObject<Env> {
 			...(account ? { account } : {}),
 			// A sign-in screen that also finds passkeys for LEGACY_RP_ID (src/legacy-passkeys.ts), asking first
 			// for the RP ID the client's hints point to (`login_hint`, `rp_id_last`), where they do.
-			...(!account && value.action === "login" && this.config.legacyRpId ? { legacyRpId: this.config.legacyRpId, rpId: this.config.rpId, ...await this.firstOnPage(query, this.config.legacyRpId) } : {}),
-			query: query.toString(),
+			...(!account && value.action === "login" && this.config.legacyRpId ? { legacyRpId: this.config.legacyRpId, rpId: this.config.rpId, ...await this.firstOnPage(new URLSearchParams(query), this.config.legacyRpId) } : {}),
+			query,
 			deny: redirectWith(value.redirectUri, { error: "access_denied", state: value.state, iss: origin }),
+			...(page === "authorize" ? {
+				ways: { ethereum: this.config.siweSignIn, bluesky: this.config.blueskySignIn && origin.startsWith("https://") },
+				maxName: this.config.limits.maxNameCodePoints,
+			} : {}),
+			...(extra.create ? { create: extra.create } : {}),
+			...(extra.notice ? { notice: extra.notice } : {}),
 		};
 		return new Response(renderSignInPage(view, nonce), { headers: pageHeaders(nonce) });
 	}
@@ -5013,10 +5182,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const page = body.page === "authorize" && this.config.externalSignIn ? "authorize" : body.page === "passkey" ? "passkey" : undefined;
 		const query = typeof body.query === "string" && body.query.length <= 8_192 ? new URLSearchParams(body.query) : undefined;
 		if (!page || !query) return pageJson(400, { error: "The request was not understood." });
-		const parsed = page === "passkey" ? parsePasskeyPageRequest(query, origin) : parseAuthorizationRequest(query, origin);
+		const parsed = page === "passkey" ? parsePasskeyPageRequest(query, origin) : parseAuthorizePageRequest(query, origin);
 		if (!parsed.ok) return pageJson(400, { error: parsed.error });
-		// The passkey page's action is its link's; `/oauth/authorize` lets the person choose.
-		const chosen = page === "passkey" ? (parsed.value as PasskeyPageRequest).action : body.action === "register" ? "register" : "login";
+		// The passkey page's action is its link's; `/oauth/authorize` lets the person choose, except that an addition only adds.
+		const chosen = page === "passkey" ? (parsed.value as PasskeyPageRequest).action : body.action === "register" || parsed.value.request ? "register" : "login";
+		// `/oauth/authorize`'s new account, named on the page (its `register` screen).
+		if (page === "authorize" && chosen === "register" && !parsed.value.request && body.name !== undefined) {
+			const name = typeof body.name === "string" ? body.name.trim() : "";
+			if (!name || name.length > 256) return pageJson(400, { error: "Enter the name others will see." });
+			(parsed.value as PasskeyPageRequest).name = name;
+		}
 		// A sign-in with a passkey for LEGACY_RP_ID (`legacy`), or after one, a new passkey (`upgrade`): src/legacy-passkeys.ts.
 		const old = legacyBegin(body, this.config.legacyRpId, chosen, (parsed.value as PasskeyPageRequest).request !== undefined);
 		if (old === "refused") return pageJson(400, { error: "The request was not understood." });
@@ -5024,6 +5199,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const upgrade = old !== undefined && "upgrade" in old ? old.upgrade : undefined;
 		const action = upgrade ? "register" : chosen;
 		const value: PasskeyPageRequest = { ...parsed.value, action };
+		const named = page === "authorize" && value.name !== undefined;
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
 		if (value.name !== undefined && ([...value.name].length > maxNameCodePoints || utf8Bytes(value.name) > maxNameBytes)) {
 			return pageJson(400, { error: "The name for the new account is too long. Start again from the app with a shorter one." });
@@ -5059,6 +5235,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			request: { clientId: value.clientId, redirectUri: value.redirectUri, codeChallenge: value.codeChallenge, state: value.state, resource: value.resource },
 			...(adds ? { addsUserId: adds.userId } : {}),
 			...(upgradeKey ? { upgrade: upgradeKey } : {}),
+			...(named ? { named: true } : {}),
 			expiresMs: begun.challenge.expiresAt,
 		};
 		await this.putSignInRecord(PAGE_CEREMONY_KEY_PREFIX + await sha256Hex(begun.challenge.challengeId), ceremony);
@@ -5162,6 +5339,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			...(finished.credential ? { credentialId: finished.credential.credentialId } : {}),
 			...(created ? { register: { name: created.name, userHandle: created.userHandle, credential: created.credential } } : {}),
 			...(ceremony.addsUserId ? { adds: true } : {}),
+			...(ceremony.named && created ? { named: true } : {}),
 		};
 		// After a sign-in with a passkey for LEGACY_RP_ID, the page offers one for RP_ID
 		// first, and the code is issued when that ends (src/legacy-passkeys.ts).
@@ -5181,7 +5359,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const code = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const record: StoredSignInCode = { ...fields, expiresMs: nowMs() + CODE_TTL_MS };
 		// Before the code, so no code holds a passkey that is not marked pending.
-		if (record.register) {
+		if (record.register && !record.external) {
 			await this.putSignInRecord(PENDING_CREDENTIAL_KEY_PREFIX + await sha256Hex(record.register.credential.credentialId), {
 				v: 1, expiresMs: record.expiresMs + PENDING_CREDENTIAL_GRACE_MS,
 			} satisfies StoredPendingCredential);
@@ -5272,7 +5450,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const resource = form.getAll("resource");
 		if (resource.length > 1 || (resource.length === 1 && resource[0] !== origin)) return tokenError(400, "invalid_target");
 		this.store.admission.reserveAuthAttempt({ ipKey, now: nowMs() });
-		const code = await this.takeSignInCode(params, "authorize", origin);
+		// An addition's code adds to a signed-in connection's account (handleExternal), which a token request has none of.
+		const code = await this.takeSignInCode(params, "authorize", origin, (record) => {
+			if (record.adds) throw { name: "denied", message: "Sign-in code is invalid or expired" } satisfies ProtocolError;
+		});
 		let handle: string | undefined;
 		const repository: CredentialRepository = {
 			getCredential: (credentialId) => this.store.credentials.get(credentialId),
@@ -5293,6 +5474,227 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const token = await this.issueSession(finished.identity.user_id, undefined, nowMs(), handle);
 		await this.rescheduleAlarm();
 		return new Response(JSON.stringify({ access_token: token, token_type: "Bearer", expires_in: this.config.limits.sessionTtlSeconds }), { headers: tokenHeaders() });
+	}
+
+	// --- `/oauth/authorize`'s other sign-ins: Ethereum (src/ethereum.ts) and Bluesky (src/atproto.ts) ---
+
+	/**
+	 * Where the page's script was opened, from its query: the client's
+	 * request, checked again, and an addition's account from its `request`
+	 * handle. Charged as an `auth` attempt.
+	 */
+	private async authorizeContext(body: Record<string, unknown>, origin: string, ipKey: string): Promise<{ context: StoredAuthorizeContext } | { refused: Response }> {
+		const query = typeof body.query === "string" && body.query.length <= 8_192 ? new URLSearchParams(body.query) : undefined;
+		if (!query) return { refused: pageJson(400, { error: "The request was not understood." }) };
+		const parsed = parseAuthorizePageRequest(query, origin);
+		if (!parsed.ok) return { refused: pageJson(400, { error: parsed.error }) };
+		this.store.admission.reserveAuthAttempt({ ipKey, now: nowMs() });
+		const { request: handle, ...request } = parsed.value;
+		let addsUserId: string | undefined;
+		if (handle) {
+			const found = await this.readRequestHandle(handle, nowMs());
+			if (!found) return { refused: pageJson(400, { error: "This link to add a sign-in has expired. Start again from the app." }) };
+			addsUserId = found.identity.userId;
+		}
+		return { context: { request, query: query.toString(), ...(addsUserId ? { addsUserId } : {}) } };
+	}
+
+	/**
+	 * After an external sign-in is verified on the page: a code that signs in
+	 * to the account it belongs to; on an addition, one that adds it to that
+	 * account (or signs in, if it is that account's already); else a new
+	 * account's name to ask for, under a ticket (`POST /oauth/create`), with
+	 * the name `suggest` finds (an ENS name, a handle) where it fits the
+	 * server's name limits. A sign-in that belongs to another account is never
+	 * added to this one.
+	 */
+	private async externalSignedIn(context: StoredAuthorizeContext, who: { kind: ExternalKind; subject: string; label: string; suggest: () => Promise<string | undefined>; from: string }, origin: string): Promise<Record<string, unknown>> {
+		const external = { kind: who.kind, subject: who.subject };
+		const owner = this.store.credentials.externalOwner(externalCredentialId(who.kind, who.subject));
+		const fields = { v: 1 as const, page: "authorize" as const, ...context.request, external };
+		const what = who.kind === "ethereum" ? "Ethereum account" : "Bluesky account";
+		if (context.addsUserId) {
+			if (owner && owner !== context.addsUserId) return { error: `This ${what} already signs in to another account here. Sign in to that account instead, or use another.` };
+			if (!owner && this.store.credentials.idsForUser(context.addsUserId).length + this.store.credentials.externalSignIns(context.addsUserId).length >= MAX_PASSKEYS_PER_USER) {
+				return { error: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys and other sign-ins.` };
+			}
+			const redirect = await this.issuePageCode(owner ? { ...fields, action: "login", userId: owner } : { ...fields, action: "register", userId: context.addsUserId, adds: true }, origin);
+			await this.rescheduleAlarm();
+			return { redirect };
+		}
+		if (owner) {
+			const redirect = await this.issuePageCode({ ...fields, action: "login", userId: owner }, origin);
+			await this.rescheduleAlarm();
+			return { redirect };
+		}
+		const ticket = `nt_${bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)))}`;
+		await this.putSignInRecord(NEW_ACCOUNT_KEY_PREFIX + await sha256Hex(ticket), {
+			v: 1, ...context, kind: who.kind, subject: who.subject, expiresMs: nowMs() + NEW_ACCOUNT_TTL_MS,
+		} satisfies StoredNewAccount);
+		await this.rescheduleAlarm();
+		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
+		let name = "";
+		try {
+			const found = (await who.suggest())?.trim() ?? "";
+			if (found && [...found].length <= maxNameCodePoints && utf8Bytes(found) <= maxNameBytes) name = found;
+		} catch { /* no suggestion */ }
+		return { create: { ticket, kind: who.kind, label: who.label, name, ...(name ? { from: who.from } : {}) } satisfies NewAccountView };
+	}
+
+	/** `POST /oauth/create`: a new account for an external sign-in, under the name the person chose on the page; the code that creates it when the client redeems it. */
+	private async createAccount(body: Record<string, unknown>, origin: string, ipKey: string): Promise<Response> {
+		const ticket = typeof body.ticket === "string" && /^nt_[A-Za-z0-9_-]{43}$/.test(body.ticket) ? body.ticket : undefined;
+		if (!ticket) return pageJson(400, { error: "The request was not understood." });
+		const name = typeof body.name === "string" ? body.name.trim() : "";
+		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
+		if (!name) return pageJson(400, { error: "Enter the name others will see." });
+		if ([...name].length > maxNameCodePoints || utf8Bytes(name) > maxNameBytes) return pageJson(400, { error: `Names are at most ${maxNameCodePoints} characters. Choose a shorter one.` });
+		this.store.admission.reserveAuthAttempt({ ipKey, now: nowMs() });
+		const record = await this.takeSignInRecord<StoredNewAccount>(NEW_ACCOUNT_KEY_PREFIX + await sha256Hex(ticket));
+		if (record?.v !== 1 || !(record.expiresMs > nowMs()) || record.request.resource !== origin) return pageJson(400, { error: "This sign-in expired. Start again from the app." });
+		const credentialId = externalCredentialId(record.kind, record.subject);
+		if (this.store.credentials.externalOwner(credentialId)) return pageJson(400, { error: "An account was made for this sign-in meanwhile. Start again from the app to sign in to it." });
+		const userId = candidateUserIdFor(name, (candidate) => this.store.accounts.idTaken(candidate));
+		const userHandle = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)));
+		const redirect = await this.issuePageCode({
+			v: 1, page: "authorize", ...record.request, action: "register", userId,
+			register: { name, userHandle, credential: { credentialId, userId, publicKey: "", counter: 0, external: record.kind } },
+			external: { kind: record.kind, subject: record.subject }, named: true,
+		}, origin);
+		await this.rescheduleAlarm();
+		return pageJson(200, { redirect });
+	}
+
+	/**
+	 * `POST /oauth/ethereum/begin`: the Sign-In with Ethereum message (EIP-4361)
+	 * for the address the wallet shared, on its chain, for this server's
+	 * host, kept under a challenge ID until the signature comes back.
+	 */
+	private async ethereumBegin(body: Record<string, unknown>, origin: string, ipKey: string): Promise<Response> {
+		const address = parseAddress(body.address);
+		const chainId = parseChainId(body.chain_id);
+		if (!address) return pageJson(400, { error: "The wallet didn't share an address. Try again." });
+		if (!chainId) return pageJson(400, { error: "The wallet didn't say which network it's on. Try again." });
+		const found = await this.authorizeContext(body, origin, ipKey);
+		if ("refused" in found) return found.refused;
+		const now = nowMs();
+		const challengeId = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+		const message = siweMessage({
+			domain: new URL(origin).host, address: checksumAddress(address),
+			statement: `Sign in to ${this.serverMetadata().title ?? this.config.rpName}.`,
+			uri: origin, chainId, nonce: [...crypto.getRandomValues(new Uint8Array(12))].map((byte) => byte.toString(16).padStart(2, "0")).join(""),
+			issuedAt: new Date(now).toISOString(), expirationTime: new Date(now + SIWE_TTL_MS).toISOString(),
+		});
+		await this.putSignInRecord(ETHEREUM_KEY_PREFIX + await sha256Hex(challengeId), {
+			v: 1, ...found.context, address, chainId, message, expiresMs: now + SIWE_TTL_MS,
+		} satisfies StoredEthereumSignIn);
+		await this.rescheduleAlarm();
+		return pageJson(200, { challenge_id: challengeId, message });
+	}
+
+	/**
+	 * `POST /oauth/ethereum/finish`: the message's signature, used up once
+	 * tried. A key's signature (`personal_sign`) must recover the address; a
+	 * contract wallet's is asked of the contract (EIP-1271) on chain 1, where
+	 * ETH_RPC_URL reaches. A new account's name is the address's ENS name,
+	 * where it has one and ETH_RPC_URL can find it.
+	 */
+	private async ethereumFinish(body: Record<string, unknown>, origin: string, ipKey: string): Promise<Response> {
+		const challengeId = typeof body.challenge_id === "string" && /^[A-Za-z0-9_-]{43}$/.test(body.challenge_id) ? body.challenge_id : undefined;
+		if (!challengeId || !wellFormedSignature(body.signature)) return pageJson(400, { error: "The request was not understood." });
+		const signature = body.signature;
+		const now = nowMs();
+		this.store.admission.reserveAuthAttempt({ ipKey, now });
+		const record = await this.takeSignInRecord<StoredEthereumSignIn>(ETHEREUM_KEY_PREFIX + await sha256Hex(challengeId));
+		if (record?.v !== 1 || !(record.expiresMs > now) || record.request.resource !== origin) return pageJson(400, { error: "This sign-in expired. Try again." });
+		const hash = personalMessageHash(record.message);
+		const rpc = this.config.ethRpcUrl ? rpcEthCall(this.config.ethRpcUrl, this.outboundFetch as typeof fetch) : undefined;
+		let valid = recoverAddress(hash, signature) === record.address;
+		if (!valid && rpc && record.chainId === 1) valid = await contractSignatureValid(rpc, record.address, hash, signature);
+		if (!valid) return pageJson(400, { error: "That signature isn't from the address the wallet shared. Try again." });
+		return pageJson(200, await this.externalSignedIn(record, {
+			kind: "ethereum", subject: record.address, label: shortAddress(record.address), from: "your ENS name",
+			suggest: async () => rpc ? await ensName(rpc, record.address) : undefined,
+		}, origin));
+	}
+
+	/**
+	 * `POST /oauth/bluesky/begin`: the account a handle names, and its sign-in
+	 * server, which takes this server's request (PAR, PKCE, DPoP) and is where
+	 * the page goes next. Kept under the request's `state` until the callback.
+	 */
+	private async blueskyBegin(body: Record<string, unknown>, origin: string, ipKey: string): Promise<Response> {
+		if (!origin.startsWith("https://")) return pageJson(400, { error: "Bluesky sign-in needs this server on https." });
+		const input = parseAccountInput(body.handle);
+		if (!input) return pageJson(400, { error: "That isn't a handle. Enter one such as alice.bsky.social." });
+		const found = await this.authorizeContext(body, origin, ipKey);
+		if ("refused" in found) return found.refused;
+		const clientId = `${origin}${BLUESKY_CLIENT_METADATA_PATH}`;
+		const redirectUri = `${origin}${BLUESKY_CALLBACK_PATH}`;
+		const codeVerifier = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+		const codeChallenge = bytesToBase64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier))));
+		const state = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+		let account: Awaited<ReturnType<typeof resolveAccount>>;
+		let pushed: Awaited<ReturnType<typeof pushAuthorization>>;
+		const key = await newDpopKey();
+		try {
+			account = await resolveAccount(input, this.outboundFetch);
+			pushed = await pushAuthorization(this.outboundFetch, account, { clientId, redirectUri, state, codeChallenge, loginHint: account.handle ?? account.did, key });
+		} catch (error) {
+			if (error instanceof BlueskyError) return pageJson(400, { error: `${error.message}. Check the handle and try again.` });
+			throw error;
+		}
+		const now = nowMs();
+		await this.putSignInRecord(BLUESKY_KEY_PREFIX + await sha256Hex(state), {
+			v: 1, ...found.context, did: account.did, ...(account.handle ? { handle: account.handle } : {}), issuer: account.issuer, tokenEndpoint: account.tokenEndpoint,
+			clientId, redirectUri, codeVerifier, key, ...(pushed.nonce ? { nonce: pushed.nonce } : {}), expiresMs: now + BLUESKY_FLOW_TTL_MS,
+		} satisfies StoredBlueskySignIn);
+		await this.rescheduleAlarm();
+		return pageJson(200, { redirect: pushed.url });
+	}
+
+	/**
+	 * `GET /oauth/bluesky/callback`: the account's sign-in server sends the
+	 * person back with a code, which this server redeems there for the DID it
+	 * signed in, which must be the one the handle named. Then on to the client
+	 * with a code, or the page asks a new account's name (the handle, to
+	 * start with). Anything else opens the page again, saying what happened.
+	 */
+	private async blueskyCallback(query: URLSearchParams, origin: string, ipKey: string, nonce: string): Promise<Response> {
+		const refuse = (message: string) => new Response(renderErrorPage("This sign-in didn't finish", message, nonce), { status: 400, headers: pageHeaders(nonce) });
+		const state = query.getAll("state").length === 1 ? query.get("state")! : undefined;
+		if (!state || state.length > 128) return refuse("Bluesky sent you back without the sign-in it was for.");
+		const now = nowMs();
+		this.store.admission.reserveAuthAttempt({ ipKey, now });
+		const record = await this.takeSignInRecord<StoredBlueskySignIn>(BLUESKY_KEY_PREFIX + await sha256Hex(state));
+		if (record?.v !== 1 || !(record.expiresMs > now) || record.request.resource !== origin) return refuse("This sign-in expired.");
+		const account = record.addsUserId ? this.store.accounts.get(record.addsUserId) : undefined;
+		const again = (notice: string) => this.renderPage("authorize", { action: "login", ...record.request }, record.query, origin, nonce, {
+			notice, ...(account ? { account: { userId: account.userId, name: account.name || account.userId } } : {}),
+		});
+		const error = query.get("error");
+		if (error) return again(error === "access_denied" ? "Bluesky sign-in was cancelled." : "Bluesky couldn't sign you in. Try again.");
+		const code = query.getAll("code").length === 1 ? query.get("code")! : undefined;
+		if (!code || code.length > 2_048) return again("Bluesky sent you back without a sign-in. Try again.");
+		if (query.get("iss") !== record.issuer) return again("That answer didn't come from your account's sign-in server. Try again.");
+		let did: string;
+		try {
+			did = await redeemAuthorization(this.outboundFetch, {
+				tokenEndpoint: record.tokenEndpoint, clientId: record.clientId, redirectUri: record.redirectUri, code, codeVerifier: record.codeVerifier,
+				key: record.key, ...(record.nonce ? { nonce: record.nonce } : {}),
+			});
+		} catch (failure) {
+			if (failure instanceof BlueskyError) return again(`${failure.message}. Try again.`);
+			throw failure;
+		}
+		if (did !== record.did) return again("Bluesky signed in another account than the handle you entered. Try again.");
+		const result = await this.externalSignedIn(record, {
+			kind: "bluesky", subject: did, label: record.handle ? `@${record.handle}` : did, from: "your Bluesky handle",
+			suggest: async () => record.handle,
+		}, origin);
+		if (typeof result.redirect === "string") return new Response(null, { status: 303, headers: { Location: result.redirect, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+		if (result.create) return this.renderPage("authorize", { action: "login", ...record.request }, record.query, origin, nonce, { create: result.create as NewAccountView });
+		return again(String(result.error));
 	}
 
 	/** Drops expired sign-in records (codes, their pending passkeys, page ceremonies, addition handles) from their expiry index; whether a full batch was processed. */
@@ -10501,9 +10903,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const passkeys = this.store.credentials.passkeys(userId, nowMs());
 		const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 		if (args.remove === undefined) {
-			this.sendNotice(socket, roomId, passkeys.length
-				? ["Your passkeys:", ...passkeys.map((key, index) => `${index + 1}. \`${key.credentialId.slice(0, 8)}…\`, added ${day(key.createdMs)}, last used ${day(key.usedMs)}`)].join("\n")
-				: "Your account has no passkey. Register one while signed in to add it.");
+			// The account's other sign-ins (an Ethereum address, a Bluesky account), which `/oauth/authorize` adds.
+			const others = this.store.credentials.externalSignIns(userId, nowMs()).flatMap((entry) => {
+				const found = externalSubject(entry.credentialId);
+				if (!found) return [];
+				const what = found.kind === "ethereum" ? `Ethereum \`${checksumAddress(found.subject)}\`` : `Bluesky \`${found.subject}\``;
+				return [`- ${what}, added ${day(entry.createdMs)}, last used ${day(entry.usedMs)}`];
+			});
+			const lines = passkeys.length
+				? ["Your passkeys:", ...passkeys.map((key, index) => `${index + 1}. \`${key.credentialId.slice(0, 8)}…\`, added ${day(key.createdMs)}, last used ${day(key.usedMs)}`)]
+				: ["Your account has no passkey. Register one while signed in to add it."];
+			this.sendNotice(socket, roomId, [...lines, ...(others.length ? ["", "You also sign in with:", ...others] : [])].join("\n"));
 			this.reply(socket, request, {});
 			return;
 		}

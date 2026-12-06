@@ -222,8 +222,12 @@ RP_ID = "previews.apron.chat"
 RP_ORIGINS = "https://previews.apron.chat"
 ALLOWED_ORIGINS = "*"
 SIGNAL_UNKNOWN_PASSKEYS = "false"
-# Off in production; on here so Previews exercise external sign-in too.
+# Off in production; on here so Previews exercise external sign-in too,
+# with Ethereum (EOA wallets only: no ETH_RPC_URL, so no ENS names or
+# contract wallets) and Bluesky.
 EXTERNAL_SIGN_IN = "true"
+SIWE_SIGN_IN = "true"
+BLUESKY_SIGN_IN = "true"
 
 # ---- Server identity ----
 SERVER_TITLE = "Apron Demo (preview)"

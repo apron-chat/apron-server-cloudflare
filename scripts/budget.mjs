@@ -128,7 +128,11 @@ simple = { limit = ${admission.liveReadsPerLocationMinute}, period = ${admission
  * too: `GET` of `/passkey` and `POST` of its begin and finish, and with
  * `signIn.external` (`EXTERNAL_SIGN_IN`) `GET` of `/oauth/authorize`, the
  * token endpoint (`POST` and its preflight) and the authorization server
- * metadata (`GET`, `HEAD` and a preflight).
+ * metadata (`GET`, `HEAD` and a preflight); with `signIn.ethereum`
+ * (`SIWE_SIGN_IN`) `POST` of `/oauth/ethereum/begin` and `/finish`, with
+ * `signIn.bluesky` (`BLUESKY_SIGN_IN`) `POST` of `/oauth/bluesky/begin`,
+ * `GET` of its callback and `GET` and `HEAD` of its client metadata, and
+ * with either `POST` of `/oauth/create`, a new account's name.
  * With `webClient`, a web client's URL, a redirect rule sends a browser that
  * opens the server's address as a page (a `GET /` that is neither a WebSocket
  * handshake nor a connection status probe, which `apron_invalid_request`
@@ -258,7 +262,9 @@ function edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn }) {
 		(liveText ? ' and not (http.request.method in {"GET" "HEAD" "OPTIONS"} and starts_with(http.request.uri.path, "/live/"))' : '') +
 		(relatedOrigins ? ' and not (http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/.well-known/webauthn")' : '') +
 		(signIn ? ' and not (http.request.method eq "GET" and http.request.uri.path eq "/passkey") and not (http.request.method eq "POST" and http.request.uri.path in {"/passkey/begin" "/passkey/finish"})' : '') +
-		(signIn?.external ? ' and not (http.request.method eq "GET" and http.request.uri.path eq "/oauth/authorize") and not (http.request.method in {"POST" "OPTIONS"} and http.request.uri.path eq "/oauth/token") and not (http.request.method in {"GET" "HEAD" "OPTIONS"} and http.request.uri.path eq "/.well-known/oauth-authorization-server")' : '');
+		(signIn?.external ? ' and not (http.request.method eq "GET" and http.request.uri.path eq "/oauth/authorize") and not (http.request.method in {"POST" "OPTIONS"} and http.request.uri.path eq "/oauth/token") and not (http.request.method in {"GET" "HEAD" "OPTIONS"} and http.request.uri.path eq "/.well-known/oauth-authorization-server")' : '') +
+		(signIn?.external && (signIn.ethereum || signIn.bluesky) ? ` and not (http.request.method eq "POST" and http.request.uri.path in {${[...(signIn.ethereum ? ['"/oauth/ethereum/begin"', '"/oauth/ethereum/finish"'] : []), ...(signIn.bluesky ? ['"/oauth/bluesky/begin"'] : []), '"/oauth/create"'].join(' ')}})` : '') +
+		(signIn?.external && signIn.bluesky ? ' and not (http.request.method eq "GET" and http.request.uri.path eq "/oauth/bluesky/callback") and not (http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/oauth/bluesky/client-metadata.json")' : '');
 	const allowed = ['WebSocket handshakes', 'connection status probes', ...(mediaHostname ? ['upload writes'] : []), ...(liveText ? ['live text'] : []), ...(relatedOrigins ? ['passkey related origins'] : []), ...(signIn ? ['the passkey page'] : []), ...(signIn?.external ? ['external sign-in'] : [])];
 	return { writes, allowed };
 }
@@ -460,12 +466,14 @@ export function wranglerSwitch(source, name, fallback) {
 /**
  * The sign-in pages the Worker serves on `hostname` (src/index.ts,
  * handleSignIn): with the passkey page on, where the hostname is the RP ID
- * or under it; `external` too with EXTERNAL_SIGN_IN. Undefined for none.
+ * or under it; `external` too with EXTERNAL_SIGN_IN, and with it `ethereum`
+ * (SIWE_SIGN_IN) and `bluesky` (BLUESKY_SIGN_IN). Undefined for none.
  */
 export function signInPages(source, hostname) {
 	const rpId = relyingPartyId(source);
 	if (!rpId || !wranglerSwitch(source, 'PASSKEY_PAGE', true) || (hostname !== rpId && !hostname.endsWith(`.${rpId}`))) return undefined;
-	return { external: wranglerSwitch(source, 'EXTERNAL_SIGN_IN', false) };
+	const external = wranglerSwitch(source, 'EXTERNAL_SIGN_IN', false);
+	return { external, ethereum: external && wranglerSwitch(source, 'SIWE_SIGN_IN', false), bluesky: external && wranglerSwitch(source, 'BLUESKY_SIGN_IN', false) };
 }
 
 function main() {

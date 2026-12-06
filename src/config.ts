@@ -87,6 +87,26 @@ export interface RuntimeConfig {
 	 */
 	externalSignIn: boolean;
 	/**
+	 * Sign-In with Ethereum (EIP-4361) on `/oauth/authorize`, beside the
+	 * passkey: a browser wallet signs a message, and its address is the
+	 * account's sign-in. `SIWE_SIGN_IN`, default off; needs EXTERNAL_SIGN_IN.
+	 */
+	siweSignIn: boolean;
+	/**
+	 * An Ethereum mainnet JSON-RPC endpoint (`ETH_RPC_URL`, `https`), for a
+	 * new account's name from the address's ENS name, and for contract
+	 * wallets' signatures (EIP-1271) on chain 1. Unset, neither: wallets with
+	 * a key (EOAs) still sign in. Set it as a secret where its URL holds a key.
+	 */
+	ethRpcUrl?: string;
+	/**
+	 * Sign in with Bluesky, or any AT Protocol account, on `/oauth/authorize`
+	 * (AT Protocol OAuth, scope `atproto`): its DID is the account's sign-in.
+	 * `BLUESKY_SIGN_IN`, default off; needs EXTERNAL_SIGN_IN, and an `https`
+	 * host, as AT Protocol clients do.
+	 */
+	blueskySignIn: boolean;
+	/**
 	 * A fixed bearer token that signs in as the admin user
 	 * (`APRON_ADMIN_TOKEN`), who can run the admin commands. Set it as a
 	 * secret, never in source. Unset, no such token exists.
@@ -316,6 +336,9 @@ type EnvLike = {
 	PASSKEY_PAGE?: string;
 	SIGNAL_UNKNOWN_PASSKEYS?: string;
 	EXTERNAL_SIGN_IN?: string;
+	SIWE_SIGN_IN?: string;
+	ETH_RPC_URL?: string;
+	BLUESKY_SIGN_IN?: string;
 	LIVE_TEXT?: string;
 	TERMINAL_VIEWER_URL?: string;
 	ATTACK_PAUSE?: string;
@@ -704,6 +727,12 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	const signalUnknownPasskeys = parseSwitch(env.SIGNAL_UNKNOWN_PASSKEYS, "SIGNAL_UNKNOWN_PASSKEYS", false);
 	const externalSignIn = parseSwitch(env.EXTERNAL_SIGN_IN, "EXTERNAL_SIGN_IN", false);
 	if (externalSignIn && !passkeyPage) throw new ConfigError("EXTERNAL_SIGN_IN needs PASSKEY_PAGE, whose passkey ceremony its page runs");
+	const siweSignIn = parseSwitch(env.SIWE_SIGN_IN, "SIWE_SIGN_IN", false);
+	if (siweSignIn && !externalSignIn) throw new ConfigError("SIWE_SIGN_IN needs EXTERNAL_SIGN_IN, whose page offers it");
+	const blueskySignIn = parseSwitch(env.BLUESKY_SIGN_IN, "BLUESKY_SIGN_IN", false);
+	if (blueskySignIn && !externalSignIn) throw new ConfigError("BLUESKY_SIGN_IN needs EXTERNAL_SIGN_IN, whose page offers it");
+	const ethRpcUrl = env.ETH_RPC_URL === undefined || env.ETH_RPC_URL === "" ? undefined : String(env.ETH_RPC_URL);
+	if (ethRpcUrl !== undefined && !/^https:\/\/[^\s/]+(\/\S*)?$/.test(ethRpcUrl)) throw new ConfigError("ETH_RPC_URL must be an https URL");
 	const { legacyRpId, error: legacyRpIdError } = loadLegacyRpId(env.LEGACY_RP_ID, rpId, passkeyPage);
 	if (legacyRpIdError) throw new ConfigError(legacyRpIdError);
 	const serverHost = loadServerHost(env.PUBLIC_ORIGIN, rpId);
@@ -752,6 +781,9 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 		passkeyPage,
 		signalUnknownPasskeys,
 		externalSignIn,
+		siweSignIn,
+		...(ethRpcUrl !== undefined ? { ethRpcUrl } : {}),
+		blueskySignIn,
 		...(adminToken !== undefined ? { adminToken } : {}),
 		...(uploads ? { uploads } : {}),
 		...(liveText ? { liveText } : {}),
