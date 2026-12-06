@@ -954,15 +954,6 @@ const LINK_TOKENS_KEY_PREFIX = "remote-tokens:";
 const MAX_LINK_TOKENS = 16;
 
 /**
- * Whether a connection is signed in as a link (extension `ext:remote`):
- * its user's `ext.remote` names a server and no user, which the server
- * sets on links alone.
- */
-function isLinkConnection(attachment: ConnectionAttachment): boolean {
-	return attachment.tier === "registered" && isLinkUser({ ext: attachment.ext });
-}
-
-/**
  * Who a link's act-as request (extension `ext:remote`) runs as: the remote
  * user's identity, the link's `user_id`, and the remote user's `ext.remote`.
  */
@@ -3676,7 +3667,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const now = nowMs();
 		attachment.frameTimes = attachment.frameTimes.filter(time => time > now - 60_000);
 		// A link's frames are limited by its own bucket instead (chargeFrame), and only its latest are kept (ext:remote).
-		const link = this.remote !== undefined && isLinkConnection(attachment);
+		const link = this.remote !== undefined && this.isLinkConnection(attachment);
 		if (!link && attachment.frameTimes.length >= this.config.limits.framesPerConnectionMinute) {
 			this.closePolicy(socket, attachment, 1008, "Frame rate limit reached");
 			return Promise.resolve();
@@ -4471,7 +4462,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			} else {
 				const count = this.config.limits.frameLease;
 				// A link's frames go to its own bucket, at LINK_FRAMES_PER_MINUTE, in place of its IP's (ext:remote).
-				const link = this.remote && isLinkConnection(latest) && latest.userId ? { id: latest.userId, perMinute: LINK_FRAMES_PER_MINUTE } : undefined;
+				const link = this.remote && this.isLinkConnection(latest) && latest.userId ? { id: latest.userId, perMinute: LINK_FRAMES_PER_MINUTE } : undefined;
 				const reserve = () => this.store.admission.reserveFrames({ ipKey: attachment.ipKey, now, count, ...(link ? { link } : {}) });
 				// An admin's frames are charged but never refused, so `/status`
 				// still answers on a day whose budgets or frames are spent.
@@ -6382,7 +6373,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			identity,
 			...(actor ? { remote: { user: actor.remote, link: actor.link, ...(method === "message" ? { message: actor.remote } : {}) } } : {}),
 			// A link's own writes record it with its `remote` (ext:remote), as every user object of a link carries it.
-			...(!actor && this.remote && isLinkConnection(attachment) ? { remote: { user: { ...remoteOf(attachment) } } } : {}),
+			...(!actor && this.remote && this.isLinkConnection(attachment) ? { remote: { user: { ...remoteOf(attachment) } } } : {}),
 			...(older ? { olderReference: older } : {}),
 		};
 		let started = false;
@@ -10164,7 +10155,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			writeAttachment(socket, attachment);
 		} else {
 			// ext:remote hook: a link lists at least LINK_LISTINGS_PER_MINUTE, as its mirror checks its rooms on each connection.
-			const perMinute = this.remote && isLinkConnection(attachment) ? Math.max(LINK_LISTINGS_PER_MINUTE, this.config.limits.roomListRequestsPerUserMinute) : this.config.limits.roomListRequestsPerUserMinute;
+			const perMinute = this.remote && this.isLinkConnection(attachment) ? Math.max(LINK_LISTINGS_PER_MINUTE, this.config.limits.roomListRequestsPerUserMinute) : this.config.limits.roomListRequestsPerUserMinute;
 			const retry = this.throttleRetry(identity.user_id, "room_list", perMinute, now);
 			if (retry !== undefined) throw { name: "retry_after", message: "Room listing limited", data: { retry_after: retry, ...limitData("read") } } satisfies ProtocolError;
 			// Counted before the storage read, so a listing of an unknown room counts too.
@@ -12024,7 +12015,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async remoteRequest(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<boolean> {
 		const remote = this.remote!;
-		const server = attachment.tier === "registered" && isLinkConnection(attachment) ? remote.linkServer(attachment.userId) : undefined;
+		const server = attachment.tier === "registered" && this.isLinkConnection(attachment) ? remote.linkServer(attachment.userId) : undefined;
 		if (server !== undefined) {
 			if (request.method === "push_register" && request.params.kind === "webhook" && this.store.webhooks && this.webhookSigning) {
 				await this.handleLinkWebhook(this.store.webhooks, socket, attachment, request, server);
@@ -13130,6 +13121,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
+	 * Whether a connection is signed in as a link (extension `ext:remote`):
+	 * its user is a link account (`_meta` `remote_links`), which the server
+	 * alone makes. Its `ext.remote`, a server and no user, only spares
+	 * everyone else the lookup: a client could write one before the server
+	 * kept `ext.remote` to itself.
+	 */
+	private isLinkConnection(attachment: ConnectionAttachment): boolean {
+		return attachment.tier === "registered" && isLinkUser({ ext: attachment.ext }) && this.remote?.linkServer(attachment.userId) !== undefined;
+	}
+
+	/**
 	 * A user object with the `remote` the server sets on a link or remote
 	 * user (ext:remote) where it lacks it, such as a change's `ext` that
 	 * holds only the keys that changed. Anyone else's is as it is.
@@ -13647,7 +13649,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const state = connectionAttachment(socket);
 		if (!state || state.closing) return;
 		// A link relays other servers' content, whose refusals are not its own misbehavior: only malformed frames count (ext:remote).
-		if ((error.name === "invalid_params" || error.name === "too_large") && this.remote && isLinkConnection(state)) return;
+		if ((error.name === "invalid_params" || error.name === "too_large") && this.remote && this.isLinkConnection(state)) return;
 		state.policyViolations = [...state.policyViolations.filter(time => time > nowMs() - 60_000), nowMs()];
 		if (state.policyViolations.length >= this.config.limits.policyViolationsBeforeClose) this.closePolicy(socket, state, 1008, "Repeated policy violations");
 		else writeAttachment(socket, state);

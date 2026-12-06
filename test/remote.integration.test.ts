@@ -345,11 +345,15 @@ it('never signs a link out as an idle bot, nor prunes a remote user as an idle a
 		expect(store.accounts.get('zed@z.example')?.ext).toEqual({ remote: { server: 'ws://z.example/ws', user_id: 'zed' } });
 		// An ordinary bot and an ordinary account, idle as long as the link and the remote user.
 		sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES ('plain_bot', '', 'bot', 'registered', ?, ?, '[\"bot\"]')", clock.now - 90 * day, clock.now - 90 * day);
+		// Bots whose own ext says "remote", one as a link's would, written before the server kept ext.remote to itself: no links.
+		for (const [userId, ext] of [['located_bot', { location: 'remote' }], ['stale_bot', { remote: { server: 'ws://a.example/ws' } }]] as const) {
+			sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json, ext_json) VALUES (?, '', 'bot', 'registered', ?, ?, '[\"bot\"]', ?)", userId, clock.now - 91 * day, clock.now - 91 * day, JSON.stringify(ext));
+		}
 		sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES ('plain', '', 'plain', 'registered', ?, ?, '[]')", clock.now - 90 * day, clock.now - 90 * day);
 		sql.exec("UPDATE identities SET created_ms = ?, updated_ms = ? WHERE user_id IN (?, 'carol@a.example', 'carol-2@a.example', 'zed@z.example')", clock.now - 90 * day, clock.now - 90 * day, linkId);
 		sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES ('recent', '', 'recent', 'registered', ?, ?, '[]')", clock.now, clock.now);
 		sql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('bot_sweep_ms', '1')");
-		expect(store.accounts.idleBots({ now: clock.now, before: clock.now - 7 * day, limit: 10, intervalMs: day, graceMs: day })).toEqual(['plain_bot']);
+		expect(store.accounts.idleBots({ now: clock.now, before: clock.now - 7 * day, limit: 10, intervalMs: day, graceMs: day })?.sort()).toEqual(['located_bot', 'plain_bot', 'stale_bot']);
 		expect(store.accounts.pruneIdle(clock.now).pruned).toEqual(['plain']);
 	});
 });
@@ -415,6 +419,31 @@ it('lets a link send past the per-connection frame limit and list rooms more oft
 		for (let i = 0; i < 10; i += 1) expect((await request(link, `list-${i}`, 'room_list', { filter: 'not_joined' })).error).toBeUndefined();
 		expect((await request(link, 'list-more', 'room_list', { filter: 'not_joined' })).error.data.retry_after).toBeGreaterThan(0);
 	} finally { admin.close(); link.close(); }
+});
+
+it('takes a user whose ext.remote a client stored, before the server kept it to itself, for no link or remote user', async () => {
+	const root = (await signIn(ADMIN_TOKEN)).peer;
+	const userId = unique('stale');
+	try {
+		const made = await command(root, unique('make'), `/invite-token ${userId}`, 'general');
+		const token = made.notice!.params.body.text.match(/```\n(apron_invite_[A-Za-z0-9_-]{43})\n```/)![1];
+		await runInDurableObject(stub(), (_instance, state) => {
+			state.storage.sql.exec('UPDATE identities SET ext_json = ? WHERE user_id = ?', JSON.stringify({ remote: { server: 'ws://127.0.0.1:8100/ws' } }), userId);
+		});
+		const { peer } = await signIn(token);
+		try {
+			// Its writes and memberships are recorded as its own, with no `remote`.
+			const posted = await exchange(peer, unique('post'), 'message', { room_id: 'general', body: { text: 'plain' } });
+			expect(posted.skipped.find((frame) => frame.method === 'message' && frame.params.message_id === posted.frame.result.message_id)!.params.from).not.toHaveProperty('ext');
+			expect((await request(peer, unique('leave'), 'room_leave', { room_id: 'general' })).result).toEqual({});
+			const joined = await exchange(peer, unique('join'), 'room_join', { room_id: 'general' });
+			expect(joined.frame.result).toEqual({});
+			expect(joined.skipped.find((frame) => frame.method === 'room_update' && frame.params.memberships)!.params.memberships[0].members[0].user).toEqual({ user_id: userId, name: userId });
+			// It lists rooms at a user's 6 a minute, not a link's 10.
+			for (let i = 0; i < 6; i += 1) expect((await request(peer, unique('list'), 'room_list', { filter: 'not_joined' })).error).toBeUndefined();
+			expect((await request(peer, unique('list-more'), 'room_list', { filter: 'not_joined' })).error.data.retry_after).toBeGreaterThan(0);
+		} finally { peer.close(); }
+	} finally { root.close(); }
 });
 
 it('reuses one link a remote server across rooms, with a token for each invite', async () => {

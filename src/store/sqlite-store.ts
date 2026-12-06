@@ -22,6 +22,7 @@ import { AdmissionModule } from "./admission";
 import { PushModule } from "./push";
 import { WebhooksModule } from "./webhooks";
 import { MAX_LINKS, RemoteModule, REMOTE_USER_TABLES, storedRemote, type RemoteUserRecord } from "./remote";
+import { isRemoteForm } from "../remote/address";
 /** The `user_id`s a new remote user tries, past its own, before it is refused (SqliteStore.ensureRemoteUser). */
 const MAX_REMOTE_ID_CANDIDATES = 16;
 import type {
@@ -3735,12 +3736,13 @@ export class SqliteStore {
     }));
     if (due !== "" && this.effectiveNow(input.now) < Number(due)) return null;
     // A scan of every identity row, the sort reading each idle bot's again,
-    // and the next due time.
+    // the links, and the next due time.
     return this.reserved("idleBots", { reads: 16 + 2 * identities, writes: 4 }, true, input.now, () => {
       const effective = this.effectiveNow(input.now);
       const idle = due === "" ? [] : this.rawRows<{ user_id: string }>(
-        // A link (extension `ext:remote`, its `ext.remote` with no user) is never idle: its mirror may be quiet for weeks.
-        `SELECT user_id FROM identities WHERE roles_json = '["bot"]' AND updated_ms > 0 AND updated_ms < ? AND instr(ext_json, '"remote"') = 0 ORDER BY updated_ms LIMIT ?`, input.before, input.limit,
+        // A link (extension `ext:remote`, by `_meta` `remote_links`, which the server alone writes) is never idle: its mirror may be quiet for weeks.
+        `SELECT user_id FROM identities WHERE roles_json = '["bot"]' AND updated_ms > 0 AND updated_ms < ? AND user_id NOT IN (SELECT value FROM json_each(?)) ORDER BY updated_ms LIMIT ?`,
+        input.before, JSON.stringify(Object.keys(this.remote.readLinks(this.sqlHandle))), input.limit,
       ).map((row) => row.user_id);
       const next = due === "" ? effective + input.graceMs : idle.length >= input.limit ? effective : effective + input.intervalMs;
       this.writeMeta(META_BOT_SWEEP, String(next));
@@ -4042,8 +4044,8 @@ export class SqliteStore {
         const startLogId = state.last_log_id;
         const context: CommitContext = { state, commitMs: Math.max(effective, state.last_commit_ms), touched: new Map() };
         // A remote user (ext:remote) another user removes is not joined again by its link's writes until someone adds it back.
-        const remote = storedRemote(identity.ext_json);
-        if (remote && typeof remote.user_id === "string" && this.config.remote) {
+        const remote = this.serverRemote(input.userId, identity.ext_json);
+        if (remote && typeof remote.user_id === "string") {
           this.remote.noteMembership(this.sqlHandle, { userId: input.userId, roomId: input.roomId, join: input.join, removed: !input.system && input.actorId !== undefined && input.actorId !== input.userId });
         }
         const membership = this.logMembership(context, input.roomId, recordedUser(input.userId, identity.name, remote), input.join);
@@ -4100,6 +4102,19 @@ export class SqliteStore {
       this.adjustCount(isPrivate ? "private_count" : "thread_count", -1);
       return true;
     }));
+  }
+
+  /**
+   * A user's stored `ext.remote` (extension `ext:remote`) while the feature
+   * is on, when the server set it: on a remote user (an `@` in its
+   * `user_id`) or a link (`_meta` `remote_links`). Anyone else's, such as
+   * one a client wrote before the server kept `ext.remote` to itself, is
+   * no remote user's, so nothing records it.
+   */
+  private serverRemote(userId: string, extJson: string): Record<string, unknown> | undefined {
+    if (!this.config.remote) return undefined;
+    const remote = storedRemote(extJson);
+    return remote && (isRemoteForm(userId) || Object.hasOwn(this.remote.readLinks(this.sqlHandle), userId)) ? remote : undefined;
   }
 
   private optionalExt(value: unknown, field = "ext"): Record<string, unknown> | undefined {
