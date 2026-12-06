@@ -690,7 +690,8 @@ export const ROOM_LISTING_ENTRY_BYTES = 256;
  * read by room_id so `joined` is complete (§4.2.1), at most
  * MAX_LISTED_USER_ROOMS. At the defaults, about 1 MiB; with them, `threads`
  * may go up to 513. (An object made before every room was counted counts
- * only the rooms a listing names until its first cleanup: ensureRoomFieldsTotal.)
+ * only the rooms a listing names until its first cleanup: ensureRoomFieldsTotal.
+ * An admin's import is counted but not refused by the total.)
  */
 export function roomListingWorstBytes(limits: Pick<Limits, "threads" | "privateMembershipsPerUser" | "roomMetadataMinBytes" | "roomMetadataTotalBytes">): number {
 	const rooms = 1 + MAX_CREATED_ROOMS + listedThreads(limits.threads) + limits.privateMembershipsPerUser + MAX_LISTED_USER_ROOMS;

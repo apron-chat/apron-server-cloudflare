@@ -733,6 +733,10 @@ it("counts every room's client fields past the minimum as rooms are made, saved 
 		expect(counted()).toBe(bytes(fields(900)) - floor);
 		store.messages.mutate(op(clock, "alice", "shrink", "room_set", { room_id: old, ...fields(700) }));
 		expect(counted()).toBe(bytes(fields(700)) - floor);
+		// A creator moved or removed (/rename, /purge) leaves the client fields, and the count, as they were.
+		sql.exec("UPDATE rooms SET fields_json = json_set(fields_json, '$.creator_id', 'someone') WHERE room_id = ?", old);
+		sql.exec("UPDATE rooms SET fields_json = json_remove(fields_json, '$.creator_id') WHERE room_id = ?", old);
+		expect(counted()).toBe(bytes(fields(700)) - floor);
 
 		// 200 busier threads: no listing names it now (listedRoomRows), and its fields still count.
 		const row = sql.exec("SELECT * FROM rooms WHERE room_id = ?", old).one() as Record<string, unknown>;

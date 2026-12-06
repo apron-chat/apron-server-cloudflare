@@ -62,7 +62,7 @@ const ROOM_CREATED_INDEX = "rooms_kind_created_idx";
  */
 export const ROOM_FIELDS_BYTES = "length(CAST(json_remove(fields_json, '$.creator_id') AS BLOB))";
 const roomFieldsExcess = (row: "NEW" | "OLD") =>
-  `MAX(0, length(CAST(json_remove(${row}.fields_json, '$.creator_id') AS BLOB)) - (SELECT CAST(value AS INTEGER) FROM _meta WHERE key = '${META_ROOM_FIELDS_MIN}'))`;
+  `MAX(0, length(CAST(json_remove(${row}.fields_json, '$.creator_id') AS BLOB)) - COALESCE((SELECT CAST(value AS INTEGER) FROM _meta WHERE key = '${META_ROOM_FIELDS_MIN}'), 0))`;
 const addRoomFieldsExcess = (delta: string) =>
   `UPDATE _meta SET value = CAST(value AS INTEGER) + ${delta} WHERE key = '${META_ROOM_FIELDS_EXCESS}';`;
 /**
@@ -70,13 +70,15 @@ const addRoomFieldsExcess = (delta: string) =>
  * (META_ROOM_FIELDS_EXCESS), kept by SQLite itself on every write that
  * makes, saves or removes a room, whatever the code path (a save, an
  * import, a purge, cleanup): a trigger per kind of write, one `_meta` row
- * read and written each. The index on the fields' size names the rooms
- * holding the most when the total is full.
+ * read and written each. A rewrite that leaves the client fields as they
+ * were (a `creator_id` moved by /rename or removed by /purge) fires none.
+ * The index on the fields' size names the rooms holding the most when the
+ * total is full.
  */
 export const ROOM_FIELDS_TOTAL_DDL = [
   `CREATE INDEX IF NOT EXISTS rooms_fields_bytes_idx ON rooms (${ROOM_FIELDS_BYTES})`,
   `CREATE TRIGGER IF NOT EXISTS rooms_fields_insert AFTER INSERT ON rooms BEGIN ${addRoomFieldsExcess(roomFieldsExcess("NEW"))} END`,
-  `CREATE TRIGGER IF NOT EXISTS rooms_fields_update AFTER UPDATE OF fields_json ON rooms BEGIN ${addRoomFieldsExcess(`${roomFieldsExcess("NEW")} - ${roomFieldsExcess("OLD")}`)} END`,
+  `CREATE TRIGGER IF NOT EXISTS rooms_fields_update AFTER UPDATE OF fields_json ON rooms WHEN json_remove(NEW.fields_json, '$.creator_id') IS NOT json_remove(OLD.fields_json, '$.creator_id') BEGIN ${addRoomFieldsExcess(`${roomFieldsExcess("NEW")} - ${roomFieldsExcess("OLD")}`)} END`,
   `CREATE TRIGGER IF NOT EXISTS rooms_fields_delete AFTER DELETE ON rooms BEGIN ${addRoomFieldsExcess(`-${roomFieldsExcess("OLD")}`)} END`,
 ];
 export const ROOM_INDEX_DDL = [

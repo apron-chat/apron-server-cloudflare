@@ -1610,7 +1610,8 @@ is then at most the minimum per room plus the total. The total is one
 `_meta` row (`room_fields_excess`) that SQLite keeps itself: triggers on
 the rooms table add or take away a room's excess whenever a room is made,
 saved or removed, whatever made the change (a save, an import, a purge,
-cleanup), each one `_meta` row read and written. The check reads that row,
+cleanup), each one `_meta` row read and written; a rewrite that changes
+only a room's `creator_id` (`/rename`, `/purge`) leaves it. The check reads that row,
 and only a save that grows its excess makes it. The total is counted for
 one `roomMetadataMinBytes`: after the minimum changes, or in an object made
 before the count, the first cleanup counts every room again (one read of
@@ -1618,10 +1619,9 @@ each); until then the check counts only the rooms a listing names. The
 first save it refuses tells the admins (see Admin alert under [Budget
 guard](#budget-guard)), naming the public rooms holding the most past the
 minimum, found by an index on the fields' size, however old, so they know
-which to shorten.
-FIXME: reconsider these limits once the protocol lets a listing carry a
-room's description cut short, with the whole one read on request
-(`MAX_ROOM_LISTING_BYTES` in `src/budget.ts`). All three are set in the `[vars]` of `wrangler.toml` and
+which to shorten. An admin's `/history import` restores rooms' fields as
+the archive has them: they count toward the total, but the import is not
+refused by it, so a listing's worst case assumes none passed it. All three are set in the `[vars]` of `wrangler.toml` and
 `wrangler.production.toml` (`LIMIT_ROOM_METADATA_BYTES`, `LIMIT_ROOM_METADATA_MIN_BYTES`,
 `LIMIT_ROOM_METADATA_TOTAL_BYTES`). A user's `ext` is at most 512 bytes serialized
 (`MAX_USER_EXT_BYTES` in `src/content/user.ts`, not configurable: every connection

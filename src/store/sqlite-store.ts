@@ -448,14 +448,15 @@ export class SqliteStore {
         this.roomFieldsExcess() !== undefined ? 0 : 1 + MAX_CREATED_ROOMS + this.metaNumber("thread_count") + this.metaNumber("private_count"));
       if (rooms > 0) {
         // The index and the count read every room once; the index writes one row each.
-        this.reserved("roomFieldsTotalCount", { reads: 32 + 3 * rooms, writes: 16 + rooms }, true, now, () => {
-          this.writeMeta(META_ROOM_FIELDS_MIN, min);
+        // One transaction: the minimum is written last, so a count cut short leaves none to trust.
+        this.reserved("roomFieldsTotalCount", { reads: 32 + 3 * rooms, writes: 16 + rooms }, true, now, () => this.transaction(() => {
           for (const ddl of ROOM_FIELDS_TOTAL_DDL) this.rawExec(ddl);
           const total = this.rawRows<{ total: number }>(
             `SELECT COALESCE(SUM(MAX(0, ${ROOM_FIELDS_BYTES} - ?)), 0) AS total FROM rooms`, this.config.roomMetadataMinBytes,
           )[0]?.total;
           this.writeMeta(META_ROOM_FIELDS_EXCESS, String(integerColumn(total)));
-        });
+          this.writeMeta(META_ROOM_FIELDS_MIN, min);
+        }));
       }
       this.roomFieldsTotalReady = true;
     } catch (error) {

@@ -317,9 +317,12 @@ bookkeeping is one written row, the budget row with the effective clock.
   listing names.
 - Every room's fields past the minimum are one `_meta` row
   (`room_fields_excess`) that triggers on the rooms table keep: a room made,
-  saved or removed reads and writes it once more, and writes one row of the
-  index on the fields' size. Posting does not touch it (only writes to
-  `fields_json` fire the save trigger). A save that grows its room's excess
+  saved or removed reads and writes it, and its row of the index on the
+  fields' size (measured: a save 4 reads and 3 writes, against 1 and 1
+  before). Posting does not touch it (only writes to `fields_json` fire the
+  save trigger), and a rewrite that changes only `creator_id` (`/rename`,
+  `/purge`, the idle prune) fires none: it rewrites the index row, 2 reads
+  and 2 writes a room, within the 2 a room row those reserve. A save that grows its room's excess
   reads that row instead of scanning the listed rooms, within the same
   reservation; one refused reads at most `3 + 1 + PRIVATE_ROOM_ROWS` index
   rows to name the largest rooms. After the minimum changes, or once in an
