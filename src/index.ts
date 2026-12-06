@@ -1185,7 +1185,7 @@ interface StoredPageCeremony {
 	request: AuthorizationRequest;
 	/** An addition's account, from its `request` handle. */
 	addsUserId?: string;
-	/** An upgrade's key: an addition after a sign-in with a passkey for LEGACY_RP_ID (src/legacy-passkeys.ts). */
+	/** An upgrade's key: an addition after a sign-in with a passkey for AUTH_PASSKEY_LEGACY_RP_ID (src/legacy-passkeys.ts). */
 	upgrade?: string;
 	/** `/oauth/authorize`'s new account, named on the page. */
 	named?: boolean;
@@ -1970,7 +1970,7 @@ function asDecimalId(value: unknown, field: string, allowZero = true): string | 
 
 /**
  * The refusal of a passkey ceremony or session in the client (protocol
- * §4.10) to a connection whose origin is not one of RP_ORIGINS. It quotes
+ * §4.10) to a connection whose origin is not one of AUTH_PASSKEY_RP_ORIGINS. It quotes
  * the origin, or says the connection sent none, as a native app does, so a
  * client can tell the two apart. `page`: the passkey page is the way in
  * (protocol §4.10.1).
@@ -2946,16 +2946,16 @@ async function handleMediaRead(request: Request, env: Env, key: string): Promise
 const WEBAUTHN_WELL_KNOWN_PATH = "/.well-known/webauthn";
 
 /**
- * `GET` or `HEAD` of `/.well-known/webauthn` on the host that is `RP_ID`:
- * `RP_ORIGINS` as WebAuthn related origins, so a frontend on another site
+ * `GET` or `HEAD` of `/.well-known/webauthn` on the host that is `AUTH_PASSKEY_RP_ID`:
+ * `AUTH_PASSKEY_RP_ORIGINS` as WebAuthn related origins, so a frontend on another site
  * may use this RP ID. Answered from configuration alone, without the
  * Durable Object or storage, like other paths the Worker answers itself.
- * Null, so the request goes on as for any other path, where `RP_ID` is
+ * Null, so the request goes on as for any other path, where `AUTH_PASSKEY_RP_ID` is
  * not set or the configuration does not load, or on another host, where
  * a browser would never look.
  */
 function handleRelatedOrigins(request: Request, env: Env, url: URL): Response | null {
-	if ((request.method !== "GET" && request.method !== "HEAD") || url.pathname !== WEBAUTHN_WELL_KNOWN_PATH || !env.RP_ID) return null;
+	if ((request.method !== "GET" && request.method !== "HEAD") || url.pathname !== WEBAUTHN_WELL_KNOWN_PATH || !env.AUTH_PASSKEY_RP_ID) return null;
 	let config: RuntimeConfig;
 	try {
 		config = loadConfig(env);
@@ -2981,10 +2981,10 @@ const SIGN_IN_ROUTES: ReadonlyMap<string, string> = new Map([
 	[BLUESKY_CLIENT_METADATA_PATH, "bsky-metadata"],
 	[CREATE_ACCOUNT_PATH, "create"],
 ]);
-/** The routes of `/oauth/authorize`'s other sign-ins, each behind its switch as well as EXTERNAL_SIGN_IN. */
+/** The routes of `/oauth/authorize`'s other sign-ins, each behind its switch as well as AUTH_EXTERNAL. */
 const ETHEREUM_ROUTES = new Set(["eth-begin", "eth-finish"]);
 const BLUESKY_ROUTES = new Set(["bsky-begin", "bsky-callback", "bsky-metadata"]);
-/** Routes that only `external` serves (EXTERNAL_SIGN_IN). */
+/** Routes that only `external` serves (AUTH_EXTERNAL). */
 const EXTERNAL_ROUTES = new Set(["metadata", "authorize", "token", "create", ...ETHEREUM_ROUTES, ...BLUESKY_ROUTES]);
 /** The sign-in pages' routes that a browser opens, rather than the page's script posting to. */
 const PAGE_ROUTES = new Set(["passkey", "authorize", "bsky-callback"]);
@@ -2993,7 +2993,7 @@ const MAX_SIGN_IN_BODY_BYTES = 32 * 1024;
 
 /**
  * The sign-in pages, on a host they serve (the passkey page is on, and the
- * host is the RP ID or under it; `external`'s also need EXTERNAL_SIGN_IN):
+ * host is the RP ID or under it; `external`'s also need AUTH_EXTERNAL):
  * the authorization server metadata, answered here from configuration; the
  * passkey page, `/oauth/authorize`, their ceremonies, and the token
  * endpoint, forwarded to the object after the attempt limiters, as a
@@ -3188,7 +3188,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private readonly webAuthn: WebAuthnService;
 	/** Requests to other hosts for `/oauth/authorize`'s other sign-ins (an Ethereum RPC endpoint, Bluesky accounts' servers); tests stand in for it. */
 	private outboundFetch: Fetcher = (input, init) => fetch(input, init);
-	/** When this object woke, and LegacyPort.since once read: which passkeys are for LEGACY_RP_ID (src/legacy-passkeys.ts). */
+	/** When this object woke, and LegacyPort.since once read: which passkeys are for AUTH_PASSKEY_LEGACY_RP_ID (src/legacy-passkeys.ts). */
 	private readonly wokeMs = nowMs();
 	private legacySince?: number;
 	private mutationTail: Promise<void> = Promise.resolve();
@@ -4116,11 +4116,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 					// Its ways, where there are two or more (ext:auth_external): a passkey, Ethereum, Bluesky.
 					...(externalWays.length > 1 ? ["ext:auth_external"] : []),
 				],
-				// Passkeys where they are offered: in the client on RP_ORIGINS, and
+				// Passkeys where they are offered: in the client on AUTH_PASSKEY_RP_ORIGINS, and
 				// through the passkey page for every client where the host serves it;
 				// tokens from anywhere (bots, invites, sessions from the page). No
 				// `email` (the demo has no way to send mail); `external` only with
-				// EXTERNAL_SIGN_IN, for clients that implement nothing else.
+				// AUTH_EXTERNAL, for clients that implement nothing else.
 				auth: [...(this.passkeysOfferedTo(origin, endpoint) ? ["webauthn"] : []), "token", ...(external ? ["external"] : []), "guest"],
 				// Schemes that create an account (§3.2): a passkey registration (or
 				// `external`, whose page can create one), and a token only as an
@@ -4166,8 +4166,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * The ways `/oauth/authorize` on `origin` signs in (ext:auth_external), in
-	 * its order: a passkey, then Ethereum (SIWE_SIGN_IN) and Bluesky
-	 * (BLUESKY_SIGN_IN, where this origin has a Bluesky client), each by an
+	 * its order: a passkey, then Ethereum (AUTH_SIWE) and Bluesky
+	 * (AUTH_BLUESKY, where this origin has a Bluesky client), each by an
 	 * `id` that a begin's `prefer` and the page's `provider` name.
 	 */
 	private externalWays(origin: string): Array<{ id: ExternalWay; label: string }> {
@@ -4610,7 +4610,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Before an attempt is charged: a scheme this server does not offer the
 		// connection is `unsupported` (§3.2), even one the spec does not define
 		// (such as an `ext:` name), and so are `email` (no mail here), `external`
-		// (unless EXTERNAL_SIGN_IN), and `webauthn` from an origin not configured
+		// (unless AUTH_EXTERNAL), and `webauthn` from an origin not configured
 		// for passkeys without the passkey page.
 		const offered = request.params.scheme;
 		if (typeof offered === "string") {
@@ -4678,7 +4678,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const step = requiredString(params, "step");
 		const origin = this.requestOrigin(socket);
-		// A ceremony in the client needs one of RP_ORIGINS; the passkey page
+		// A ceremony in the client needs one of AUTH_PASSKEY_RP_ORIGINS; the passkey page
 		// serves every other client, on the server's own origin (protocol §4.10.1).
 		const local = origin !== null && this.config.rpOrigins.includes(origin);
 		const pageOrigin = this.passkeyPageOrigin(attachment);
@@ -4888,12 +4888,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return this.config.passkeyPage && pageOriginServes(origin, this.config.rpId);
 	}
 
-	/** The server's origin for `external` on this connection, where it is offered (EXTERNAL_SIGN_IN); else undefined. */
+	/** The server's origin for `external` on this connection, where it is offered (AUTH_EXTERNAL); else undefined. */
 	private externalOrigin(attachment: ConnectionAttachment): string | undefined {
 		return this.config.externalSignIn ? this.passkeyPageOrigin(attachment) : undefined;
 	}
 
-	/** Whether this connection is offered `webauthn`: in the client from one of RP_ORIGINS, or through the passkey page. */
+	/** Whether this connection is offered `webauthn`: in the client from one of AUTH_PASSKEY_RP_ORIGINS, or through the passkey page. */
 	private passkeysOfferedTo(origin: string | null, endpoint: string | undefined): boolean {
 		if (this.passkeysOffered(origin)) return true;
 		const server = originOfEndpoint(endpoint);
@@ -5196,7 +5196,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			who, client, where,
 			recognised: recognisedClient(redirect, this.config.rpOrigins),
 			...(account ? { account } : {}),
-			// A sign-in screen that also finds passkeys for LEGACY_RP_ID (src/legacy-passkeys.ts), asking first
+			// A sign-in screen that also finds passkeys for AUTH_PASSKEY_LEGACY_RP_ID (src/legacy-passkeys.ts), asking first
 			// for the RP ID the client's hints point to (`login_hint`, `rp_id_last`), where they do.
 			...(!account && value.action === "login" && this.config.legacyRpId ? { legacyRpId: this.config.legacyRpId, rpId: this.config.rpId, ...await this.firstOnPage(new URLSearchParams(query), this.config.legacyRpId) } : {}),
 			query,
@@ -5214,7 +5214,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * Which RP ID a sign-in page with LEGACY_RP_ID asks for first, from the
+	 * Which RP ID a sign-in page with AUTH_PASSKEY_LEGACY_RP_ID asks for first, from the
 	 * client's hints (`firstKind`): `login_hint`, a `user_id`, and
 	 * `rp_id_last`, an RP ID to ask for last. Anything else, or a hint naming no account, says nothing.
 	 */
@@ -5253,7 +5253,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (!name || name.length > 256) return pageJson(400, { error: "Enter the name others will see." });
 			(parsed.value as PasskeyPageRequest).name = name;
 		}
-		// A sign-in with a passkey for LEGACY_RP_ID (`legacy`), or after one, a new passkey (`upgrade`): src/legacy-passkeys.ts.
+		// A sign-in with a passkey for AUTH_PASSKEY_LEGACY_RP_ID (`legacy`), or after one, a new passkey (`upgrade`): src/legacy-passkeys.ts.
 		const old = legacyBegin(body, this.config.legacyRpId, chosen, (parsed.value as PasskeyPageRequest).request !== undefined);
 		if (old === "refused") return pageJson(400, { error: "The request was not understood." });
 		const legacy = old !== undefined && "legacy" in old;
@@ -5269,7 +5269,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.store.admission.reserveAuthAttempt({ ipKey, now });
 		await this.noteLegacySince();
 		let adds: { userId: string; name: string; userHandle?: string; existing: string[] } | undefined;
-		// After a sign-in with a passkey for LEGACY_RP_ID: the upgrade it offered (src/legacy-passkeys.ts).
+		// After a sign-in with a passkey for AUTH_PASSKEY_LEGACY_RP_ID: the upgrade it offered (src/legacy-passkeys.ts).
 		let upgradeKey: string | undefined;
 		if (upgrade) {
 			const found = await beginUpgrade(this.legacyPort(), upgrade, { origin, page, request: {
@@ -5314,7 +5314,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * an account's nor pending answers `unknown_credential`.
 	 */
 	private async pageFinish(body: Record<string, unknown>, origin: string, ipKey: string): Promise<Response> {
-		// "Not now" on the upgrade after a sign-in with a passkey for LEGACY_RP_ID (src/legacy-passkeys.ts).
+		// "Not now" on the upgrade after a sign-in with a passkey for AUTH_PASSKEY_LEGACY_RP_ID (src/legacy-passkeys.ts).
 		if (body.skip === true) {
 			const now = nowMs();
 			this.store.admission.reserveAuthAttempt({ ipKey, now });
@@ -5383,13 +5383,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// A passkey no account has, nor a code about to give it one, such as
 			// one made here whose code was never redeemed: the script asks the
 			// device to drop it. Anything else, or a failed read, is the usual error.
-			// Never for a passkey for LEGACY_RP_ID, which other sites may have made.
+			// Never for a passkey for AUTH_PASSKEY_LEGACY_RP_ID, which other sites may have made.
 			if (error instanceof UnknownCredentialError && this.config.signalUnknownPasskeys && ceremony.challenge.rpId === this.config.rpId && !await this.pendingCredential(error.credentialId)) {
 				return out(400, { error: "This passkey isn't for an account here. Try another passkey, or cancel to go back.", unknown_credential: true });
 			}
 			throw error;
 		}
-		// The upgrade after a sign-in with a passkey for LEGACY_RP_ID (src/legacy-passkeys.ts).
+		// The upgrade after a sign-in with a passkey for AUTH_PASSKEY_LEGACY_RP_ID (src/legacy-passkeys.ts).
 		if (ceremony.upgrade) {
 			const answer = await finishUpgrade(this.legacyPort(), ceremony.upgrade, created, origin, { now, ipKey });
 			return out(answer.status, answer.body);
@@ -5402,7 +5402,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			...(ceremony.addsUserId ? { adds: true } : {}),
 			...(ceremony.named && created ? { named: true } : {}),
 		};
-		// After a sign-in with a passkey for LEGACY_RP_ID, the page offers one for RP_ID
+		// After a sign-in with a passkey for AUTH_PASSKEY_LEGACY_RP_ID, the page offers one for AUTH_PASSKEY_RP_ID
 		// first, and the code is issued when that ends (src/legacy-passkeys.ts).
 		if (ceremony.challenge.rpId !== this.config.rpId) {
 			const upgrade = await offerUpgrade(this.legacyPort(), record.userId, record as unknown as Record<string, unknown>, { origin, page: ceremony.page, request: ceremony.request }, now);
@@ -5429,7 +5429,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return redirectWith(record.redirectUri, { code, state: record.state, iss: origin });
 	}
 
-	/** What the sign-in with a passkey for LEGACY_RP_ID, and its upgrade, use here (src/legacy-passkeys.ts). */
+	/** What the sign-in with a passkey for AUTH_PASSKEY_LEGACY_RP_ID, and its upgrade, use here (src/legacy-passkeys.ts). */
 	private legacyPort(): LegacyPort {
 		return {
 			account: (userId) => {
@@ -5656,9 +5656,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/**
 	 * `POST /oauth/ethereum/finish`: the message's signature, used up once
 	 * tried: the address's key's (`personal_sign`), or on chain 1, where
-	 * ETH_RPC_URL reaches, its smart account's (EIP-1271, ERC-6492). A new
+	 * AUTH_SIWE_ETH_RPC_URL reaches, its smart account's (EIP-1271, ERC-6492). A new
 	 * account's name is the address's ENS name, where it has one and
-	 * ETH_RPC_URL can find it.
+	 * AUTH_SIWE_ETH_RPC_URL can find it.
 	 */
 	private async ethereumFinish(body: Record<string, unknown>, origin: string, ipKey: string): Promise<Response> {
 		const challengeId = typeof body.challenge_id === "string" && /^[A-Za-z0-9_-]{43}$/.test(body.challenge_id) ? body.challenge_id : undefined;
@@ -7440,7 +7440,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * The passkeys a new one for `userId` excludes (`excludeCredentials`):
-	 * all of them, or with LEGACY_RP_ID only those for RP_ID, so a password
+	 * all of them, or with AUTH_PASSKEY_LEGACY_RP_ID only those for AUTH_PASSKEY_RP_ID, so a password
 	 * manager that matches the list by ID alone still saves the new one
 	 * (`passkeysForRpId`).
 	 */
@@ -7450,7 +7450,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * With LEGACY_RP_ID, on a registered sign-in: records when this server
+	 * With AUTH_PASSKEY_LEGACY_RP_ID, on a registered sign-in: records when this server
 	 * first ran with it (`noteLegacySince`).
 	 */
 	private async recordLegacySince(socket: WebSocketConnection): Promise<void> {
@@ -7460,12 +7460,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * With LEGACY_RP_ID: records when this server first ran with it
+	 * With AUTH_PASSKEY_LEGACY_RP_ID: records when this server first ran with it
 	 * (LegacyPort.since, kept once stored), so passkeys made since count as
-	 * for RP_ID (src/legacy-passkeys.ts). Called on a registered sign-in and
+	 * for AUTH_PASSKEY_RP_ID (src/legacy-passkeys.ts). Called on a registered sign-in and
 	 * at the start of every passkey ceremony, in the client or on the passkey
 	 * page, which comes before any passkey it makes, in this instance or a
-	 * later one: so the time recorded comes before every passkey for RP_ID.
+	 * later one: so the time recorded comes before every passkey for AUTH_PASSKEY_RP_ID.
 	 * Best effort: a failure only defers it to the next call.
 	 */
 	private async noteLegacySince(): Promise<void> {

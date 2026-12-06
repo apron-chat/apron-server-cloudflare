@@ -14,7 +14,7 @@ Edit limits in the selected plan file under `src/plans/`, then run
 `npm run budget:generate` and review
 [`edge-rules.generated.json`](edge-rules.generated.json). The server hostname
 is read from the production Wrangler custom domain, and, for a plan with
-uploads, the media hostname from its `MEDIA_ORIGIN`; where its `RP_ID` is
+uploads, the media hostname from its `MEDIA_ORIGIN`; where its `AUTH_PASSKEY_RP_ID` is
 that same hostname, the rules let passkey related origins through. With
 [Previews](guide.md#previews), a custom domain with `previews_enabled`
 (`previews.apron.chat`), every rule scoped to the server hostname also covers
@@ -35,22 +35,22 @@ During an authorized deployment:
    Upgrade headers, except for the explicit `apron_connection_status=1` HTTP
    diagnostic probe, with uploads or live text, `write_url` requests (`PUT`
    and `OPTIONS` on `/w/`), with live text the reads of a live `url`
-   (`GET`, `HEAD` and `OPTIONS` on `/live/`), and where `RP_ID` is the
+   (`GET`, `HEAD` and `OPTIONS` on `/live/`), and where `AUTH_PASSKEY_RP_ID` is the
    server hostname, `GET` and `HEAD` of `/.well-known/webauthn`, the
    passkey [related origins](guide.md#passkeys-on-your-own-server), and
-   where the server hostname is `RP_ID` or under it with `PASSKEY_PAGE` on
+   where the server hostname is `AUTH_PASSKEY_RP_ID` or under it with `AUTH_PASSKEY_PAGE` on
    (the default), the [passkey page](policy.md#passkey-page): `GET
    /passkey`, and `POST` of `/passkey/begin` and `/passkey/finish`. With
-   `EXTERNAL_SIGN_IN` it also lets through `GET /oauth/authorize`, `POST` and
+   `AUTH_EXTERNAL` it also lets through `GET /oauth/authorize`, `POST` and
    `OPTIONS` of `/oauth/token`, and `GET`, `HEAD` and `OPTIONS` of
-   `/.well-known/oauth-authorization-server`; with `SIWE_SIGN_IN` `POST` of
+   `/.well-known/oauth-authorization-server`; with `AUTH_SIWE` `POST` of
    `/oauth/ethereum/begin` and `/oauth/ethereum/finish`, with
-   `BLUESKY_SIGN_IN` `POST` of `/oauth/bluesky/begin`, `GET` of
+   `AUTH_BLUESKY` `POST` of `/oauth/bluesky/begin`, `GET` of
    `/oauth/bluesky/callback` and `GET` and `HEAD` of
    `/oauth/bluesky/client-metadata.json`, and with either `POST` of
    `/oauth/create`. With Previews, the same rule
    covers the Preview hosts, each host with what its own configuration
-   serves: production's `EXTERNAL_SIGN_IN` is off and the Previews' on, so
+   serves: production's `AUTH_EXTERNAL` is off and the Previews' on, so
    only the Preview hosts let the `external` paths through, and the Preview
    hosts, which have no uploads or live text, never let `/w/` or `/live/`
    through. Both share one rule, as a Free zone has five custom rules. The
@@ -130,8 +130,8 @@ After applying rules, use a handful of requests, not a quota-exhaustion load tes
 - Confirm `GET /ws?apron_connection_status=1` reaches the Worker and exposes
   capacity errors, `Retry-After`, and the `Apron-Connection-Status: 1` marker to
   the frontend through CORS.
-- Where `RP_ID` is the server hostname, confirm
-  `GET /.well-known/webauthn` returns `RP_ORIGINS` as `{"origins": [...]}`.
+- Where `AUTH_PASSKEY_RP_ID` is the server hostname, confirm
+  `GET /.well-known/webauthn` returns `AUTH_PASSKEY_RP_ORIGINS` as `{"origins": [...]}`.
 - With the passkey page, confirm `GET /passkey?action=login` without the
   OAuth parameters reaches the Worker and shows "This sign-in link doesn't
   work" (400), with `X-Frame-Options: DENY`.

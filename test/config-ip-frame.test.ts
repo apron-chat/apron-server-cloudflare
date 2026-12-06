@@ -144,9 +144,15 @@ describe('configuration policy boundaries', () => {
 		return loadConfig({ ...base, ...extra } as Parameters<typeof loadConfig>[0], overrides);
 	}
 
-	it('keeps the passkey page from signalling unknown passkeys unless SIGNAL_UNKNOWN_PASSKEYS is true', () => {
+	it('refuses a sign-in variable under its old name, naming the new one', () => {
+		expect(() => config({ EXTERNAL_SIGN_IN: 'true' })).toThrow('EXTERNAL_SIGN_IN is now AUTH_EXTERNAL (docs/configuration.md)');
+		expect(() => config({ RP_ID: 'chat.example' })).toThrow('RP_ID is now AUTH_PASSKEY_RP_ID');
+		expect(() => config({ ETH_RPC_URL: 'https://rpc.example' })).toThrow('ETH_RPC_URL is now AUTH_SIWE_ETH_RPC_URL');
+	});
+
+	it('keeps the passkey page from signalling unknown passkeys unless AUTH_PASSKEY_SIGNAL_UNKNOWN is true', () => {
 		expect(config().signalUnknownPasskeys).toBe(false);
-		expect(config({ SIGNAL_UNKNOWN_PASSKEYS: 'true' }).signalUnknownPasskeys).toBe(true);
+		expect(config({ AUTH_PASSKEY_SIGNAL_UNKNOWN: 'true' }).signalUnknownPasskeys).toBe(true);
 	});
 
 	it('keeps history by count, by age or both, but not by neither, and only the retention bounds take 0', () => {
@@ -277,10 +283,10 @@ describe('configuration policy boundaries', () => {
 	});
 
 	it('takes the server frame\'s title, description and avatar (§3.1) from SERVER_*, with none by default', () => {
-		// Unset, none of them; RP_NAME names the server only to WebAuthn.
+		// Unset, none of them; AUTH_PASSKEY_RP_NAME names the server only to WebAuthn.
 		expect(config().server).toEqual({});
-		expect(config({ RP_NAME: 'Chat Club' }).server).toEqual({});
-		expect(config({ RP_NAME: 'Chat Club' }).rpName).toBe('Chat Club');
+		expect(config({ AUTH_PASSKEY_RP_NAME: 'Chat Club' }).server).toEqual({});
+		expect(config({ AUTH_PASSKEY_RP_NAME: 'Chat Club' }).rpName).toBe('Chat Club');
 		expect(config({
 			SERVER_TITLE: ' Chat Club ', SERVER_DESCRIPTION: 'Talk about *clubs*.\nAll welcome.', SERVER_AVATAR: 'https://chat.example/icon.png',
 		}).server).toEqual({ title: 'Chat Club', description: 'Talk about *clubs*.\nAll welcome.', avatar: 'https://chat.example/icon.png' });
@@ -420,14 +426,14 @@ describe('configuration policy boundaries', () => {
 	});
 
 	it('allows arbitrary guest origins with an explicit passkey allowlist', () => {
-		const open = config({ ALLOWED_ORIGINS: '*', RP_ORIGINS: 'https://web.apron.chat', RP_ID: 'apron.chat' });
+		const open = config({ ALLOWED_ORIGINS: '*', AUTH_PASSKEY_RP_ORIGINS: 'https://web.apron.chat', AUTH_PASSKEY_RP_ID: 'apron.chat' });
 		for (const origin of ['http://localhost:1234', 'http://127.0.0.1:9876', 'http://[::1]:3000', 'http://192.168.1.2:8080', 'https://custom.example', 'null', null]) {
 			expect(isAllowedOrigin(open, origin)).toBe(true);
 		}
 		expect(open.rpOrigins).toEqual(['https://web.apron.chat']);
 		expect(() => config({ ALLOWED_ORIGINS: '*' })).toThrow(ConfigError);
-		expect(() => config({ ALLOWED_ORIGINS: '*', RP_ORIGINS: '*' })).toThrow(ConfigError);
-		expect(() => config({ ALLOWED_ORIGINS: '*,http://localhost:5173', RP_ORIGINS: 'http://localhost:5173' })).toThrow(ConfigError);
+		expect(() => config({ ALLOWED_ORIGINS: '*', AUTH_PASSKEY_RP_ORIGINS: '*' })).toThrow(ConfigError);
+		expect(() => config({ ALLOWED_ORIGINS: '*,http://localhost:5173', AUTH_PASSKEY_RP_ORIGINS: 'http://localhost:5173' })).toThrow(ConfigError);
 		const restricted = config();
 		expect(isAllowedOrigin(restricted, 'http://localhost:5173')).toBe(true);
 		expect(isAllowedOrigin(restricted, null)).toBe(true);
@@ -495,36 +501,36 @@ describe('configuration policy boundaries', () => {
 		]);
 		expect(() => config({
 			ALLOWED_ORIGINS: 'https://chat.example.test/',
-			RP_ORIGINS: 'https://chat.example.test/',
-			RP_ID: 'example.test',
+			AUTH_PASSKEY_RP_ORIGINS: 'https://chat.example.test/',
+			AUTH_PASSKEY_RP_ID: 'example.test',
 		})).toThrow(ConfigError);
 		expect(() => config({
 			ALLOWED_ORIGINS: 'https://chat.example.test',
-			RP_ORIGINS: 'https://other.example.test',
-			RP_ID: 'example.test',
+			AUTH_PASSKEY_RP_ORIGINS: 'https://other.example.test',
+			AUTH_PASSKEY_RP_ID: 'example.test',
 		})).toThrow(ConfigError);
-		expect(() => config({ RP_NAME: 'x'.repeat(DEFAULT_LIMITS.maxNameCodePoints + 1) })).toThrow(ConfigError);
+		expect(() => config({ AUTH_PASSKEY_RP_NAME: 'x'.repeat(DEFAULT_LIMITS.maxNameCodePoints + 1) })).toThrow(ConfigError);
 	});
 
-	it('accepts passkey origins outside RP_ID as related origins', () => {
+	it('accepts passkey origins outside AUTH_PASSKEY_RP_ID as related origins', () => {
 		// A self-hosted server whose RP ID is its own host, used from a shared client elsewhere.
 		const related = config({
 			ALLOWED_ORIGINS: 'https://apron.shazow.net,https://web.apron.chat',
-			RP_ORIGINS: 'https://apron.shazow.net,https://web.apron.chat',
-			RP_ID: 'apron.shazow.net',
+			AUTH_PASSKEY_RP_ORIGINS: 'https://apron.shazow.net,https://web.apron.chat',
+			AUTH_PASSKEY_RP_ID: 'apron.shazow.net',
 		});
 		expect(related.rpId).toBe('apron.shazow.net');
 		expect(related.rpOrigins).toEqual(['https://apron.shazow.net', 'https://web.apron.chat']);
-		expect(config({ ALLOWED_ORIGINS: '*', RP_ORIGINS: 'https://unrelated.example', RP_ID: 'apron.chat' }).rpOrigins).toEqual(['https://unrelated.example']);
+		expect(config({ ALLOWED_ORIGINS: '*', AUTH_PASSKEY_RP_ORIGINS: 'https://unrelated.example', AUTH_PASSKEY_RP_ID: 'apron.chat' }).rpOrigins).toEqual(['https://unrelated.example']);
 		// The other rules still hold: exact origins, no wildcards, within ALLOWED_ORIGINS.
-		expect(() => config({ ALLOWED_ORIGINS: 'https://apron.shazow.net', RP_ORIGINS: 'https://apron.shazow.net,https://web.apron.chat', RP_ID: 'apron.shazow.net' })).toThrow(/subset of ALLOWED_ORIGINS/);
-		expect(() => config({ ALLOWED_ORIGINS: '*', RP_ORIGINS: 'https://*.apron.chat', RP_ID: 'apron.shazow.net' })).toThrow(ConfigError);
-		expect(() => config({ ALLOWED_ORIGINS: '*', RP_ORIGINS: 'https://web.apron.chat/app', RP_ID: 'apron.shazow.net' })).toThrow(ConfigError);
-		expect(() => config({ ALLOWED_ORIGINS: '*', RP_ORIGINS: 'https://web.apron.chat', RP_ID: 'https://apron.shazow.net' })).toThrow(/RP_ID must be a host name/);
+		expect(() => config({ ALLOWED_ORIGINS: 'https://apron.shazow.net', AUTH_PASSKEY_RP_ORIGINS: 'https://apron.shazow.net,https://web.apron.chat', AUTH_PASSKEY_RP_ID: 'apron.shazow.net' })).toThrow(/subset of ALLOWED_ORIGINS/);
+		expect(() => config({ ALLOWED_ORIGINS: '*', AUTH_PASSKEY_RP_ORIGINS: 'https://*.apron.chat', AUTH_PASSKEY_RP_ID: 'apron.shazow.net' })).toThrow(ConfigError);
+		expect(() => config({ ALLOWED_ORIGINS: '*', AUTH_PASSKEY_RP_ORIGINS: 'https://web.apron.chat/app', AUTH_PASSKEY_RP_ID: 'apron.shazow.net' })).toThrow(ConfigError);
+		expect(() => config({ ALLOWED_ORIGINS: '*', AUTH_PASSKEY_RP_ORIGINS: 'https://web.apron.chat', AUTH_PASSKEY_RP_ID: 'https://apron.shazow.net' })).toThrow(/AUTH_PASSKEY_RP_ID must be a host name/);
 	});
 
 	it("names what it keeps in shared storage by its own host, not a parent RP ID", () => {
-		const production = { ALLOWED_ORIGINS: '*', RP_ORIGINS: 'https://web.apron.chat', RP_ID: 'apron.chat' };
+		const production = { ALLOWED_ORIGINS: '*', AUTH_PASSKEY_RP_ORIGINS: 'https://web.apron.chat', AUTH_PASSKEY_RP_ID: 'apron.chat' };
 		expect(config(production).serverHost).toBe('apron.chat');
 		expect(config({ ...production, PUBLIC_ORIGIN: 'https://server.apron.chat' }).serverHost).toBe('server.apron.chat');
 		expect(config({ ...production, PUBLIC_ORIGIN: '' }).serverHost).toBe('apron.chat');

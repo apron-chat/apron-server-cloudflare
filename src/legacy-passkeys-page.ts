@@ -1,5 +1,5 @@
 /*
- * The passkey page's sign-in while LEGACY_RP_ID is set (src/legacy-passkeys.ts):
+ * The passkey page's sign-in while AUTH_PASSKEY_LEGACY_RP_ID is set (src/legacy-passkeys.ts):
  * one "Continue with passkey" that finds a passkey for either RP ID without
  * asking which, and the "Save a new passkey" step after an old one.
  */
@@ -7,7 +7,7 @@ import { PAGE_PREPARED_FRESH_MS } from "./oauth";
 import { chip, chips, icon } from "./sign-in-page";
 
 /**
- * The passkey page's additions on a sign-in screen, while LEGACY_RP_ID is
+ * The passkey page's additions on a sign-in screen, while AUTH_PASSKEY_LEGACY_RP_ID is
  * set: its "Continue with passkey" button (`button`, in place of the page's
  * own), which finds the person's passkey whichever RP ID it was made for,
  * without asking them which; the checklist of RP IDs tried, shown once one
@@ -54,7 +54,7 @@ ${chips(`Older passkey used; next a new one for ${host}`, [
  * The sign-in, whichever RP ID the person's passkey is for: one ceremony
  * can ask for one RP ID only, so "Continue with passkey" asks first for the
  * one the server says (`config.first`, from the client's hints), else the
- * one this device last signed in with here (`localStorage`), else RP_ID, so
+ * one this device last signed in with here (`localStorage`), else AUTH_PASSKEY_RP_ID, so
  * an account made since the switch is asked once only. When it ends with no
  * passkey (none, or the prompt closed: the browser does not say which), the
  * checklist shows that RP ID as "None selected", with a Retry, and the

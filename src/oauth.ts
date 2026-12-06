@@ -121,7 +121,7 @@ export function clientLabel(redirect: URL): { who: string; client: string; where
  * Whether the server recognises the client (SPEC.md section 5, Passkey
  * page), so the page leaves out "has not verified this app": only
  * an `https` redirect on one of the server's own passkey origins
- * (`RP_ORIGINS`), its first-party clients. App schemes and loopback
+ * (`AUTH_PASSKEY_RP_ORIGINS`), its first-party clients. App schemes and loopback
  * addresses never are; nor is any `client_id`.
  */
 export function recognisedClient(redirect: URL, firstParty: readonly string[]): boolean {

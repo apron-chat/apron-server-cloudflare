@@ -9,7 +9,7 @@ import { connect as open, greeting, request, until, type Peer } from './helpers/
 import { softPasskey } from './helpers/webauthn';
 
 // A server whose RP ID moved from a parent domain to its own host
-// (LEGACY_RP_ID): passkeys made for the old one still sign in, on the
+// (AUTH_PASSKEY_LEGACY_RP_ID): passkeys made for the old one still sign in, on the
 // passkey page only, which then offers one for the new RP ID. The suites'
 // RP ID is `localhost`; here the object's is `chat.localhost`, with
 // `localhost` its legacy RP ID, and the page runs on https://chat.localhost.
@@ -30,7 +30,7 @@ type Server = { config: RuntimeConfig; webAuthn: WebAuthnService; legacySince?: 
 let kept: RuntimeConfig | undefined;
 
 /**
- * Sets the object's RP IDs, as RP_ID and LEGACY_RP_ID would, and makes now
+ * Sets the object's RP IDs, as AUTH_PASSKEY_RP_ID and AUTH_PASSKEY_LEGACY_RP_ID would, and makes now
  * the switch: passkeys made before are the legacy RP ID's (SINCE_KEY), as
  * after a deploy.
  */
@@ -219,7 +219,7 @@ it('takes the legacy RP ID only for a sign-in on the passkey page', async () => 
 	const { query } = await loginQuery(NEW);
 	const refused = { status: 400, body: { error: 'The request was not understood.' } };
 
-	// Without LEGACY_RP_ID, none.
+	// Without AUTH_PASSKEY_LEGACY_RP_ID, none.
 	await rpIds('chat.localhost');
 	expect(await begin(NEW, { query, legacy: true })).toEqual(refused);
 	const html = await (await SELF.fetch(`${NEW}/passkey?${query}`, { headers: { 'CF-Connecting-IP': ip() } })).text();
@@ -254,25 +254,25 @@ it('takes the legacy RP ID only for a sign-in on the passkey page', async () => 
 	expect((await finish(NEW, unknown.body.challenge_id, await fresh.assert(unknown.body.public_key, nextCounter(fresh)))).body.upgrade).toBeUndefined();
 });
 
-it('excludes from a new passkey only the passkeys made for RP_ID, since the switch', () => {
+it('excludes from a new passkey only the passkeys made for AUTH_PASSKEY_RP_ID, since the switch', () => {
 	const passkeys = [{ credentialId: 'old', createdMs: 1_000 }, { credentialId: 'new', createdMs: 2_000 }, { credentialId: 'at', createdMs: 1_500 }];
 	expect(passkeysForRpId(passkeys, 1_500)).toEqual(['new', 'at']);
 	// Before the switch is known, none: a duplicate is harmless; a refused new passkey is not.
 	expect(passkeysForRpId(passkeys, undefined)).toEqual([]);
 });
 
-it('takes a legacy RP ID that RP_ID is under, for the passkey page', () => {
-	const config = (extra: Record<string, string>) => loadConfig({ NODE_ENV: 'test', ALLOWED_ORIGINS: '*', RP_ORIGINS: 'https://web.apron.chat', RP_ID: 'server.apron.chat', ...extra } as Parameters<typeof loadConfig>[0]);
+it('takes a legacy RP ID that AUTH_PASSKEY_RP_ID is under, for the passkey page', () => {
+	const config = (extra: Record<string, string>) => loadConfig({ NODE_ENV: 'test', ALLOWED_ORIGINS: '*', AUTH_PASSKEY_RP_ORIGINS: 'https://web.apron.chat', AUTH_PASSKEY_RP_ID: 'server.apron.chat', ...extra } as Parameters<typeof loadConfig>[0]);
 	expect(config({}).legacyRpId).toBeUndefined();
-	expect(config({ LEGACY_RP_ID: '' }).legacyRpId).toBeUndefined();
-	expect(config({ LEGACY_RP_ID: ' Apron.Chat ' }).legacyRpId).toBe('apron.chat');
-	// Only a domain RP_ID is under, which the page on RP_ID's host may use.
-	expect(() => config({ LEGACY_RP_ID: 'server.apron.chat' })).toThrow(/domain RP_ID is under/);
-	expect(() => config({ LEGACY_RP_ID: 'pron.chat' })).toThrow(/domain RP_ID is under/);
-	expect(() => config({ LEGACY_RP_ID: 'web.apron.chat' })).toThrow(/domain RP_ID is under/);
-	expect(() => config({ LEGACY_RP_ID: 'https://apron.chat' })).toThrow(/must be a host name/);
-	expect(() => config({ LEGACY_RP_ID: 'chat' })).toThrow(/not a public suffix/);
-	expect(() => config({ LEGACY_RP_ID: 'apron.chat', PASSKEY_PAGE: 'false' })).toThrow(/needs PASSKEY_PAGE/);
+	expect(config({ AUTH_PASSKEY_LEGACY_RP_ID: '' }).legacyRpId).toBeUndefined();
+	expect(config({ AUTH_PASSKEY_LEGACY_RP_ID: ' Apron.Chat ' }).legacyRpId).toBe('apron.chat');
+	// Only a domain AUTH_PASSKEY_RP_ID is under, which the page on AUTH_PASSKEY_RP_ID's host may use.
+	expect(() => config({ AUTH_PASSKEY_LEGACY_RP_ID: 'server.apron.chat' })).toThrow(/domain AUTH_PASSKEY_RP_ID is under/);
+	expect(() => config({ AUTH_PASSKEY_LEGACY_RP_ID: 'pron.chat' })).toThrow(/domain AUTH_PASSKEY_RP_ID is under/);
+	expect(() => config({ AUTH_PASSKEY_LEGACY_RP_ID: 'web.apron.chat' })).toThrow(/domain AUTH_PASSKEY_RP_ID is under/);
+	expect(() => config({ AUTH_PASSKEY_LEGACY_RP_ID: 'https://apron.chat' })).toThrow(/must be a host name/);
+	expect(() => config({ AUTH_PASSKEY_LEGACY_RP_ID: 'chat' })).toThrow(/not a public suffix/);
+	expect(() => config({ AUTH_PASSKEY_LEGACY_RP_ID: 'apron.chat', AUTH_PASSKEY_PAGE: 'false' })).toThrow(/needs AUTH_PASSKEY_PAGE/);
 });
 
 it("runs the page's scripts: the legacy sign-in, then the new passkey, then back to the client", async () => {
@@ -384,7 +384,7 @@ it('records the switch on a sign-in by an account with no passkeys, before it ca
 
 it('makes every new passkey for the new RP ID: in the client, on the passkey page, and as an addition', async () => {
 	await rpIds('chat.localhost', 'localhost');
-	// In a client from RP_ORIGINS.
+	// In a client from AUTH_PASSKEY_RP_ORIGINS.
 	const web = await open({ ip: ip(), origin: 'http://localhost:5173', host: new URL(NEW).host });
 	try {
 		await greeting(web);
@@ -574,7 +574,7 @@ it('finds the passkey whichever RP ID it is for, from one button, without asking
 	expect(oldDevice.get('apron-passkey-kind')).toBe('new');
 });
 
-it('excludes no legacy passkey from an addition, on the passkey page or in a client from RP_ORIGINS', async () => {
+it('excludes no legacy passkey from an addition, on the passkey page or in a client from AUTH_PASSKEY_RP_ORIGINS', async () => {
 	const { passkey, userId, token } = await legacyAccount();
 	await rpIds('chat.localhost', 'localhost');
 	const excluded = (publicKey: { excludeCredentials?: { id: string }[] }) => (publicKey.excludeCredentials ?? []).map((entry) => entry.id);
@@ -592,7 +592,7 @@ it('excludes no legacy passkey from an addition, on the passkey page or in a cli
 		expect(started.body.public_key.rp.id).toBe('chat.localhost');
 		expect(excluded(started.body.public_key)).toEqual([]);
 	} finally { peer.close(); }
-	// In a client from RP_ORIGINS, whose own ceremony adds it.
+	// In a client from AUTH_PASSKEY_RP_ORIGINS, whose own ceremony adds it.
 	const web = await open({ ip: ip(), origin: 'http://localhost:5173', host: new URL(NEW).host });
 	try {
 		await greeting(web);
@@ -811,7 +811,7 @@ it("asks first for the RP ID the client's hints point to", async () => {
 	hinted.tap();
 	await vi.waitFor(() => expect(hinted.assigned).toHaveLength(1));
 	expect(hinted.prompts).toEqual(['chat.localhost']);
-	// `rp_id_last`: the client's own ceremony for RP_ID just found none, so the old kind first, even where this device would ask for the new.
+	// `rp_id_last`: the client's own ceremony for AUTH_PASSKEY_RP_ID just found none, so the old kind first, even where this device would ask for the new.
 	const lastDevice = new Map([['apron-passkey-kind', 'new']]);
 	const last = await signInPage({ localhost: passkey }, lastDevice, { hints: { rp_id_last: 'chat.localhost' } });
 	last.tap();

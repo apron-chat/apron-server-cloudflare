@@ -20,7 +20,7 @@ export interface RuntimeConfig {
 	allowedOrigins: readonly string[];
 	rpId: string;
 	/**
-	 * A previous RP ID (`LEGACY_RP_ID`), a domain `rpId` is under, that
+	 * A previous RP ID (`AUTH_PASSKEY_LEGACY_RP_ID`), a domain `rpId` is under, that
 	 * passkeys were made for before: the passkey page still signs in with
 	 * them, and offers a passkey for `rpId` after (src/legacy-passkeys.ts).
 	 */
@@ -57,7 +57,7 @@ export interface RuntimeConfig {
 	 * The passkey page (`/passkey`, protocol §4.10.1): a `webauthn`
 	 * begin carries `external` with its URL, so clients that cannot use the RP
 	 * ID sign in with a passkey on the server's own origin. Served only on a
-	 * host that is the RP ID or under it. `PASSKEY_PAGE`, default on.
+	 * host that is the RP ID or under it. `AUTH_PASSKEY_PAGE`, default on.
 	 */
 	passkeyPage: boolean;
 	/**
@@ -69,7 +69,7 @@ export interface RuntimeConfig {
 	 * posts a made-up assertion whether a credential ID is registered, which
 	 * is worth it only for the signal. Only for a server whose storage holds
 	 * every passkey of its RP ID: Previews share one RP ID, each with its
-	 * own storage, so it stays off there. `SIGNAL_UNKNOWN_PASSKEYS`, default
+	 * own storage, so it stays off there. `AUTH_PASSKEY_SIGNAL_UNKNOWN`, default
 	 * off.
 	 *
 	 * FIXME: keep off until Apple fixes https://bugs.webkit.org/show_bug.cgi?id=302624
@@ -83,17 +83,17 @@ export interface RuntimeConfig {
 	 * authorization server: `/oauth/authorize` signs in with a passkey, and
 	 * `/.well-known/oauth-authorization-server` and `/oauth/token` are
 	 * served. For clients that implement only `external`; it needs the
-	 * passkey page's host. `EXTERNAL_SIGN_IN`, default off.
+	 * passkey page's host. `AUTH_EXTERNAL`, default off.
 	 */
 	externalSignIn: boolean;
 	/**
 	 * Sign-In with Ethereum (EIP-4361) on `/oauth/authorize`, beside the
 	 * passkey: a browser wallet signs a message, and its address is the
-	 * account's sign-in. `SIWE_SIGN_IN`, default off; needs EXTERNAL_SIGN_IN.
+	 * account's sign-in. `AUTH_SIWE`, default off; needs AUTH_EXTERNAL.
 	 */
 	siweSignIn: boolean;
 	/**
-	 * An Ethereum mainnet JSON-RPC endpoint (`ETH_RPC_URL`, `https`), for a
+	 * An Ethereum mainnet JSON-RPC endpoint (`AUTH_SIWE_ETH_RPC_URL`, `https`), for a
 	 * new account's name from the address's ENS name, and for contract
 	 * wallets' signatures (EIP-1271) on chain 1. Unset, neither: wallets with
 	 * a key (EOAs) still sign in. Set it as a secret where its URL holds a key.
@@ -102,7 +102,7 @@ export interface RuntimeConfig {
 	/**
 	 * Sign in with Bluesky, or any AT Protocol account, on `/oauth/authorize`
 	 * (AT Protocol OAuth, scope `atproto`): its DID is the account's sign-in.
-	 * `BLUESKY_SIGN_IN`, default off; needs EXTERNAL_SIGN_IN, and an `https`
+	 * `AUTH_BLUESKY`, default off; needs AUTH_EXTERNAL, and an `https`
 	 * host, as AT Protocol clients do.
 	 */
 	blueskySignIn: boolean;
@@ -322,10 +322,10 @@ type EnvLike = {
 	BILL_CAP_DAY?: string;
 	BILL_CAP_MONTH?: string;
 	ALLOWED_ORIGINS?: string;
-	RP_ID?: string;
-	LEGACY_RP_ID?: string;
-	RP_ORIGINS?: string;
-	RP_NAME?: string;
+	AUTH_PASSKEY_RP_ID?: string;
+	AUTH_PASSKEY_LEGACY_RP_ID?: string;
+	AUTH_PASSKEY_RP_ORIGINS?: string;
+	AUTH_PASSKEY_RP_NAME?: string;
 	SERVER_TITLE?: string;
 	SERVER_DESCRIPTION?: string;
 	SERVER_AVATAR?: string;
@@ -333,12 +333,12 @@ type EnvLike = {
 	ACTIVITY?: string;
 	GUEST_POSTING?: string;
 	PRESENCE?: string;
-	PASSKEY_PAGE?: string;
-	SIGNAL_UNKNOWN_PASSKEYS?: string;
-	EXTERNAL_SIGN_IN?: string;
-	SIWE_SIGN_IN?: string;
-	ETH_RPC_URL?: string;
-	BLUESKY_SIGN_IN?: string;
+	AUTH_PASSKEY_PAGE?: string;
+	AUTH_PASSKEY_SIGNAL_UNKNOWN?: string;
+	AUTH_EXTERNAL?: string;
+	AUTH_SIWE?: string;
+	AUTH_SIWE_ETH_RPC_URL?: string;
+	AUTH_BLUESKY?: string;
 	LIVE_TEXT?: string;
 	TERMINAL_VIEWER_URL?: string;
 	ATTACK_PAUSE?: string;
@@ -672,6 +672,20 @@ function validateLimits(limits: Limits): void {
 const parsedConfigs = new WeakMap<object, RuntimeConfig>();
 
 /** Load and validate immutable deployment policy before accepting a socket. */
+/** Sign-in variables that moved under `AUTH_`, so that the old names are refused rather than ignored. */
+const RENAMED_VARIABLES: ReadonlyArray<readonly [string, string]> = [
+	["EXTERNAL_SIGN_IN", "AUTH_EXTERNAL"],
+	["SIWE_SIGN_IN", "AUTH_SIWE"],
+	["ETH_RPC_URL", "AUTH_SIWE_ETH_RPC_URL"],
+	["BLUESKY_SIGN_IN", "AUTH_BLUESKY"],
+	["PASSKEY_PAGE", "AUTH_PASSKEY_PAGE"],
+	["RP_ID", "AUTH_PASSKEY_RP_ID"],
+	["LEGACY_RP_ID", "AUTH_PASSKEY_LEGACY_RP_ID"],
+	["RP_ORIGINS", "AUTH_PASSKEY_RP_ORIGINS"],
+	["RP_NAME", "AUTH_PASSKEY_RP_NAME"],
+	["SIGNAL_UNKNOWN_PASSKEYS", "AUTH_PASSKEY_SIGNAL_UNKNOWN"],
+];
+
 export function loadConfig(env: EnvLike, overrides: Partial<Limits> = {}): RuntimeConfig {
 	if (Object.keys(overrides).length || typeof env !== "object" || env === null) return buildConfig(env, overrides);
 	const cached = parsedConfigs.get(env);
@@ -687,6 +701,10 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	for (const key of Object.keys(limits) as (keyof Limits)[]) {
 		limits[key] = parsePositiveInt(env, key, limits[key]);
 	}
+	// A variable under its old name would silently leave the default in force.
+	for (const [name, renamed] of RENAMED_VARIABLES) {
+		if (Object.hasOwn(env, name)) throw new ConfigError(`${name} is now ${renamed} (docs/configuration.md)`);
+	}
 	// A misspelled override would silently leave the default in force.
 	const limitNames = new Set(Object.keys(limits).map((key) => `LIMIT_${envName(key)}`));
 	for (const name of Object.keys(env)) {
@@ -698,42 +716,42 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	}
 	validateLimits(limits);
 
-	const hasConfiguredOrigins = env.ALLOWED_ORIGINS !== undefined || env.RP_ORIGINS !== undefined;
+	const hasConfiguredOrigins = env.ALLOWED_ORIGINS !== undefined || env.AUTH_PASSKEY_RP_ORIGINS !== undefined;
 	const developmentDefaults = String(env.ENVIRONMENT ?? "").toLowerCase() === "development" || String(env.NODE_ENV ?? "").toLowerCase() === "test";
-	if (!hasConfiguredOrigins && !developmentDefaults) throw new ConfigError("ALLOWED_ORIGINS and RP_ORIGINS must be configured");
+	if (!hasConfiguredOrigins && !developmentDefaults) throw new ConfigError("ALLOWED_ORIGINS and AUTH_PASSKEY_RP_ORIGINS must be configured");
 	const allowedOrigins = splitList(env.ALLOWED_ORIGINS, ["http://localhost:5173", "http://localhost:8787"]);
 	const allowAnyOrigin = allowedOrigins.length === 1 && allowedOrigins[0] === "*";
-	const rpOrigins = splitList(env.RP_ORIGINS, allowedOrigins);
+	const rpOrigins = splitList(env.AUTH_PASSKEY_RP_ORIGINS, allowedOrigins);
 	if (!allowAnyOrigin && (allowedOrigins.length === 0 || allowedOrigins.some((origin) => !validOrigin(origin)))) {
 		throw new ConfigError("ALLOWED_ORIGINS must contain exact HTTP(S) origins or a standalone *");
 	}
-	if (allowAnyOrigin && env.RP_ORIGINS === undefined) throw new ConfigError("RP_ORIGINS must be explicit when ALLOWED_ORIGINS is *");
+	if (allowAnyOrigin && env.AUTH_PASSKEY_RP_ORIGINS === undefined) throw new ConfigError("AUTH_PASSKEY_RP_ORIGINS must be explicit when ALLOWED_ORIGINS is *");
 	// URL parsing takes `*` as a host character, so a would-be wildcard such
 	// as https://*.example.com is refused here rather than matching nothing.
 	if (rpOrigins.length === 0 || rpOrigins.some((origin) => !validOrigin(origin) || origin.includes("*"))) {
-		throw new ConfigError("RP_ORIGINS must contain exact HTTP(S) origins");
+		throw new ConfigError("AUTH_PASSKEY_RP_ORIGINS must contain exact HTTP(S) origins");
 	}
-	if (!allowAnyOrigin && rpOrigins.some((origin) => !allowedOrigins.includes(origin))) throw new ConfigError("RP_ORIGINS must be a subset of ALLOWED_ORIGINS");
-	const rpId = (env.RP_ID === undefined ? "localhost" : String(env.RP_ID)).trim().toLowerCase();
-	if (!rpId || rpId.includes("://") || rpId.includes("/") || rpId.includes(" ")) throw new ConfigError("RP_ID must be a host name");
-	// An origin outside RP_ID is a WebAuthn related origin: browsers allow it
-	// where https://<RP_ID>/.well-known/webauthn lists it, which the Worker
-	// answers when it serves RP_ID's host (handleRelatedOrigins).
+	if (!allowAnyOrigin && rpOrigins.some((origin) => !allowedOrigins.includes(origin))) throw new ConfigError("AUTH_PASSKEY_RP_ORIGINS must be a subset of ALLOWED_ORIGINS");
+	const rpId = (env.AUTH_PASSKEY_RP_ID === undefined ? "localhost" : String(env.AUTH_PASSKEY_RP_ID)).trim().toLowerCase();
+	if (!rpId || rpId.includes("://") || rpId.includes("/") || rpId.includes(" ")) throw new ConfigError("AUTH_PASSKEY_RP_ID must be a host name");
+	// An origin outside AUTH_PASSKEY_RP_ID is a WebAuthn related origin: browsers allow it
+	// where https://<AUTH_PASSKEY_RP_ID>/.well-known/webauthn lists it, which the Worker
+	// answers when it serves AUTH_PASSKEY_RP_ID's host (handleRelatedOrigins).
 	const admission = parseSwitch(env.ADMISSION, "ADMISSION", true);
 	const activityEnabled = parseSwitch(env.ACTIVITY, "ACTIVITY", DEFAULT_FEATURES.activity);
 	const guestPosting = parseSwitch(env.GUEST_POSTING, "GUEST_POSTING", DEFAULT_FEATURES.guestPosting);
 	const presence = parseSwitch(env.PRESENCE, "PRESENCE", DEFAULT_FEATURES.presence);
-	const passkeyPage = parseSwitch(env.PASSKEY_PAGE, "PASSKEY_PAGE", true);
-	const signalUnknownPasskeys = parseSwitch(env.SIGNAL_UNKNOWN_PASSKEYS, "SIGNAL_UNKNOWN_PASSKEYS", false);
-	const externalSignIn = parseSwitch(env.EXTERNAL_SIGN_IN, "EXTERNAL_SIGN_IN", false);
-	if (externalSignIn && !passkeyPage) throw new ConfigError("EXTERNAL_SIGN_IN needs PASSKEY_PAGE, whose passkey ceremony its page runs");
-	const siweSignIn = parseSwitch(env.SIWE_SIGN_IN, "SIWE_SIGN_IN", false);
-	if (siweSignIn && !externalSignIn) throw new ConfigError("SIWE_SIGN_IN needs EXTERNAL_SIGN_IN, whose page offers it");
-	const blueskySignIn = parseSwitch(env.BLUESKY_SIGN_IN, "BLUESKY_SIGN_IN", false);
-	if (blueskySignIn && !externalSignIn) throw new ConfigError("BLUESKY_SIGN_IN needs EXTERNAL_SIGN_IN, whose page offers it");
-	const ethRpcUrl = env.ETH_RPC_URL === undefined || env.ETH_RPC_URL === "" ? undefined : String(env.ETH_RPC_URL);
-	if (ethRpcUrl !== undefined && !/^https:\/\/[^\s/]+(\/\S*)?$/.test(ethRpcUrl)) throw new ConfigError("ETH_RPC_URL must be an https URL");
-	const { legacyRpId, error: legacyRpIdError } = loadLegacyRpId(env.LEGACY_RP_ID, rpId, passkeyPage);
+	const passkeyPage = parseSwitch(env.AUTH_PASSKEY_PAGE, "AUTH_PASSKEY_PAGE", true);
+	const signalUnknownPasskeys = parseSwitch(env.AUTH_PASSKEY_SIGNAL_UNKNOWN, "AUTH_PASSKEY_SIGNAL_UNKNOWN", false);
+	const externalSignIn = parseSwitch(env.AUTH_EXTERNAL, "AUTH_EXTERNAL", false);
+	if (externalSignIn && !passkeyPage) throw new ConfigError("AUTH_EXTERNAL needs AUTH_PASSKEY_PAGE, whose passkey ceremony its page runs");
+	const siweSignIn = parseSwitch(env.AUTH_SIWE, "AUTH_SIWE", false);
+	if (siweSignIn && !externalSignIn) throw new ConfigError("AUTH_SIWE needs AUTH_EXTERNAL, whose page offers it");
+	const blueskySignIn = parseSwitch(env.AUTH_BLUESKY, "AUTH_BLUESKY", false);
+	if (blueskySignIn && !externalSignIn) throw new ConfigError("AUTH_BLUESKY needs AUTH_EXTERNAL, whose page offers it");
+	const ethRpcUrl = env.AUTH_SIWE_ETH_RPC_URL === undefined || env.AUTH_SIWE_ETH_RPC_URL === "" ? undefined : String(env.AUTH_SIWE_ETH_RPC_URL);
+	if (ethRpcUrl !== undefined && !/^https:\/\/[^\s/]+(\/\S*)?$/.test(ethRpcUrl)) throw new ConfigError("AUTH_SIWE_ETH_RPC_URL must be an https URL");
+	const { legacyRpId, error: legacyRpIdError } = loadLegacyRpId(env.AUTH_PASSKEY_LEGACY_RP_ID, rpId, passkeyPage);
 	if (legacyRpIdError) throw new ConfigError(legacyRpIdError);
 	const serverHost = loadServerHost(env.PUBLIC_ORIGIN, rpId);
 	const adminToken = env.APRON_ADMIN_TOKEN === undefined || env.APRON_ADMIN_TOKEN === "" ? undefined : String(env.APRON_ADMIN_TOKEN);
@@ -752,9 +770,9 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	// compat_v10: the setting, on unless `false`.
 	const compatV10 = parseSwitch(env.COMPAT_V10, "COMPAT_V10", true);
 	const ogMediaHosts = withExtraHosts(loadOgMediaHosts(env.OG_MEDIA_HOSTS), env.OG_MEDIA_HOSTS_EXTRA, "OG_MEDIA_HOSTS_EXTRA");
-	const rpName = String(env.RP_NAME ?? "Apron Demo");
+	const rpName = String(env.AUTH_PASSKEY_RP_NAME ?? "Apron Demo");
 	if (!rpName.trim() || [...rpName].length > limits.maxNameCodePoints || new TextEncoder().encode(rpName).byteLength > limits.maxNameBytes) {
-		throw new ConfigError("RP_NAME exceeds the configured display-name policy");
+		throw new ConfigError("AUTH_PASSKEY_RP_NAME exceeds the configured display-name policy");
 	}
 	const server = loadServerMetadata(env, limits);
 	const backups = loadBackups(env);
@@ -823,7 +841,7 @@ export function validServerDescription(description: string): boolean {
 
 /**
  * `SERVER_TITLE`, `SERVER_DESCRIPTION` and `SERVER_AVATAR` (§3.1): unset or
- * empty, the field is left out (`RP_NAME` names the server only to WebAuthn).
+ * empty, the field is left out (`AUTH_PASSKEY_RP_NAME` names the server only to WebAuthn).
  * The title is a plain name within the display-name policy, the description
  * short CommonMark, and the avatar an `https:` URL or a
  * `data:image/{png,jpeg,gif,webp};base64,` URL (§4.8.7).

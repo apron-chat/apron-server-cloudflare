@@ -35,7 +35,7 @@ export interface SignInPageView {
 	recognised: boolean;
 	/** The account an addition adds to. */
 	account?: { userId: string; name: string };
-	/** On a sign-in screen, a previous RP ID (`LEGACY_RP_ID`) whose passkeys it also finds (src/legacy-passkeys-page.ts), beside `rpId`. */
+	/** On a sign-in screen, a previous RP ID (`AUTH_PASSKEY_LEGACY_RP_ID`) whose passkeys it also finds (src/legacy-passkeys-page.ts), beside `rpId`. */
 	legacyRpId?: string;
 	rpId?: string;
 	/** With `legacyRpId`, which RP ID to ask for first where the server knows (`firstKind`); else the device's choice. */
@@ -372,7 +372,7 @@ for (const button of document.querySelectorAll("[data-passkey]")) button.addEven
 	passkey(action);
 });
 for (const button of document.querySelectorAll("[data-cancel]")) button.addEventListener("click", () => { busy(true); location.assign(config.deny); });
-// With LEGACY_RP_ID, the page's sign-in button is the legacy script's, which prepares its own ceremony.
+// With AUTH_PASSKEY_LEGACY_RP_ID, the page's sign-in button is the legacy script's, which prepares its own ceremony.
 if (document.querySelector('[data-passkey=""]')) prepare(primary);
 `;
 
@@ -485,9 +485,9 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	const caution = `${view.recognised ? "" : `<p class="warn">${e(view.host)} has not verified this app.</p>`}
 <p class="muted" data-only-continue>Only continue if you just started signing in on ${e(view.where)}.</p>`;
 	const cancel = `<button type="button" data-cancel>Cancel</button>`;
-	// The page's status (a live region): with LEGACY_RP_ID, on the login screen, under the checklist it speaks for.
+	// The page's status (a live region): with AUTH_PASSKEY_LEGACY_RP_ID, on the login screen, under the checklist it speaks for.
 	const statusLine = `<p id="status" class="status" role="status" aria-live="polite"></p>`;
-	// With LEGACY_RP_ID, a "Continue with passkey" that finds either kind, and the upgrade after an old one.
+	// With AUTH_PASSKEY_LEGACY_RP_ID, a "Continue with passkey" that finds either kind, and the upgrade after an old one.
 	const legacy = view.legacyRpId ? legacyPageParts({ legacyRpId: view.legacyRpId, rpId: view.rpId ?? view.host, host: view.host, title: view.title }, e, { begin: PAGE_BEGIN_PATH, finish: PAGE_FINISH_PATH }, nonce) : undefined;
 	const signIn = legacy?.button ?? `<button type="button" class="primary" data-passkey>Continue with passkey</button>`;
 	const account = view.account ? `${view.account.name} (@${view.account.userId})` : "";

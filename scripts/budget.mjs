@@ -118,19 +118,19 @@ simple = { limit = ${admission.liveReadsPerLocationMinute}, period = ${admission
  * a script (the deployment then sets `MEDIA_NOSNIFF`, src/config.ts).
  * With `liveText`, `write_url` requests are allowed too, and the reads of a
  * live text's `url` (`GET`, `HEAD` and a preflight on `/live/`). With
- * `relatedOrigins`, where the server's hostname is its `RP_ID`, `GET` and
+ * `relatedOrigins`, where the server's hostname is its `AUTH_PASSKEY_RP_ID`, `GET` and
  * `HEAD` of `/.well-known/webauthn`, the passkey related origins, are too.
  * With `liveText`, a configuration rule turns off the edge's request body
  * buffering for `PUT` on `/w/`, which would otherwise hold a slow writer's
  * first bytes, such as typed keys, until more arrive.
- * With `signIn`, where the server's hostname is its `RP_ID` or under it and
- * the passkey page is on (`PASSKEY_PAGE`), the sign-in pages are allowed
+ * With `signIn`, where the server's hostname is its `AUTH_PASSKEY_RP_ID` or under it and
+ * the passkey page is on (`AUTH_PASSKEY_PAGE`), the sign-in pages are allowed
  * too: `GET` of `/passkey` and `POST` of its begin and finish, and with
- * `signIn.external` (`EXTERNAL_SIGN_IN`) `GET` of `/oauth/authorize`, the
+ * `signIn.external` (`AUTH_EXTERNAL`) `GET` of `/oauth/authorize`, the
  * token endpoint (`POST` and its preflight) and the authorization server
  * metadata (`GET`, `HEAD` and a preflight); with `signIn.ethereum`
- * (`SIWE_SIGN_IN`) `POST` of `/oauth/ethereum/begin` and `/finish`, with
- * `signIn.bluesky` (`BLUESKY_SIGN_IN`) `POST` of `/oauth/bluesky/begin`,
+ * (`AUTH_SIWE`) `POST` of `/oauth/ethereum/begin` and `/finish`, with
+ * `signIn.bluesky` (`AUTH_BLUESKY`) `POST` of `/oauth/bluesky/begin`,
  * `GET` of its callback and `GET` and `HEAD` of its client metadata, and
  * with either `POST` of `/oauth/create`, a new account's name.
  * With `webClient`, a web client's URL, a redirect rule sends a browser that
@@ -440,9 +440,9 @@ export function mediaHostname(source) {
 	return typeof origin === 'string' ? origin.match(/^https:\/\/([a-z0-9.-]+)$/)?.[1] : undefined;
 }
 
-/** A Wrangler config's `RP_ID` var, if it sets one, lowercased as the Worker reads it. */
+/** A Wrangler config's `AUTH_PASSKEY_RP_ID` var, if it sets one, lowercased as the Worker reads it. */
 export function relyingPartyId(source) {
-	const rpId = wranglerVars(source).RP_ID;
+	const rpId = wranglerVars(source).AUTH_PASSKEY_RP_ID;
 	return typeof rpId === 'string' && /^[A-Za-z0-9.-]+$/.test(rpId) ? rpId.toLowerCase() : undefined;
 }
 
@@ -466,14 +466,14 @@ export function wranglerSwitch(source, name, fallback) {
 /**
  * The sign-in pages the Worker serves on `hostname` (src/index.ts,
  * handleSignIn): with the passkey page on, where the hostname is the RP ID
- * or under it; `external` too with EXTERNAL_SIGN_IN, and with it `ethereum`
- * (SIWE_SIGN_IN) and `bluesky` (BLUESKY_SIGN_IN). Undefined for none.
+ * or under it; `external` too with AUTH_EXTERNAL, and with it `ethereum`
+ * (AUTH_SIWE) and `bluesky` (AUTH_BLUESKY). Undefined for none.
  */
 export function signInPages(source, hostname) {
 	const rpId = relyingPartyId(source);
-	if (!rpId || !wranglerSwitch(source, 'PASSKEY_PAGE', true) || (hostname !== rpId && !hostname.endsWith(`.${rpId}`))) return undefined;
-	const external = wranglerSwitch(source, 'EXTERNAL_SIGN_IN', false);
-	return { external, ethereum: external && wranglerSwitch(source, 'SIWE_SIGN_IN', false), bluesky: external && wranglerSwitch(source, 'BLUESKY_SIGN_IN', false) };
+	if (!rpId || !wranglerSwitch(source, 'AUTH_PASSKEY_PAGE', true) || (hostname !== rpId && !hostname.endsWith(`.${rpId}`))) return undefined;
+	const external = wranglerSwitch(source, 'AUTH_EXTERNAL', false);
+	return { external, ethereum: external && wranglerSwitch(source, 'AUTH_SIWE', false), bluesky: external && wranglerSwitch(source, 'AUTH_BLUESKY', false) };
 }
 
 function main() {
@@ -519,7 +519,7 @@ function main() {
 	const hostname = hosts[0].pattern;
 	const media = PLAN.uploads ? mediaHostname(main) : undefined;
 	const liveText = Boolean(PLAN.liveText && PLAN.features.liveText);
-	// The Worker answers /.well-known/webauthn only on RP_ID's host, so the
+	// The Worker answers /.well-known/webauthn only on AUTH_PASSKEY_RP_ID's host, so the
 	// rule lets it through only where that is the server's own hostname. A
 	// Preview's host is never the domain itself, nor has PUBLIC_ORIGIN for
 	// live text (validatePreviews).

@@ -27,9 +27,9 @@ negotiation. See
 
 WebAuthn uses the canonical [optional authentication scheme](https://github.com/shazow/apron/blob/main/PROTOCOL.md#410-webauthn-authentication),
 advertised through `auth: ["webauthn", "token", "guest"]` on connections whose
-origin is in `RP_ORIGINS`, and on every connection to a host that serves the
-[passkey page](#passkey-page) (`RP_ID` or a host under it, as
-server.apron.chat is its own `RP_ID`). Other connections advertise
+origin is in `AUTH_PASSKEY_RP_ORIGINS`, and on every connection to a host that serves the
+[passkey page](#passkey-page) (`AUTH_PASSKEY_RP_ID` or a host under it, as
+server.apron.chat is its own `AUTH_PASSKEY_RP_ID`). Other connections advertise
 `auth: ["token", "guest"]`, where `token` takes bot, device, and invite
 tokens and sessions from the passkey page but not other passkey sessions
 (below), and reject WebAuthn requests as `unsupported`. Guest user IDs are
@@ -455,7 +455,7 @@ on any connection.
   loopback `http`; no PKCE `S256`; a `resource` other than this server.
 - It says who is asking (the redirect's host, or "An app on this device"),
   that the server has not verified the app (unless its redirect is on one of
-  `RP_ORIGINS`), and to continue only if you just started signing in there,
+  `AUTH_PASSKEY_RP_ORIGINS`), and to continue only if you just started signing in there,
   all on one screen before the passkey: "Sign in to … on …?" with "Continue
   with passkey" for a login, "Create passkey" for a new account or an
   addition (which names the account). A verified passkey goes straight back
@@ -470,7 +470,7 @@ on any connection.
   code works only on a connection signed in to the account that began it.
 - The token from a code is a bearer token (`apron_session_…`), not bound to
   an origin: it resumes with `scheme: "token"` from any client.
-- With `SIGNAL_UNKNOWN_PASSKEYS=true`, a sign-in with a passkey no account
+- With `AUTH_PASSKEY_SIGNAL_UNKNOWN=true`, a sign-in with a passkey no account
   has, such as one made on the page whose code was never redeemed, says "This
   passkey isn't for an account here." and stays on the page; the page asks the
   browser to hide or remove that passkey (WebAuthn's `signalUnknownCredential`,
@@ -487,9 +487,9 @@ on any connection.
   [WebKit bug 322267](https://bugs.webkit.org/show_bug.cgi?id=322267)), so it
   stays off until Apple fixes them (check again on 2027-02-16), and then only
   where this server is the sole user of its RP ID.
-- `PASSKEY_PAGE=false` turns the page off ([configuration](configuration.md)).
+- `AUTH_PASSKEY_PAGE=false` turns the page off ([configuration](configuration.md)).
 
-`EXTERNAL_SIGN_IN=true` also offers `external` (protocol §4.12), for clients
+`AUTH_EXTERNAL=true` also offers `external` (protocol §4.12), for clients
 that implement only that scheme: `/oauth/authorize` is the same one screen
 as a sign-in, whose "Create an account" makes a new account's passkey from
 that screen, and its codes finish only
@@ -506,12 +506,12 @@ on a signed-in connection answers `you` for the same account and is
 `denied` for another; on a guest connection, it may only create a new
 account (`external` never signs in to another account).
 
-`SIWE_SIGN_IN=true` and `BLUESKY_SIGN_IN=true` add "Continue with Ethereum"
+`AUTH_SIWE=true` and `AUTH_BLUESKY=true` add "Continue with Ethereum"
 and "Continue with Bluesky" to that page. Ethereum signs a Sign-In with
 Ethereum message (EIP-4361) with the browser's wallet; the account is its
 address. Bluesky sends the person to their own account's sign-in server
 (AT Protocol OAuth); the account is its DID. Someone new is asked the name
-others will see, filled in with the address's ENS name (where `ETH_RPC_URL`
+others will see, filled in with the address's ENS name (where `AUTH_SIWE_ETH_RPC_URL`
 can find one) or the Bluesky handle, before the account is made. Someone
 signed in can add either to their account from the same page ("Add a
 sign-in"), and an account's sign-ins count toward the 8 it may hold. The
@@ -532,7 +532,7 @@ they do. The `server` frame's `welcome`, for the sign-in screen, is
 `general`'s description; while it has none, it is a summary of how guests,
 passkeys, invites, and bot tokens fit together, and how long messages are
 kept. There is no email sign-in, and `external` only with
-`EXTERNAL_SIGN_IN` (above).
+`AUTH_EXTERNAL` (above).
 
 A registered user's `/invite-bot` creates or renames their bot, `bot_<their
 user_id>` named "Bot of <their name>", and returns its bearer token in a
@@ -580,7 +580,7 @@ The `server` frame carries `title`, `description` and `avatar` (protocol
 §3.1), so clients can show which server this is: each as an admin set it
 with `/server`, else from `SERVER_TITLE`, `SERVER_DESCRIPTION` and
 `SERVER_AVATAR`, else, for the description, `general`'s description where it
-is at most 500 bytes, else left out (`RP_NAME` is for passkey prompts only).
+is at most 500 bytes, else left out (`AUTH_PASSKEY_RP_NAME` is for passkey prompts only).
 Each change sends every connection a new `server` frame (see
 [configuration](configuration.md#server-title-description-and-avatar)).
 
@@ -634,7 +634,7 @@ entries, invite uses, passkeys, roles, room mutes, threads) is `denied`; a
 value past its size limit is `too_large`; other rejected values are
 `invalid_params`. A request method sent without an `id`, and an `id` on
 `activity` or `ping`, are ignored. An `auth` scheme the server does not
-offer the connection (`email` always, `external` without `EXTERNAL_SIGN_IN`,
+offer the connection (`email` always, `external` without `AUTH_EXTERNAL`,
 `webauthn` from an origin not configured for passkeys on a host without the
 passkey page) is `unsupported`. Each limit, its error
 text, and what a client should do about it are in [limits](limits.md).

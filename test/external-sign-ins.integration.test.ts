@@ -6,7 +6,7 @@ import { afterEach, expect, it } from 'vitest';
 import { fetchEntry } from '../src/index';
 import { connect as open, exchange, greeting, request, type Peer } from './helpers/socket';
 
-// `/oauth/authorize`'s other sign-ins (SIWE_SIGN_IN, BLUESKY_SIGN_IN), on the
+// `/oauth/authorize`'s other sign-ins (AUTH_SIWE, AUTH_BLUESKY), on the
 // host the sign-in pages serve (https://localhost, as in
 // test/sign-in-pages.integration.test.ts). Requests to other hosts (an
 // Ethereum RPC endpoint, a Bluesky account's servers) go to a stand-in.
@@ -40,7 +40,7 @@ afterEach(() => runInDurableObject(stub(), (instance) => {
 }));
 
 /** The Worker's environment with the switches on, for what it answers from its own configuration. */
-const withSwitches = () => ({ ...env, EXTERNAL_SIGN_IN: 'true', SIWE_SIGN_IN: 'true', BLUESKY_SIGN_IN: 'true' }) as unknown as Env;
+const withSwitches = () => ({ ...env, AUTH_EXTERNAL: 'true', AUTH_SIWE: 'true', AUTH_BLUESKY: 'true' }) as unknown as Env;
 
 const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 
@@ -127,7 +127,7 @@ it('signs in with Ethereum: a new account named on the page, then the same accou
 	expect(lines).toContain(`URI: ${ORIGIN}`);
 	expect(lines).toContain('Chain ID: 1');
 	expect(lines.find((line) => line.startsWith('Nonce: '))).toMatch(/^Nonce: [0-9a-f]{24}$/);
-	// No account has this address: the page asks the new account's name, with none to suggest without ETH_RPC_URL.
+	// No account has this address: the page asks the new account's name, with none to suggest without AUTH_SIWE_ETH_RPC_URL.
 	expect(first.status).toBe(200);
 	expect(first.body.create).toMatchObject({ kind: 'ethereum', name: '', label: expect.stringMatching(/^0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4}$/) });
 	expect(first.body.create.from).toBeUndefined();
@@ -202,7 +202,7 @@ function rpcEndpoint(answer: (to: string | undefined, data: string) => Response 
 	return { calls, outbound };
 }
 
-it("suggests the address's ENS name for a new account, where ETH_RPC_URL finds one, as ENS's Universal Resolver checks it", async () => {
+it("suggests the address's ENS name for a new account, where AUTH_SIWE_ETH_RPC_URL finds one, as ENS's Universal Resolver checks it", async () => {
 	const account = wallet();
 	let name = 'satoshi.eth';
 	const resolver = `0x${'ab'.repeat(20)}` as Hex;
@@ -415,7 +415,7 @@ it('signs in with Bluesky on http://localhost too, as a loopback client whose ca
 	expect(back.headers.get('Location')).toBe('http://localhost:8787/oauth/bluesky/callback?code=c1&state=s1&iss=https%3A%2F%2Fauth.example.com');
 	// Only the callback, and only with Bluesky on.
 	expect((await fetchEntry(new Request('http://127.0.0.1:8787/oauth/authorize', { headers: { 'CF-Connecting-IP': ip() } }), withSwitches())).status).not.toBe(303);
-	expect((await fetchEntry(new Request('http://127.0.0.1:8787/oauth/bluesky/callback?state=s1', { headers: { 'CF-Connecting-IP': ip() } }), { ...withSwitches(), BLUESKY_SIGN_IN: 'false' } as unknown as Env)).status).not.toBe(303);
+	expect((await fetchEntry(new Request('http://127.0.0.1:8787/oauth/bluesky/callback?state=s1', { headers: { 'CF-Connecting-IP': ip() } }), { ...withSwitches(), AUTH_BLUESKY: 'false' } as unknown as Env)).status).not.toBe(303);
 });
 
 it('lists its ways (ext:auth_external), and opens the page on the one a begin prefers', async () => {

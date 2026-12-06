@@ -232,11 +232,11 @@ test('where the server hostname is its RP ID, passkey related origins pass the i
 	assert.equal(rule.expression, plain.custom.rules[0].expression.replace(' and (http.request.method ne "GET"', ' and not (http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/.well-known/webauthn") and (http.request.method ne "GET"'));
 	assert.equal(rule.description, 'Apron: allow WebSocket handshakes, connection status probes, upload writes, live text, and passkey related origins');
 	assert.deepEqual(edge.custom.rules.slice(1), plain.custom.rules.slice(1));
-	assert.equal(relyingPartyId('[vars]\nRP_ID = "Chat.Example.Test" # the server\n'), 'chat.example.test');
-	assert.equal(relyingPartyId('[vars]\nRP_ORIGINS = "https://chat.example.test"\n'), undefined);
+	assert.equal(relyingPartyId('[vars]\nAUTH_PASSKEY_RP_ID = "Chat.Example.Test" # the server\n'), 'chat.example.test');
+	assert.equal(relyingPartyId('[vars]\nAUTH_PASSKEY_RP_ORIGINS = "https://chat.example.test"\n'), undefined);
 });
 
-test('where the server hostname serves the passkey page, its paths pass the invalid-request rule, and external\'s with EXTERNAL_SIGN_IN', () => {
+test('where the server hostname serves the passkey page, its paths pass the invalid-request rule, and external\'s with AUTH_EXTERNAL', () => {
 	const plain = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true);
 	assert.doesNotMatch(plain.custom.rules[0].expression, /passkey|oauth/);
 	const page = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true, false, undefined, { external: false });
@@ -258,14 +258,14 @@ test('where the server hostname serves the passkey page, its paths pass the inva
 	const ethereumOnly = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true, false, undefined, { external: true, ethereum: true, bluesky: false });
 	assert.match(ethereumOnly.custom.rules[0].expression, /in \{"\/oauth\/ethereum\/begin" "\/oauth\/ethereum\/finish" "\/oauth\/create"\}/);
 	assert.doesNotMatch(ethereumOnly.custom.rules[0].expression, /bluesky/);
-	// The production host is under RP_ID: the page is on unless PASSKEY_PAGE says otherwise.
-	const production = '[vars]\nRP_ID = "example.test"\n';
+	// The production host is under AUTH_PASSKEY_RP_ID: the page is on unless AUTH_PASSKEY_PAGE says otherwise.
+	const production = '[vars]\nAUTH_PASSKEY_RP_ID = "example.test"\n';
 	assert.deepEqual(signInPages(production, 'chat.example.test'), { external: false, ethereum: false, bluesky: false });
 	assert.deepEqual(signInPages(production, 'example.test'), { external: false, ethereum: false, bluesky: false });
-	assert.deepEqual(signInPages(`${production}EXTERNAL_SIGN_IN = "true"\n`, 'chat.example.test'), { external: true, ethereum: false, bluesky: false });
-	assert.deepEqual(signInPages(`${production}EXTERNAL_SIGN_IN = "true"\nSIWE_SIGN_IN = "true"\nBLUESKY_SIGN_IN = "true"\n`, 'chat.example.test'), { external: true, ethereum: true, bluesky: true });
-	assert.deepEqual(signInPages(`${production}SIWE_SIGN_IN = "true"\n`, 'chat.example.test'), { external: false, ethereum: false, bluesky: false });
-	assert.equal(signInPages(`${production}PASSKEY_PAGE = "false"\n`, 'chat.example.test'), undefined);
+	assert.deepEqual(signInPages(`${production}AUTH_EXTERNAL = "true"\n`, 'chat.example.test'), { external: true, ethereum: false, bluesky: false });
+	assert.deepEqual(signInPages(`${production}AUTH_EXTERNAL = "true"\nAUTH_SIWE = "true"\nAUTH_BLUESKY = "true"\n`, 'chat.example.test'), { external: true, ethereum: true, bluesky: true });
+	assert.deepEqual(signInPages(`${production}AUTH_SIWE = "true"\n`, 'chat.example.test'), { external: false, ethereum: false, bluesky: false });
+	assert.equal(signInPages(`${production}AUTH_PASSKEY_PAGE = "false"\n`, 'chat.example.test'), undefined);
 	assert.equal(signInPages(production, 'chat.other.test'), undefined);
 	assert.equal(signInPages(production, 'badexample.test'), undefined);
 	assert.equal(signInPages('[vars]\n', 'chat.example.test'), undefined);
@@ -344,11 +344,11 @@ test('a Wrangler config\'s Previews are read apart from production\'s settings',
 		'  { pattern = "previews.example.test", custom_domain = true, previews_enabled = true, enabled = false }',
 		']',
 		'[vars]',
-		'RP_ID = "example.test"',
+		'AUTH_PASSKEY_RP_ID = "example.test"',
 		'',
 		'[previews.vars]',
-		'RP_ID = "previews.example.test" # their own',
-		'EXTERNAL_SIGN_IN = "true"',
+		'AUTH_PASSKEY_RP_ID = "previews.example.test" # their own',
+		'AUTH_EXTERNAL = "true"',
 		'',
 		'[previews.durable_objects]',
 		'bindings = [{ name = "DEMO", class_name = "C" }]',
@@ -365,9 +365,9 @@ test('a Wrangler config\'s Previews are read apart from production\'s settings',
 	assert.deepEqual(plain(production.ratelimits), [{ name: 'A' }]);
 	assert.deepEqual(plain(previews.ratelimits), [{ name: 'B' }]);
 	assert.deepEqual(plain(previews.durable_objects), { bindings: [{ name: 'DEMO', class_name: 'C' }] });
-	assert.deepEqual(wranglerVars(previews), { RP_ID: 'previews.example.test', EXTERNAL_SIGN_IN: 'true' });
-	assert.deepEqual(wranglerVars(production), { RP_ID: 'example.test' });
-	// Production's switches are its own: the Previews' EXTERNAL_SIGN_IN does not reach its rule.
+	assert.deepEqual(wranglerVars(previews), { AUTH_PASSKEY_RP_ID: 'previews.example.test', AUTH_EXTERNAL: 'true' });
+	assert.deepEqual(wranglerVars(production), { AUTH_PASSKEY_RP_ID: 'example.test' });
+	// Production's switches are its own: the Previews' AUTH_EXTERNAL does not reach its rule.
 	assert.deepEqual(signInPages(production, 'chat.example.test'), { external: false, ethereum: false, bluesky: false });
 	assert.deepEqual(signInPages(previews, 'previews.example.test'), { external: true, ethereum: false, bluesky: false });
 	assert.equal(relyingPartyId(production), 'example.test');
@@ -377,7 +377,7 @@ test('a Wrangler config\'s Previews are read apart from production\'s settings',
 	]);
 	assert.equal(splitPreviews('name = "w"\n').previews, undefined);
 	// Parsed as Wrangler parses it: an inline table reads as [previews.*] tables do.
-	assert.deepEqual(plain(splitPreviews('name = "w"\npreviews = { vars = { RP_ID = "p.example.test" } }\n').previews), { vars: { RP_ID: 'p.example.test' } });
+	assert.deepEqual(plain(splitPreviews('name = "w"\npreviews = { vars = { AUTH_PASSKEY_RP_ID = "p.example.test" } }\n').previews), { vars: { AUTH_PASSKEY_RP_ID: 'p.example.test' } });
 	assert.throws(() => splitPreviews('name = "w"\npreviews = "x"\n'), /table/);
 });
 

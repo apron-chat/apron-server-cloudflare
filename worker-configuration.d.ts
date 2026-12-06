@@ -46,11 +46,11 @@ declare global {
 		BACKUP_PRIVATE_ROOMS?: string;
 		ASSETS?: Fetcher;
 		ALLOWED_ORIGINS?: string;
-		RP_ID?: string;
+		AUTH_PASSKEY_RP_ID?: string;
 		/** A previous RP ID whose passkeys the passkey page still signs in with (src/legacy-passkeys.ts). */
-		LEGACY_RP_ID?: string;
-		RP_ORIGINS?: string;
-		RP_NAME?: string;
+		AUTH_PASSKEY_LEGACY_RP_ID?: string;
+		AUTH_PASSKEY_RP_ORIGINS?: string;
+		AUTH_PASSKEY_RP_NAME?: string;
 		SERVER_TITLE?: string;
 		SERVER_DESCRIPTION?: string;
 		SERVER_AVATAR?: string;
@@ -107,10 +107,10 @@ declare global {
 			BACKUP_PRIVATE_ROOMS?: string;
 			ASSETS?: Fetcher;
 			ALLOWED_ORIGINS?: string;
-			RP_ID?: string;
-			LEGACY_RP_ID?: string;
-			RP_ORIGINS?: string;
-			RP_NAME?: string;
+			AUTH_PASSKEY_RP_ID?: string;
+			AUTH_PASSKEY_LEGACY_RP_ID?: string;
+			AUTH_PASSKEY_RP_ORIGINS?: string;
+			AUTH_PASSKEY_RP_NAME?: string;
 			SERVER_TITLE?: string;
 			SERVER_DESCRIPTION?: string;
 			SERVER_AVATAR?: string;

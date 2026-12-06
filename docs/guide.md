@@ -26,9 +26,9 @@ It speaks protocol 9 and advertises:
 - `status` and push when VAPID keys are set;
 - `external` and `ext:oauth` (its token endpoint, which takes a public
   client's `client_id` in the form or with HTTP Basic and an empty password,
-  and its metadata) with `EXTERNAL_SIGN_IN`, on the passkey page's host;
-  its sign-in page also offers Ethereum (`SIWE_SIGN_IN`) and Bluesky
-  (`BLUESKY_SIGN_IN`) where those are on, and then `ext:auth_external`, which
+  and its metadata) with `AUTH_EXTERNAL`, on the passkey page's host;
+  its sign-in page also offers Ethereum (`AUTH_SIWE`) and Bluesky
+  (`AUTH_BLUESKY`) where those are on, and then `ext:auth_external`, which
   lists those ways so a client can offer each and open the page on it.
 
 See [authentication and policy](policy.md) and [the implementation
@@ -206,7 +206,7 @@ room caps, and ends with a checklist for a well-behaved client.
 The `server` frame's `welcome` is CommonMark for your sign-in screen. The server
 advertises `webauthn`, `token` (for bot tokens and passkey-page sessions) and
 `guest` to custom frontends, and never `email` (nor `external`, unless the
-deployment sets `EXTERNAL_SIGN_IN`); `signup` names the schemes that create an account
+deployment sets `AUTH_EXTERNAL`); `signup` names the schemes that create an account
 (`webauthn`, and `token` for an admin's `/invite-code`
 sign-up token, whose `auth` result carries the new user's own token to save).
 A user who signed up with a token can add a passkey by registering one while
@@ -370,9 +370,9 @@ exhaustion closes sockets and rejects new admissions until replenishment.
 
 ## Passkeys on your own server
 
-A self-hosted server sets `RP_ID` to its own host or a domain it is under;
+A self-hosted server sets `AUTH_PASSKEY_RP_ID` to its own host or a domain it is under;
 Apron clients refuse any other ([PROTOCOL.md §4.10](https://github.com/shazow/apron/blob/main/PROTOCOL.md#410-webauthn-authentication)).
-Each frontend offered passkeys is listed in `RP_ORIGINS` (and in
+Each frontend offered passkeys is listed in `AUTH_PASSKEY_RP_ORIGINS` (and in
 `ALLOWED_ORIGINS`, unless that is `*`). One on the RP ID's domain needs
 nothing more; one elsewhere, such as the shared client at
 `https://web.apron.chat`, works as a WebAuthn
@@ -380,36 +380,36 @@ nothing more; one elsewhere, such as the shared client at
 
 ```toml
 [vars]
-RP_ID = "apron.shazow.net"
-RP_ORIGINS = "https://apron.shazow.net,https://web.apron.chat"
+AUTH_PASSKEY_RP_ID = "apron.shazow.net"
+AUTH_PASSKEY_RP_ORIGINS = "https://apron.shazow.net,https://web.apron.chat"
 ALLOWED_ORIGINS = "https://apron.shazow.net,https://web.apron.chat"
 ```
 
 The browser on `web.apron.chat` fetches
 `https://apron.shazow.net/.well-known/webauthn` and takes the RP ID only if
-that lists its origin. The Worker answers it with `RP_ORIGINS`, cached for
+that lists its origin. The Worker answers it with `AUTH_PASSKEY_RP_ORIGINS`, cached for
 five minutes, when it serves the RP ID's own host, as here, without waking
 the Durable Object. Where it does not, as with the Worker on
-`chat.example.com` and `RP_ID = "example.com"`, serve
+`chat.example.com` and `AUTH_PASSKEY_RP_ID = "example.com"`, serve
 `{"origins": [...]}` as JSON at `https://example.com/.well-known/webauthn`
-yourself: nothing else does. With a parent-domain `RP_ID` such as
-`example.com`, keep `SIGNAL_UNKNOWN_PASSKEYS` off (the default) unless this
+yourself: nothing else does. With a parent-domain `AUTH_PASSKEY_RP_ID` such as
+`example.com`, keep `AUTH_PASSKEY_SIGNAL_UNKNOWN` off (the default) unless this
 server is the sole user of that RP ID: a passkey another service there issued
 is unknown to this server, and the passkey page would ask the browser to drop
 it ([configuration](configuration.md)). Startup does not check
-`RP_ORIGINS` against `RP_ID`, so a mistyped origin fails only in the
+`AUTH_PASSKEY_RP_ORIGINS` against `AUTH_PASSKEY_RP_ID`, so a mistyped origin fails only in the
 browser, which refuses the passkey there. With edge rules, regenerate them: `apron_invalid_request`
-lets the path through when the production custom domain is `RP_ID`
+lets the path through when the production custom domain is `AUTH_PASSKEY_RP_ID`
 ([edge admission](edge-admission.md)). Browsers without related origins
 refuse passkeys on such a frontend; there a client that implements the
 passkey page uses it instead: the Worker serves it on its own host when that
-is `RP_ID` or under it (`PASSKEY_PAGE`, on by default). Otherwise users sign
+is `AUTH_PASSKEY_RP_ID` or under it (`AUTH_PASSKEY_PAGE`, on by default). Otherwise users sign
 in another way, such as with a token from `/invite-device` ([other devices](#other-devices)).
-Changing `RP_ID` strands the passkeys registered under the old one.
+Changing `AUTH_PASSKEY_RP_ID` strands the passkeys registered under the old one.
 
 ### Native passkeys or the passkey page
 
-A client on a related origin (`web.apron.chat` for `RP_ID =
+A client on a related origin (`web.apron.chat` for `AUTH_PASSKEY_RP_ID =
 "server.apron.chat"`) can run passkeys in place only where the browser
 supports related origins; elsewhere the browser refuses the RP ID with a
 `SecurityError`. Every `webauthn` begin result carries the passkey page as
@@ -435,32 +435,32 @@ and fall back to `external.url` when it throws `SecurityError`. A
 `NotAllowedError` is the person cancelling or having no passkey for the RP
 ID, not a missing feature: offer the page then, but don't open it unasked.
 
-### Choosing `RP_ID`
+### Choosing `AUTH_PASSKEY_RP_ID`
 
-Make `RP_ID` the server's own host, such as `server.apron.chat`. A passkey
+Make `AUTH_PASSKEY_RP_ID` the server's own host, such as `server.apron.chat`. A passkey
 for a parent domain (`apron.chat`) can be made and used by any site under
 it, so only choose one where you run every site there. Servers that share a
 domain, such as tenants at `<name>.example.host`, each take their own host,
 and the shared domain belongs on the Public Suffix List, so browsers keep the
 servers apart. A shared web client is a related origin of each: list it in
-each server's `RP_ORIGINS`.
+each server's `AUTH_PASSKEY_RP_ORIGINS`.
 
-### Moving `RP_ID`
+### Moving `AUTH_PASSKEY_RP_ID`
 
 A server can move from one RP ID to another it is under, such as from
 `apron.chat` to `server.apron.chat`, without stranding its passkeys: set the
-previous one as `LEGACY_RP_ID`, in the same deploy that changes `RP_ID`. The
+previous one as `AUTH_PASSKEY_LEGACY_RP_ID`, in the same deploy that changes `AUTH_PASSKEY_RP_ID`. The
 server tells the two kinds apart by when each passkey was made: before or
-after it first ran with `LEGACY_RP_ID`.
+after it first ran with `AUTH_PASSKEY_LEGACY_RP_ID`.
 
 ```toml
 [vars]
-RP_ID = "server.apron.chat"
-LEGACY_RP_ID = "apron.chat"
-RP_ORIGINS = "https://web.apron.chat"
+AUTH_PASSKEY_RP_ID = "server.apron.chat"
+AUTH_PASSKEY_LEGACY_RP_ID = "apron.chat"
+AUTH_PASSKEY_RP_ORIGINS = "https://web.apron.chat"
 ```
 
-New passkeys are made for `RP_ID`. Passkeys made for the previous one keep
+New passkeys are made for `AUTH_PASSKEY_RP_ID`. Passkeys made for the previous one keep
 working, and nobody is asked which kind they have:
 
 - The passkey page, whose host is under both RP IDs, has one "Continue with
@@ -470,20 +470,20 @@ working, and nobody is asked which kind they have:
 - A sign-in with a previous-kind passkey then offers "Save a new passkey",
   added to the account at once ("Not now" goes back without it). An account
   that already has a passkey made since the move is not asked again.
-- Clients' own ceremonies use `RP_ID` only, so someone with only an old
+- Clients' own ceremonies use `AUTH_PASSKEY_RP_ID` only, so someone with only an old
   passkey finds none there. A client that offers the passkey page after a
   sign-in that finds nothing ([above](#native-passkeys-or-the-passkey-page))
   reaches it in one more tap.
 
 The Worker answers `/.well-known/webauthn` on the new RP ID's host, so
 regenerate the edge rules (`npm run budget:generate`), which let it through.
-`SIGNAL_UNKNOWN_PASSKEYS` never signals a previous-kind passkey, which other
+`AUTH_PASSKEY_SIGNAL_UNKNOWN` never signals a previous-kind passkey, which other
 sites may have made. History and backups are named by the server's own host
-(`PUBLIC_ORIGIN`'s, else `RP_ID`), not by the RP ID, so a move does not rename
-them. A server that ran a version that named them by `RP_ID`, such as one with
-the parent domain as `RP_ID`, starts new backup names once, with the version
+(`PUBLIC_ORIGIN`'s, else `AUTH_PASSKEY_RP_ID`), not by the RP ID, so a move does not rename
+them. A server that ran a version that named them by `AUTH_PASSKEY_RP_ID`, such as one with
+the parent domain as `AUTH_PASSKEY_RP_ID`, starts new backup names once, with the version
 that names them by host: once 14 new backups exist, delete the old
-`backups/<old RP_ID>-*` objects, which are no longer pruned. History chunks
+`backups/<old AUTH_PASSKEY_RP_ID>-*` objects, which are no longer pruned. History chunks
 keep their stored keys and need nothing.
 
 ## Operations and secrets
@@ -579,15 +579,15 @@ differs from production in:
   empty, with the same plan budgets; its own rate limiters (generated with
   production's, `npm run budget:generate`); and its own metrics dataset,
   `apron_server_metrics_preview`, shared by all Previews.
-- **Passkeys.** `RP_ID` is `previews.apron.chat`, so Preview passkeys never
+- **Passkeys.** `AUTH_PASSKEY_RP_ID` is `previews.apron.chat`, so Preview passkeys never
   mix with production's (`server.apron.chat`, and `apron.chat` before it). No client is on that RP ID, so every
   client, `web.apron.chat` included, signs in through the
   [passkey page](policy.md#passkey-page) on the Preview's host, which warns
-  that the host has not verified the app. `EXTERNAL_SIGN_IN` is on too, so
+  that the host has not verified the app. `AUTH_EXTERNAL` is on too, so
   Previews exercise the `external` scheme, which production leaves off, with
-  `SIWE_SIGN_IN` and `BLUESKY_SIGN_IN`: Ethereum wallets, with ENS names and
-  contract wallets through the public `ETH_RPC_URL`, and Bluesky.
-  `SIGNAL_UNKNOWN_PASSKEYS` is off, as everywhere by default (WebKit can
+  `AUTH_SIWE` and `AUTH_BLUESKY`: Ethereum wallets, with ENS names and
+  contract wallets through the public `AUTH_SIWE_ETH_RPC_URL`, and Bluesky.
+  `AUTH_PASSKEY_SIGNAL_UNKNOWN` is off, as everywhere by default (WebKit can
   delete other accounts' passkeys with it; see
   [configuration](configuration.md)), and set off explicitly: every Preview
   shares the RP ID with its own storage, so one Preview must not ask the
@@ -629,8 +629,8 @@ domain. `wrangler.toml` sets neither, so turn them off before deploying it
 anywhere.
 
 The RP ID is `server.apron.chat`, the server's own host. Passkeys made
-before for `apron.chat` still sign in on the passkey page (`LEGACY_RP_ID`,
-[Moving `RP_ID`](#moving-rp_id)).
+before for `apron.chat` still sign in on the passkey page (`AUTH_PASSKEY_LEGACY_RP_ID`,
+[Moving `AUTH_PASSKEY_RP_ID`](#moving-rp_id)).
 Guest connections accept every origin, including localhost, LAN frontends,
 local files (opaque origins), and clients without Origin. Passkey
 verification allows only the exact `https://web.apron.chat` origin.
@@ -683,7 +683,7 @@ For direct Wrangler production commands, always pass
    configuration rule too, or the edge may hold a slow writer's first bytes,
    such as typed keys, until more arrive ([edge admission](edge-admission.md)).
 3. Set `ALLOWED_ORIGINS = "*"` for the public reference server. Keep the
-   passkey RP ID `server.apron.chat` and the explicit, exact `RP_ORIGINS`
+   passkey RP ID `server.apron.chat` and the explicit, exact `AUTH_PASSKEY_RP_ORIGINS`
    allowlist;
    wildcard guest admission never enables wildcard passkey verification.
    RP changes can make previously registered credentials unusable.

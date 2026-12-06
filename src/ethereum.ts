@@ -3,7 +3,7 @@
  * viem: the message the server asks a wallet to sign (`createSiweMessage`),
  * and whether the address signed it (`validateSiweMessage`, `verifyHash`):
  * a key's signature (`personal_sign`, EIP-191) is checked here, and, with an
- * Ethereum mainnet JSON-RPC endpoint (ETH_RPC_URL), a smart account's on
+ * Ethereum mainnet JSON-RPC endpoint (AUTH_SIWE_ETH_RPC_URL), a smart account's on
  * chain 1, deployed (EIP-1271) or not yet (ERC-6492). With the endpoint, the
  * address's primary ENS name (ENS's Universal Resolver, which checks that the
  * name resolves back to the address, offchain names included) is what the
@@ -84,7 +84,7 @@ export function wellFormedSignature(signature: unknown): signature is Hex {
 
 /**
  * A viem client for Ethereum mainnet whose JSON-RPC requests go to `rpcUrl`
- * (ETH_RPC_URL) and whose ENS gateway requests (CCIP-Read, EIP-3668) go to
+ * (AUTH_SIWE_ETH_RPC_URL) and whose ENS gateway requests (CCIP-Read, EIP-3668) go to
  * public `https` names only, each through `fetcher` with no redirects,
  * within 5 seconds and 64 KB. Without `rpcUrl`, every request fails, so only
  * what needs none works: a key's signature.

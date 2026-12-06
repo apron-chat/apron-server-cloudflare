@@ -386,7 +386,7 @@ posts.
   writes its ceremony (2 writes with its expiry entry); its finish reads and
   deletes the ceremony (1 read, 1 write) and writes the code (2 writes),
   and for a new passkey its pending record (2 writes); a login whose passkey
-  no account has reads the pending record with `SIGNAL_UNKNOWN_PASSKEYS`
+  no account has reads the pending record with `AUTH_PASSKEY_SIGNAL_UNKNOWN`
   (1 read; off by default); a
   redemption reads and deletes the code (1 read, 1 write), then costs what
   a passkey sign-in, registration or addition costs, plus the session's 2
