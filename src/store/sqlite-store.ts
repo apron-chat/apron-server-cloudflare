@@ -102,12 +102,13 @@ export class SqliteStore {
     return publicRoomRows(this.config.maxThreads);
   }
   /**
-   * Most rooms one `room_list` names, whose members roomMembers fills in:
+   * Most rooms one `room_list` holds, whose members roomMembers fills in:
    * `general`, the created rooms, the listed threads and the caller's private
-   * rooms, or a user's own listing (MAX_USER_ROOMS), whichever is more.
+   * rooms, and the caller's joined rooms it reads by room_id
+   * (MAX_LISTED_USER_ROOMS, roomsById).
    */
   private get listedRoomBound(): number {
-    return Math.max(MAX_USER_ROOMS, 1 + MAX_CREATED_ROOMS + this.listedThreadCount + this.config.maxPrivateMembershipsPerUser);
+    return 1 + MAX_CREATED_ROOMS + this.listedThreadCount + this.config.maxPrivateMembershipsPerUser + MAX_LISTED_USER_ROOMS;
   }
   /** Reads for counting a kind's rooms created within the window (limits.ts roomCountReads). */
   private get roomCountReads(): number {

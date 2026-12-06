@@ -9999,6 +9999,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// The public rooms, and the private ones the user is in: nobody else sees those.
 			const rooms = this.store.rooms.list(now);
 			if (identity.tier === "registered") rooms.push(...this.store.rooms.privateOf(identity.user_id, now));
+			// A parent is a top-level room, which the listing always names, so
+			// it is found the same whatever the filter.
+			if (parent !== undefined && !rooms.some((room) => room.room_id === parent)) throw { name: "invalid_params", message: "Unknown parent_room_id" } satisfies ProtocolError;
 			// `joined` is never truncated (§4.2.1): a joined thread past the ones
 			// the listing names (the most recently active) is read by its room_id.
 			if (filter !== "not_joined") {
@@ -10007,7 +10010,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (unnamed.length) rooms.push(...this.store.rooms.byIds(unnamed, now));
 			}
 			for (const room of rooms) this.noteRoom(room.room_id, true);
-			if (parent !== undefined && !rooms.some((room) => room.room_id === parent)) throw { name: "invalid_params", message: "Unknown parent_room_id" } satisfies ProtocolError;
 			candidates = rooms.filter((room) => parent === undefined ? true : room.parent_room_id === parent);
 		}
 		const byActivity = (a: RoomRecord, b: RoomRecord) => Number(b.latest_log_id) - Number(a.latest_log_id) || Number(b.log_id) - Number(a.log_id);
