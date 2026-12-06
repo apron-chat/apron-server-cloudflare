@@ -2513,7 +2513,7 @@ export class SqliteStore {
       }
       this.writeMeta(META_RENAMED_PREFIX + from, to);
       const avatar = liveAvatar(found.identity, now);
-      const ext = parseUserExt(found.identity.ext_json);
+      const ext = this.userExt(to, found.identity.ext_json);
       return { name: found.identity.name, ...(avatar ? { avatar } : {}), ...(ext ? { ext } : {}), rooms: this.userRooms(to), roles: parseRoles(found.identity.roles_json) };
     }));
   }
@@ -2912,7 +2912,7 @@ export class SqliteStore {
       const count = this.rawRows<{ count: number }>("SELECT COUNT(*) AS count FROM credentials WHERE user_id = ? LIMIT 1", userId)[0];
       const credentialCount = integerColumn(count?.count);
       const avatar = liveAvatar(row, this.clock.now());
-      const ext = parseUserExt(row.ext_json);
+      const ext = this.userExt(userId, row.ext_json);
       const seen = seenColumn(row.seen_ms);
       return {
         userId: row.user_id,
@@ -2979,7 +2979,7 @@ export class SqliteStore {
               : `SELECT m.user_id, i.name, i.avatar_url, i.avatar_expires_ms, i.roles_json, i.ext_json FROM memberships m LEFT JOIN identities i ON i.user_id = m.user_id
                  WHERE m.room_id = ? ORDER BY m.user_id LIMIT ?`,
             roomId, perRoom,
-          );
+          ).map((row) => (row.ext_json?.includes('"remote"') ? { ...row, ext_json: JSON.stringify(this.userExt(row.user_id, row.ext_json) ?? {}) } : row));
           // A full page may be truncated: the room row's count, one read, says.
           let count: number | undefined;
           if (counts && rows.length >= perRoom) {
@@ -3027,7 +3027,7 @@ export class SqliteStore {
       )[0];
       if (!row) return null;
       const avatar = liveAvatar(row, now);
-      const ext = parseUserExt(row.ext_json);
+      const ext = this.userExt(row.user_id, row.ext_json);
       return {
         user_id: row.user_id, name: row.name ?? "", ...(avatar ? { avatar } : {}), roles: parseRoles(row.roles_json),
         ...(ext ? { ext } : {}),
@@ -4114,7 +4114,25 @@ export class SqliteStore {
   private serverRemote(userId: string, extJson: string): Record<string, unknown> | undefined {
     if (!this.config.remote) return undefined;
     const remote = storedRemote(extJson);
-    return remote && (isRemoteForm(userId) || Object.hasOwn(this.remote.readLinks(this.sqlHandle), userId)) ? remote : undefined;
+    return remote && this.remoteHolder(userId) ? remote : undefined;
+  }
+
+  /** Whether the server set the user's `ext.remote` (ext:remote): a remote user's or a link's, as serverRemote. */
+  private remoteHolder(userId: string): boolean {
+    return isRemoteForm(userId) || Object.hasOwn(this.remote.readLinks(this.sqlHandle), userId);
+  }
+
+  /**
+   * An identity row's `ext` (parseUserExt) as its user objects show it:
+   * with `remote` only while ext:remote is on (or, `stored`, whatever it
+   * is) and on a user the server set it on (remoteHolder). A stale one a
+   * client wrote is never shown, and goes from storage with the user's
+   * next profile change (commitMeMutation).
+   */
+  private userExt(userId: string, extJson: string | null | undefined, stored = false): Record<string, unknown> | undefined {
+    const ext = parseUserExt(extJson);
+    if (!ext || !Object.hasOwn(ext, "remote") || ((stored || this.config.remote) && this.remoteHolder(userId))) return ext;
+    return withoutRemoteExt(ext);
   }
 
   private optionalExt(value: unknown, field = "ext"): Record<string, unknown> | undefined {
@@ -4989,7 +5007,8 @@ export class SqliteStore {
     if (!existing) throw new StoreError("denied", "Only registered users may change their profile");
     const bot = existing.tier === "bot" || parseRoles(existing.roles_json).includes("bot");
     if (typeof name === "string" && bot && !BOT_NAME_PATTERN.test(name)) throw new StoreError("denied", BOT_NAME_RULE);
-    const before = parseUserExt(existing.ext_json);
+    // A stale `remote` (userExt) is left out, so this change takes it from storage.
+    const before = this.userExt(input.userId, existing.ext_json, true);
     const ext = mergeExt(before, write);
     if (!userExtFits(ext)) throw new StoreError("too_large", `ext is at most ${MAX_USER_EXT_BYTES} bytes`);
     const changed = changedExt(before, ext);
@@ -4999,7 +5018,8 @@ export class SqliteStore {
         name ?? existing.name, ext ? JSON.stringify(ext) : "", now, input.userId,
       );
     }
-    return { result: {}, broadcasts: [], profile: { ...(ext ? { ext } : {}), ...(changed ? { changed } : {}) } };
+    const shown = this.config.remote ? ext : withoutRemoteExt(ext);
+    return { result: {}, broadcasts: [], profile: { ...(shown ? { ext: shown } : {}), ...(changed ? { changed } : {}) } };
   }
 
   private commitStoredResult(

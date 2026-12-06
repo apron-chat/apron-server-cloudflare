@@ -439,9 +439,16 @@ it('takes a user whose ext.remote a client stored, before the server kept it to 
 			const joined = await exchange(peer, unique('join'), 'room_join', { room_id: 'general' });
 			expect(joined.frame.result).toEqual({});
 			expect(joined.skipped.find((frame) => frame.method === 'room_update' && frame.params.memberships)!.params.memberships[0].members[0].user).toEqual({ user_id: userId, name: userId });
+			// Its user objects show no `remote`, and its next profile change takes it from storage.
+			expect((await request(peer, unique('me'), 'me', {})).result.you.ext ?? {}).not.toHaveProperty('remote');
+			const listed = (await request(root, unique('members'), 'room_list', { room_id: 'general', members: true, user_id: userId })).result.users;
+			expect(listed).toHaveLength(1);
+			expect(listed[0].ext ?? {}).not.toHaveProperty('remote');
+			expect((await request(peer, unique('me-color'), 'me', { ext: { color: 'teal' } })).result.you.ext).not.toHaveProperty('remote');
+			expect(await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ ext_json: string }>('SELECT ext_json FROM identities WHERE user_id = ?', userId).one().ext_json)).toBe('{"color":"teal"}');
 			// It lists rooms at a user's 6 a minute, not a link's 10.
-			for (let i = 0; i < 6; i += 1) expect((await request(peer, unique('list'), 'room_list', { filter: 'not_joined' })).error).toBeUndefined();
-			expect((await request(peer, unique('list-more'), 'room_list', { filter: 'not_joined' })).error.data.retry_after).toBeGreaterThan(0);
+			for (let i = 0; i < 6; i += 1) expect((await request(peer, unique('list'), 'room_list', { filter: 'all' })).error).toBeUndefined();
+			expect((await request(peer, unique('list-more'), 'room_list', { filter: 'all' })).error.data.retry_after).toBeGreaterThan(0);
 		} finally { peer.close(); }
 	} finally { root.close(); }
 });

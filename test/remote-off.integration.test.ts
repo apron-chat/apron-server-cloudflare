@@ -56,6 +56,11 @@ it('starts without ext:remote while REMOTE_SELF is unset', async () => {
 			const member = joined.skipped.find((frame) => frame.method === 'room_update' && frame.params.memberships)!.params.memberships[0].members[0];
 			expect(member).toMatchObject({ user: { user_id: userId }, joined: true });
 			expect(member.user).not.toHaveProperty('ext');
+			// Nor do its user objects show it.
+			expect((await request(peer, 'me-again', 'me', {})).result.you.ext).not.toHaveProperty('remote');
+			const listed = (await request(peer, 'members', 'room_list', { room_id: 'general', members: true, user_id: userId })).result.users;
+			expect(listed).toHaveLength(1);
+			expect(listed[0].ext ?? {}).not.toHaveProperty('remote');
 		} finally { peer.close(); }
 		// The owner's webhook route is not there, nor are the extension's tables.
 		const wake = await stub.fetch('https://remote.internal/__remote/wake/key', { method: 'POST', body: '{}' });
