@@ -275,7 +275,7 @@ function edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn, remot
 		...(liveText ? ['(http.request.method in {"GET" "HEAD" "OPTIONS"} and starts_with(http.request.uri.path, "/live/"))'] : []),
 		...(relatedOrigins ? ['(http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/.well-known/webauthn")'] : []),
 		...(passkeyPage ? ['(http.request.method in {"GET" "HEAD" "POST"} and http.request.uri.path in {"/passkey" "/passkey/begin" "/passkey/finish"})'] : []),
-		...(signIn?.external ? ['(http.request.method in {"GET" "HEAD" "POST" "OPTIONS"} and (starts_with(http.request.uri.path, "/oauth/") or http.request.uri.path eq "/.well-known/oauth-authorization-server"))'] : []),
+		...(signIn?.external ? ['(http.request.method in {"GET" "HEAD" "POST" "OPTIONS"} and (starts_with(http.request.uri.path, "/oauth/") or http.request.uri.path in {"/.well-known/oauth-authorization-server" "/oauth-client-metadata.json"}))'] : []),
 		...(remote ? ['(http.request.method eq "POST" and starts_with(http.request.uri.path, "/remote/wake/"))'] : []),
 	];
 	const allowed = ['WebSocket handshakes', 'connection status probes', ...(mediaHostname ? ['upload writes'] : []), ...(liveText ? ['live text'] : []), ...(relatedOrigins ? ['passkey related origins'] : []), ...(passkeyPage ? ['the passkey page'] : []), ...(signIn?.external ? ['external sign-in'] : []), ...(remote ? ['mirror webhook calls'] : [])];

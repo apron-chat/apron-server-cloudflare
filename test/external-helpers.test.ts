@@ -44,14 +44,14 @@ describe('AT Protocol helpers', () => {
 
 	it('describes this server as a public client that asks only for atproto', () => {
 		expect(blueskyClientMetadata('https://chat.example', 'Chat')).toEqual({
-			client_id: 'https://chat.example/oauth/bluesky/client-metadata.json', client_name: 'Chat', client_uri: 'https://chat.example',
+			client_id: 'https://chat.example/oauth-client-metadata.json', client_name: 'Chat', client_uri: 'https://chat.example',
 			redirect_uris: ['https://chat.example/oauth/bluesky/callback'], scope: 'atproto', grant_types: ['authorization_code'],
 			response_types: ['code'], token_endpoint_auth_method: 'none', application_type: 'web', dpop_bound_access_tokens: true,
 		});
 	});
 
 	it('is a loopback client on http://localhost, for development, and no client elsewhere off https', () => {
-		expect(blueskyClient('https://chat.example')).toEqual({ clientId: 'https://chat.example/oauth/bluesky/client-metadata.json', redirectUri: 'https://chat.example/oauth/bluesky/callback' });
+		expect(blueskyClient('https://chat.example')).toEqual({ clientId: 'https://chat.example/oauth-client-metadata.json', redirectUri: 'https://chat.example/oauth/bluesky/callback' });
 		expect(blueskyClient('http://localhost:8787')).toEqual({
 			clientId: 'http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%3A8787%2Foauth%2Fbluesky%2Fcallback&scope=atproto',
 			redirectUri: 'http://127.0.0.1:8787/oauth/bluesky/callback',
