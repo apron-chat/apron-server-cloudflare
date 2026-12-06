@@ -6563,9 +6563,23 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (change.membership) this.broadcastRecord(change.membership, identity.user_id);
 			this.setRooms(identity.user_id, change.rooms);
 			this.sendToUser(identity.user_id, leftUpdate(roomId, change.membership));
-			if (change.changed) this.removeIfEmpty(roomId);
+			if (change.changed) {
+				this.noteLeft("self", roomId, identity.user_id, attachment, change.membership);
+				this.removeIfEmpty(roomId);
+			}
 			this.reply(socket, request, {});
 		});
+	}
+
+	/**
+	 * Records what caused a registered user's logged leave (metric
+	 * `membership_left`), which the membership record does not say
+	 * (§4.2.2): kept for operators, never sent to clients. `actor` is the
+	 * connection that asked, or for the idle bot sweep its limiter key alone.
+	 */
+	private noteLeft(how: "self" | "removed" | "bot_sweep", roomId: string, userId: string, actor: { userId?: string; origin?: string }, membership?: Broadcast): void {
+		const logId = typeof membership?.params.log_id === "string" ? membership.params.log_id : "";
+		recordMetric(this.runtimeEnv.METRICS, "membership_left", [how, roomId, userId, how === "removed" ? actor.userId ?? "" : "", actor.origin || "none", logId]);
 	}
 
 	/**
@@ -9985,6 +9999,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// The public rooms, and the private ones the user is in: nobody else sees those.
 			const rooms = this.store.rooms.list(now);
 			if (identity.tier === "registered") rooms.push(...this.store.rooms.privateOf(identity.user_id, now));
+			// `joined` is never truncated (§4.2.1): a joined thread past the ones
+			// the listing names (the most recently active) is read by its room_id.
+			if (filter !== "not_joined") {
+				const named = new Set(rooms.map((room) => room.room_id));
+				const unnamed = [...joinedIds].filter((id) => !named.has(id) && !isPrivateRoomId(id));
+				if (unnamed.length) rooms.push(...this.store.rooms.byIds(unnamed, now));
+			}
 			for (const room of rooms) this.noteRoom(room.room_id, true);
 			if (parent !== undefined && !rooms.some((room) => room.room_id === parent)) throw { name: "invalid_params", message: "Unknown parent_room_id" } satisfies ProtocolError;
 			candidates = rooms.filter((room) => parent === undefined ? true : room.parent_room_id === parent);
@@ -11781,7 +11802,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `left`. Returns whether the user was in the room. `attachment` is the
 	 * remover's connection, or for the idle bot sweep a limiter key alone.
 	 */
-	private async removeMember(attachment: { ipKey: string; userId?: string }, roomId: string, userId: string): Promise<boolean> {
+	private async removeMember(attachment: { ipKey: string; userId?: string; origin?: string }, roomId: string, userId: string): Promise<boolean> {
 		if (!this.store.accounts.exists(userId)) {
 			// A guest's rooms live in its connections only.
 			const rooms = this.liveRoomsOf(userId);
@@ -11799,6 +11820,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (change.membership) this.broadcastRecord(change.membership, userId);
 			this.setRooms(userId, change.rooms);
 			this.sendToUser(userId, leftUpdate(roomId, change.membership));
+			this.noteLeft(attachment.ipKey === BOT_SWEEP_KEY ? "bot_sweep" : "removed", roomId, userId, attachment, change.membership);
 			this.removeIfEmpty(roomId);
 		});
 		return changed;

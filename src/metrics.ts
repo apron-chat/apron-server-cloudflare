@@ -76,7 +76,19 @@ export type MetricEvent =
 	 * distinct `blob4` for daily, weekly and monthly active users. Internal:
 	 * the dataset is read only with the account's API token.
 	 */
-	| "active";
+	| "active"
+	/**
+	 * A registered user's logged leave of a room (ApronDemoServer.noteLeft),
+	 * which its membership record does not say the cause of (§4.2.2): how
+	 * (`self`: a `room_leave` from one of the user's own connections;
+	 * `removed`: `/kick` or `room_leave` with their `user_id`, by an admin,
+	 * the room's creator or the bot's owner; `bot_sweep`: the idle bot
+	 * sweep), the room_id, the user_id, who acted (the remover's user_id,
+	 * else empty), the acting connection's origin (`none` without one), and
+	 * the membership record's log_id. Internal, as `active` is: never sent
+	 * to clients.
+	 */
+	| "membership_left";
 
 export function recordMetric(dataset: AnalyticsEngineDataset | undefined, event: MetricEvent, details: readonly string[] = [], value: number | readonly number[] = 1): void {
 	if (!dataset) return;

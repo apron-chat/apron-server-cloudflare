@@ -256,7 +256,14 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   across days but not traceable to an address without that secret (no guest
   is recorded without it); count distinct users for daily, weekly and monthly
   active users; the dataset is internal, read only with the account's API
-  token), and refusals (`refusal`, `src/refusals.ts`): `error` for a JSON-RPC error (a
+  token), each registered user's logged leave of a room (`membership_left`:
+  how, `self` for a `room_leave` from one of their own connections,
+  `removed` for `/kick` or a `room_leave` with their `user_id`, or
+  `bot_sweep`; the room_id; the user_id; the remover's user_id, empty
+  unless `removed`; the acting connection's origin, `none` without one;
+  and the membership record's log_id, so a "left" line can be traced to
+  what caused it, which the record itself does not say; internal like
+  `active`, never sent to clients), and refusals (`refusal`, `src/refusals.ts`): `error` for a JSON-RPC error (a
   `retry_after` by its message and `data.reason`, any other by its name
   alone, since those messages may name users) with the method when the
   server knows it, else `other`; `close` for a policy close, with its code

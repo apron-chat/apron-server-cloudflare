@@ -1684,6 +1684,26 @@ export class SqliteStore {
   }
 
   /**
+   * Room records by room_id, for a user's own rooms that a listing does not
+   * name (listRooms names the listedThreadCount threads most recently
+   * active): each a primary-key lookup, at most MAX_LISTED_USER_ROOMS (what
+   * a connection's attachment carries), those not found left out. In no
+   * particular order.
+   */
+  roomsById(roomIds: readonly string[], now = this.clock.now()): RoomRecord[] {
+    this.ensureReady();
+    const ids = [...new Set(roomIds)].slice(0, MAX_LISTED_USER_ROOMS);
+    if (!ids.length) return [];
+    return this.reserved("roomsById", { reads: 16 + 4 * ids.length }, false, now, () => {
+      const floor = this.publishedFloor();
+      return ids.flatMap((roomId) => {
+        const row = this.roomRow(roomId);
+        return row ? [this.roomRecord(row, floor)] : [];
+      });
+    });
+  }
+
+  /**
    * The private rooms a registered user is in, as room records, for their
    * listings: listRooms reads only the public ones. Their membership rows
    * through the user index, live and awaiting purge, joined with `rooms`,
