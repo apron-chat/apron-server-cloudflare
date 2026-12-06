@@ -393,5 +393,6 @@ export const TABLE_OWNERS: Readonly<Record<string, string>> = {
   history_chunks: "history-log.ts",
   remote_users: "remote.ts",
   remote_copies: "remote.ts",
+  remote_copy_embeds: "remote.ts",
   remote_left: "remote.ts",
 };

@@ -324,7 +324,10 @@ offers that webhook only with `WEBHOOK_SIGNING_KEY` set. Threads of a shared
 public room are mirrored too; a private room here has no threads.
 `/remote unshare` stops a room (on the mirror, it keeps its copies and takes no
 more writes), `/remote revoke <address>` stops a server, and `/remote list`
-shows what is shared. Attachments are not sent to an owner: post a link.
+shows what is shared. The owner's attachments and other embeds reach the
+mirror as embeds, opening on the owner (an image there shows here when a
+client loads it from the owner, else a file card); live text reaches it once
+it ends. Attachments are not sent to an owner: post a link.
 
 Locally, two instances (an owner and a mirror) run like this, each with its
 own state and inspector port (without the shell's proxy variables, which

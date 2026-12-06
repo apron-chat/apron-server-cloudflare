@@ -19,6 +19,11 @@
  *   has no `ext`, so this is how a later snapshot finds its copy), and
  *   whether an admin or a moderator here hid it. A row goes with its copy's
  *   current state when history retention discards it (forgetCopy).
+ * - `remote_copy_embeds`: for a copy whose owner's embeds have `embed_id`s,
+ *   which of this server's `embed_id`s each of them is on the copy (a JSON
+ *   object, owner's to this server's), so the owner's later save keeps,
+ *   adds and removes the right ones (§4.8.2). Written in the copy's commit;
+ *   it goes with the copy's `remote_copies` row.
  * - `remote_left`: the rooms another user removed a remote user from, which
  *   its link's next write does not join it to again.
  * - `_meta` `remote_links`: the link accounts, by `user_id`, each with the
@@ -56,6 +61,10 @@ export const REMOTE_DDL = `
     hidden INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;
   CREATE UNIQUE INDEX IF NOT EXISTS remote_copies_original_idx ON remote_copies (server, original_id);
+  CREATE TABLE IF NOT EXISTS remote_copy_embeds (
+    message_id TEXT PRIMARY KEY,
+    embeds_json TEXT NOT NULL
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS remote_left (
     user_id TEXT NOT NULL,
     room_id TEXT NOT NULL,
@@ -355,6 +364,24 @@ export class RemoteModule {
   forgetCopy(sql: Sql, messageId: string): void {
     this.ensureTables(sql);
     sql.exec("DELETE FROM remote_copies WHERE message_id = ?", messageId);
+    sql.exec("DELETE FROM remote_copy_embeds WHERE message_id = ?", messageId);
+  }
+
+  /** A copy's embeds by the owner's `embed_id`, as this server's `embed_id`s, within the commit's transaction: one keyed read. */
+  copyEmbedIds(sql: Sql, messageId: string): Record<string, string> {
+    this.ensureTables(sql);
+    const row = sql.rows<{ embeds_json: string }>("SELECT embeds_json FROM remote_copy_embeds WHERE message_id = ? LIMIT 1", messageId)[0];
+    const stored = row ? parseJson<unknown>(row.embeds_json, {}) : {};
+    const ids: Record<string, string> = {};
+    if (isPlainObject(stored)) for (const [owner, own] of Object.entries(stored)) if (typeof own === "string") ids[owner] = own;
+    return ids;
+  }
+
+  /** Keeps a copy's embeds by the owner's `embed_id` (copyEmbedIds), within the commit's transaction; none removes its row. */
+  noteCopyEmbeds(sql: Sql, messageId: string, ids: Record<string, string>): void {
+    this.ensureTables(sql);
+    if (Object.keys(ids).length) sql.exec("INSERT OR REPLACE INTO remote_copy_embeds (message_id, embeds_json) VALUES (?, ?)", messageId, JSON.stringify(ids));
+    else sql.exec("DELETE FROM remote_copy_embeds WHERE message_id = ?", messageId);
   }
 
   /** Hides a copy here (an admin's or a moderator's delete): the owner's later snapshots leave it deleted. */

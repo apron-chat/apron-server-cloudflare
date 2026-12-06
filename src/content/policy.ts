@@ -34,6 +34,8 @@ export interface ContentPolicy {
 	readonly limits: ContentLimits;
 	/** A client's message body as kept. */
 	body(value: unknown): Verdict<MessageBody>;
+	/** A mirror's copy of an owner's body (extension `ext:remote`): checked as a client's is, but each embed's `og` kept as sent. */
+	copyBody(value: unknown): Verdict<MessageBody>;
 	/** An editor's save (ext:editors): the current body with the request's text. */
 	sharedText(current: Record<string, unknown> | undefined, value: unknown): Verdict<Record<string, unknown> & { text: string }>;
 	/** A reaction set as kept. */
@@ -98,6 +100,7 @@ export function contentPolicy(limits: ContentLimits): ContentPolicy {
 	return {
 		limits,
 		body: (value) => normalizeBody(value, limits),
+		copyBody: (value) => normalizeBody(value, limits, { ogAsSent: true }),
 		sharedText: (current, value) => sharedTextBody(current, value, limits),
 		emojis: (value) => normalizeEmojis(value, limits),
 		snapshot,

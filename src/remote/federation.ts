@@ -27,6 +27,7 @@ import type { ProtocolError, RequestFrame } from "../protocol";
 import { apronLink } from "../protocol";
 import { base64Decode, verificationResponse, verifyWebhookSignature, WEBHOOK_PUBLIC_KEY_PREFIX } from "../webhook";
 import { isEmojiKey } from "../content/emoji";
+import { isPlainObject as isObject } from "../content/verdict";
 import {
 	addressAuthority, authorityFitsId, isLinkUser, isRemoteForm, normalizeAddress, normalizeServerAddress, parseInvite, type Remote, remoteIdError, remoteOf,
 	remoteUserIdCandidate, requestId, sameAddress, wakeKey, wakeOrigin,
@@ -1227,9 +1228,13 @@ export class Federation {
 
 	/**
 	 * The owner's body as this server shows it: its `mentions` mapped to this
-	 * server's IDs, and its text as its author wrote it (the extension's
-	 * clients read references in it relative to the author's server), with
-	 * a line for each embed, which is not copied.
+	 * server's IDs, its text as its author wrote it (the extension's clients
+	 * read references in it relative to the author's server), and its embeds
+	 * as embeds, each as the owner sent it: `kind`, `title`, the owner's
+	 * `url`, `og` with its media, and the kind's own fields. The store gives
+	 * them this server's `embed_id`s, mapped from the owner's (copyEmbeds). A
+	 * live text (an `append`, or a `terminal` without `output`) is not carried
+	 * until it ends, when the owner saves the message again.
 	 */
 	private async mapIn(server: string, body: Record<string, unknown> | undefined): Promise<Record<string, unknown>> {
 		const source = body ?? {};
@@ -1239,10 +1244,12 @@ export class Federation {
 			if (typeof id !== "string" || id.startsWith("~") || ids.has(id)) continue;
 			ids.set(id, this.localIdOf(server, id));
 		}
-		let text = typeof source.text === "string" ? source.text : "";
-		// The owner's embeds load from its own origins, and are not copied: each is a line with its link.
-		for (const embed of Array.isArray(source.embeds) ? source.embeds as Array<Record<string, unknown>> : []) text = `${text.replace(/\n+$/, "")}\n${embedLine(embed)}`.replace(/^\n+/, "");
-		return { text: text || "(attachment)", format: markdown ? "markdown" : "plain", ...(ids.size ? { mentions: [...new Set(ids.values())] } : {}) };
+		const text = typeof source.text === "string" ? source.text : "";
+		const embeds = (Array.isArray(source.embeds) ? source.embeds : []).filter((embed): embed is Record<string, unknown> => isObject(embed) && !liveText(embed));
+		return {
+			text, format: markdown ? "markdown" : "plain", ...(embeds.length ? { embeds: structuredClone(embeds) } : {}),
+			...(ids.size ? { mentions: [...new Set(ids.values())] } : {}),
+		};
 	}
 
 	/**
@@ -1300,6 +1307,8 @@ export class Federation {
 		}
 		if (!copy && this.remote.left(author.userId, target.roomId, this.now())) return;
 		const body = await this.mapIn(server, snapshot.body);
+		// Nothing to show until a live text ends (mapIn): a new copy waits for it, and a copy keeps what it has.
+		if (body.text === "" && body.embeds === undefined) return;
 		let sent: SentRequest | undefined;
 		const replyTo = this.replyCopy(server, snapshot.reply_to?.message_id, current);
 		// This server's own user: a new message or any save (an edit, a restore, a move) needs the write this mirror sent.
@@ -1728,8 +1737,14 @@ function sentRequest(method: string, params: Record<string, unknown>, userId: st
 function sameCopy(current: { roomId: string; deleted: boolean; body?: Record<string, unknown>; replyTo?: string }, roomId: string, body: Record<string, unknown>, replyTo: string | undefined): boolean {
 	const mentions = (value: unknown) => JSON.stringify(Array.isArray(value) ? value : []);
 	const here = current.body ?? {};
+	// Embeds as sent, without the embed_ids, which are each server's own.
+	const embeds = (value: unknown) => JSON.stringify((Array.isArray(value) ? value : []).map((embed) => {
+		const { embed_id: _id, ...fields } = isObject(embed) ? embed : {};
+		return fields;
+	}));
 	return !current.deleted && current.roomId === roomId && current.replyTo === replyTo &&
-		here.text === body.text && (here.format ?? "plain") === (body.format ?? "plain") && mentions(here.mentions) === mentions(body.mentions);
+		here.text === body.text && (here.format ?? "plain") === (body.format ?? "plain") && mentions(here.mentions) === mentions(body.mentions) &&
+		embeds(here.embeds) === embeds(body.embeds);
 }
 
 /** Whether two reaction sets hold the same keys, but the custom ones (which a copy may leave out). */
@@ -1760,12 +1775,9 @@ function fitName(name: string): string {
 	return [...name].slice(0, 64).join("");
 }
 
-/** An embed that is not copied (§4.8): its title or kind, with its link when it has one. */
-function embedLine(embed: Record<string, unknown>): string {
-	const og = (embed.og && typeof embed.og === "object" ? embed.og : {}) as Record<string, unknown>;
-	const title = [embed.title, og.title, embed.kind].find((value) => typeof value === "string" && value) as string | undefined ?? "attachment";
-	const link = [og.url, embed.url].find((value) => typeof value === "string" && /^https?:\/\//.test(value)) as string | undefined;
-	return link ? `[${title}: ${link}]` : `[${title}, not mirrored]`;
+/** Whether an owner's embed is a live text still being written (§4.8.5): an `append`, or a `terminal` without its `output`. */
+function liveText(embed: Record<string, unknown>): boolean {
+	return embed.kind === "append" || (embed.kind === "terminal" && embed.output === undefined);
 }
 
 /** A `history` result's records across its arrays, in `log_id` order, a room record before others of its `log_id` (a thread before its messages). */

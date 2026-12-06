@@ -4265,7 +4265,8 @@ export class SqliteStore {
     if (!deleted) {
       if (params.body === undefined) throw new StoreError("invalid_params", current ? "Message edit needs a body" : "New message needs a body");
       // An editor's save keeps every other field of the body.
-      body = editor ? must(this.content.sharedText(previous!.body, params.body)) : must(this.content.body(params.body));
+      // A mirror's copy keeps the owner's `og` as sent (ext:remote, content.copyBody).
+      body = editor ? must(this.content.sharedText(previous!.body, params.body)) : must(copy ? this.content.copyBody(params.body) : this.content.body(params.body));
       // Emptied, a message whose last embed then fails or ends with nothing is a tombstone (rewriteEmbed): only its sender deletes it.
       if (editor && body.text === "") throw new StoreError("invalid_params", "Only the sender may empty this message's text");
       if (isEmptyBody(body as MessageBody)) throw new StoreError("invalid_params", "Message needs text or embeds");
@@ -4290,8 +4291,12 @@ export class SqliteStore {
     let writes: Record<string, unknown>[] = [];
     let liveStarted: LiveEntry[] = [];
     let liveEnded: string[] = [];
+    // A mirror's copy carries the owner's embeds as sent, with this server's embed_ids: no upload or live text here (copyEmbeds).
+    if (copy) {
+      const embeds = this.copyEmbeds(body ? body.embeds as Record<string, unknown>[] : [], previous, messageId, logId);
+      if (body) body.embeds = embeds;
     // An editor's save keeps the embeds as they are stored: it starts no upload or live text, and releases none (ext:editors).
-    if ((this.config.uploads || this.config.liveText) && !editor) {
+    } else if ((this.config.uploads || this.config.liveText) && !editor) {
       const identified = this.identifyEmbeds(body ? body.embeds as Record<string, unknown>[] : [], previous, input, messageId, logId, context.commitMs, typeof body?.text === "string" ? body.text : "", liveClaim);
       if (body) body.embeds = identified.embeds;
       uploads = identified.uploads;
@@ -4377,6 +4382,37 @@ export class SqliteStore {
     const result: Record<string, unknown> = { message_id: messageId };
     if (writes.length) result.embeds = writes;
     return { result, broadcasts, message: snapshot, uploads, deletedUploads, liveStarted, liveEnded };
+  }
+
+  /**
+   * A mirror's copy's embeds (extension `ext:remote`): the owner's, each as
+   * sent (its `url` the owner's, an upload's included), with this server's
+   * `embed_id`s (§4.8.2). One whose owner's `embed_id` the copy's last save
+   * carried keeps the copy's `embed_id` (remote_copy_embeds); any other is
+   * new, as is each one the owner sent without an `embed_id`. Nothing starts
+   * an upload or a live text, and nothing is released: no upload row here
+   * is a copy's. The mapping is kept for the owner's next save.
+   */
+  private copyEmbeds(embeds: readonly Record<string, unknown>[], previous: MessageSnapshot | null, messageId: string, logId: number): Record<string, unknown>[] {
+    const remote = this.config.remote;
+    const before = previous && remote ? this.remote.copyEmbedIds(this.sqlHandle, messageId) : {};
+    const held = new Set<string>();
+    for (const embed of Array.isArray(previous?.body?.embeds) ? previous.body.embeds : []) {
+      if (isPlainObject(embed) && typeof embed.embed_id === "string") held.add(embed.embed_id);
+    }
+    const used = new Set<string>();
+    const ids: Record<string, string> = {};
+    const copied = embeds.map((embed, index) => {
+      const { embed_id: ownerId, ...fields } = embed;
+      const owner = typeof ownerId === "string" && !Object.hasOwn(ids, ownerId) ? ownerId : undefined;
+      const kept = owner !== undefined && Object.hasOwn(before, owner) ? before[owner] : undefined;
+      const id = kept !== undefined && held.has(kept) && !used.has(kept) ? kept : `embed_${idString(logId)}_${index}`;
+      used.add(id);
+      if (owner !== undefined) ids[owner] = id;
+      return { embed_id: id, ...fields };
+    });
+    if (remote && JSON.stringify(ids) !== JSON.stringify(before)) this.remote.noteCopyEmbeds(this.sqlHandle, messageId, ids);
+    return copied;
   }
 
   /**
@@ -5398,8 +5434,8 @@ export class SqliteStore {
       // stored in both rooms, so the second finds the rows gone. Each state
       // row counts against the batch with its record: a record whose state
       // would not fit waits for the next batch, below the floor already.
-      // With ext:remote, a message's state takes a mirror's copy row with it
-      // (remote_copies), one more keyed delete.
+      // With ext:remote, a message's state takes a mirror's copy rows with it
+      // (remote_copies and remote_copy_embeds), two more keyed deletes.
       const records: typeof expiring = [];
       let messages = 0;
       let reactions = 0;
@@ -5407,7 +5443,7 @@ export class SqliteStore {
         const users = row.kind === "reactions" && row.message_id !== null && row.reactions_json !== null
           ? parseJson<ReactionsRecord>(row.reactions_json).reactions.map((set) => set.from.user_id)
           : [];
-        const state = row.message_id === null ? 0 : row.kind === "message" ? (this.config.remote ? 2 : 1) : users.length;
+        const state = row.message_id === null ? 0 : row.kind === "message" ? (this.config.remote ? 3 : 1) : users.length;
         if (records.length > 0 && 1 + state > remaining) break;
         this.rawExec("DELETE FROM records WHERE room_id = ? AND log_id = ?", row.room_id, row.log_id);
         records.push(row);

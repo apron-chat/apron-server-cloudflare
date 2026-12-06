@@ -5,6 +5,7 @@ import { Federation, type FederationHost } from '../src/remote/federation';
 import { LinkConnection } from '../src/remote/link-connection';
 import { wakeKey } from '../src/remote/address';
 import { importWebhookSigningKey, signWebhook, checkVerificationResponse } from '../src/webhook';
+import { LIVE_TEXT_POLICY, UPLOAD_POLICY } from '../src/budget';
 
 // The mirror's side of extension `ext:remote` (src/remote/federation.ts),
 // against a stand-in owner: the copies, users, threads and memberships it
@@ -717,4 +718,89 @@ it('a mirror keeps a copy\'s reply, and maps its user\'s reply, to a copy that l
 		expect((await out('78')).reply_to).toBeUndefined();
 		expect(asked).toEqual([old, '77', '78']);
 	}, { olderOriginal: async (_client, messageId) => { asked.push(messageId); return below.get(messageId); } });
+});
+
+// Embeds are carried as embeds (the round's spec §3 and §3a): each as the owner sent it, `og` media included, with
+// this server's embed_ids mapped from the owner's; the text is never changed; live text waits until it ends.
+const EMBEDS_ON: Partial<StoreConfig> = {
+	uploads: { ...UPLOAD_POLICY!, mediaOrigin: 'https://media.test' },
+	liveText: { ...LIVE_TEXT_POLICY!, publicOrigin: 'https://demo.test', enabled: true },
+};
+
+it('a mirror carries an owner\'s embeds as embeds, og media included, with its own embed_ids, and the text unchanged', async () => {
+	await mirrorOf('mirror-embeds', async (mirror, store, state) => {
+		let logId = 9_000;
+		const owner = (fields: Record<string, unknown>) => mirror.copyMessage(OWNER, {
+			message_id: 'e1', log_id: String(++logId), room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, ...fields,
+		} as unknown as MessageSnapshot);
+		const upload = {
+			embed_id: 'embed_1_0', kind: 'upload', title: 'cat.png', url: 'http://a.example/media/u/cat',
+			og: { title: 'cat.png', image: { url: 'http://a.example/media/u/cat', type: 'image/png', width: 640, height: 480 } },
+		};
+		const iframe = { embed_id: 'embed_1_1', kind: 'iframe', title: 'Map', url: 'https://maps.example/embed?q=1', height: 300, og: { site_name: 'Maps' } };
+		const html = { embed_id: 'embed_1_2', kind: 'html', title: 'Card', html: '<b>hi</b>' };
+		const text = 'look at these, `[not a link]`';
+		await owner({ body: { text, format: 'markdown', embeds: [upload, iframe, html] } });
+		const copyId = store.remote!.copyOf(OWNER, 'e1')!.messageId;
+		const copy = () => snapshotOf(state, copyId)!;
+		const without = (embed: Record<string, unknown>) => { const { embed_id: _id, ...rest } = embed; return rest; };
+		// The text as the owner sent it, and each embed as sent: the owner's url, og with its media (on no media host here), the kind's fields.
+		expect(copy().body?.text).toBe(text);
+		const first = copy().body!.embeds as Array<Record<string, unknown>>;
+		expect(first.map(without)).toEqual([upload, iframe, html].map(without));
+		// This server's own embed_ids, none of the owner's; no upload or live text started here.
+		const ids = first.map((embed) => embed.embed_id as string);
+		expect(new Set(ids).size).toBe(3);
+		for (const id of ids) expect(id).toMatch(/^embed_\d+_\d$/);
+		expect(ids).not.toContain('embed_1_0');
+		expect(state.storage.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM uploads').one().n).toBe(0);
+
+		// The owner's save leaves out the iframe and adds a link preview: the iframe goes, the others keep their embed_ids.
+		const preview = { embed_id: 'embed_9_1', kind: 'link', url: 'https://example.org/post', og: { title: 'Post', image: { url: 'https://cdn.example.org/p.jpg' } } };
+		await owner({ body: { text: 'look at these', embeds: [upload, html, preview] } });
+		const second = copy().body!.embeds as Array<Record<string, unknown>>;
+		expect(second.map(without)).toEqual([upload, html, preview].map(without));
+		expect(second[0].embed_id).toBe(ids[0]);
+		expect(second[1].embed_id).toBe(ids[2]);
+		expect([...ids]).not.toContain(second[2].embed_id);
+		// The owner's embed_ids map to this server's, with the copy.
+		const mapping = JSON.parse(state.storage.sql.exec<{ embeds_json: string }>('SELECT embeds_json FROM remote_copy_embeds WHERE message_id = ?', copyId).one().embeds_json);
+		expect(mapping).toEqual({ embed_1_0: ids[0], embed_1_2: ids[2], embed_9_1: second[2].embed_id });
+		// The owner's upload, finished with a new url and og, is the same embed on the copy, updated.
+		const done = { ...upload, url: 'http://a.example/media/u/cat2', og: { title: 'cat.png' } };
+		await owner({ body: { text: 'look at these', embeds: [done, html, preview] } });
+		const third = copy().body!.embeds as Array<Record<string, unknown>>;
+		expect(third[0]).toEqual({ ...done, embed_id: ids[0] });
+		// A delete takes them all, and its mapping with them.
+		await owner({ deleted: true });
+		expect(copy().deleted).toBe(true);
+		expect(state.storage.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM remote_copy_embeds').one().n).toBe(0);
+	}, {}, 0, 0, EMBEDS_ON);
+});
+
+it('a mirror carries an owner\'s live text only once it has ended', async () => {
+	await mirrorOf('mirror-live', async (mirror, store, state) => {
+		let logId = 9_500;
+		const owner = (messageId: string, fields: Record<string, unknown>) => mirror.copyMessage(OWNER, {
+			message_id: messageId, log_id: String(++logId), room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, ...fields,
+		} as unknown as MessageSnapshot);
+		const copy = (messageId: string) => { const found = store.remote!.copyOf(OWNER, messageId); return found ? snapshotOf(state, found.messageId) : undefined; };
+		const live = { embed_id: 'embed_2_0', kind: 'terminal', title: 'build', url: 'https://a.example/live/t/x', og: { title: 'build', description: 'Terminal output. Open it to watch.' } };
+		// A message that is a live terminal alone makes no copy until it ends.
+		await owner('t1', { body: { text: '', embeds: [live] } });
+		expect(copy('t1')).toBeUndefined();
+		const ended = { ...live, output: 'ok\r\n' };
+		await owner('t1', { body: { text: '', embeds: [ended] } });
+		const terminal = copy('t1')!.body!.embeds as Array<Record<string, unknown>>;
+		expect(terminal).toHaveLength(1);
+		expect(terminal[0]).toMatchObject({ kind: 'terminal', url: live.url, output: 'ok\r\n', og: live.og });
+		// An append streaming into its text: the copy has the text so far and no append, then the ended text.
+		await owner('a1', { body: { text: 'Notes\n\n', format: 'markdown', embeds: [{ embed_id: 'embed_3_0', kind: 'append', url: 'https://a.example/live/a/y' }] } });
+		expect(copy('a1')!.body).toMatchObject({ text: 'Notes\n\n', embeds: [] });
+		await owner('a1', { body: { text: 'Notes\n\nall done', format: 'markdown' } });
+		expect(copy('a1')!.body).toMatchObject({ text: 'Notes\n\nall done', embeds: [] });
+		// Nothing here started a live text, as nothing did an upload.
+		expect(state.storage.sql.exec("SELECT value FROM _meta WHERE key = 'live_texts'").toArray().map((row) => JSON.parse(String(row.value)))).not.toContainEqual(expect.arrayContaining([expect.anything()]));
+		expect(state.storage.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM uploads').one().n).toBe(0);
+	}, {}, 0, 0, EMBEDS_ON);
 });
