@@ -59,7 +59,15 @@ within it:
   room's, and only an admin `general`'s. Threads and public rooms always
   carry a title (`Thread` or `Room` by default). Created top-level rooms are
   permanent like `general`; at most 16 are created, and they count against
-  the 100-thread ceiling.
+  the 100-thread ceiling. A thread's parent changes only by a move: an
+  `admin`, `mod` or `threader` (for an owner's bot, `threader` alone) may
+  save a public thread with another public top-level room's
+  `parent_room_id`, which keeps its members and log and puts its room record
+  in both parents' logs too (others are `denied`; a private parent is
+  `denied`, an unknown one or a cycle `invalid_params`). A save with the
+  thread's own parent is an ordinary save, and a save never adds or clears a
+  parent. The room records of a thread that is removed are no longer served
+  from its parents' logs.
 - `ext`: `me`, and saves of messages and rooms, merge `ext` one level deep:
   each key sent replaces its value, an empty one (`""`, `[]`, `{}`) removes
   it, and keys left out stay; the size limits apply to the merged result. A
@@ -602,7 +610,8 @@ Every extension the frame advertises is defined in
   guest while guests only read, `add_members` for an admin, or any
   registered user but a bot while `addmember` is on, and `move_any` for a
   registered user with `admin`, `mod` or `threader`, or an owner's bot with
-  `threader`, who may also add anyone to a thread. It
+  `threader`, who may also add anyone to a thread; `move_rooms`, for the same
+  users, who may move threads. It
   is the server's: `me` ignores an `ext.permissions` it writes.
 - `ext:command_list` answers the request of its name with the commands
   `/help` lists, after auth: each form's `name`, `group` (who may use it:
