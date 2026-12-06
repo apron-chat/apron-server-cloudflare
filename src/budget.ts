@@ -693,8 +693,9 @@ export function roomListingWorstBytes(limits: Pick<Limits, "threads" | "privateM
 }
 // A room's client fields must fit one frame (validateLimits). What rooms hold
 // past roomMetadataMinBytes is bounded together by at most one history
-// response, so a listing of every room is at most the minimum per room plus
-// that (roomListingWorstBytes).
+// response, so the rooms a listing names are at most the minimum each plus
+// that, and the joined rooms it reads by room_id at most roomMetadataBytes
+// each (roomListingWorstBytes).
 export const MAX_ROOM_METADATA_LIMIT = 16 * 1024;
 export const MAX_ROOM_METADATA_TOTAL_LIMIT = MAX_HISTORY_RESPONSE_BYTES;
 // Private rooms share the rooms table with the threads, outside the ranges the

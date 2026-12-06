@@ -1606,8 +1606,10 @@ together, private rooms included. A `room_set` that would grow that total
 past it is `too_large`. A room within the minimum, or a save that does not
 grow its room's excess, is always accepted: a full total stops only long
 room notes, never a new or renamed room (a title and a thread's quoted first
-message fit 1 KiB), and rooms can shrink under a lowered limit. A listing
-of every room is then at most the minimum per room plus the total. The
+message fit 1 KiB), and rooms can shrink under a lowered limit. The rooms
+a listing names are then at most the minimum each plus the total; a joined
+room it does not name, read by `room_id`, is counted at
+`roomMetadataBytes` (`roomListingWorstBytes`). The
 check is one scan of the capped rooms table, made only by a save that grows
 its excess. The first save it refuses tells the admins (see Admin alert
 under [Budget guard](#budget-guard)), naming the public rooms holding the
