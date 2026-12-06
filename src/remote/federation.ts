@@ -425,14 +425,18 @@ export class Federation {
 	/**
 	 * Sets a room's `ext.remote.links` to the servers of the links in it
 	 * now, or in its parent for a thread (a thread carries its room's
-	 * links), when they differ: a server save, logged as a room record.
+	 * links), when they differ: a server save, logged as a room record. A
+	 * mirror room, and its threads, leave out the link to the owner that
+	 * hosts it, which its `server` names already: it has `links` only when
+	 * it is shared on (as Go's LinkRoom.Hosted is not counted).
 	 */
 	async syncLinks(roomId: string): Promise<void> {
 		const room = this.store.rooms.get(roomId, this.now());
 		if (!room) return;
 		const holder = room.parent_room_id ?? room.room_id;
+		const host = this.mirrorOf(holder)?.room.server;
 		const links = Object.entries(this.remote.links(this.now()))
-			.filter(([linkId]) => this.isMember(holder, linkId) && (holder === roomId || this.isMember(roomId, linkId)))
+			.filter(([linkId, link]) => !(host !== undefined && sameAddress(link.server, host)) && this.isMember(holder, linkId) && (holder === roomId || this.isMember(roomId, linkId)))
 			.map(([, link]) => link.server).sort();
 		const current = remoteOf(room);
 		const before = Array.isArray(current?.links) ? [...current.links].sort() : [];

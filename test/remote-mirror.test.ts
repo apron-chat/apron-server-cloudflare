@@ -24,7 +24,7 @@ type Internals = {
 	reread(server: string, ownerRoom: string, start: number, readTo: number): Promise<void>;
 	noteSent(server: string, sent: { id: string; user_id: string; method: 'message' | 'reactions'; owner_room?: string; message_id?: string; at: number }): void;
 	sessions: Map<string, unknown>;
-} & Pick<Federation, 'forward' | 'onProfile' | 'ensure' | 'wake'>;
+} & Pick<Federation, 'forward' | 'onProfile' | 'ensure' | 'wake' | 'syncLinks'>;
 
 /**
  * A fresh store in its own object with ext:remote on, mirroring OWNER's
@@ -628,6 +628,20 @@ it('a mirror changes a copy only as its author, and a snapshot it leaves out kee
 		} finally {
 			vi.restoreAllMocks();
 		}
+	});
+});
+
+it('a mirror room\'s links leave out the link to the owner that hosts it: it has links only when shared on', async () => {
+	await mirrorOf('mirror-links', async (mirror, store) => {
+		const links = () => (store.rooms.get('general')?.ext?.remote as Record<string, unknown> | undefined)?.links;
+		// This server's link for the owner (for rooms it shares there) is in the mirror room of the owner's room.
+		store.remote!.createLink({ server: OWNER, name: 'Link bot for a.example', roomId: 'general', now: Date.now(), ipKey: 'ip' });
+		await mirror.syncLinks('general');
+		expect(links()).toBeUndefined();
+		// Another server's link shares it on.
+		store.remote!.createLink({ server: 'wss://c.example/ws', name: 'Link bot for c.example', roomId: 'general', now: Date.now(), ipKey: 'ip' });
+		await mirror.syncLinks('general');
+		expect(links()).toEqual(['wss://c.example/ws']);
 	});
 });
 
