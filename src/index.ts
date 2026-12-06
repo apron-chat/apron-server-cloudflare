@@ -31,7 +31,7 @@ import { isEmojiKey, MAX_EMOJI_NAME_CHARS } from "./content/emoji";
 import { liveInputLimit, liveResultEmbed, uploadResultEmbed } from "./content/embeds";
 import { MAX_USER_EXT_BYTES, clientUserExt, mergeExt, userExtFits } from "./content/user";
 import { EMPTY_MESSAGE, limitData } from "./store-error";
-import { ADMIN_USER_ID } from "./user-ids";
+import { ADMIN_USER_ID, externalUserId } from "./user-ids";
 import { looksLikeUploadToken, signUploadToken, verifyUploadToken } from "./upload-token";
 import { AUTH_SECRET_BYTES, base64UrlDecode, base64UrlEncode, sendWebPush, validP256PublicKey, type VapidKeys } from "./webpush";
 import {
@@ -1174,6 +1174,8 @@ interface StoredNewAccount extends StoredAuthorizeContext {
 	v: 1;
 	kind: ExternalKind;
 	subject: string;
+	/** The `user_id` the sign-in's own name makes (externalUserId): its Bluesky handle or ENS name. */
+	userId?: string;
 	expiresMs: number;
 }
 
@@ -5593,17 +5595,20 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return { redirect };
 		}
 		const ticket = `nt_${bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)))}`;
+		let found = "";
+		try {
+			found = (await who.suggest())?.trim() ?? "";
+		} catch { /* no suggestion */ }
+		// The handle or ENS name is the new account's `user_id` too, as it is, where it makes one and is free.
+		const preferred = externalUserId(found);
+		const userId = preferred && !this.store.accounts.idTaken(preferred) ? preferred : undefined;
 		await this.putSignInRecord(NEW_ACCOUNT_KEY_PREFIX + await sha256Hex(ticket), {
-			v: 1, ...context, kind: who.kind, subject: who.subject, expiresMs: nowMs() + NEW_ACCOUNT_TTL_MS,
+			v: 1, ...context, kind: who.kind, subject: who.subject, ...(userId ? { userId } : {}), expiresMs: nowMs() + NEW_ACCOUNT_TTL_MS,
 		} satisfies StoredNewAccount);
 		await this.rescheduleAlarm();
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
-		let name = "";
-		try {
-			const found = (await who.suggest())?.trim() ?? "";
-			if (found && [...found].length <= maxNameCodePoints && utf8Bytes(found) <= maxNameBytes) name = found;
-		} catch { /* no suggestion */ }
-		return { create: { ticket, kind: who.kind, label: who.label, name, ...(name ? { from: who.from } : {}) } satisfies NewAccountView };
+		const name = found && [...found].length <= maxNameCodePoints && utf8Bytes(found) <= maxNameBytes ? found : "";
+		return { create: { ticket, kind: who.kind, label: who.label, name, ...(name ? { from: who.from } : {}), ...(userId ? { userId } : {}) } satisfies NewAccountView };
 	}
 
 	/** `POST /oauth/create`: a new account for an external sign-in, under the name the person chose on the page; the code that creates it when the client redeems it. */
@@ -5619,7 +5624,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (record?.v !== 1 || !(record.expiresMs > nowMs()) || record.request.resource !== origin) return pageJson(400, { error: "This sign-in expired. Start again from the app." });
 		const credentialId = externalCredentialId(record.kind, record.subject);
 		if (this.store.credentials.externalOwner(credentialId)) return pageJson(400, { error: "An account was made for this sign-in meanwhile. Start again from the app to sign in to it." });
-		const userId = candidateUserIdFor(name, (candidate) => this.store.accounts.idTaken(candidate));
+		// The sign-in's own name where it made one and it is still free, else one from the name chosen here.
+		const taken = (candidate: string) => this.store.accounts.idTaken(candidate);
+		const userId = record.userId && externalUserId(record.userId) === record.userId && !taken(record.userId) ? record.userId : candidateUserIdFor(name, taken);
 		const userHandle = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)));
 		const redirect = await this.issuePageCode({
 			v: 1, page: "authorize", ...record.request, action: "register", userId,

@@ -910,7 +910,8 @@ cold tier keeping everything, that is never: history that names the account
 (an idle-pruned account's own posts, which stay, and other people's mentions
 of it) stays readable in some tier, and a new account given the same ID would
 take it over. Registration picks another ID instead (registered IDs are
-`<name>_<digits>` or `u_…`), so a retired ID costs nothing but its name.
+`<name>_<digits>` or `u_…`, or a Bluesky handle or ENS name that no
+account has had), so a retired ID costs nothing but its name.
 
 ### Rooms and the caps
 

@@ -212,10 +212,25 @@ it("suggests the address's ENS name for a new account, where AUTH_SIWE_ETH_RPC_U
 		return encodeFunctionResult({ abi: REVERSE_ABI, functionName: 'reverseWithGateways', result: [name, resolver, resolver] });
 	});
 	await configure({ siweSignIn: true, ethRpcUrl: 'https://rpc.example.com/v1' }, rpc.outbound);
-	const named = await signInWithEthereum(await client(), account);
-	expect(named.body.create).toMatchObject({ name: 'satoshi.eth', from: 'your ENS name' });
+	const app = await client();
+	const named = await signInWithEthereum(app, account);
+	// The name is the new account's user_id too, as it is.
+	expect(named.body.create).toMatchObject({ name: 'satoshi.eth', from: 'your ENS name', userId: 'satoshi.eth' });
 	// A key's signature takes no request: the one call is the name's.
 	expect(rpc.calls).toEqual([UNIVERSAL_RESOLVER]);
+	// Whatever display name is chosen on the page.
+	const created = await pagePost('/oauth/create', { ticket: named.body.create.ticket, name: 'Satoshi N' });
+	const signedUp = await redeemOnNewConnection(app, app.code(created.body.redirect));
+	signedUp.peer.close();
+	expect(signedUp.result.you).toMatchObject({ user_id: 'satoshi.eth', name: 'Satoshi N' });
+	// Another address with the same name, once its own owner's: the ID is taken, so it takes one from the name chosen.
+	const second = await client();
+	const taken = await signInWithEthereum(second, wallet());
+	expect(taken.body.create).toMatchObject({ name: 'satoshi.eth' });
+	expect(taken.body.create.userId).toBeUndefined();
+	const other = await redeemOnNewConnection(second, second.code((await pagePost('/oauth/create', { ticket: taken.body.create.ticket, name: 'Sato' })).body.redirect));
+	other.peer.close();
+	expect(other.result.you.user_id).toMatch(/^sato_\d{4}$/);
 
 	// A name the resolver won't vouch for, or one that isn't normalized as people should see it, isn't offered.
 	for (const unsuitable of ['mismatch', 'Satoshi.eth', '']) {
@@ -370,12 +385,12 @@ it('signs in with Bluesky through the account\'s own sign-in server, suggesting 
 	expect(b64(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))))).toBe(pushed.form!.get('code_challenge'));
 	expect(redeemed!.get('code')).toBe('c1');
 	const create = pageConfig(await callback.text()).create;
-	expect(create).toMatchObject({ kind: 'bluesky', label: '@alice.bsky.social', name: 'alice.bsky.social', from: 'your Bluesky handle' });
+	expect(create).toMatchObject({ kind: 'bluesky', label: '@alice.bsky.social', name: 'alice.bsky.social', from: 'your Bluesky handle', userId: 'alice.bsky.social' });
 
 	const created = await pagePost('/oauth/create', { ticket: create.ticket, name: create.name });
 	const signedUp = await redeemOnNewConnection(app, app.code(created.body.redirect));
 	signedUp.peer.close();
-	expect(signedUp.result.you.name).toBe('alice.bsky.social');
+	expect(signedUp.result.you).toMatchObject({ user_id: 'alice.bsky.social', name: 'alice.bsky.social' });
 
 	// Again: straight back to the client, signed in to the same account.
 	const again = await client();

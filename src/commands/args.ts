@@ -62,7 +62,7 @@ export function requiredUserId(word: string | undefined, usage: string): UserIdA
 export function issuableUserId(userId: string): IssuableUserId {
 	if (userId === ADMIN_USER_ID) throw usageError(`user_id ${userId} is taken`);
 	if (!issuableShape(userId)) {
-		throw usageError("user_id must be 1 to 64 letters, digits, _ or -, starting with a letter or digit, ending with a letter, digit or _, and not guest_ or bot_");
+		throw usageError("user_id must be 1 to 64 letters, digits, _, . or -, starting with a letter or digit, ending with a letter, digit or _, and not guest_ or bot_");
 	}
 	return userId as IssuableUserId;
 }

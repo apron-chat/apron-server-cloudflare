@@ -15,13 +15,30 @@ export const ADMIN_USER_ID = "admin";
 
 /**
  * The shape of a `user_id` an admin may issue (`/invite-token`, `/rename`):
- * 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit and
- * ending with a letter, digit or `_`, so that `@` and the whole ID make a
- * mention in text (Appendix A.3), and not a guest's or bot's.
+ * 1 to 64 letters, digits, `_`, `.` or `-`, starting with a letter or digit
+ * and ending with a letter, digit or `_`, so that `@` and the whole ID make
+ * a mention in text (Appendix A.3), and not a guest's or bot's.
  */
 export function issuableShape(userId: string): boolean {
-	return /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9_])?$/.test(userId) && !/^(guest|bot)(_|$)/i.test(userId);
+	return /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9_])?$/.test(userId) && !/^(guest|bot)(_|$)/i.test(userId);
 }
+
+/**
+ * The `user_id` a new account takes from its external sign-in's own name,
+ * a Bluesky handle or an ENS name (`alice.bsky.social`, `vitalik.eth`), as
+ * it is: lowercase ASCII labels of letters, digits and inner `-`, two or
+ * more joined by `.`, at most 64 characters, which a mention takes whole
+ * (Appendix A.3). Undefined for any other name (one with other characters,
+ * such as an ENS name in another script, or longer), which then takes a
+ * `user_id` from the account's display name, as any new account does.
+ */
+export function externalUserId(name: string | undefined): string | undefined {
+	const id = name?.trim().toLowerCase();
+	return id && id.length <= 64 && DOTTED_NAME.test(id) ? id : undefined;
+}
+
+/** Two or more labels of ASCII letters and digits, with inner `-`, joined by `.`. */
+const DOTTED_NAME = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
 
 /**
  * Whether an archive's `user_id` may stand here as itself, matched or as a

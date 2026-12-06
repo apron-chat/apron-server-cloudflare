@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { checksumAddress, parseAddress, parseChainId, shortAddress, siweMessage, wellFormedSignature } from '../src/ethereum';
 import { blueskyClient, blueskyClientMetadata, parseAccountInput } from '../src/atproto';
 import { externalCredentialId, externalSubject, isExternalCredentialId } from '../src/domain';
+import { externalUserId, issuableShape } from '../src/user-ids';
 
 describe('Ethereum helpers', () => {
 	it('checksums addresses as EIP-55 does', () => {
@@ -64,4 +65,21 @@ it('names external sign-ins apart from passkeys', () => {
 	expect(externalCredentialId('ethereum', '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed')).toBe('ext:eth:0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed');
 	expect(externalSubject('ext:did:plc:abcdefghijklmnopqrstuvwx')).toEqual({ kind: 'bluesky', subject: 'did:plc:abcdefghijklmnopqrstuvwx' });
 	expect(isExternalCredentialId('AAECAwQ')).toBe(false);
+});
+
+describe('a sign-in\'s own name as a user_id', () => {
+	it('takes a handle or ENS name as it is, lowercased, where a mention takes it whole', () => {
+		expect(externalUserId('alice.bsky.social')).toBe('alice.bsky.social');
+		expect(externalUserId(' Vitalik.ETH ')).toBe('vitalik.eth');
+		expect(externalUserId('my-name.example.com')).toBe('my-name.example.com');
+	});
+	it('leaves out anything else, which then takes a user_id from the display name', () => {
+		for (const name of [undefined, '', 'alice', 'café.eth', '🦄.eth', '_x.eth', 'a..eth', '-a.eth', 'a-.eth', `${'a'.repeat(61)}.eth`]) expect(externalUserId(name)).toBeUndefined();
+		expect(externalUserId(`${'a'.repeat(60)}.eth`)).toBe(`${'a'.repeat(60)}.eth`);
+	});
+	it('is an ID an admin may issue, so archives and renames keep it', () => {
+		expect(issuableShape('alice.bsky.social')).toBe(true);
+		expect(issuableShape('vitalik.eth')).toBe(true);
+		expect(issuableShape('alice.')).toBe(false);
+	});
 });

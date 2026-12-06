@@ -67,6 +67,8 @@ export interface NewAccountView {
 	name: string;
 	/** Where `name` came from, for the note under the field: "ENS", "Bluesky". */
 	from?: string;
+	/** The account's `user_id`, where the sign-in's own name makes it (`alice.bsky.social`, `vitalik.eth`). */
+	userId?: string;
 }
 
 /** Headers every sign-in page response carries: never framed, never cached, no referrer to the client. */
@@ -408,6 +410,8 @@ function create(account) {
 	$("create-label").textContent = account.label;
 	$("create-name").value = account.name || "";
 	$("create-from").textContent = account.from ? "Suggested from " + account.from + ". Others see this name; you can change it later." : "Others see this name. You can change it later.";
+	$("create-user-id").hidden = !account.userId;
+	$("create-user-id").textContent = account.userId ? "Your username is @" + account.userId + "." : "";
 	screen("create");
 	$("create-name").select();
 }
@@ -535,6 +539,7 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 <p>No account on ${host} signs in with <strong id="create-label"></strong> yet. ${who} wants to create one for you. It will be able to read and send messages as you.</p>
 <div class="field"><label for="create-name">Your name</label><input id="create-name" type="text" autocomplete="nickname"${maxName}></div>
 <p class="muted" id="create-from"></p>
+<p class="muted" id="create-user-id" hidden></p>
 <div class="actions"><button type="button" class="primary" data-create>Create account</button>${cancel}</div>
 </div>` : "";
 	const screens = {
