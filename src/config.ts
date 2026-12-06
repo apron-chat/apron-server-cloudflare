@@ -3,6 +3,7 @@ import * as budget from "./budget.ts";
 import { DEFAULT_FEATURES, DEFAULT_LIMITS, LIVE_TEXT_POLICY, MAX_PUSH_CANDIDATES, MAX_PUSHES_PER_MESSAGE, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, type Limits, type LiveTextPolicy, type PushPolicy } from "./budget.ts";
 import { billCap, type BillCap } from "./pricing.ts";
 import { parseWebhookSigningKeys } from "./webhook.ts";
+import { normalizeServerAddress } from "./remote/address.ts";
 import { base64UrlDecode, P256_PRIVATE_KEY_BYTES, P256_PUBLIC_KEY_BYTES, vapidKeysMatch, type VapidKeys } from "./webpush.ts";
 import type { BackupSettings } from "./history/exports.ts";
 export { DEFAULT_LIMITS } from "./budget.ts";
@@ -121,6 +122,21 @@ export interface RuntimeConfig {
 	 * secret, never in source. Unset, no such token exists.
 	 */
 	adminToken?: string;
+	/**
+	 * This server's own address as other servers dial it (`REMOTE_SELF`,
+	 * extension `ext:remote`, src/remote/): the `server` of its `/remote`
+	 * invites, the address a mirror checks its link is bound to, and the
+	 * origin of its webhooks. Unset, the extension is off.
+	 */
+	remoteSelf?: string;
+	/** How long a mirror's connection to an owner stays open with nothing to do (`REMOTE_LINGER_MS`, default 30000). */
+	remoteLingerMs: number;
+	/**
+	 * How many new messages each mirror of this server's rooms may post here
+	 * a minute, as all its remote users together, beyond each user's own
+	 * limit (`REMOTE_MIRROR_MESSAGES`, default 600; 0 for no such bound).
+	 */
+	remoteMirrorMessages: number;
 	/**
 	 * Uploads (protocol §4.8.3, cap `embed:upload`), on when the plan has an
 	 * upload policy and the deployment sets `MEDIA_ORIGIN`, `PUBLIC_ORIGIN`,
@@ -353,6 +369,9 @@ type EnvLike = {
 	TERMINAL_VIEWER_URL?: string;
 	ATTACK_PAUSE?: string;
 	APRON_ADMIN_TOKEN?: string;
+	REMOTE_SELF?: string;
+	REMOTE_LINGER_MS?: string;
+	REMOTE_MIRROR_MESSAGES?: string;
 	MEDIA_ORIGIN?: string;
 	MEDIA_NOSNIFF?: string;
 	PUBLIC_ORIGIN?: string;
@@ -629,16 +648,16 @@ function validateLimits(limits: Limits): void {
 	if (limits.cleanupBatch > budget.MAX_CLEANUP_BATCH || limits.roomMetadataBytes > budget.MAX_ROOM_METADATA_LIMIT) {
 		fail("metadata or cleanup exceeds calibrated bounds");
 	}
-	// The thread limit has no fixed ceiling: the listing it sizes must fit (budget.ts).
-	if (budget.roomListingWorstBytes(limits) > budget.MAX_ROOM_LISTING_BYTES) {
-		fail("threads (the thread limit) is too large for a room listing with these room metadata limits; lower it, roomMetadataMinBytes or roomMetadataTotalBytes");
-	}
 	// A room_set carries the fields in one frame, with its envelope.
 	if (limits.roomMetadataBytes + 1024 > limits.maxFrameBytes) fail("roomMetadataBytes must fit one frame");
 	if (limits.roomMetadataMinBytes > limits.roomMetadataBytes) fail("roomMetadataMinBytes cannot exceed roomMetadataBytes");
 	// One room filled to its limit fits the total.
 	if (limits.roomMetadataTotalBytes > budget.MAX_ROOM_METADATA_TOTAL_LIMIT || limits.roomMetadataTotalBytes < limits.roomMetadataBytes - limits.roomMetadataMinBytes) {
 		fail("roomMetadataTotalBytes must be between roomMetadataBytes less roomMetadataMinBytes and the calibrated ceiling");
+	}
+	// The thread limit has no fixed ceiling: the listing it sizes must fit (budget.ts).
+	if (budget.roomListingWorstBytes(limits) > budget.MAX_ROOM_LISTING_BYTES) {
+		fail("threads (the thread limit) is too large for a room listing with these room metadata limits; lower it, roomMetadataMinBytes or roomMetadataTotalBytes");
 	}
 	if (!Number.isSafeInteger(limits.threadsPerUser) || limits.threadsPerUser < 1 || limits.threadsPerUser > limits.threads) {
 		fail("threadsPerUser must be between 1 and the thread limit (threads)");
@@ -771,6 +790,12 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	const adminToken = env.APRON_ADMIN_TOKEN === undefined || env.APRON_ADMIN_TOKEN === "" ? undefined : String(env.APRON_ADMIN_TOKEN);
 	const adminTokenProblem = adminToken === undefined ? null : adminTokenError(adminToken);
 	if (adminTokenProblem) throw new ConfigError(adminTokenProblem);
+	const remoteSelf = env.REMOTE_SELF === undefined || env.REMOTE_SELF === "" ? undefined : normalizeServerAddress(String(env.REMOTE_SELF));
+	if (env.REMOTE_SELF !== undefined && env.REMOTE_SELF !== "" && remoteSelf === undefined) throw new ConfigError("REMOTE_SELF must be a ws:// or wss:// address, such as wss://chat.example/ws");
+	const remoteLingerMs = env.REMOTE_LINGER_MS === undefined || env.REMOTE_LINGER_MS === "" ? 30_000 : Number(env.REMOTE_LINGER_MS);
+	if (!Number.isSafeInteger(remoteLingerMs) || remoteLingerMs < 0 || remoteLingerMs > 600_000) throw new ConfigError("REMOTE_LINGER_MS must be 0 to 600000");
+	const remoteMirrorMessages = env.REMOTE_MIRROR_MESSAGES === undefined || env.REMOTE_MIRROR_MESSAGES === "" ? 600 : Number(env.REMOTE_MIRROR_MESSAGES);
+	if (!Number.isSafeInteger(remoteMirrorMessages) || remoteMirrorMessages < 0 || remoteMirrorMessages > 1_000_000) throw new ConfigError("REMOTE_MIRROR_MESSAGES must be 0 to 1000000");
 	const uploads = loadUploads(env);
 	const liveText = loadLiveText(env, limits);
 	const liveTextEnabled = parseSwitch(env.LIVE_TEXT, "LIVE_TEXT", DEFAULT_FEATURES.liveText);
@@ -818,6 +843,9 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 		...(ethRpcUrl !== undefined ? { ethRpcUrl } : {}),
 		blueskySignIn,
 		...(adminToken !== undefined ? { adminToken } : {}),
+		...(remoteSelf !== undefined ? { remoteSelf } : {}),
+		remoteLingerMs,
+		remoteMirrorMessages,
 		...(uploads ? { uploads } : {}),
 		...(liveText ? { liveText } : {}),
 		liveTextEnabled,

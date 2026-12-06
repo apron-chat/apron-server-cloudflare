@@ -671,25 +671,36 @@ export function listedThreads(threads: number): number {
  * (roomListingWorstBytes, checked by validateLimits). The runtime allows
  * far larger messages; this keeps a listing a modest frame for clients and
  * for the object's memory.
+ *
+ * FIXME: reconsider these limits (this one, roomMetadataMinBytes and
+ * roomMetadataTotalBytes, and roomListingWorstBytes) once the protocol lets
+ * a listing carry a room's description cut short, with the whole one read
+ * on request: a listing could then hold a fixed size per room, and the
+ * server-wide total could go.
  */
-export const MAX_ROOM_LISTING_BYTES = 1024 * 1024;
+export const MAX_ROOM_LISTING_BYTES = 2 * 1024 * 1024;
 /** A listed room's bytes besides its client fields (room_id, parent, counts, JSON), once boundedListing has dropped members. */
 export const ROOM_LISTING_ENTRY_BYTES = 256;
 /**
- * A room listing's worst size: every room it names (`general`, the created
+ * A room listing's worst size: every room it holds at roomMetadataMinBytes
+ * each, and what every room holds past that together (roomMetadataTotalBytes,
+ * checkRoomFieldsTotal). It holds the rooms it names (`general`, the created
  * rooms, listedThreads, and the caller's private rooms, at most
- * privateMembershipsPerUser) at roomMetadataMinBytes each, and what they hold
- * past that together (roomMetadataTotalBytes). At the defaults, about
- * 550 KiB; with them, `threads` may go up to 288.
+ * privateMembershipsPerUser) and the caller's joined rooms it does not,
+ * read by room_id so `joined` is complete (§4.2.1), at most
+ * MAX_LISTED_USER_ROOMS. At the defaults, about 1 MiB; with them, `threads`
+ * may go up to 513. (An object made before every room was counted counts
+ * only the rooms a listing names until its first cleanup: ensureRoomFieldsTotal.
+ * An admin's import is counted but not refused by the total.)
  */
 export function roomListingWorstBytes(limits: Pick<Limits, "threads" | "privateMembershipsPerUser" | "roomMetadataMinBytes" | "roomMetadataTotalBytes">): number {
-	const rooms = 1 + MAX_CREATED_ROOMS + listedThreads(limits.threads) + limits.privateMembershipsPerUser;
+	const rooms = 1 + MAX_CREATED_ROOMS + listedThreads(limits.threads) + limits.privateMembershipsPerUser + MAX_LISTED_USER_ROOMS;
 	return rooms * (limits.roomMetadataMinBytes + ROOM_LISTING_ENTRY_BYTES) + limits.roomMetadataTotalBytes;
 }
 // A room's client fields must fit one frame (validateLimits). What rooms hold
-// past roomMetadataMinBytes is bounded together by at most one history
-// response, so a listing of every room is at most the minimum per room plus
-// that (roomListingWorstBytes).
+// past roomMetadataMinBytes, every room's together, is bounded by at most one
+// history response, so a listing is at most the minimum per room plus that
+// (roomListingWorstBytes).
 export const MAX_ROOM_METADATA_LIMIT = 16 * 1024;
 export const MAX_ROOM_METADATA_TOTAL_LIMIT = MAX_HISTORY_RESPONSE_BYTES;
 // Private rooms share the rooms table with the threads, outside the ranges the
@@ -697,6 +708,17 @@ export const MAX_ROOM_METADATA_TOTAL_LIMIT = MAX_HISTORY_RESPONSE_BYTES;
 // the private range, and the per-user ceiling the rooms one user can be in.
 export const MAX_PRIVATE_ROOM_LIMIT = 200;
 export const MAX_PRIVATE_MEMBERSHIPS_PER_USER = 50;
+/**
+ * Most rooms one registered user's listing names as joined (userRooms), the
+ * most recently active: the public rooms and threads a listing names at
+ * CALIBRATED_THREAD_LIMIT, and their share of private ones. Fixed whatever
+ * `threads` is: it is what a connection's attachment carries
+ * (MAX_LISTED_USER_ROOMS), which has a fixed size, so a user in more rooms
+ * is delivered to in the most recently active of them.
+ */
+export const MAX_USER_ROOMS = 3 * CALIBRATED_THREAD_LIMIT + 1 + MAX_PRIVATE_MEMBERSHIPS_PER_USER;
+/** Most rooms userRooms lists: MAX_USER_ROOMS, the top-level rooms, and a room just joined. What a connection's attachment carries. */
+export const MAX_LISTED_USER_ROOMS = MAX_USER_ROOMS + MAX_CREATED_ROOMS + 2;
 // The most rooms one registered user may be a member of, private ones
 // included (src/store/limits.ts, MEMBERSHIP_LIMIT_MESSAGE). Rooms are kept as long as
 // their history, so without it the reads of a user's own rooms (their

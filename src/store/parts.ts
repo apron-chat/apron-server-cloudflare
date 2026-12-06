@@ -11,6 +11,7 @@ import type { AccountUsageSnapshot } from "../account-usage";
 import type { BudgetSnapshot, CostEstimate } from "../budget-ledger";
 import type { StoredCredential, StoredIdentity } from "../domain";
 import type { WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
+import type { MirrorState, RemoteLinkRecord, RemoteUserRecord } from "./remote";
 import type { ChunkIndex } from "../history/cold/chunks";
 import type { QueuedRewrite } from "../history/records";
 import type { ChainStatePort } from "../history/state";
@@ -335,6 +336,12 @@ export interface Rooms {
    */
   privateOf(userId: string, now?: number): RoomRecord[];
   /**
+   * Room records by room_id, for the joined rooms a listing does not name
+   * (`list` names only the threads most recently active): at most
+   * MAX_LISTED_USER_ROOMS, each a primary-key lookup, unknown ones left out.
+   */
+  byIds(roomIds: readonly string[], now?: number): RoomRecord[];
+  /**
    * The top-level rooms' IDs, `general` first, for `room_list`'s shortcut.
    * At most MAX_CREATED_ROOMS + 1, and they are never removed. No index
    * holds `parent_room_id`, so the scan reads every public row, threads
@@ -348,7 +355,13 @@ export interface Rooms {
    * are the user's own, or `actorId`'s when someone else makes the change
    * (an admin's `/kick`); `ipKey` is the requesting connection's.
    */
-  changeMembership(input: { userId: string; ipKey: string; roomId: string; join: boolean; now?: number; actorId?: string }): {
+  changeMembership(input: {
+    userId: string; ipKey: string; roomId: string; join: boolean; now?: number; actorId?: string;
+    /** A link's remote user (ext:remote): charged at its link's limits. */
+    link?: string;
+    /** The server's own change (ext:remote): charged to no one, and a private room joined without anyone's view of it. */
+    system?: boolean;
+  }): {
     rooms: string[]; changed: boolean; membership?: Broadcast; room?: RoomRecord;
   };
   /**
@@ -1074,6 +1087,53 @@ export interface Webhooks {
 }
 
 /**
+ * Extension `ext:remote` (src/remote/, remote.ts): an owner's links and
+ * remote users, a mirror's copies and what it mirrors. Present only where
+ * the deploy sets REMOTE_SELF.
+ */
+export interface Remote {
+  /** The link accounts by `user_id`, from memory once read. */
+  links(now?: number): Readonly<Record<string, RemoteLinkRecord>>;
+  /** `/remote invite`: a new link account bound to `server`, in `roomId` (SqliteStore.createRemoteLink). */
+  createLink(input: { server: string; name: string; roomId: string; now: number; ipKey: string }): { userId: string; broadcasts: Broadcast[] };
+  /** The remote user of `server`'s exact ID `remoteId`, made on first use (SqliteStore.ensureRemoteUser). */
+  ensureUser(input: {
+    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidate: (n: number) => string;
+  }): { user: RemoteUserRecord; name: string; created: boolean; changed: boolean };
+  /** The remote user of `server`'s exact ID `remoteId`, or undefined. */
+  user(server: string, remoteId: string, now?: number): RemoteUserRecord | undefined;
+  /** The remote user whose `user_id` here is `userId`, or undefined. */
+  userById(userId: string, now?: number): RemoteUserRecord | undefined;
+  /** The remote user whose `user_id` on the server it was copied from (`server`) is `peerId`, or undefined. */
+  userByPeer(server: string, peerId: string, now?: number): RemoteUserRecord | undefined;
+  /** Notes a remote user's `user_id` on the server it was copied from. */
+  notePeer(user: RemoteUserRecord, peerId: string, now?: number): void;
+  /** Whether another user removed `userId` from `roomId`. */
+  left(userId: string, roomId: string, now?: number): boolean;
+  /** The copy here of `server`'s message `originalId`, or undefined. */
+  copyOf(server: string, originalId: string, now?: number): { messageId: string; hidden: boolean } | undefined;
+  /** The original of a copy here, or undefined. */
+  originalOf(messageId: string, now?: number): { server: string; originalId: string; hidden: boolean } | undefined;
+  /** A retained message's room now, its author, whether it is deleted, its body and the message it replies to, whoever may see it, or undefined. */
+  message(messageId: string, now?: number): { roomId: string; authorId: string; deleted: boolean; body?: Record<string, unknown>; replyTo?: string } | undefined;
+  /** A user's current reaction set on a retained message ([] for none). */
+  reactionSet(messageId: string, userId: string, now?: number): string[];
+  /** A link's remote user's accepted request (§1.2), kept across restarts: its result, and whether `operation` is the same one; undefined for none. */
+  accepted(userId: string, requestId: string, operation: { method: string; params: unknown }, now?: number): { result: Record<string, unknown>; same: boolean } | undefined;
+  /** Keeps a link's remote user's accepted `room_join` or `room_leave` for its resends, as a mutation's is kept. */
+  accept(userId: string, requestId: string, operation: { method: string; params: unknown }, result: Record<string, unknown>, now?: number): void;
+  /** Hides a copy here: the owner's later snapshots leave it deleted. */
+  hide(messageId: string, now?: number): void;
+  /** The threads of a room. */
+  threadsOf(parentId: string, now?: number): string[];
+  /** The live threads remote users of `authority` made here. */
+  threadsMadeBy(authority: string, now?: number): number;
+  /** What this server mirrors: a copy, to change and pass to setMirror. */
+  mirror(now?: number): MirrorState;
+  setMirror(state: MirrorState, now?: number): void;
+}
+
+/**
  * The store, as code outside src/store sees it: its parts. `push`,
  * `uploads` and `liveText` are present only where the deploy configures
  * them (openStore); the others always are.
@@ -1098,4 +1158,6 @@ export interface Store {
   readonly uploads?: Uploads;
   /** Present where live text is configured (the plan's LIVE_TEXT_POLICY and the deployment's origin and key). */
   readonly liveText?: LiveText;
+  /** Present where extension `ext:remote` is on (REMOTE_SELF). */
+  readonly remote?: Remote;
 }

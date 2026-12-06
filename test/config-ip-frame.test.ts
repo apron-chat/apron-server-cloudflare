@@ -73,6 +73,9 @@ describe('trusted IP boundaries', () => {
 		}
 		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '2a06:98c0:3600::103', 'CF-Worker': 'chat' }), 'server.apron.chat')).toBeNull();
 		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '2a06:98c0:3600::103', 'CF-Worker': 'notapron.chat' }), 'server.apron.chat')?.key).toBe('worker:notapron.chat');
+		// In local development a Worker's subrequest comes from a loopback address, with Wrangler's zone.
+		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '127.0.0.1', 'CF-Worker': 'apron-dev.example.com' }), '127.0.0.1')?.key).toBe('worker:apron-dev.example.com');
+		expect(extractClientIp(new Headers({ 'CF-Connecting-IP': '::1', 'CF-Worker': 'apron-dev.example.com' }), 'localhost')?.key).toBe('worker:apron-dev.example.com');
 	});
 });
 
@@ -164,6 +167,14 @@ describe('configuration policy boundaries', () => {
 	it('keeps the passkey page from signalling unknown passkeys unless AUTH_PASSKEY_SIGNAL_UNKNOWN is true', () => {
 		expect(config().signalUnknownPasskeys).toBe(false);
 		expect(config({ AUTH_PASSKEY_SIGNAL_UNKNOWN: 'true' }).signalUnknownPasskeys).toBe(true);
+	});
+
+	it('bounds each mirror\'s new messages at 600 a minute unless REMOTE_MIRROR_MESSAGES says otherwise, 0 for none', () => {
+		expect(config().remoteMirrorMessages).toBe(600);
+		expect(config({ REMOTE_MIRROR_MESSAGES: '' }).remoteMirrorMessages).toBe(600);
+		expect(config({ REMOTE_MIRROR_MESSAGES: '0' }).remoteMirrorMessages).toBe(0);
+		expect(config({ REMOTE_MIRROR_MESSAGES: '120' }).remoteMirrorMessages).toBe(120);
+		for (const bad of ['-1', '1.5', 'lots', '1000001']) expect(() => config({ REMOTE_MIRROR_MESSAGES: bad })).toThrow('REMOTE_MIRROR_MESSAGES must be 0 to 1000000');
 	});
 
 	it('keeps history by count, by age or both, but not by neither, and only the retention bounds take 0', () => {
@@ -274,9 +285,9 @@ describe('configuration policy boundaries', () => {
 		expect(config().limits.threads).toBe(DEFAULT_LIMITS.threads);
 		expect(config({ LIMIT_THREADS: '250', LIMIT_THREADS_PER_USER: '50' }).limits).toMatchObject({ threads: 250, threadsPerUser: 50 });
 		// At the default room metadata limits a worst-case listing, the caller's
-		// private rooms included, fits up to 288 threads.
-		expect(config({ LIMIT_THREADS: '288' }).limits.threads).toBe(288);
-		expect(() => config({ LIMIT_THREADS: '289' })).toThrow(/threads \(the thread limit\) is too large for a room listing/);
+		// private rooms and the joined rooms read by id included, fits up to 513 threads.
+		expect(config({ LIMIT_THREADS: '513' }).limits.threads).toBe(513);
+		expect(() => config({ LIMIT_THREADS: '514' })).toThrow(/threads \(the thread limit\) is too large for a room listing/);
 		// Smaller room fields leave a listing room for more threads.
 		expect(config({ LIMIT_THREADS: '1000', LIMIT_ROOM_METADATA_BYTES: '512', LIMIT_ROOM_METADATA_MIN_BYTES: '128', LIMIT_ROOM_METADATA_TOTAL_BYTES: '65536' }).limits.threads).toBe(1000);
 		expect(() => config({ LIMIT_THREADS_PER_USER: String(DEFAULT_LIMITS.threads + 1) })).toThrow(/threadsPerUser must be between 1 and the thread limit/);

@@ -108,6 +108,7 @@ const LINES: Record<string, { run?: (users: Users) => string; target?: (users: U
 	'logins': { usage: '/logins remove' },
 	'passkeys': { usage: '/passkeys remove' },
 	'purge': { run: (u) => `/purge ${u.purged}`, target: (u) => u.purged, usage: '/purge' },
+	'remote': { run: () => '/remote list', target: () => undefined, usage: '/remote bogus' },
 	'rename': { run: (u) => `/rename ${u.renamed} ${u.renamedTo}`, target: (u) => `${u.renamed} -> ${u.renamedTo}`, usage: '/rename x' },
 	'role': { run: (u) => `/role ${u.alice} friend`, target: (u) => u.alice, usage: '/role' },
 	'server': { run: () => '/server title Secret title text', target: () => undefined, usage: '/server bogus' },

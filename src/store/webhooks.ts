@@ -17,6 +17,13 @@ import type { Sql, StoreCore } from "./core";
 import { MAX_PUSH_URL_BYTES } from "../domain";
 import { WEBHOOKS_DDL } from "./schema";
 
+/**
+ * The trigger `records` (protocol §4.9.2) in a registration's bitmask:
+ * every record of the account's rooms. Only a link of extension
+ * `ext:remote` registers it here, with the mode `thin` (src/remote/).
+ */
+export const RECORDS_TRIGGER = 32;
+
 /** The states a webhook is in (protocol §4.9.1, §4.9.4); `paused` while its bot's owner paused it. */
 export type WebhookState = "verifying" | "on" | "failing" | "paused";
 /** A webhook's mode (protocol §4.9.4): `full` calls carry the records, `thin` ones only the rooms that have new ones. */
@@ -195,7 +202,7 @@ export class WebhooksModule {
   register(input: { userId: string; url: string; server: string; triggers: number; mode: WebhookMode; endpointId: string; now?: number }): { hook: WebhookRecord; verify: boolean } {
     this.core.ensureReady();
     if (utf8Bytes(input.url) > MAX_PUSH_URL_BYTES) throw new StoreError("too_large", "url is too long");
-    if (!Number.isInteger(input.triggers) || input.triggers <= 0 || (input.triggers & ~(WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined)) !== 0) {
+    if (!Number.isInteger(input.triggers) || input.triggers <= 0 || (input.triggers & ~(WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined | RECORDS_TRIGGER)) !== 0) {
       throw new StoreError("invalid_params", "triggers must select a trigger this server supports for webhooks");
     }
     const now = input.now ?? this.core.clock.now();

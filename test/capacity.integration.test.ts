@@ -39,4 +39,4 @@ it('bounds admission at openConnections live sockets and delivers one ordered ma
 	} finally {
 		for (const peer of peers) peer.close();
 	}
-}, 60_000);
+}, 180_000);

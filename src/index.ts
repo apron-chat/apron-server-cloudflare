@@ -29,7 +29,7 @@ import { IMAGE_TYPES, sniffImage } from "./content/media/image";
 import { TEXT_CONTENT_TYPE, TEXT_TYPES, sniffText } from "./content/media/text";
 import { isEmojiKey, MAX_EMOJI_NAME_CHARS } from "./content/emoji";
 import { liveInputLimit, liveResultEmbed, uploadResultEmbed } from "./content/embeds";
-import { MAX_USER_EXT_BYTES, clientUserExt, mergeExt, userExtFits } from "./content/user";
+import { MAX_USER_EXT_BYTES, clientUserExt, mergeExt, userExtFits, withoutRemoteExt } from "./content/user";
 import { EMPTY_MESSAGE, limitData } from "./store-error";
 import { ADMIN_USER_ID, externalUserId } from "./user-ids";
 import { looksLikeUploadToken, signUploadToken, verifyUploadToken } from "./upload-token";
@@ -88,6 +88,7 @@ import {
 	type StatusInputRecord,
 	type StoreConfig,
 	type OlderReference,
+	type OlderReferenceQuery,
 	type StoreMutationInput,
 	type StoreMutationResult,
 	type UnreadPushClaim,
@@ -100,6 +101,7 @@ import {
 	type WebhookState,
 	webhookAccount,
 	webhookStopped,
+	RECORDS_TRIGGER,
 	STORAGE_UNAVAILABLE,
 } from "./store";
 import {
@@ -146,6 +148,8 @@ import { arity, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, r
 import { noAuditSink, type AuditSink } from "./commands/audit";
 import { type AdminCapability, assertAdmin, assertRoles, type RoleCapability } from "./commands/capability";
 import { commandList, defineCommands, dispatchCommand, helpText, type OfferedCommand } from "./commands/registry";
+import { Federation, WAKE_BODY_BYTES, WAKE_ROUTE, type FederationClient, type FederationHost, type MemberChange } from "./remote/federation";
+import { actAsTarget, addressAuthority, isLinkUser, isRemoteForm, linkWebhookUrlError, normalizeAddress, remoteIdError, remoteOf, remoteUserIdCandidate, sameAddress } from "./remote/address";
 import {
 	authorizationServerMetadata,
 	AUTHORIZE_PATH,
@@ -199,6 +203,10 @@ const INTERNAL_IP_HEADER = "X-Apron-Trusted-IP-Key";
  */
 const LIVE_WRITE_PATH = "/__live/write/";
 const LIVE_READ_PATH = "/__live/read/";
+/** The path the entry Worker forwards an owner's webhook call for this server's mirror on (extension `ext:remote`, WAKE_ROUTE). */
+const REMOTE_WAKE_PATH = "/__remote/wake/";
+/** The webhook headers a call to the wake route carries to the object (Standard Webhooks). */
+const WAKE_HEADERS = ["webhook-id", "webhook-timestamp", "webhook-signature", "webhook-challenge"] as const;
 /** A live text's `url` path segment: 128 random bits, base64url. */
 const LIVE_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
 const ATTACHMENT_VERSION = 1;
@@ -769,6 +777,18 @@ function deviceArgs(words: readonly string[], usage: string): DeviceArgs {
  * triggers, comma-separated, and its mode, in either order: `push_register`'s
  * `url`, `triggers` and `mode`.
  */
+/** `/remote`'s arguments (extension `ext:remote`): its action, and the address or invite the action takes. */
+type RemoteArgs =
+	| { action: "invite" | "connect" | "revoke"; argument: string }
+	| { action: "unshare" | "list" };
+
+function remoteArgs(words: readonly string[], usage: string): RemoteArgs {
+	const action = words[1];
+	if ((action === "invite" || action === "connect" || action === "revoke") && words.length === 3) return { action, argument: words[2] };
+	if ((action === "unshare" || action === "list") && words.length === 2) return { action };
+	throw usageError(`Usage: ${usage}`);
+}
+
 type WebhookArgs =
 	| { action: "show" | "pause" | "resume" | "remove" }
 	| { action: "add"; url: string; triggers?: string[]; mode?: string };
@@ -959,6 +979,39 @@ const WEBHOOK_MODES: readonly WebhookMode[] = ["full", "thin"];
 const WEBHOOK_TOKEN_METHODS: ReadonlySet<string> = new Set(["message", "reactions", "activity", "history", "room_leave", "room_list", "me", "ping", "auth"]);
 /** Those of WEBHOOK_TOKEN_METHODS that act in a room, which must be one the bot is in or the call listed. */
 const WEBHOOK_TOKEN_ROOM_METHODS: ReadonlySet<string> = new Set(["message", "reactions", "activity", "history", "room_leave"]);
+/**
+ * A link's frames a minute (extension `ext:remote`), in place of the IP's
+ * and the connection's limits: one connection carries every remote user's
+ * writes. The server-wide frame limits still hold.
+ */
+const LINK_FRAMES_PER_MINUTE = 600;
+/**
+ * The `room_list` requests a minute a link may make at least (the recipe's
+ * suggestion), past the plan's per-user limit: a mirror lists its link's
+ * rooms on each connection. Its `history` pages are the plan's per-user ones.
+ */
+const LINK_LISTINGS_PER_MINUTE = 10;
+/** The `data` of a link's `denied` for a room it can see but has not joined (extension `ext:remote`). */
+const NOT_JOINED = { ext: { remote: "not_joined" } };
+/** The live threads one link's remote users may make here, so one partner cannot take the server's thread ceiling. */
+const MAX_REMOTE_THREADS = 25;
+/** Key prefix of the tokens minted for each link (extension `ext:remote`), so `/remote revoke` finds them all. */
+const LINK_TOKENS_KEY_PREFIX = "remote-tokens:";
+/** The tokens a link keeps: each invite mints one, and the oldest goes past this. */
+const MAX_LINK_TOKENS = 16;
+
+/**
+ * Who a link's act-as request (extension `ext:remote`) runs as: the remote
+ * user's identity, the link's `user_id`, and the remote user's `ext.remote`.
+ */
+interface ActAs {
+	identity: { user_id: string; name?: string; tier: "registered" };
+	link: string;
+	remote: Record<string, unknown>;
+	/** A resend of a request the remote user made already (§1.2): the store answers it, and nothing runs before it (no join). */
+	replay?: boolean;
+}
+
 /** Bot tokens start with this, so `auth` tells them from passkey session tokens without a storage read. */
 const BOT_TOKEN_PREFIX = "apron_bot_";
 /** Key prefix for bot tokens in key-value storage, by the token's SHA-256 like sessions. */
@@ -1388,9 +1441,19 @@ function isBotId(userId: string | undefined): boolean {
 
 /** "Bot of <owner>", cut to the name limits by whole code points. */
 function botName(owner: string, limits: { maxNameCodePoints: number; maxNameBytes: number }): string {
-	const points = [...`Bot of ${owner}`].slice(0, limits.maxNameCodePoints);
+	return fitName(`Bot of ${owner}`, limits);
+}
+
+/** `text` cut to the name limits by whole code points. */
+function fitName(text: string, limits: { maxNameCodePoints: number; maxNameBytes: number }): string {
+	const points = [...text].slice(0, limits.maxNameCodePoints);
 	while (utf8Bytes(points.join("")) > limits.maxNameBytes) points.pop();
 	return points.join("");
+}
+
+/** Whether the host and port of a remote user's server may end its `user_id` here (extension `ext:remote`). */
+function authorityFitsRemote(server: string): boolean {
+	return /^[a-z0-9_.+:-]*[a-z0-9]$/.test(addressAuthority(server));
 }
 
 function sessionExpiryKey(expiresMs: number, sessionKeyValue: string): string {
@@ -1520,6 +1583,9 @@ export function asStoreConfig(config: RuntimeConfig): Partial<StoreConfig> {
 		uploads: config.uploads && UPLOAD_POLICY ? { ...UPLOAD_POLICY, mediaOrigin: config.uploads.mediaOrigin } : null,
 		push: config.push && PUSH_POLICY ? { ...PUSH_POLICY } : null,
 		webhooks: !!config.webhook,
+		// ext:remote: on with REMOTE_SELF (src/remote/).
+		remote: config.remoteSelf !== undefined,
+		remoteMirrorMessagesPerMinute: config.remoteMirrorMessages,
 		liveText: config.liveText ? { ...config.liveText.policy, publicOrigin: config.liveText.publicOrigin, enabled: config.liveTextEnabled } : null,
 		// A member listing is reused until anything it read is written, and
 		// never longer than a status change may wait.
@@ -2300,6 +2366,8 @@ interface WebhookItem {
 	joined?: unknown[];
 	left?: unknown[];
 	users?: unknown[];
+	/** Any record of a room, for the trigger `records` (a link's webhook, extension `ext:remote`): its room and `log_id`. */
+	record?: { room_id: string; log_id: string };
 }
 
 /**
@@ -3072,10 +3140,52 @@ async function handleSignIn(request: Request, env: Env, url: URL): Promise<Respo
 	}
 }
 
+/**
+ * `POST /remote/wake/<key>` (extension `ext:remote`, only with REMOTE_SELF):
+ * an owner's webhook call or endpoint verification for this server's
+ * mirror rooms (Federation.wake). A small body, at most WAKE_BODY_BYTES,
+ * counted against the caller's connection attempts; the object checks its
+ * signature, and answers 204, 200 with the verification's response, 401,
+ * or 410 for a key it no longer serves.
+ */
+async function handleRemoteWake(request: Request, env: Env, url: URL, key: string): Promise<Response> {
+	if (request.method !== "POST") return responseError(405, "Method not allowed");
+	if (!/^[A-Za-z0-9_-]{8,64}$/.test(key) || !env.DEMO) return responseError(404, "Not found");
+	let config: RuntimeConfig;
+	try {
+		config = loadConfig(env);
+	} catch {
+		return responseError(503, "Configuration unavailable");
+	}
+	if (!config.remoteSelf) return responseError(404, "Not found");
+	if (Number(request.headers.get("Content-Length") ?? "0") > WAKE_BODY_BYTES) return responseError(413, "Too large");
+	const clientIp = extractClientIp(request.headers, url.hostname);
+	if (!clientIp) return responseError(403, "Trusted client address unavailable");
+	try {
+		if (!env.CONNECTION_ATTEMPTS || !(await env.CONNECTION_ATTEMPTS.limit({ key: await hashIpKey(clientIp) })).success) return responseError(429, "Too many calls", ADMISSION_BUDGET.workerWindowSeconds * 1_000);
+	} catch {
+		return responseError(503, "Admission unavailable", UNAVAILABLE_RETRY_MS);
+	}
+	const body = await request.text();
+	if (utf8Bytes(body) > WAKE_BODY_BYTES) return responseError(413, "Too large");
+	const headers = new Headers({ "Content-Type": "application/json" });
+	for (const name of WAKE_HEADERS) {
+		const value = request.headers.get(name);
+		if (value !== null) headers.set(name, value);
+	}
+	try {
+		return fromObject(await env.DEMO.getByName(OBJECT_NAME).fetch(new Request(`https://remote.internal${REMOTE_WAKE_PATH}${key}`, { method: "POST", headers, body })));
+	} catch {
+		return responseError(503, "Server unavailable; try again shortly", UNAVAILABLE_RETRY_MS);
+	}
+}
+
 async function fetchConnection(request: Request, env: Env): Promise<Response> {
 	const url = new URL(request.url);
 	if (url.pathname.startsWith("/w/")) return handleUploadWrite(request, env, url.pathname.slice(3));
 	if (url.pathname.startsWith("/live/")) return handleLiveRead(request, env, url.pathname.slice(6));
+	// ext:remote hook: an owner's webhook call for this server's mirror rooms (src/remote/).
+	if (url.pathname.startsWith(WAKE_ROUTE)) return handleRemoteWake(request, env, url, url.pathname.slice(WAKE_ROUTE.length));
 	const relatedOrigins = handleRelatedOrigins(request, env, url);
 	if (relatedOrigins) return relatedOrigins;
 	const signIn = await handleSignIn(request, env, url);
@@ -3241,8 +3351,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 *   (§4.8.3); after a wake, read from storage once (uploadDeadlineRead).
 	 * - `live`: the earliest open live text falls due (liveDeadline, §4.8.3).
 	 * - `presence`: waiting status changes are to be announced (armPresence).
+	 * - `remote`: the owners this server mirrors are to be read, in case a
+	 *   webhook call was lost (extension `ext:remote`, Federation.onAlarm).
 	 */
-	private readonly deadlines = { maintenance: new Deadline(), uploads: new Deadline(), live: new Deadline(), presence: new Deadline() };
+	private readonly deadlines = { maintenance: new Deadline(), uploads: new Deadline(), live: new Deadline(), presence: new Deadline(), remote: new Deadline() };
+	/** Extension `ext:remote` (src/remote/): shared rooms and their mirrors, on with REMOTE_SELF; undefined while off. */
+	private readonly remote: Federation | undefined;
 	private alarmTail: Promise<void> = Promise.resolve();
 	private alarmFailures = 0;
 	private alarmKnown = false;
@@ -3424,6 +3538,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// The layout first: the Store is tiered exactly when the chain has tiers below it.
 		const layout = historyLayout(env, this.config.limits);
 		this.store = openStore(ctx, { ...asStoreConfig(this.config), tiered: layoutTiered(layout) });
+		// ext:remote hook: the feature exists only with REMOTE_SELF.
+		this.remote = this.config.remoteSelf ? new Federation(this.federationHost(this.config.remoteSelf)) : undefined;
 		this.history = buildHistoryChain({
 			layout, limits: this.config.limits, store: this.store.history, clock: { now: nowMs },
 			track: (kind, method, call) => this.stalls.track(kind, method, call()),
@@ -3510,8 +3626,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const path = new URL(request.url).pathname;
 		if (path.startsWith(LIVE_WRITE_PATH) || path.startsWith(LIVE_READ_PATH)) return this.liveFetch(request, path);
 		if (path.startsWith(SIGN_IN_PATH)) return this.signInFetch(request, path.slice(SIGN_IN_PATH.length));
+		// ext:remote hook: an owner's webhook call for this server's mirror rooms (handleRemoteWake).
+		if (path.startsWith(REMOTE_WAKE_PATH)) return this.remote ? this.remote.wake(path.slice(REMOTE_WAKE_PATH.length), request.headers, await request.text()) : responseError(404, "Not found");
 		const status = isConnectionStatus(request);
 		if (request.method !== "GET" || (!isUpgrade(request) && !status)) return responseError(400, "WebSocket upgrade required");
+		// ext:remote hook: this instance's first connection reads each owner this server mirrors once.
+		this.remote?.startup();
 		const ipKey = trustedIpKey(request);
 		if (!ipKey) return responseError(403, "Trusted client address unavailable");
 		if (!this.config.admission) return responseError(503, "Server admission is closed");
@@ -3681,11 +3801,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const now = nowMs();
 		attachment.frameTimes = attachment.frameTimes.filter(time => time > now - 60_000);
-		if (attachment.frameTimes.length >= this.config.limits.framesPerConnectionMinute) {
+		// A link's frames are limited by its own bucket instead (chargeFrame), and only its latest are kept (ext:remote).
+		const link = this.remote !== undefined && this.isLinkConnection(attachment);
+		if (!link && attachment.frameTimes.length >= this.config.limits.framesPerConnectionMinute) {
 			this.closePolicy(socket, attachment, 1008, "Frame rate limit reached");
 			return Promise.resolve();
 		}
 		attachment.frameTimes.push(now);
+		if (link) attachment.frameTimes = attachment.frameTimes.slice(-this.config.limits.framesPerConnectionMinute);
 		attachment.lastFrameAt = now;
 		const bytes = utf8Bytes(message);
 		if (attachment.pendingFrames >= this.config.limits.pendingFramesPerConnection || attachment.pendingBytes + bytes > this.config.limits.pendingBytesPerConnection) {
@@ -3857,6 +3980,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const now = nowMs();
 		this.noteBurn("alarm");
 		this.sweepPresence(now);
+		// ext:remote hook: each owner this server mirrors is read now and then, in case a webhook call was lost.
+		// A new instance knows no deadline yet: its first alarm reads them, and sets the next.
+		if (this.remote && (this.deadlines.remote.at === undefined || this.deadlines.remote.passed(now))) {
+			this.deadlines.remote.clear();
+			await this.remote.onAlarm(now).catch(() => undefined);
+		}
 		// An alarm that only announced waiting status changes stops here: the
 		// usage refresh, sweeps and cleanup below run on the alarms that have
 		// their own work, as they did before presence used the alarm.
@@ -4050,8 +4179,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * the top-level `wake` the web push triggers, version 10's names, which
 	 * apron-web and StupidSocial still read. `webhook`, where WEBHOOK_SIGNING_KEY is set,
 	 * carries the `whpk_` keys that sign its calls, its triggers (`joined`
-	 * for every bot, which alone may register one) and its modes; never
-	 * `records`, which this server does not implement.
+	 * for every bot, which alone may register one) and its modes; and with
+	 * extension `ext:remote` on, `records`, which only a link registers here
+	 * (mode `thin`, handleLinkWebhook): the protocol lets a server ignore a
+	 * trigger it does not support for the user (§4.9.2).
 	 */
 	private pushConfiguration(wakeJoined: boolean): Record<string, unknown> {
 		const push: Record<string, unknown> = {};
@@ -4067,7 +4198,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 		}
 		if (this.webhookSigning) {
-			push.webhook = { signature_keys: this.webhookSigning.map((key) => key.publicText), triggers: [...WEBHOOK_TRIGGERS], modes: [...WEBHOOK_MODES] };
+			push.webhook = { signature_keys: this.webhookSigning.map((key) => key.publicText), triggers: [...WEBHOOK_TRIGGERS, ...(this.remote ? ["records"] : [])], modes: [...WEBHOOK_MODES] };
 		}
 		return push;
 	}
@@ -4112,6 +4243,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 					"ext:editors",
 					// Custom emoji (ext:emoji), once an admin has added one.
 					...(emoji ? ["ext:emoji"] : []),
+					// ext:remote hook: shared rooms and their mirrors (src/remote/), with REMOTE_SELF only.
+					...(this.remote ? ["ext:remote"] : []),
 					// With `external`, this server is its own authorization server
 					// with the standard OAuth parts (ext:oauth): the metadata, the
 					// token endpoint (tokenEndpoint), and CORS on both.
@@ -4484,7 +4617,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 				latest.frameLease = { day, remaining: lease - 1 };
 			} else {
 				const count = this.config.limits.frameLease;
-				const reserve = () => this.store.admission.reserveFrames({ ipKey: attachment.ipKey, now, count });
+				// A link's frames go to its own bucket, at LINK_FRAMES_PER_MINUTE, in place of its IP's (ext:remote).
+				const link = this.remote && this.isLinkConnection(latest) && latest.userId ? { id: latest.userId, perMinute: LINK_FRAMES_PER_MINUTE } : undefined;
+				const reserve = () => this.store.admission.reserveFrames({ ipKey: attachment.ipKey, now, count, ...(link ? { link } : {}) });
 				// An admin's frames are charged but never refused, so `/status`
 				// still answers on a day whose budgets or frames are spent.
 				if (latest.tier === "registered" && latest.roles?.includes("admin")) this.store.ops.alert(reserve);
@@ -4524,6 +4659,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// A frame from a connection not idle is its user attended (see attended),
 		// a stale one resuming included: what was pushed is unread no longer.
 		if (!attachment.idle) this.clearUnread(attachment);
+		// ext:remote hook: a link's webhook and act-as requests, and a local user's write in a mirror room.
+		if (this.remote && await this.remoteRequest(socket, attachment, request)) return;
 		switch (request.method) {
 			case "auth":
 				await this.handleAuth(socket, attachment, request);
@@ -6605,8 +6742,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const name = optionalString(request.params, "name");
 		const avatar = optionalString(request.params, "avatar");
 		const status = optionalString(request.params, "status");
-		// The keys the server owns, `permissions`, are ignored like `roles`.
-		const ext = clientUserExt(objectParam(request.params, "ext", false));
+		// The keys the server owns, `permissions` and `remote` (ext:remote), are ignored like `roles`.
+		const ext = withoutRemoteExt(clientUserExt(objectParam(request.params, "ext", false)));
 		const writesExt = ext !== undefined && Object.keys(ext).length > 0;
 		if (name !== undefined && attachment.tier !== "registered") {
 			throw { name: "denied", message: "Only registered users may change their name" } satisfies ProtocolError;
@@ -6671,6 +6808,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const cleared = { ...(current.name ? {} : { name: "" }), ...(removeAvatar ? { avatar: "" } : {}) };
 			this.reply(socket, request, { you: { ...this.you(current), ...cleared } });
 			if (result.deduplicated || (name === undefined && !changed)) return;
+			// ext:remote hook: the owners this server mirrors get the user's new name.
+			if (name !== undefined) this.remote?.onProfile(identity.user_id);
 			// §3.3: `you` to the user's other connections, `new` to those who share
 			// a room with the user, with the ext keys that changed (§4.13).
 			const user = { ...this.current(current)!, ...(current.name ? {} : { name: "" }), ...(changed ? { ext: changed } : {}) };
@@ -6688,11 +6827,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/** Shared path for logged mutations: dedup, quotas, commit, reply, broadcast. */
-	private async commitAndBroadcast(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, method: "message" | "reactions", action: string): Promise<void> {
-		const identity = identityOf(attachment);
+	private async commitAndBroadcast(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, method: "message" | "reactions", action: string, actor?: ActAs): Promise<void> {
+		// A link's act-as request runs as its remote user (ext:remote).
+		const identity = actor?.identity ?? identityOf(attachment);
 		if (!identity) throw { name: "denied", message: `Authenticate before ${action}` } satisfies ProtocolError;
-		// A reply to a message that left this SQLite is checked against the tiers below, as history reads them.
-		const older = method === "message" ? await this.olderReference(attachment, request) : undefined;
+		// A reply to a message that left this SQLite is checked against the tiers below, as history reads them,
+		// for whoever posts: a link's remote user too (ext:remote).
+		const older = method === "message" ? await this.olderReference(attachment, request, identity) : undefined;
 		const input: StoreMutationInput = {
 			userId: identity.user_id,
 			tier: identity.tier,
@@ -6702,6 +6843,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 			now: nowMs(),
 			params: request.params,
 			identity,
+			...(actor ? { remote: { user: actor.remote, link: actor.link, ...(method === "message" ? { message: actor.remote } : {}) } } : {}),
+			// A link's own writes record it with its `remote` (ext:remote), as every user object of a link carries it.
+			...(!actor && this.remote && this.isLinkConnection(attachment) ? { remote: { user: { ...remoteOf(attachment) } } } : {}),
 			...(older ? { olderReference: older } : {}),
 		};
 		let started = false;
@@ -6723,7 +6867,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// Only a new message wakes anyone: not an edit, move, or retry (§4.9).
 			if (method === "message" && !result.deduplicated && result.message?.prev_log_id === undefined) created = result.message;
 		});
-		this.noteBotActive(identity.user_id, attachment.roles ?? []);
+		this.noteBotActive(attachment.userId ?? identity.user_id, attachment.roles ?? []);
 		if (created) {
 			const latest = connectionAttachment(socket);
 			const active = latest && this.markActive(latest, "write", nowMs());
@@ -6743,7 +6887,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (liveEnded) await this.refreshLiveDeadline().catch(() => undefined);
 	}
 
-	private async handleMessage(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
+	private async handleMessage(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, actor?: ActAs): Promise<void> {
 		if (!identityOf(attachment)) throw { name: "denied", message: "Authenticate before posting" } satisfies ProtocolError;
 		this.assertMayWrite(attachment);
 		// Without room_id a message goes to the default room (§3.5). Posting does
@@ -6755,8 +6899,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const messageId = optionalString(request.params, "message_id");
 		if (messageId === undefined && request.params.body === undefined) throw { name: "invalid_params", message: "New message needs a body" } satisfies ProtocolError;
 		if (request.params.body !== undefined) objectParam(request.params, "body");
+		// A link's remote user first joins the room it writes in, if its link is in it (ext:remote); a resend's result is the store's alone.
+		if (actor && !actor.replay) await this.remoteJoins(socket, attachment, actor, optionalString(request.params, "room_id") ?? ROOM_ID);
 		try {
-			await this.commitAndBroadcast(socket, attachment, request, "message", "posting");
+			await this.commitAndBroadcast(socket, attachment, request, "message", "posting", actor);
 		} catch (error) {
 			// An empty new message is refused (§3.5.1), but not as a policy violation:
 			// it used to be accepted, and people send one by mistake (EMPTY_MESSAGE).
@@ -6778,43 +6924,67 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * held here or older than any history kept, a reply an edit resubmits, or
 	 * not found below (the store then refuses it as unknown or expired, as
 	 * before). The tiers unreadable for now: retry_after, as for a history page.
+	 * `identity` posts: the connection's user, or a link's remote user it acts
+	 * as (ext:remote), whose lookup is charged to it and the link's IP.
 	 */
-	private async olderReference(attachment: ConnectionAttachment, request: RequestFrame): Promise<OlderReference | undefined> {
+	private async olderReference(attachment: ConnectionAttachment, request: RequestFrame, identity = identityOf(attachment)): Promise<OlderReference | undefined> {
 		const params = request.params;
 		const reply = params.reply_to;
 		const messageId = isObject(reply) && typeof reply.message_id === "string" ? reply.message_id : undefined;
-		if (messageId === undefined || !this.history || !attachment.userId) return undefined;
-		const needed = this.store.messages.needsOlderReference({
+		if (messageId === undefined || !identity) return undefined;
+		const read = await this.olderMessage({
 			messageId,
-			userId: attachment.userId,
+			userId: identity.user_id,
 			ipKey: attachment.ipKey,
-			guest: attachment.tier !== "registered",
+			guest: identity.tier !== "registered",
 			...(typeof params.message_id === "string" ? { editing: params.message_id } : {}),
 			...(typeof request.id === "string" ? { requestId: request.id } : {}),
 			now: nowMs(),
 		});
-		if (!needed) return undefined;
+		const from = read?.snapshot.from;
+		if (!read || !isObject(from) || typeof from.user_id !== "string") return undefined;
+		return { message_id: messageId, room_id: read.record.room_id, author_id: from.user_id };
+	}
+
+	/**
+	 * The creation record of the message `query.messageId`, found below the
+	 * hot floor as `history` serves it, where Messages.needsOlderReference says
+	 * to look (and charges it): by its log ID in the tier that serves it, then
+	 * read back from its room through the chain (olderReference). Undefined
+	 * where there is nothing to look up or nothing is found; the tiers
+	 * unreadable for now: retry_after, as for a history page.
+	 */
+	private async olderMessage(query: OlderReferenceQuery): Promise<{ record: ChatRecord; snapshot: Record<string, unknown> } | undefined> {
+		if (!this.history || !this.store.messages.needsOlderReference(query)) return undefined;
+		const messageId = query.messageId;
 		const created = Number(messageId);
 		const message = (records: readonly ChatRecord[]) => records
 			.filter((record) => record.kind === "message")
 			.map((record) => ({ record, snapshot: parseJsonObject(record.record_json) }))
-			.find(({ snapshot }) => snapshot?.message_id === messageId);
+			.find((found): found is { record: ChatRecord; snapshot: Record<string, unknown> } => found.snapshot?.message_id === messageId);
 		try {
 			if (await this.d1Missing()) throw new Error("the D1 tier is off");
 			const found = message(await this.history.lookupServed(created, { skipHead: true }));
 			if (!found) return undefined;
-			const read = message(await this.history.read({ roomIds: [found.record.room_id], lower: created, upper: created, forward: true, limit: 1 }, { skipHead: true }));
-			const from = read?.snapshot?.from;
-			if (!read || !isObject(from) || typeof from.user_id !== "string") return undefined;
-			return { message_id: messageId, room_id: read.record.room_id, author_id: from.user_id };
+			return message(await this.history.read({ roomIds: [found.record.room_id], lower: created, upper: created, forward: true, limit: 1 }, { skipHead: true }));
 		} catch {
 			throw { name: "retry_after", message: "Older history is unavailable for now", data: { retry_after: 60, ...limitData("read") } } satisfies ProtocolError;
 		}
 	}
 
-	private async handleReactions(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
+	private async handleReactions(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, actor?: ActAs): Promise<void> {
 		if (identityOf(attachment)) this.assertMayWrite(attachment);
-		await this.commitAndBroadcast(socket, attachment, request, "reactions", "reacting");
+		// A link's remote user first joins the message's room, if its link is in it (ext:remote).
+		const messageId = request.params.message_id;
+		if (actor && !actor.replay && typeof messageId === "string" && messageId !== "") {
+			const roomId = this.store.remote?.message(messageId)?.roomId;
+			if (roomId !== undefined) {
+				// A message in a private room the link is not in is unknown, as it is to anyone else (§5.3).
+				if (!this.sees(connectionAttachment(socket) ?? attachment, roomId)) throw { name: "invalid_params", message: "message_id refers to a message that is unknown or no longer kept" } satisfies ProtocolError;
+				await this.remoteJoins(socket, attachment, actor, roomId);
+			}
+		}
+		await this.commitAndBroadcast(socket, attachment, request, "reactions", "reacting", actor);
 	}
 
 	/**
@@ -6835,10 +7005,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// sets it (serverMetadata): read before a save of `general`.
 			const describedBefore = request.params.room_id === ROOM_ID ? this.serverMetadata().description : undefined;
 			let result: StoreMutationResult | undefined;
+			// ext:remote hook: a new thread of a room links share carries their links from its creation.
+			const parentId = request.params.room_id === undefined && typeof request.params.parent_room_id === "string" ? request.params.parent_room_id : undefined;
+			const threadRemote = parentId !== undefined ? this.remote?.threadRemote(parentId) : undefined;
 			try {
 				result = this.store.messages.mutate({
 					userId: identity.user_id, tier: identity.tier, ipKey: attachment.ipKey,
 					requestId: request.id, method: "room_set", now: nowMs(), params: request.params, identity,
+					...(threadRemote ? { remote: { room: threadRemote } } : {}),
 				});
 			} finally {
 				// Refused or not: a refusal for the total is what tells the admins.
@@ -6857,6 +7031,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 					this.sendToUser(identity.user_id, this.joinedUpdate(room, [creator], undefined, undefined, result.membership));
 					if (result.membership) this.broadcastRecord(result.membership, identity.user_id);
 					this.deliver(roomUpdate("updated", room), scope, (state) => state.userId !== identity.user_id);
+					// ext:remote hook: the links in the room join its new thread before the result, so their mirrors read it.
+					if (room.parent_room_id !== undefined) this.remote?.threadCreated(room.room_id, room.parent_room_id);
 				} else {
 					this.deliver(roomUpdate("updated", room), scope, (state) => state.userId !== identity.user_id);
 					this.sendToUser(identity.user_id, roomUpdate("updated", room));
@@ -7035,9 +7211,23 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (change.membership) this.broadcastRecord(change.membership, identity.user_id);
 			this.setRooms(identity.user_id, change.rooms);
 			this.sendToUser(identity.user_id, leftUpdate(roomId, change.membership));
-			if (change.changed) this.removeIfEmpty(roomId);
+			if (change.changed) {
+				this.noteLeft("self", roomId, identity.user_id, attachment, change.membership);
+				this.removeIfEmpty(roomId);
+			}
 			this.reply(socket, request, {});
 		});
+	}
+
+	/**
+	 * Records what caused a registered user's logged leave (metric
+	 * `membership_left`), which the membership record does not say
+	 * (§4.2.2): kept for operators, never sent to clients. `actor` is the
+	 * connection that asked, or for the idle bot sweep its limiter key alone.
+	 */
+	private noteLeft(how: "self" | "removed" | "bot_sweep", roomId: string, userId: string, actor: { userId?: string; origin?: string }, membership?: Broadcast): void {
+		const logId = typeof membership?.params.log_id === "string" ? membership.params.log_id : "";
+		recordMetric(this.runtimeEnv.METRICS, "membership_left", [how, roomId, userId, how === "removed" ? actor.userId ?? "" : "", actor.origin || "none", logId]);
 	}
 
 	/**
@@ -9028,6 +9218,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const noteRoom = (roomId: string, logId: string) => {
 			if (laterLogId(logId, callRooms.get(roomId))) callRooms.set(roomId, logId);
 		};
+		// The records a link's webhook was called for (trigger `records`, ext:remote).
+		let recordsCalled = 0;
 		for (const [index, item] of items.entries()) {
 			const message = item.message;
 			let why = item.reasons ?? 0;
@@ -9037,7 +9229,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			// A room the token cannot name too: this and what follows wait for the next call.
 			// A membership's room is listed in `rooms` in either mode (§4.9.4).
-			const roomId = message?.room_id ?? (typeof item.membership?.room_id === "string" ? item.membership.room_id : undefined);
+			const roomId = message?.room_id ?? (typeof item.membership?.room_id === "string" ? item.membership.room_id : item.record?.room_id);
 			if (roomId !== undefined && !callRooms.has(roomId) && callRooms.size >= MAX_WEBHOOK_TOKEN_ROOMS) {
 				queue.items.unshift(...items.slice(index));
 				items = items.slice(0, index);
@@ -9051,14 +9243,21 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (item.joined) joined.push(...item.joined);
 			if (item.left) left.push(...item.left);
 			if (item.users) listed.push(...item.users);
+			if (item.record) {
+				recordsCalled += 1;
+				if (laterLogId(item.record.log_id, newest)) newest = item.record.log_id;
+				noteRoom(item.record.room_id, item.record.log_id);
+			}
 			if (!message) continue;
 			messages.push(message);
 			matched.set(message.message_id, (matched.get(message.message_id) ?? 0) | why);
 			if (laterLogId(message.log_id, newest)) newest = message.log_id;
 			noteRoom(message.room_id, message.log_id);
 		}
-		if (!messages.length && !joined.length && !left.length) return;
+		if (!messages.length && !joined.length && !left.length && !recordsCalled) return;
 		const you = webhookYou(identity);
+		// A link's calls carry no token (the recipe): it signs in with its own.
+		const tokenless = (hook.triggers & RECORDS_TRIGGER) !== 0;
 		// The token acts in the bot's rooms and in those the call lists, such as a public room it
 		// has not joined where it was mentioned (§3.5.1: posting needs no join). Each attempt
 		// carries its own (§4.9.4), signed as it is sent; this first one also sizes the call.
@@ -9086,7 +9285,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				return { room_id: roomId, latest_log_id: head !== undefined && laterLogId(head, logId) ? head : logId };
 			});
 			fields = {
-				...(newest !== undefined ? { latest_log_id: newest } : {}), token, token_expires: String(expires), ...(skipped ? { skipped } : {}),
+				...(newest !== undefined ? { latest_log_id: newest } : {}), ...(tokenless ? {} : { token, token_expires: String(expires) }), ...(skipped ? { skipped } : {}),
 				...(thinRooms.length ? { rooms: thinRooms } : {}),
 			};
 		} else {
@@ -9164,7 +9363,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const msgId = newWebhookId("msg_");
 		let reason: string | undefined;
 		for (let attempt = 1; ; attempt++) {
-			if (attempt > 1) {
+			if (attempt > 1 && !tokenless) {
 				({ expires, token } = await tokenFor(nowMs()));
 				fields.token = token;
 				fields.token_expires = String(expires);
@@ -10441,7 +10640,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 			attachment.listedJoined = true;
 			writeAttachment(socket, attachment);
 		} else {
-			const retry = this.throttleRetry(identity.user_id, "room_list", this.config.limits.roomListRequestsPerUserMinute, now);
+			// ext:remote hook: a link lists at least LINK_LISTINGS_PER_MINUTE, as its mirror checks its rooms on each connection.
+			const perMinute = this.remote && this.isLinkConnection(attachment) ? Math.max(LINK_LISTINGS_PER_MINUTE, this.config.limits.roomListRequestsPerUserMinute) : this.config.limits.roomListRequestsPerUserMinute;
+			const retry = this.throttleRetry(identity.user_id, "room_list", perMinute, now);
 			if (retry !== undefined) throw { name: "retry_after", message: "Room listing limited", data: { retry_after: retry, ...limitData("read") } } satisfies ProtocolError;
 			// Counted before the storage read, so a listing of an unknown room counts too.
 			this.takeThrottle(socket, identity.user_id, "room_list", Number.MAX_SAFE_INTEGER, now);
@@ -10457,8 +10658,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// The public rooms, and the private ones the user is in: nobody else sees those.
 			const rooms = this.store.rooms.list(now);
 			if (identity.tier === "registered") rooms.push(...this.store.rooms.privateOf(identity.user_id, now));
-			for (const room of rooms) this.noteRoom(room.room_id, true);
+			// A parent is a top-level room, which the listing always names, so
+			// it is found the same whatever the filter.
 			if (parent !== undefined && !rooms.some((room) => room.room_id === parent)) throw { name: "invalid_params", message: "Unknown parent_room_id" } satisfies ProtocolError;
+			// `joined` is never truncated (§4.2.1): a joined thread past the ones
+			// the listing names (the most recently active) is read by its room_id.
+			if (filter !== "not_joined") {
+				const named = new Set(rooms.map((room) => room.room_id));
+				const unnamed = [...joinedIds].filter((id) => !named.has(id) && !isPrivateRoomId(id));
+				if (unnamed.length) rooms.push(...this.store.rooms.byIds(unnamed, now));
+			}
+			for (const room of rooms) this.noteRoom(room.room_id, true);
 			candidates = rooms.filter((room) => parent === undefined ? true : room.parent_room_id === parent);
 		}
 		const byActivity = (a: RoomRecord, b: RoomRecord) => Number(b.latest_log_id) - Number(a.latest_log_id) || Number(b.log_id) - Number(a.log_id);
@@ -10704,6 +10914,20 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			audit: (userId) => ({ target: userId }),
 			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.underHistoryLease({ kind: "rewrite" }, (lease) => runtime.purge(cap, lease, socket, attachment, request, roomId, userId)),
+		}),
+		adminCommand({
+			name: "remote", usageErrors: "reply",
+			forms: [
+				{ words: "connect", hint: "<invite>", description: "Mirror the room of an invite from /remote invite on another server, here in a new room" },
+				{ words: "invite", hint: "<address>", description: "Share this room with the server at <address> (wss://…), and get the invite its admin runs /remote connect with", uses: ["room_id"], requires: ["room_id"] },
+				{ words: "list", description: "Show the rooms this server shares, and those it mirrors" },
+				{ words: "revoke", hint: "<address>", description: "Stop sharing with, and mirroring, the server at <address>" },
+				{ words: "unshare", description: "Stop mirroring this room, or stop sharing it with every server", uses: ["room_id"], requires: ["room_id"] },
+			],
+			available: (runtime) => runtime.remote !== undefined,
+			parse: ({ words, usage }) => remoteArgs(words, usage),
+			audit: (args) => ({ action: args.action, ...("argument" in args && args.action !== "connect" ? { target: args.argument } : {}) }),
+			run: ({ cap, runtime, socket, attachment, request, roomId }, args) => runtime.remoteCommand(cap, socket, attachment, request, roomId, args),
 		}),
 		adminCommand({
 			name: "rename", usageErrors: "reply",
@@ -12268,7 +12492,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `left`. Returns whether the user was in the room. `attachment` is the
 	 * remover's connection, or for the idle bot sweep a limiter key alone.
 	 */
-	private async removeMember(attachment: { ipKey: string; userId?: string }, roomId: string, userId: string): Promise<boolean> {
+	private async removeMember(attachment: { ipKey: string; userId?: string; origin?: string }, roomId: string, userId: string): Promise<boolean> {
 		if (!this.store.accounts.exists(userId)) {
 			// A guest's rooms live in its connections only.
 			const rooms = this.liveRoomsOf(userId);
@@ -12286,9 +12510,444 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (change.membership) this.broadcastRecord(change.membership, userId);
 			this.setRooms(userId, change.rooms);
 			this.sendToUser(userId, leftUpdate(roomId, change.membership));
+			this.noteLeft(attachment.ipKey === BOT_SWEEP_KEY ? "bot_sweep" : "removed", roomId, userId, attachment, change.membership);
 			this.removeIfEmpty(roomId);
 		});
 		return changed;
+	}
+
+	// ─────────────── extension ext:remote (src/remote/): the hooks' other ends ───────────────
+
+	/**
+	 * ext:remote hook (dispatch), only while the feature is on: a link's
+	 * webhook and act-as requests (actAs), and a local user's `message`,
+	 * `reactions` or `room_set` in a mirror room, which the mirror sends to
+	 * the room's owner (Federation.forward). True when handled here.
+	 */
+	private async remoteRequest(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<boolean> {
+		const remote = this.remote!;
+		const server = attachment.tier === "registered" && this.isLinkConnection(attachment) ? remote.linkServer(attachment.userId) : undefined;
+		if (server !== undefined) {
+			if (request.method === "push_register" && request.params.kind === "webhook" && this.store.webhooks && this.webhookSigning) {
+				await this.handleLinkWebhook(this.store.webhooks, socket, attachment, request, server);
+				return true;
+			}
+			return this.actAs(socket, attachment, request, attachment.userId!, server);
+		}
+		if (!identityOf(attachment) || (request.method !== "message" && request.method !== "reactions" && request.method !== "room_set")) return false;
+		return remote.forward(socket, attachment as FederationClient, request, (userId) => this.store.accounts.get(userId)?.roles.some((role) => role === "admin" || role === "mod") ?? false);
+	}
+
+	/**
+	 * A link's webhook (extension `ext:remote`): `push_register` kind
+	 * `webhook` with the trigger `records` and the mode `thin`, whose `url`
+	 * is `https`, or `http` on a loopback host, on the host and port of the
+	 * link's server (linkWebhookUrlError). Verified, then called, as any
+	 * webhook, for every record of the link's rooms (remoteDelivered), with
+	 * no `token` in its calls.
+	 */
+	private async handleLinkWebhook(webhooks: Webhooks, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, server: string): Promise<void> {
+		const params = request.params;
+		const sent = requiredString(params, "url");
+		if (utf8Bytes(sent) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
+		const triggers = params.triggers;
+		if (triggers !== undefined && (!Array.isArray(triggers) || triggers.some((entry) => typeof entry !== "string"))) throw { name: "invalid_params", message: "triggers must be an array of trigger names" } satisfies ProtocolError;
+		if (!Array.isArray(triggers) || !triggers.includes("records")) throw { name: "invalid_params", message: "Link webhooks must have the trigger records" } satisfies ProtocolError;
+		if (params.mode !== "thin") throw { name: "invalid_params", message: "Link webhooks must have the mode thin" } satisfies ProtocolError;
+		const problem = linkWebhookUrlError(sent, server);
+		if (problem) throw { name: "invalid_params", message: problem } satisfies ProtocolError;
+		const url = new URL(sent).href;
+		const endpoint = attachment.endpoint ?? `wss://${this.config.serverHost}/`;
+		const { hook, verify } = webhooks.register({ userId: attachment.userId!, url, server: endpoint, triggers: RECORDS_TRIGGER, mode: "thin", endpointId: newWebhookId("wh_"), now: nowMs() });
+		this.store.push?.remove({ userId: attachment.userId!, url, now: nowMs() });
+		this.reply(socket, request, webhookResult(hook));
+		this.startWebhook(hook, verify);
+	}
+
+	/**
+	 * ext:remote hook, for each delivery (deliver): a link's webhook is
+	 * called for every record of the rooms the link is in (trigger
+	 * `records`), and a membership record goes to Federation.onRecord. No
+	 * SQL while no link holds a webhook.
+	 */
+	private remoteDelivered(value: unknown, rooms: readonly string[]): void {
+		if (!isObject(value) || !isObject(value.params)) return;
+		const params = value.params;
+		const records: Array<{ room_id: string; log_id: string }> = [];
+		if ((value.method === "message" || value.method === "reactions") && typeof params.log_id === "string") {
+			for (const roomId of rooms) records.push({ room_id: roomId, log_id: params.log_id });
+		} else if (value.method === "room_update") {
+			for (const record of Array.isArray(params.memberships) ? params.memberships : []) {
+				if (!isObject(record) || typeof record.room_id !== "string" || typeof record.log_id !== "string") continue;
+				records.push({ room_id: record.room_id, log_id: record.log_id });
+				try {
+					this.remote!.onRecord({ method: "membership", params: record });
+				} catch (error) {
+					console.warn(JSON.stringify({ event: "remote_membership_hook_failed", reason: errorToProtocol(error).message }));
+				}
+			}
+			for (const room of Array.isArray(params.updated) ? params.updated : []) {
+				if (isObject(room) && typeof room.room_id === "string" && typeof room.log_id === "string") records.push({ room_id: room.room_id, log_id: typeof room.latest_log_id === "string" ? room.latest_log_id : room.log_id });
+			}
+		}
+		if (!records.length || !this.store.webhooks || !this.webhookSigning) return;
+		let hooks: WebhookRecord[];
+		try {
+			hooks = this.store.webhooks.all().filter((hook) => (hook.triggers & RECORDS_TRIGGER) !== 0);
+		} catch {
+			return;
+		}
+		for (const hook of hooks) {
+			const linkRooms = this.remote!.linkRooms(hook.userId);
+			for (const record of records) {
+				if (!linkRooms.has(record.room_id)) continue;
+				if (!webhookCallable(hook)) {
+					this.webhookQueue(hook.endpointId).gap = true;
+					continue;
+				}
+				this.queueWebhook(hook, { record });
+			}
+		}
+	}
+
+	/**
+	 * A link's act-as request (extension `ext:remote`): from a link bound to
+	 * `server`, a `message`, `reactions`, `me`, `room_join`, `room_leave` or
+	 * `room_set` whose `params.ext.remote.user_id` names a user runs as that
+	 * remote user (made on first use): of `server`, or with
+	 * `ext.remote.server` too, of that server, which the link relays (`via`
+	 * the link). Its result and records reach the link's connection as
+	 * usual, each record before the result. False for any other request,
+	 * which runs as the link itself; a link's own `room_set` is `denied`.
+	 */
+	private async actAs(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, link: string, server: string): Promise<boolean> {
+		const method = request.method;
+		if (method !== "message" && method !== "reactions" && method !== "me" && method !== "room_leave" && method !== "room_set" && method !== "room_join") return false;
+		const target = actAsTarget(request.params);
+		if (target === undefined) {
+			if (method === "room_set") throw { name: "denied", message: "Links make and save threads as their remote users, not with their own room_set" } satisfies ProtocolError;
+			return false;
+		}
+		const problem = remoteIdError(target.userId);
+		if (problem) throw { name: "invalid_params", message: problem } satisfies ProtocolError;
+		this.assertMayWrite(attachment);
+		let origin = server;
+		let via: string | undefined;
+		if (target.server !== undefined) {
+			const named = normalizeAddress(target.server);
+			if (!named) throw { name: "invalid_params", message: "ext.remote.server must be an address" } satisfies ProtocolError;
+			if (named !== server) {
+				if (named === this.config.remoteSelf) throw { name: "denied", message: "This server's own users act as themselves" } satisfies ProtocolError;
+				// The direct path wins: a relayed user of a server this server links to itself is refused.
+				if (Object.values(this.store.remote!.links()).some((entry) => sameAddress(entry.server, named))) throw { name: "denied", message: `This server links to ${named} itself` } satisfies ProtocolError;
+				origin = named;
+				via = server;
+			}
+		}
+		const remote: Record<string, unknown> = { server: origin, user_id: target.userId, ...(via ? { via } : {}) };
+		const store = this.store.remote!;
+		const operation = { method, params: request.params };
+		// A resend of a request this remote user made already (§1.2), kept in SQL across restarts: its result, and nothing new.
+		const resent = (userId: string) => request.id !== undefined && method !== "me" ? store.accepted(userId, request.id, operation) : undefined;
+		const replayed = (accepted: ReturnType<typeof resent>) => {
+			if (!accepted) return false;
+			if (!accepted.same) throw { name: "invalid_params", message: "This request ID was already used for another request" } satisfies ProtocolError;
+			this.reply(socket, request, accepted.result);
+			return true;
+		};
+		if (method === "room_leave") {
+			const known = store.user(origin, target.userId);
+			const mine = known && (known.via ?? known.server) === server ? known : undefined;
+			if (mine && replayed(resent(mine.userId))) return true;
+			const roomId = requiredString(request.params, "room_id");
+			this.assertLinkIn(socket, attachment, roomId);
+			await this.runMutation(async () => {
+				if (mine) {
+					this.changeMemberNow({ userId: mine.userId, roomId, join: false, ipKey: attachment.ipKey, link });
+					// Kept, as a mutation's is, so that a resend after a later join does not leave again.
+					if (request.id !== undefined) store.accept(mine.userId, request.id, operation, {});
+				}
+				this.reply(socket, request, {});
+			});
+			return true;
+		}
+		if (!authorityFitsRemote(origin)) throw { name: "invalid_params", message: `Host of ${origin} cannot end a user_id` } satisfies ProtocolError;
+		const ensured = this.store.remote!.ensureUser({
+			server: origin, remoteId: target.userId, ...(via ? { via } : {}), name: fitName(target.userId, this.config.limits), now: nowMs(), ipKey: attachment.ipKey,
+			candidate: (n) => remoteUserIdCandidate(target.userId, origin, n),
+		});
+		const userId = ensured.user.userId;
+		if (ensured.changed) this.announceUser(null, this.userOf(userId, "complete")?.user ?? null, this.store.accounts.get(userId)?.rooms ?? []);
+		const accepted = ensured.created ? undefined : resent(userId);
+		if (method === "room_join" && replayed(accepted)) return true;
+		const actor: ActAs = { identity: { user_id: userId, ...(ensured.name ? { name: ensured.name } : {}), tier: "registered" }, link, remote, ...(accepted ? { replay: true } : {}) };
+		if (method === "message") await this.handleMessage(socket, attachment, request, actor);
+		else if (method === "reactions") await this.handleReactions(socket, attachment, request, actor);
+		else if (method === "room_set") await this.remoteRoomSet(socket, attachment, request, actor);
+		else if (method === "room_join") {
+			await this.remoteJoins(socket, attachment, actor, requiredString(request.params, "room_id"));
+			// Kept, as a mutation's is, so that a resend after a later leave does not join again.
+			if (request.id !== undefined) store.accept(userId, request.id, operation, {});
+			this.reply(socket, request, {});
+		} else await this.remoteMe(socket, attachment, request, actor);
+		return true;
+	}
+
+	/**
+	 * A link acts only in the rooms it has joined, threads included
+	 * (ext:remote; it joins each thread of its rooms, so a thread it is not
+	 * in is one it left). A room it cannot see is unknown (`invalid_params`,
+	 * no data: its ID tells nothing), and any other is `denied` with
+	 * `not_joined`.
+	 */
+	private assertLinkIn(socket: WebSocketConnection, attachment: ConnectionAttachment, roomId: string): void {
+		const current = connectionAttachment(socket) ?? attachment;
+		if (!this.roomExists(roomId) || !this.sees(current, roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+		if (!(current.rooms ?? []).includes(roomId)) throw { name: "denied", message: "This link is not in that room, so its remote users may not act there", data: NOT_JOINED } satisfies ProtocolError;
+	}
+
+	/**
+	 * Joins a link's remote user (ext:remote) to the room it writes in, a
+	 * logged membership charged to it at its link's limits, unless it is in
+	 * it already: only in a room the link is in (assertLinkIn). One that
+	 * left by itself joins again; one another user removed is `denied` with
+	 * `removed`, until someone adds it back.
+	 */
+	private async remoteJoins(socket: WebSocketConnection, attachment: ConnectionAttachment, actor: ActAs, roomId: string): Promise<void> {
+		this.assertLinkIn(socket, attachment, roomId);
+		const userId = actor.identity.user_id;
+		if (this.store.rooms.member(roomId, userId, nowMs())) return;
+		if (this.store.remote!.left(userId, roomId)) throw { name: "denied", message: `This remote user was removed from room "${roomId}"`.slice(0, 200), data: { ext: { remote: "removed" } } } satisfies ProtocolError;
+		// The link sees the room for it (a private room is joined only through a member).
+		await this.runMutation(async () => { this.changeMemberNow({ userId, roomId, join: true, ipKey: attachment.ipKey, actorId: actor.link, link: actor.link }); });
+	}
+
+	/**
+	 * A link's act-as `room_set` (ext:remote): creates or saves a thread of a
+	 * room the link has joined, as the remote user, and nothing else. A new
+	 * thread is one every member of its room sees (`private` is ignored), and
+	 * the links in its room join it before the result. Remote users count
+	 * toward the thread limits like anyone; a link's may hold at most
+	 * MAX_REMOTE_THREADS live threads, so one partner cannot take every slot.
+	 */
+	private async remoteRoomSet(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, actor: ActAs): Promise<void> {
+		const params = Object.fromEntries(Object.entries(request.params).filter(([key]) => key !== "private" && key !== "ext"));
+		const roomId = optionalString(params, "room_id");
+		const parentId = roomId === undefined ? optionalString(params, "parent_room_id") : this.store.rooms.get(roomId, nowMs())?.parent_room_id;
+		// A resend's result is the store's alone (§1.2): none of the checks or the join before it.
+		if (!actor.replay) {
+			if (roomId !== undefined && !this.roomExists(roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+			if (parentId === undefined) throw { name: "denied", message: "Remote users of a link may only create and save threads" } satisfies ProtocolError;
+			this.assertLinkIn(socket, attachment, parentId);
+			if (roomId !== undefined) this.assertLinkIn(socket, attachment, roomId);
+			if (roomId === undefined) {
+				const authority = addressAuthority(String(actor.remote.server));
+				if (this.store.remote!.threadsMadeBy(authority) >= MAX_REMOTE_THREADS) throw { name: "denied", message: `Remote users of ${authority} make at most ${MAX_REMOTE_THREADS} threads here at once` } satisfies ProtocolError;
+				await this.remoteJoins(socket, attachment, actor, parentId);
+			}
+		}
+		await this.runMutation(async () => {
+			const threadRemote = roomId === undefined && parentId !== undefined && !actor.replay ? this.remote!.threadRemote(parentId) : undefined;
+			const result = this.store.messages.mutate({
+				userId: actor.identity.user_id, tier: "registered", ipKey: attachment.ipKey, requestId: request.id, method: "room_set", now: nowMs(),
+				params, identity: actor.identity, remote: { user: actor.remote, link: actor.link, ...(threadRemote ? { room: threadRemote } : {}) },
+			});
+			const room = result.room;
+			const parent = parentId ?? room?.parent_room_id;
+			if (room && !result.deduplicated && parent !== undefined) {
+				this.noteRoom(room.room_id, true);
+				this.deliver(roomUpdate("updated", room), [room.room_id, parent]);
+				if (result.membership) this.broadcastRecord(result.membership);
+				// The links in the room join its new thread before the result, so its records reach them from the first.
+				if (result.created) this.remote!.threadCreated(room.room_id, parent);
+			}
+			this.reply(socket, request, result.result);
+		});
+	}
+
+	/**
+	 * A link's act-as `me` (ext:remote): sets the remote user's `name` and
+	 * `ext` (but `remote`, the server's), charged at its link's limits;
+	 * `avatar` and `status` are ignored. The result's `you` is the remote
+	 * user; a change goes first to those who share a room with it, the
+	 * link's connection included, as `user` `new`.
+	 */
+	private async remoteMe(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, actor: ActAs): Promise<void> {
+		const userId = actor.identity.user_id;
+		const name = optionalString(request.params, "name");
+		optionalString(request.params, "avatar");
+		optionalString(request.params, "status");
+		const ext = withoutRemoteExt(clientUserExt(objectParam(request.params, "ext", false)));
+		if (name !== undefined) {
+			const { maxNameCodePoints, maxNameBytes } = this.config.limits;
+			if (utf8Bytes(name) > maxNameBytes) throw { name: "too_large", message: "name is too large" } satisfies ProtocolError;
+			if ([...name].length > maxNameCodePoints) throw { name: "too_large", message: "name is too long" } satisfies ProtocolError;
+		}
+		const you = () => this.userOf(userId, "complete")?.user ?? { user_id: userId, roles: [] };
+		const before = this.store.accounts.get(userId);
+		if ((name === undefined || name === before?.name) && !(ext && Object.keys(ext).length)) {
+			this.reply(socket, request, { you: this.withRemote(you()) });
+			return;
+		}
+		await this.runMutation(async () => {
+			const result = this.store.messages.commit({
+				userId, ipKey: attachment.ipKey, requestId: request.id, method: "me", now: nowMs(),
+				params: { ...(name !== undefined ? { name } : {}), ...(ext ? { ext } : {}) }, identity: actor.identity, remote: { link: actor.link },
+			});
+			const after = this.store.accounts.get(userId);
+			const changed = result.profile?.changed;
+			// The change comes before the result on the link's connection, which shares the rooms (§1).
+			if (!result.deduplicated && after && ((name !== undefined && name !== before?.name) || changed)) {
+				this.announceUser(null, { user_id: userId, name: after.name ?? "", roles: after.roles, ...(changed ? { ext: changed } : {}) }, after.rooms);
+			}
+			this.reply(socket, request, { you: this.withRemote(you()) });
+		});
+	}
+
+	/**
+	 * A join or leave with every delivery a join or leave makes, within a
+	 * mutation the caller runs (ext:remote): the membership to the room's
+	 * members, and the user's connections (or a bot's webhook) the room
+	 * with its members, or `left`. `actorId` makes it someone else's change
+	 * (charged to them; a remote user's leave so is a removal), `link` a
+	 * link's remote user's own (charged at its link's limits), `system` the
+	 * server's. False when nothing changed.
+	 */
+	private changeMemberNow(change: MemberChange & { link?: string }): boolean {
+		const room = this.store.rooms.get(change.roomId, nowMs());
+		if (!room) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+		const totals = new Map<string, number>();
+		const before = change.join ? this.membersOf([change.roomId], totals) : undefined;
+		const result = this.store.rooms.changeMembership({
+			userId: change.userId, ipKey: change.ipKey, roomId: change.roomId, join: change.join, now: nowMs(),
+			...(change.actorId !== undefined ? { actorId: change.actorId } : {}), ...(change.link !== undefined ? { link: change.link } : {}), ...(change.system ? { system: true } : {}),
+		});
+		if (!result.changed) return false;
+		this.noteRoom(change.roomId, true);
+		this.setRooms(change.userId, result.rooms);
+		if (result.membership) this.broadcastRecord(result.membership, change.userId);
+		if (change.join) {
+			const peer = this.connectionsOf(change.userId)[0];
+			const state = peer ? connectionAttachment(peer) : null;
+			const joiner = state ? this.complete(state) : null;
+			if (joiner) this.sendToUser(change.userId, this.joinedUpdate(result.room ?? room, before!.get(change.roomId), joiner, totals.get(change.roomId), result.membership));
+			else if (this.store.webhooks?.of(change.userId).length) {
+				const stored = this.store.accounts.get(change.userId);
+				if (stored) this.webhookRoomChange(change.userId, this.joinedUpdate(result.room ?? room, before!.get(change.roomId), { user_id: change.userId, name: stored.name, roles: stored.roles, ...(stored.ext ? { ext: stored.ext } : {}) }, totals.get(change.roomId), result.membership));
+			}
+			this.announceJoiner(change.userId, change.roomId);
+		} else {
+			this.sendToUser(change.userId, leftUpdate(change.roomId, result.membership));
+			this.removeIfEmpty(change.roomId);
+		}
+		return true;
+	}
+
+	/** What federation (src/remote/federation.ts) uses of this object. */
+	private federationHost(self: string): FederationHost {
+		return {
+			store: this.store,
+			self,
+			lingerMs: this.config.remoteLingerMs,
+			storage: this.ctx.storage,
+			runMutation: (fn) => this.runMutation(fn),
+			broadcastRecord: (record, exceptUser) => this.broadcastRecord(record, exceptUser),
+			roomChanged: (room) => {
+				this.noteRoom(room.room_id, true);
+				this.deliver(roomUpdate("updated", room), [room.room_id, ...(room.parent_room_id !== undefined ? [room.parent_room_id] : [])]);
+			},
+			roomCreated: (userId, room, membership) => {
+				this.noteRoom(room.room_id, true);
+				if (room.parent_room_id === undefined && !room.private) this.topLevelRooms?.push(room.room_id);
+				this.setRooms(userId, [...(this.liveRoomsOf(userId) ?? []), room.room_id]);
+				const peer = this.connectionsOf(userId)[0];
+				const state = peer ? connectionAttachment(peer) : null;
+				const creator = state ? this.complete(state) : null;
+				if (creator) this.sendToUser(userId, this.joinedUpdate(room, [creator], undefined, undefined, membership));
+				if (membership) this.broadcastRecord(membership, userId);
+			},
+			changeMemberNow: (change) => this.changeMemberNow(change),
+			reply: (socket, request, result) => this.reply(socket as WebSocketConnection, request, result),
+			notice: (socket, roomId, text) => this.sendNotice(socket as WebSocketConnection, roomId, text),
+			userChanged: (userId) => {
+				const current = this.userOf(userId, "complete");
+				if (current) this.announceUser(null, current.user, current.rooms);
+			},
+			mintLinkToken: (linkId) => this.mintLinkToken(linkId),
+			forgetLinkTokens: (linkId) => this.forgetLinkTokens(linkId),
+			forgetWebhooks: (userId) => {
+				const webhooks = this.store.webhooks;
+				if (!webhooks) return;
+				let removed = false;
+				for (const hook of webhooks.of(userId)) removed = webhooks.forget({ userId, endpointId: hook.endpointId, now: nowMs() }) || removed;
+				if (removed) this.webhookRemoved(userId);
+			},
+			closeConnectionsOf: (userId, reason) => {
+				for (const peer of this.connectionsOf(userId)) {
+					const state = connectionAttachment(peer);
+					if (state) this.closePolicy(peer, state, 1008, reason);
+				}
+			},
+			wakeAt: async (at) => {
+				if (this.deadlines.remote.soonest(at)) await this.rescheduleAlarm();
+			},
+			// A copy sends pushes like any message (§4.9).
+			pushFor: (message) => this.wakeFor(message),
+			// Nothing is dialed while the server is paused or out of capacity.
+			mayDial: () => {
+				const now = nowMs();
+				return !this.pausedUntil(now) && !this.accountUsage.stops(now);
+			},
+			// A mirror user's reply to a copy that left this SQLite: its original, from the copy's `ext.remote` below.
+			olderOriginal: async (client, messageId) => {
+				if (!client.userId) return undefined;
+				const read = await this.olderMessage({ messageId, userId: client.userId, ipKey: client.ipKey, guest: client.tier !== "registered", now: nowMs() });
+				const remote = isObject(read?.snapshot.ext) ? read.snapshot.ext.remote : undefined;
+				return isObject(remote) && typeof remote.server === "string" && typeof remote.message_id === "string" ? { server: remote.server, originalId: remote.message_id } : undefined;
+			},
+		};
+	}
+
+	/**
+	 * Mints a new token for a link (ext:remote), one more for each invite:
+	 * an invite token (`apron_invite_…`, as `/invite-token`'s) that signs in
+	 * as the link. Each link keeps its last MAX_LINK_TOKENS, listed under
+	 * LINK_TOKENS_KEY_PREFIX so `/remote revoke` finds them all.
+	 */
+	private async mintLinkToken(linkId: string): Promise<string> {
+		const token = INVITE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+		const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
+		await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: 4 }, async () => {
+			const listed = await this.ctx.storage.get<string[]>(LINK_TOKENS_KEY_PREFIX + linkId);
+			const keys = [...(Array.isArray(listed) ? listed : []), key];
+			const dropped = keys.splice(0, Math.max(0, keys.length - MAX_LINK_TOKENS));
+			if (dropped.length) await this.ctx.storage.delete(dropped);
+			await this.ctx.storage.put<StoredInviteToken>(key, { v: 1, userId: linkId });
+			await this.ctx.storage.put(LINK_TOKENS_KEY_PREFIX + linkId, keys);
+		}));
+		return token;
+	}
+
+	/** Revokes every token of a link (mintLinkToken), and any other token it holds. */
+	private async forgetLinkTokens(linkId: string): Promise<void> {
+		await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: MAX_LINK_TOKENS + 1 }, async () => {
+			const listed = await this.ctx.storage.get<string[]>(LINK_TOKENS_KEY_PREFIX + linkId);
+			if (Array.isArray(listed) && listed.length) await this.ctx.storage.delete(listed);
+			await this.ctx.storage.delete(LINK_TOKENS_KEY_PREFIX + linkId);
+		}));
+		await this.forgetTokens([linkId]);
+	}
+
+	/** `/remote` (admins; extension `ext:remote`): its forms, Federation's. */
+	private async remoteCommand(cap: AdminCapability, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, args: RemoteArgs): Promise<void> {
+		assertAdmin(cap);
+		const remote = this.remote!;
+		const client = attachment as FederationClient;
+		if (args.action === "invite") return remote.invite(socket, client, request, roomId, args.argument);
+		if (args.action === "connect") return remote.connect(socket, client, request, args.argument);
+		if (args.action === "unshare") return remote.unshare(socket, client, request, roomId);
+		if (args.action === "revoke") return remote.revoke(socket, request, roomId, args.argument);
+		remote.list(socket, request, roomId);
 	}
 
 	/** Marks an account whose only role is `bot` active (Store.markBotActive), at most every BOT_ACTIVE_WRITE_MS. */
@@ -12331,6 +12990,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async rename(cap: AdminCapability, _lease: RewriteLease, socket: WebSocketConnection, request: RequestFrame, roomId: string, from: UserIdArg, to: IssuableUserId): Promise<void> {
 		assertAdmin(cap);
+		// A remote user's user_id is its server's user's, and a link's its binding's key (ext:remote).
+		if (isRemoteForm(from) || this.remote?.linkServer(from) !== undefined) throw { name: "denied", message: "Links and remote users have a fixed user_id" } satisfies ProtocolError;
 		const renamed = this.store.accounts.rename({ from, to, now: nowMs() });
 		// Before any await: from the commit on, nothing on this object acts as the retired user_id.
 		this.moveUserState(from, to);
@@ -12946,7 +13607,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private announceUser(origin: WebSocketConnection | null, user: PublicUser | null, rooms: readonly string[], old?: { user_id: string; name?: string } | null): void {
 		if (!user) return;
-		const identity = user;
+		// ext:remote hook: a link's or remote user's every user object carries its `remote`, a change of name alone included.
+		const identity = this.remote ? this.withRemote(user) : user;
 		const shared = new Set(rooms);
 		// A new `user_id` (/rename) is a user others have not seen: it carries
 		// the status they were shown under the old one. A profile change leaves
@@ -12967,6 +13629,29 @@ export class ApronDemoServer extends DurableObject<Env> {
 				this.syncServer(socket);
 			} else if (state.rooms?.some((id) => shared.has(id))) this.deliverTo(socket, { method: "user", params: { new: others, ...(old ? { old } : {}) } });
 		}
+	}
+
+	/**
+	 * Whether a connection is signed in as a link (extension `ext:remote`):
+	 * its user is a link account (`_meta` `remote_links`), which the server
+	 * alone makes. Its `ext.remote`, a server and no user, only spares
+	 * everyone else the lookup: a client could write one before the server
+	 * kept `ext.remote` to itself.
+	 */
+	private isLinkConnection(attachment: ConnectionAttachment): boolean {
+		return attachment.tier === "registered" && isLinkUser({ ext: attachment.ext }) && this.remote?.linkServer(attachment.userId) !== undefined;
+	}
+
+	/**
+	 * A user object with the `remote` the server sets on a link or remote
+	 * user (ext:remote) where it lacks it, such as a change's `ext` that
+	 * holds only the keys that changed. Anyone else's is as it is.
+	 */
+	private withRemote(user: PublicUser): PublicUser {
+		if (user.ext?.remote !== undefined) return user;
+		const server = this.remote?.linkServer(user.user_id);
+		const remote = server !== undefined ? { server } : isRemoteForm(user.user_id) ? this.store.accounts.get(user.user_id)?.ext?.remote : undefined;
+		return remote === undefined ? user : { ...user, ext: { ...user.ext, remote } };
 	}
 
 	/** Authenticated, open connections of one user. */
@@ -13017,6 +13702,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private removeIfEmpty(roomId: string): void {
 		if (roomId === ROOM_ID) return;
+		// ext:remote hook: a mirror thread stays while its owner's thread goes on, whoever is in it here.
+		if (this.remote?.mirrorOf(roomId)) return;
 		if (this.ctx.getWebSockets().some((ws) => {
 			const state = connectionAttachment(ws as WebSocketConnection);
 			return !!state && !state.closing && !!state.rooms?.includes(roomId);
@@ -13428,6 +14115,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `rooms` and passes `filter`, except `except`.
 	 */
 	private deliver(value: unknown, rooms: readonly string[], filter?: (state: ConnectionAttachment) => boolean, except?: WebSocketConnection): void {
+		// ext:remote hook: each record of a room calls its links' webhooks, and the link's and a mirror's memberships move what is shared.
+		if (this.remote) this.remoteDelivered(value, rooms);
 		for (const ws of this.ctx.getWebSockets()) {
 			const socket = ws as WebSocketConnection;
 			if (socket === except) continue;
@@ -13470,6 +14159,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!["parse_error", "invalid_request", "invalid_params", "too_large"].includes(error.name)) return;
 		const state = connectionAttachment(socket);
 		if (!state || state.closing) return;
+		// A link relays other servers' content, whose refusals are not its own misbehavior: only malformed frames count (ext:remote).
+		if ((error.name === "invalid_params" || error.name === "too_large") && this.remote && this.isLinkConnection(state)) return;
 		state.policyViolations = [...state.policyViolations.filter(time => time > nowMs() - 60_000), nowMs()];
 		if (state.policyViolations.length >= this.config.limits.policyViolationsBeforeClose) this.closePolicy(socket, state, 1008, "Repeated policy violations");
 		else writeAttachment(socket, state);

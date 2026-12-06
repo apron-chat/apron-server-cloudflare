@@ -142,11 +142,14 @@ simple = { limit = ${admission.liveReadsPerLocationMinute}, period = ${admission
  * scoped to the server's hostname covers the Preview hosts too, so a
  * Preview is no less protected than production: `apron_invalid_request`
  * lets through on them what their own configuration serves
- * (`previews.liveText`, `previews.signIn`, as above; what both hosts let
- * through once, and the rest under its host), and the admission
- * shutdown, the budget stop and the browser redirect take them as well.
+ * (`previews.liveText`, `previews.signIn`, `previews.remote`, as above;
+ * what both hosts let through once, and the rest under its host), and the
+ * admission shutdown, the budget stop and the browser redirect take them
+ * as well. With `remote` (`REMOTE_SELF`, extension `ext:remote`), `POST`
+ * of `/remote/wake/<key>`, an owner's webhook call for this server's
+ * mirror rooms, is allowed too.
  */
-export function renderEdgeRules(hostname, admission = ADMISSION_BUDGET, mediaHostname = undefined, liveText = false, relatedOrigins = false, webClient = undefined, signIn = undefined, previews = undefined) {
+export function renderEdgeRules(hostname, admission = ADMISSION_BUDGET, mediaHostname = undefined, liveText = false, relatedOrigins = false, webClient = undefined, signIn = undefined, previews = undefined, remote = false) {
 	validateAdmission(admission);
 	const host = `http.host eq ${JSON.stringify(hostname)}`;
 	if (previews && !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(previews.hostname ?? '')) throw new Error('Previews need a custom domain host name');
@@ -154,8 +157,8 @@ export function renderEdgeRules(hostname, admission = ADMISSION_BUDGET, mediaHos
 	const everyHost = previewHost ? `${host} or ${previewHost}` : host;
 	const handshake = 'any(lower(http.request.headers["upgrade"][*])[*] eq "websocket")';
 	const probe = 'any(http.request.uri.args["apron_connection_status"][*] eq "1")';
-	const { clauses, allowed } = edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn });
-	const previewAllowances = previews && edgeAllowances({ liveText: previews.liveText, signIn: previews.signIn });
+	const { clauses, allowed } = edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn, remote });
+	const previewAllowances = previews && edgeAllowances({ liveText: previews.liveText, signIn: previews.signIn, remote: previews.remote });
 	// Both hosts in one rule (a Free zone has five custom rules): what both let through once, and what only one does under its host.
 	const shared = previewAllowances ? clauses.filter((clause) => previewAllowances.clauses.includes(clause)) : clauses;
 	const under = (hostExpression, own) => {
@@ -265,7 +268,7 @@ export function renderEdgeRules(hostname, admission = ADMISSION_BUDGET, mediaHos
  * path by path: what a switch turns off answers 404 at the Worker, and the
  * rule needn't change with AUTH_SIWE or AUTH_BLUESKY.
  */
-function edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn }) {
+function edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn, remote }) {
 	const passkeyPage = signIn && signIn.passkey !== false;
 	const clauses = [
 		...(mediaHostname || liveText ? ['(http.request.method in {"PUT" "OPTIONS"} and starts_with(http.request.uri.path, "/w/"))'] : []),
@@ -273,8 +276,9 @@ function edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn }) {
 		...(relatedOrigins ? ['(http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/.well-known/webauthn")'] : []),
 		...(passkeyPage ? ['(http.request.method in {"GET" "HEAD" "POST"} and http.request.uri.path in {"/passkey" "/passkey/begin" "/passkey/finish"})'] : []),
 		...(signIn?.external ? ['(http.request.method in {"GET" "HEAD" "POST" "OPTIONS"} and (starts_with(http.request.uri.path, "/oauth/") or http.request.uri.path eq "/.well-known/oauth-authorization-server"))'] : []),
+		...(remote ? ['(http.request.method eq "POST" and starts_with(http.request.uri.path, "/remote/wake/"))'] : []),
 	];
-	const allowed = ['WebSocket handshakes', 'connection status probes', ...(mediaHostname ? ['upload writes'] : []), ...(liveText ? ['live text'] : []), ...(relatedOrigins ? ['passkey related origins'] : []), ...(passkeyPage ? ['the passkey page'] : []), ...(signIn?.external ? ['external sign-in'] : [])];
+	const allowed = ['WebSocket handshakes', 'connection status probes', ...(mediaHostname ? ['upload writes'] : []), ...(liveText ? ['live text'] : []), ...(relatedOrigins ? ['passkey related origins'] : []), ...(passkeyPage ? ['the passkey page'] : []), ...(signIn?.external ? ['external sign-in'] : []), ...(remote ? ['mirror webhook calls'] : [])];
 	return { clauses, allowed };
 }
 
@@ -537,8 +541,10 @@ function main() {
 	// Preview's host is never the domain itself, nor has PUBLIC_ORIGIN for
 	// live text (validatePreviews).
 	const relatedOrigins = relyingPartyId(main) === hostname;
-	const previewRules = previewDomain && { hostname: previewDomain, liveText: false, signIn: signInPages(previews, previewDomain) };
-	outputs.push(['docs/edge-rules.generated.json', JSON.stringify(renderEdgeRules(hostname, ADMISSION_BUDGET, media, liveText, relatedOrigins, WEB_CLIENT, signInPages(main, hostname), previewRules), null, 2) + '\n']);
+	// With REMOTE_SELF (ext:remote), owners call this server's mirror webhooks on /remote/wake/.
+	const remote = (vars) => Boolean(vars.REMOTE_SELF);
+	const previewRules = previewDomain && { hostname: previewDomain, liveText: false, signIn: signInPages(previews, previewDomain), remote: remote(wranglerVars(previews ?? {})) };
+	outputs.push(['docs/edge-rules.generated.json', JSON.stringify(renderEdgeRules(hostname, ADMISSION_BUDGET, media, liveText, relatedOrigins, WEB_CLIENT, signInPages(main, hostname), previewRules, remote(wranglerVars(main))), null, 2) + '\n']);
 	let stale = false;
 	for (const [file, expected] of outputs) {
 		const path = new URL(file, root);

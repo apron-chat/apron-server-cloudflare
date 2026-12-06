@@ -256,7 +256,14 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   across days but not traceable to an address without that secret (no guest
   is recorded without it); count distinct users for daily, weekly and monthly
   active users; the dataset is internal, read only with the account's API
-  token), and refusals (`refusal`, `src/refusals.ts`): `error` for a JSON-RPC error (a
+  token), each registered user's logged leave of a room (`membership_left`:
+  how, `self` for a `room_leave` from one of their own connections,
+  `removed` for `/kick` or a `room_leave` with another user's `user_id`, or
+  `bot_sweep`; the room_id; the user_id; the remover's user_id, empty
+  unless `removed`; the acting connection's origin, `none` without one;
+  and the membership record's log_id, so a "left" line can be traced to
+  what caused it, which the record itself does not say; internal like
+  `active`, never sent to clients), and refusals (`refusal`, `src/refusals.ts`): `error` for a JSON-RPC error (a
   `retry_after` by its message and `data.reason`, any other by its name
   alone, since those messages may name users) with the method when the
   server knows it, else `other`; `close` for a policy close, with its code
@@ -1333,7 +1340,7 @@ IP's minute), per-type throttles 60/minute, frame blocks
 minute), `room_list` registered members 200 per room, guest-number blocks
 10,000 numbers, SQL writes 10,500,000/day, SQL reads 120,000,000/day,
 database high-water 768 MiB and hard target 1 GiB, cleanup 100 records,
-the thread limit by the room listing it sizes (1 MiB at worst,
+the thread limit by the room listing it sizes (2 MiB at worst,
 `roomListingWorstBytes`), a room's client fields 16 KiB and every room's past the
 minimum together 256 KiB, private rooms 200 and 50
 memberships per user, reactions 64 users per message
@@ -1366,6 +1373,9 @@ implementation and recalibrating its resource model.
 | `SERVER_DESCRIPTION` | The `server` frame's `description`, a few words of CommonMark (at most 500 bytes) saying what the server is about; unset or empty, `general`'s description where it fits, else left out. The public demo sets it in `wrangler.production.toml`. An admin's `/server description` overrides it |
 | `SERVER_AVATAR` | The `server` frame's `avatar`, the server's square icon: an `https:` URL, or a small `data:image/{png,jpeg,gif,webp};base64,` URL (at most 8 KiB); unset or empty, left out. The public demo sets it in `wrangler.production.toml`, to apron-web's icon. An admin's `/server avatar` overrides it |
 | `APRON_ADMIN_TOKEN` | Optional secret, unset by default: 24 to 256 of `A-Z a-z 0-9 - _`, not starting `apron_bot_`, `apron_invite_`, `apron_join_`, `apron_device_`, or `apron_session_`. `auth` with `scheme: "token"` and this token signs in as the registered user `admin`, who is always an admin, from any origin and without a passkey ([SPEC section 5, Admins](../SPEC.md#admins)). Anyone holding it can act as the admin, so never put it in a Wrangler var or source: `npx wrangler secret put APRON_ADMIN_TOKEN --config wrangler.production.toml`. Delete the secret (`npx wrangler secret delete …`) to turn it off; the `admin` user never holds a passkey. A malformed value makes every request fail its configuration check. Locally, use `npx wrangler dev --var APRON_ADMIN_TOKEN:…` or `.dev.vars`. |
+| `REMOTE_SELF` | Optional, unset by default: this server's own address as other Apron servers dial it, a `ws://` or `wss://` URI such as `wss://chat.example/ws` (scheme and host are lowercased; anything else is a configuration error). Set, it turns on extension `ext:remote` (shared rooms and their mirrors, the trusted federation recipe, [SPEC section 4](../SPEC.md#extension-extremote)): the `server` of `/remote invite`'s invites, the address a mirror checks its link is bound to, and where owners call its webhooks (`/remote/wake/<key>` on its host and port, which the generated edge rule lets through when `wrangler.production.toml` sets it, [edge admission](edge-admission.md)). An owner offers its links a webhook only with `WEBHOOK_SIGNING_KEY`; without it, a mirror of it stays connected. Unset, nothing of the extension exists. |
+| `REMOTE_LINGER_MS` | Optional, 30000 by default, 0 to 600000: how long a mirror keeps its connection to an owner open with nothing to read or forward (extension `ext:remote`); the owner's webhook call opens it again. 0 stays connected, registers no webhook, and removes on each connection the webhooks an earlier start registered on the owner. |
+| `REMOTE_MIRROR_MESSAGES` | Optional, 600 by default, 0 to 1000000: how many new messages a mirror of this server's rooms may post here a minute, as all its remote users together, beyond each user's own limits (extension `ext:remote`), so that a mirror that makes a new remote user for each message is held to it; past it a post is `retry_after`. 0 is no such bound. As Go's `aprond` `--remote.mirror-messages`. |
 | `MEDIA_ORIGIN` | Exact https origin where the upload bucket serves objects, such as `https://media.apron.chat`; with `PUBLIC_ORIGIN`, `UPLOAD_SIGNING_KEY` and the `MEDIA` binding, turns uploads on for a plan that has them. Announced as `ext.media.origins` (extension `ext:media`) when it is not `PUBLIC_ORIGIN` |
 | `MEDIA_NOSNIFF` | `true` once the media host sends `X-Content-Type-Options: nosniff` (the `apron_media_nosniff` edge rule): attachments may then be Markdown text, listed as `text/markdown` in `ext.media.upload`. Unset or `false`, text is refused, as nothing would stop a page loading an uploaded text as a script. Not needed where `MEDIA_ORIGIN` is `PUBLIC_ORIGIN`: the Worker serves its uploads with `nosniff` itself |
 | `PUBLIC_ORIGIN` | This Worker's exact public origin, which `write_url`s and live text `url`s point at; with `UPLOAD_SIGNING_KEY`, configures live text |
@@ -1494,7 +1504,8 @@ hourly for those connected), its last departure (`seen`), a passkey's last
 use, and its bot's activity, so it holds whether or not user status is on.
 Receiving pushes alone is not activity. It never removes one of the
 `keptActiveAccounts` (100) most recently active, one with a role, the admin
-user, one connected now or whose bot is, one whose bot holds a role of its
+user, a remote user (an `@` in its id, extension `ext:remote`), one
+connected now or whose bot is, one whose bot holds a role of its
 own, or one with a live upload (its avatar expires first, up to 61 days after its
 owner's last sign-in). Its bot goes with it, and its passkeys, memberships,
 read cursors, status, mutes, push subscriptions, tokens and limiter rows. Its
@@ -1575,12 +1586,16 @@ registered user has created, so one account cannot take every slot; a user
 holding any role (one an admin gave, as for `trustedPostsPerMinute`) is held
 only to `threads`, since a moderator re-threading conversations starts
 many. `threads` has no fixed ceiling: a room listing names twice as many
-threads (at least 200) and is sent whole, so its worst case, every listed
-public room at `roomMetadataMinBytes` plus 256 bytes and
-`roomMetadataTotalBytes` besides, must stay within 1 MiB
-(`roomListingWorstBytes`, `MAX_ROOM_LISTING_BYTES`); at the default room
-metadata limits that allows up to 288 (the caller's private rooms, at most
-`privateMembershipsPerUser`, count too). Listing and room-count reservations
+threads (at least 200) and is sent whole, so its worst case must stay
+within 2 MiB (`roomListingWorstBytes`, `MAX_ROOM_LISTING_BYTES`): every
+room it holds at `roomMetadataMinBytes` plus 256 bytes, and
+`roomMetadataTotalBytes` besides. It holds the rooms it names (the caller's
+private rooms, at most `privateMembershipsPerUser`, among them) and the
+caller's joined rooms it does not, read by `room_id` so `joined` is
+complete, at most `MAX_LISTED_USER_ROOMS` (369). At the default room
+metadata limits that is about 1 MiB at 100 threads and allows up to 513; a
+typical listing is a few KiB (a thread with a short description adds about
+300 bytes). Listing and room-count reservations
 scale with it; what a user's own listing and a connection's attachment carry
 (`MAX_USER_ROOMS`, `MAX_LISTED_USER_ROOMS`) stays fixed, calibrated at 100
 (`CALIBRATED_THREAD_LIMIT`).
@@ -1595,16 +1610,27 @@ another evergreen document. Every bulk path carries every room's fields:
 the joined `room_list` at every connection, a parent's thread listing, and
 the retention `room_update`. So what rooms hold past `roomMetadataMinBytes`
 (1 KiB) counts against `roomMetadataTotalBytes` (256 KiB), all rooms
-together, private rooms included. A `room_set` that would grow that total
+together, private rooms and those no listing names included. A `room_set` that would grow that total
 past it is `too_large`. A room within the minimum, or a save that does not
 grow its room's excess, is always accepted: a full total stops only long
 room notes, never a new or renamed room (a title and a thread's quoted first
 message fit 1 KiB), and rooms can shrink under a lowered limit. A listing
-of every room is then at most the minimum per room plus the total. The
-check is one scan of the capped rooms table, made only by a save that grows
-its excess. The first save it refuses tells the admins (see Admin alert
-under [Budget guard](#budget-guard)), naming the public rooms holding the
-most past the minimum, so they know which to shorten. All three are set in the `[vars]` of `wrangler.toml` and
+is then at most the minimum per room plus the total. The total is one
+`_meta` row (`room_fields_excess`) that SQLite keeps itself: triggers on
+the rooms table add or take away a room's excess whenever a room is made,
+saved or removed, whatever made the change (a save, an import, a purge,
+cleanup), each one `_meta` row read and written; a rewrite that changes
+only a room's `creator_id` (`/rename`, `/purge`) leaves it. The check reads that row,
+and only a save that grows its excess makes it. The total is counted for
+one `roomMetadataMinBytes`: after the minimum changes, or in an object made
+before the count, the first cleanup counts every room again (one read of
+each); until then the check counts only the rooms a listing names. The
+first save it refuses tells the admins (see Admin alert under [Budget
+guard](#budget-guard)), naming the public rooms holding the most past the
+minimum, found by an index on the fields' size, however old, so they know
+which to shorten. An admin's `/history import` restores rooms' fields as
+the archive has them: they count toward the total, but the import is not
+refused by it, so a listing's worst case assumes none passed it. All three are set in the `[vars]` of `wrangler.toml` and
 `wrangler.production.toml` (`LIMIT_ROOM_METADATA_BYTES`, `LIMIT_ROOM_METADATA_MIN_BYTES`,
 `LIMIT_ROOM_METADATA_TOTAL_BYTES`). A user's `ext` is at most 512 bytes serialized
 (`MAX_USER_EXT_BYTES` in `src/content/user.ts`, not configurable: every connection

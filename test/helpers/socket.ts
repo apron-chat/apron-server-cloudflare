@@ -18,6 +18,8 @@ export type ConnectOptions = {
 	statuses?: boolean;
 	/** Other request headers, such as a Cloudflare Worker's `CF-Worker`. */
 	headers?: Record<string, string>;
+	/** Connect straight to this object, as the Worker forwards (`ip` must be a trusted address key then), instead of through the Worker. */
+	stub?: DurableObjectStub;
 };
 
 /** Whether a frame only tells another user's `status` (§4.5), with its `seen` (§4.5.2). */
@@ -28,9 +30,9 @@ export function statusOnly(frame: Frame): boolean {
 }
 
 /** Opens a WebSocket to the Worker and queues its frames for `next()`. */
-export async function connect({ ip, origin = "http://localhost:5173", path = "/ws", host = "demo.test", statuses = false, headers = {} }: ConnectOptions) {
-	const response = await SELF.fetch(`https://${host}${path}`, { headers: {
-		Upgrade: "websocket", ...(origin === null ? {} : { Origin: origin }), "CF-Connecting-IP": ip, ...headers,
+export async function connect({ ip, origin = "http://localhost:5173", path = "/ws", host = "demo.test", statuses = false, headers = {}, stub }: ConnectOptions) {
+	const response = await (stub ?? SELF).fetch(`https://${host}${path}`, { headers: {
+		Upgrade: "websocket", ...(origin === null ? {} : { Origin: origin }), [stub ? "X-Apron-Trusted-IP-Key" : "CF-Connecting-IP"]: ip, ...headers,
 	} });
 	expect(response.status).toBe(101);
 	const socket = response.webSocket!;

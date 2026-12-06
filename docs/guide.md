@@ -304,6 +304,51 @@ again with the same id replaces that token and signs out connections that
 used the old one; `/invite-device remove <id>` revokes it, and
 `/invite-device list` shows your ids with when each was added and last used. See [SPEC section 5](../SPEC.md#devices).
 
+## Sharing rooms with another server
+
+Two Apron servers whose operators trust each other can share rooms (extension
+`ext:remote`, the [trusted federation](https://github.com/shazow/apron/blob/main/recipes/trusted_federation.md)
+recipe; [SPEC section 4](../SPEC.md#extension-extremote)). It is off unless
+`REMOTE_SELF` is set to this server's address as others dial it, such as
+`wss://chat.example/ws`. One server hosts each shared room (the owner); the
+other mirrors it. On the owner, an admin runs `/remote invite <the mirror's
+address>` in the room (a private one works). The `~private` notice holds an
+invite, `https://link.apron.chat/#server=<this server>&room=<room>&token=<token>`;
+hand it privately to an admin of the mirror server, who runs
+`/remote connect <invite>` there. That makes a mirror room with the owner's
+title and description, and its threads, which the admin then adds people to.
+The mirror reads the owner's room through the link and copies it in; its
+users' writes in the mirror room go to the owner, and come back as copies.
+The owner's users appear on the mirror as `carol@owner.example`, with
+`ext.remote` naming their server. A mirror on Workers connects when there is
+something to do (a write, the owner's webhook call to `/remote/wake/<key>`,
+the alarm every five minutes) and closes after `REMOTE_LINGER_MS`; an owner
+offers that webhook only with `WEBHOOK_SIGNING_KEY` set. Threads of a shared
+public room are mirrored too; a private room here has no threads.
+`/remote unshare` stops a room (on the mirror, it keeps its copies and takes no
+more writes), `/remote revoke <address>` stops a server, and `/remote list`
+shows what is shared. The owner's attachments and other embeds reach the
+mirror as embeds, opening on the owner (an image there shows here when a
+client loads it from the owner, else a file card); live text reaches it once
+it ends. Attachments are not sent to an owner: post a link.
+
+Locally, two instances (an owner and a mirror) run like this, each with its
+own state and inspector port (without the shell's proxy variables, which
+Wrangler would send their fetches to each other through):
+
+```sh
+env -u HTTPS_PROXY -u HTTP_PROXY npx wrangler dev --port 8787 --ip 127.0.0.1 --persist-to .state-a --inspector-port 9787 \
+  --var APRON_ADMIN_TOKEN:dev-admin-token-0123456789abcdef --var REMOTE_SELF:ws://127.0.0.1:8787/ws --var REMOTE_LINGER_MS:2000 \
+  --var WEBHOOK_SIGNING_KEY:whsk_<32 random bytes, base64>
+env -u HTTPS_PROXY -u HTTP_PROXY npx wrangler dev --port 8788 --ip 127.0.0.1 --persist-to .state-b --inspector-port 9788 \
+  --var APRON_ADMIN_TOKEN:dev-admin-token-0123456789abcdef --var REMOTE_SELF:ws://127.0.0.1:8788/ws --var REMOTE_LINGER_MS:2000 \
+  --var WEBHOOK_SIGNING_KEY:whsk_<32 random bytes, base64>
+```
+
+A headless client signs in as the admin with `auth` `{"scheme": "token",
+"token": <APRON_ADMIN_TOKEN>}`, and makes users with `/invite-token <user_id>`,
+whose notice holds a token that signs in the same way.
+
 ## User-visible policies
 
 History (messages, edits, reactions, room changes, and registered users'

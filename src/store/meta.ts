@@ -7,6 +7,15 @@ export const META_LIVE_TEXTS = "live_texts";
 
 export const META_EFFECTIVE_NOW = "effective_now_ms";
 /**
+ * What every room's client fields hold past roomMetadataMinBytes, together
+ * (checkRoomFieldsTotal), and the minimum it was counted for: kept by the
+ * rooms table's triggers (ROOM_FIELDS_TOTAL_DDL) as rooms are made, saved and
+ * removed, and counted again by cleanup when the minimum changes
+ * (ensureRoomFieldsTotal). Absent in an object made before them until then.
+ */
+export const META_ROOM_FIELDS_EXCESS = "room_fields_excess";
+export const META_ROOM_FIELDS_MIN = "room_fields_min";
+/**
  * Removed thread rooms whose membership rows cleanup has yet to purge, as a
  * JSON array. A room leaves the `rooms` table at once and its members are
  * purged in bounded batches; membership reads join `rooms`, so they never

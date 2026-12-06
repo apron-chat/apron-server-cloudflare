@@ -367,6 +367,9 @@ The thread and private-room caps count the rooms started in the last 30 days: th
 - [ ] Stay well under 120 frames a minute per connection. Throttle typing
       (it is a notification, at most 10 relayed a minute) and read cursors
       locally.
+- [ ] A mirror's connection as its link (extension `ext:remote`) may send up
+      to 600 frames a minute, within the server's frames a minute and its
+      posting limits (60 posts a minute server-wide on Free).
 - [ ] Send read cursors (`activity` `read_message_id`) only when signed in
       to an account, the server advertises `activity`, and
       `ext.settings.read_cursors` isn't `false`: a guest's are dropped

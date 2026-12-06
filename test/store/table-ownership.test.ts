@@ -52,6 +52,9 @@ const EXCEPTIONS: Record<string, Record<string, string>> = {
   "history-log.ts": {
     records: "history reads the log",
   },
+  "remote.ts": {
+    rooms: "ext:remote reads a shared room's threads, and counts those a link's remote users made",
+  },
 };
 
 it("names each table only in its owning module, schema.ts, and the listed exceptions", () => {

@@ -47,7 +47,9 @@ During an authorized deployment:
    by prefix rather than path by path, so turning `AUTH_SIWE` or
    `AUTH_BLUESKY` on or off needs no change to the rule. The Worker answers
    a sign-in path or method it doesn't serve with a 404 or 405, before any
-   limiter or storage read: a billed request, and no more. With Previews, the same rule
+   limiter or storage read: a billed request, and no more. With `REMOTE_SELF` (extension
+   `ext:remote`), it lets through `POST` of `/remote/wake/<key>`, an owner's
+   webhook call for this server's mirror rooms. With Previews, the same rule
    covers the Preview hosts, each host with what its own configuration
    serves, what both let through listed once: both turn `AUTH_EXTERNAL` on, so
    both let the sign-in paths through, and the Preview hosts, which have

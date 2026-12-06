@@ -168,7 +168,8 @@ export function extractClientIp(headers: Headers, host: string): CanonicalIp | W
  * as any client: one zone, one principal, as one address is.
  *
  * Only the shared address, which a direct client cannot present, makes
- * `CF-Worker` trusted. In the server's own zone a Worker chooses
+ * `CF-Worker` trusted (or, in local development, where Wrangler gives a
+ * Worker's subrequest the header, a loopback address). In the server's own zone a Worker chooses
  * `CF-Connecting-IP`, the shared address included, so a zone that `host` is
  * in is refused.
  */
@@ -180,7 +181,9 @@ function workerClient(headers: Headers, host: string): WorkerClient | null {
 	const connectingIp = headers.get("CF-Connecting-IP");
 	// With Pseudo IPv4, the IPv6 address is in its own header.
 	const address = connectingIp && isPseudoIpv4(connectingIp) ? headers.get("CF-Connecting-IPv6") : connectingIp;
-	if (address === null || canonicalizeIp(address)?.address !== WORKER_CLIENT_ADDRESS) return null;
+	const from = address === null ? undefined : canonicalizeIp(address)?.address;
+	// In local development (wrangler dev) a Worker's subrequest comes from a loopback address, which no client of a deployment has.
+	if (from !== WORKER_CLIENT_ADDRESS && from !== "::1" && !from?.startsWith("127.")) return null;
 	return { kind: "worker", key: `worker:${zone}` };
 }
 

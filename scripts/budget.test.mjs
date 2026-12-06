@@ -202,6 +202,13 @@ test('with uploads, write URLs pass the invalid-request rule and the budget stop
 	assert.equal(mediaHostname('MEDIA_ORIGIN = "https://media.example.test"\n'), undefined);
 });
 
+test('with REMOTE_SELF, mirror webhook calls pass the invalid-request rule', () => {
+	assert.doesNotMatch(renderEdgeRules('chat.example.test').custom.rules[0].expression, /remote/);
+	const rule = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, false, false, undefined, undefined, undefined, true).custom.rules[0];
+	assert.match(rule.expression, /^\(http\.host eq "chat\.example\.test"\) and not \(http\.request\.method eq "POST" and starts_with\(http\.request\.uri\.path, "\/remote\/wake\/"\)\) and /);
+	assert.equal(rule.description, 'Apron: allow WebSocket handshakes, connection status probes, and mirror webhook calls');
+});
+
 test('with live text, write URLs and live reads pass the invalid-request rule', () => {
 	const edge = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, 'media.example.test', true);
 	const rule = edge.custom.rules[0];

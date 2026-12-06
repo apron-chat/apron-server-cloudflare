@@ -1,6 +1,6 @@
 /** The durable/runtime boundary shared by the WebSocket server and SQLite store, and the chat's domain rules both apply: rooms, roles, names, caps and mutes. */
 
-import { CALIBRATED_THREAD_LIMIT, MAX_CREATED_ROOMS, MAX_PRIVATE_MEMBERSHIPS_PER_USER, SEEN_WRITE_GRANULARITY_MS } from "./budget";
+import { CALIBRATED_THREAD_LIMIT, MAX_CREATED_ROOMS, MAX_LISTED_USER_ROOMS, MAX_PRIVATE_MEMBERSHIPS_PER_USER, MAX_USER_ROOMS, SEEN_WRITE_GRANULARITY_MS } from "./budget";
 
 export interface Identity {
 	user_id: string;
@@ -107,15 +107,6 @@ export const PRIVATE_ROOM_PREFIX = "private_";
 export function isPrivateRoomId(roomId: string): boolean {
 	return roomId.startsWith(PRIVATE_ROOM_PREFIX);
 }
-/**
- * Most rooms one registered user's listing names as joined (userRooms), the
- * most recently active: the public rooms and threads a listing names at
- * CALIBRATED_THREAD_LIMIT, and their share of private ones. Fixed whatever
- * `threads` is: it is what a connection's attachment carries
- * (MAX_LISTED_USER_ROOMS), which has a fixed size, so a user in more rooms
- * is delivered to in the most recently active of them.
- */
-export const MAX_USER_ROOMS = 3 * CALIBRATED_THREAD_LIMIT + 1 + MAX_PRIVATE_MEMBERSHIPS_PER_USER;
 /** The most members a private room may have for its members to see each other's read cursors (read receipts). */
 export const MAX_READ_RECEIPT_MEMBERS = 10;
 
@@ -160,8 +151,8 @@ export const BOT_NAME_RULE = "Bot names must contain the substring \"bot\"";
  */
 export const ROOM_CREATOR_ROLES: readonly string[] = ["admin", "mod"];
 export { MAX_CREATED_ROOMS };
-/** Most rooms userRooms lists: MAX_USER_ROOMS, the top-level rooms, and a room just joined. What a connection's attachment carries. */
-export const MAX_LISTED_USER_ROOMS = MAX_USER_ROOMS + MAX_CREATED_ROOMS + 2;
+// MAX_USER_ROOMS and MAX_LISTED_USER_ROOMS size a room listing too (budget.ts, roomListingWorstBytes).
+export { MAX_LISTED_USER_ROOMS, MAX_USER_ROOMS };
 /** Most roles one user holds, so the column stays small. */
 export const MAX_ROLES_PER_USER = 8;
 /** A role name: lowercase letters, digits, `_` or `-`, starting with a letter. */
