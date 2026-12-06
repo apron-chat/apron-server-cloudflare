@@ -15,8 +15,12 @@ import { boundedText, DISALLOWED_TLDS, publicHttpsUrl as httpsUrl, type Fetcher 
 
 export type { Fetcher };
 
-/** The page paths, on the server's origin. */
-export const BLUESKY_CLIENT_METADATA_PATH = "/oauth/bluesky/client-metadata.json";
+/**
+ * The page paths, on the server's origin. The client metadata is at the
+ * conventional path, so that Bluesky's authorization page names this client
+ * by its host alone (`server.apron.chat`) rather than by its whole URL.
+ */
+export const BLUESKY_CLIENT_METADATA_PATH = "/oauth-client-metadata.json";
 export const BLUESKY_CALLBACK_PATH = "/oauth/bluesky/callback";
 /** How long the person has at their authorization server, from the begin. */
 export const BLUESKY_FLOW_TTL_MS = 15 * 60_000;

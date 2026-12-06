@@ -43,8 +43,10 @@ During an authorized deployment:
    (`GET /passkey`, and `POST` of `/passkey/begin` and `/passkey/finish`),
    which the rule lets through as `GET`, `HEAD` and `POST` of all three. With
    `AUTH_EXTERNAL` it also lets through `GET`, `HEAD`, `POST` and `OPTIONS`
-   of every path under `/oauth/` and of `/.well-known/oauth-authorization-server`:
-   by prefix rather than path by path, so turning `AUTH_SIWE` or
+   of every path under `/oauth/`, of `/.well-known/oauth-authorization-server`
+   and of `/oauth-client-metadata.json` (the Bluesky client metadata, at the
+   conventional path, so that Bluesky's page names the client by its host):
+   `/oauth/` by prefix rather than path by path, so turning `AUTH_SIWE` or
    `AUTH_BLUESKY` on or off needs no change to the rule. The Worker answers
    a sign-in path or method it doesn't serve with a 404 or 405, before any
    limiter or storage read: a billed request, and no more. With `REMOTE_SELF` (extension
@@ -142,7 +144,8 @@ After applying rules, use a handful of requests, not a quota-exhaustion load tes
 - With `AUTH_EXTERNAL`, confirm `GET /oauth/authorize` reaches the Worker
   (its sign-in page, or "This sign-in link doesn't work" without the OAuth
   parameters), and an unknown path such as `GET /oauth/x` gets the Worker's
-  404, not the edge's block page.
+  404, not the edge's block page. With `AUTH_BLUESKY`, confirm
+  `GET /oauth-client-metadata.json` returns the client metadata.
 - With Previews, confirm a handshake to `wss://<preview>.previews.apron.chat/`
   succeeds, the same `/oauth/` paths reach the Worker there, and a `POST /`
   and a `PUT /w/x` there are blocked.

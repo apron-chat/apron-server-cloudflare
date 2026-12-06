@@ -253,7 +253,7 @@ test('where the server hostname serves the passkey page, its paths pass the inva
 	assert.doesNotMatch(page.custom.rules[0].expression, /oauth/);
 	// External sign-in by its prefix and every method it uses, whichever ways it goes: switching one needs no new rule.
 	const external = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true, false, undefined, { external: true });
-	const oauth = ' or (http.request.method in {"GET" "HEAD" "POST" "OPTIONS"} and (starts_with(http.request.uri.path, "/oauth/") or http.request.uri.path eq "/.well-known/oauth-authorization-server"))';
+	const oauth = ' or (http.request.method in {"GET" "HEAD" "POST" "OPTIONS"} and (starts_with(http.request.uri.path, "/oauth/") or http.request.uri.path in {"/.well-known/oauth-authorization-server" "/oauth-client-metadata.json"}))';
 	assert.equal(external.custom.rules[0].expression, page.custom.rules[0].expression.replace(')) and (http.request.method ne "GET"', `)${oauth}) and (http.request.method ne "GET"`));
 	assert.match(external.custom.rules[0].description, /the passkey page, and external sign-in$/);
 	assert.deepEqual(external.custom.rules.slice(1), plain.custom.rules.slice(1));
@@ -325,7 +325,7 @@ test('with Previews, every rule scoped to the server hostname covers the Preview
 	// What both serve is listed once, and what one serves under its host.
 	const tail = ' and (http.request.method ne "GET"';
 	const writes = '(http.request.method in {"PUT" "OPTIONS"} and starts_with(http.request.uri.path, "/w/")) or (http.request.method in {"GET" "HEAD" "OPTIONS"} and starts_with(http.request.uri.path, "/live/"))';
-	const oauth = '(http.request.method in {"GET" "HEAD" "POST" "OPTIONS"} and (starts_with(http.request.uri.path, "/oauth/") or http.request.uri.path eq "/.well-known/oauth-authorization-server"))';
+	const oauth = '(http.request.method in {"GET" "HEAD" "POST" "OPTIONS"} and (starts_with(http.request.uri.path, "/oauth/") or http.request.uri.path in {"/.well-known/oauth-authorization-server" "/oauth-client-metadata.json"}))';
 	const passkeyPage = '(http.request.method in {"GET" "HEAD" "POST"} and http.request.uri.path in {"/passkey" "/passkey/begin" "/passkey/finish"})';
 	assert.equal(invalid.expression.slice(0, invalid.expression.indexOf(tail)), `(http.host eq "chat.example.test" or ${preview}) and not ((http.host eq "chat.example.test" and (${writes})) or (${preview} and ${oauth}) or ${passkeyPage})`);
 	assert.ok(invalid.expression.endsWith(plain.custom.rules[0].expression.slice(plain.custom.rules[0].expression.indexOf(tail))));

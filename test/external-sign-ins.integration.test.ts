@@ -115,6 +115,8 @@ it('signs in with Ethereum: a new account named on the page, then the same accou
 	expect(html).toContain('<button type="button" data-ethereum>');
 	expect(html).toContain('Continue with Ethereum</button>');
 	expect(html).not.toContain('<button type="button" data-bluesky>');
+	// Without AUTH_BLUESKY, no client metadata either.
+	expect((await fetchEntry(new Request(`${ORIGIN}/oauth-client-metadata.json`, { headers: { 'CF-Connecting-IP': ip() } }), { ...withSwitches(), AUTH_BLUESKY: 'false' } as unknown as Env)).status).toBe(404);
 
 	const account = wallet();
 	const first = await signInWithEthereum(app, account);
@@ -397,9 +399,16 @@ it('signs in with Bluesky through the account\'s own sign-in server, suggesting 
 		}
 		throw new Error(`unexpected request to ${url}`);
 	});
-	const metadata = await (await page('/oauth/bluesky/client-metadata.json')).json();
+	const served = await page('/oauth-client-metadata.json');
+	// At the conventional path, which Bluesky's page names by the host alone; the old path is gone.
+	expect(served.headers.get('Access-Control-Allow-Origin')).toBe('*');
+	expect((await page('/oauth/bluesky/client-metadata.json')).status).toBe(404);
+	const metadataAt = (method: string) => fetchEntry(new Request(`${ORIGIN}/oauth-client-metadata.json`, { method, headers: { 'CF-Connecting-IP': ip() } }), withSwitches());
+	expect((await metadataAt('HEAD')).status).toBe(200);
+	expect((await metadataAt('POST')).status).toBe(405);
+	const metadata = await served.json();
 	expect(metadata).toMatchObject({
-		client_id: `${ORIGIN}/oauth/bluesky/client-metadata.json`, redirect_uris: [`${ORIGIN}/oauth/bluesky/callback`], scope: 'atproto',
+		client_id: `${ORIGIN}/oauth-client-metadata.json`, redirect_uris: [`${ORIGIN}/oauth/bluesky/callback`], scope: 'atproto',
 		token_endpoint_auth_method: 'none', dpop_bound_access_tokens: true, application_type: 'web',
 	});
 
@@ -408,10 +417,10 @@ it('signs in with Bluesky through the account\'s own sign-in server, suggesting 
 	expect((await pagePost('/oauth/bluesky/begin', { query: app.query(), handle: 'not a handle' })).body.error).toBe("That isn't a handle. Enter one such as alice.bsky.social.");
 	const begun = await pagePost('/oauth/bluesky/begin', { query: app.query(), handle: '@Alice.bsky.social' });
 	expect(begun.status).toBe(200);
-	expect(begun.body.redirect).toBe('https://auth.example.com/oauth/authorize?client_id=https%3A%2F%2Flocalhost%2Foauth%2Fbluesky%2Fclient-metadata.json&request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Areq-1');
+	expect(begun.body.redirect).toBe('https://auth.example.com/oauth/authorize?client_id=https%3A%2F%2Flocalhost%2Foauth-client-metadata.json&request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Areq-1');
 	expect(pushed.proofs.map((proof) => jwt(proof).nonce)).toEqual([undefined, 'n1']);
 	expect(Object.fromEntries(pushed.form!)).toMatchObject({
-		client_id: `${ORIGIN}/oauth/bluesky/client-metadata.json`, redirect_uri: `${ORIGIN}/oauth/bluesky/callback`, scope: 'atproto',
+		client_id: `${ORIGIN}/oauth-client-metadata.json`, redirect_uri: `${ORIGIN}/oauth/bluesky/callback`, scope: 'atproto',
 		response_type: 'code', code_challenge_method: 'S256', login_hint: 'alice.bsky.social',
 	});
 	const state = pushed.form!.get('state')!;
