@@ -20,6 +20,17 @@ import type { MessageSnapshot, PendingHistory, RoomRecord, StoreHistoryQuery, St
 import type { Sql, StoreCore } from "./core";
 import type { AdmissionModule } from "./admission";
 
+/**
+ * The room a room record in another room's log is about: a thread's move,
+ * whose record is logged in the thread and in its previous and new parent
+ * (§4.3.1). Undefined for any other row, which is its own room's.
+ */
+function copiedRoom(row: Pick<RawRecordRow, "room_id" | "kind" | "record_json">): string | undefined {
+  if (row.kind !== "room") return undefined;
+  const roomId = parseJson<{ room_id?: unknown }>(row.record_json, {}).room_id;
+  return typeof roomId === "string" && roomId !== row.room_id ? roomId : undefined;
+}
+
 /** History over the store's core: history pages (the Messages part's), the head and state the history chain runs over, and the History part's bookkeeping. */
 export class HistoryModule {
   constructor(private readonly core: StoreCore, private readonly admission: AdmissionModule) {
@@ -693,12 +704,37 @@ export class HistoryModule {
       };
       return { below, assemble: (rows) => {
         for (const row of rows) take(row);
-        return assemble();
+        // Called once the tiers answered, outside this reservation: whether the
+        // rooms of records copied from another room still exist is read in one of its own.
+        const copied = copiedRooms();
+        if (!copied.length) return assemble(() => true);
+        return this.core.reserved("historyRooms", { reads: 8 + 4 * copied.length }, false, query.now ?? this.core.clock.now(), (rooms) => {
+          const kept = new Set(copied.filter((roomId) => rooms.roomRow(roomId) !== null));
+          return assemble((roomId) => kept.has(roomId));
+        });
       } };
     }
-    return assemble();
-    function assemble(): StoreHistoryResult {
-      const rows = [...byLogId.values()].sort(order).slice(0, limit + 1);
+    return assemble((roomId) => sql.roomRow(roomId) !== null);
+    /**
+     * The rooms of the room records in the window that are another room's:
+     * a thread's move, logged in its previous and new parent too (§4.3.1).
+     */
+    function copiedRooms(): string[] {
+      const rooms = new Set<string>();
+      for (const row of byLogId.values()) {
+        const roomId = copiedRoom(row);
+        if (roomId !== undefined) rooms.add(roomId);
+      }
+      return [...rooms];
+    }
+    function assemble(exists: (roomId: string) => boolean): StoreHistoryResult {
+      // A deleted room's room records leave every log (§4.3.1): a thread
+      // removed when emptied (removeEmptyThread) would otherwise come back
+      // from its parents' logs, where its moves are logged too.
+      const rows = [...byLogId.values()].filter((row) => {
+        const roomId = copiedRoom(row);
+        return roomId === undefined || exists(roomId);
+      }).sort(order).slice(0, limit + 1);
       if (rows.length === 0) return empty();
       const roomFields = new Map(sources.map((room) => [room.room_id, { latest_log_id: idString(room.latest_log_id), history_log_id: roomHistoryLogId(room, floor) }]));
       // The runtime wraps this result in a reply.  Reserve a fixed
@@ -716,8 +752,10 @@ export class HistoryModule {
       const selected: Array<{ logId: number; kind: string; value: Record<string, unknown> }> = [];
       for (const row of rows.slice(0, limit + 1)) {
         const value = parseJson<Record<string, unknown>>(row.record_json);
-        // Room records carry this client's delivery fields, as `room_list` and `room_update` records do.
-        if (row.kind === "room") Object.assign(value, roomFields.get(row.room_id));
+        // Room records carry this client's delivery fields, as `room_list` and
+        // `room_update` records do: their own room's, when it is one of the
+        // page's (a move's record in a parent's log names the thread).
+        if (row.kind === "room") Object.assign(value, roomFields.get(typeof value.room_id === "string" ? value.room_id : row.room_id));
         // A stored terminal's output is put back before the page is sent.
         const entryBytes = utf8Bytes(JSON.stringify(value)) + terminalOutputBytes(value);
         if (entryBytes + bytes + responseOverhead + 1 > maxBytes) {

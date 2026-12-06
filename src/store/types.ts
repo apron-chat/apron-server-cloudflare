@@ -322,6 +322,8 @@ export interface StoreMutationResult {
   created?: boolean;
   /** The creator's logged membership, for a registered creator (§4.2.4). */
   membership?: Broadcast;
+  /** For `room_set` that moved a thread (§4.2.4): its previous parent, whose members get the move too. */
+  movedFrom?: string;
   /** An accepted retry: the original result, with no new records. */
   deduplicated?: boolean;
   /** For `me`: the user's `ext` after the write, and the keys it changed (§4.13). */
