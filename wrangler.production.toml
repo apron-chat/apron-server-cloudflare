@@ -53,8 +53,15 @@ RP_ID = "server.apron.chat"
 LEGACY_RP_ID = "apron.chat"
 RP_ORIGINS = "https://web.apron.chat"
 ALLOWED_ORIGINS = "*"
-# For Ethereum sign-in (SIWE_SIGN_IN, off here): ENS names and contract
-# wallets, through a public mainnet JSON-RPC endpoint without a key.
+# External sign-in (§4.12): the passkey page's /oauth/authorize for clients
+# that implement `external`, with Ethereum and Bluesky beside the passkey.
+# Each is its own switch, and SIWE_SIGN_IN and BLUESKY_SIGN_IN need
+# EXTERNAL_SIGN_IN (docs/configuration.md).
+EXTERNAL_SIGN_IN = "true"
+SIWE_SIGN_IN = "true"
+BLUESKY_SIGN_IN = "true"
+# For Ethereum sign-in: ENS names and smart accounts, through a public
+# mainnet JSON-RPC endpoint without a key.
 ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
 
 # ---- Server identity ----
@@ -225,8 +232,7 @@ RP_ID = "previews.apron.chat"
 RP_ORIGINS = "https://previews.apron.chat"
 ALLOWED_ORIGINS = "*"
 SIGNAL_UNKNOWN_PASSKEYS = "false"
-# Off in production; on here so Previews exercise external sign-in too,
-# with Ethereum and Bluesky.
+# As in production.
 EXTERNAL_SIGN_IN = "true"
 SIWE_SIGN_IN = "true"
 BLUESKY_SIGN_IN = "true"

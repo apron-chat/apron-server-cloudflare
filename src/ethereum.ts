@@ -12,8 +12,8 @@
  * (outbound.ts). Pure helpers and bounded requests only: what is kept, and
  * when, is the Durable Object's (index.ts, "Sign-in pages").
  */
-import { createPublicClient, custom, getAddress, hashMessage, isAddress, type Hex, type PublicClient } from "viem";
-import { verifyHash } from "viem/actions";
+import { createClient, custom, getAddress, hashMessage, isAddress, type Client, type CustomTransport, type Hex } from "viem";
+import { getEnsName, verifyHash } from "viem/actions";
 import { mainnet } from "viem/chains";
 import { normalize } from "viem/ens";
 import { createSiweMessage, parseSiweMessage, validateSiweMessage } from "viem/siwe";
@@ -31,6 +31,9 @@ const MAX_ENS_NAME_CHARS = 255;
 const REQUEST_TIMEOUT_MS = 5_000;
 /** The most of an answer read: RPC results and gateway answers here are small. */
 const MAX_RESPONSE_BYTES = 64 * 1024;
+
+/** A viem client for Ethereum mainnet (`ethereumClient`). */
+export type EthereumClient = Client<CustomTransport, typeof mainnet>;
 
 export interface SiweFields {
 	/** The server's host, as RFC 3986 authority: what the wallet checks against the page's origin. */
@@ -86,7 +89,7 @@ export function wellFormedSignature(signature: unknown): signature is Hex {
  * within 5 seconds and 64 KB. Without `rpcUrl`, every request fails, so only
  * what needs none works: a key's signature.
  */
-export function ethereumClient(rpcUrl: string | undefined, fetcher: Fetcher): PublicClient {
+export function ethereumClient(rpcUrl: string | undefined, fetcher: Fetcher): EthereumClient {
 	const transport = custom({
 		async request({ method, params }: { method: string; params?: unknown }) {
 			if (!rpcUrl) throw new Error("No Ethereum JSON-RPC endpoint is configured");
@@ -105,7 +108,8 @@ export function ethereumClient(rpcUrl: string | undefined, fetcher: Fetcher): Pu
 			return answer.result;
 		},
 	}, { retryCount: 0 });
-	return createPublicClient({
+	// A bare client, with each action imported on its own (`viem/actions`): a public client would bring every action into the bundle.
+	return createClient({
 		chain: mainnet, transport, batch: { multicall: false },
 		ccipRead: {
 			async request({ data, sender, urls }) {
@@ -124,7 +128,7 @@ export function ethereumClient(rpcUrl: string | undefined, fetcher: Fetcher): Pu
 				throw new Error("No ENS gateway answered");
 			},
 		},
-	}) as PublicClient;
+	});
 }
 
 /**
@@ -134,7 +138,7 @@ export function ethereumClient(rpcUrl: string | undefined, fetcher: Fetcher): Pu
  * smart account's, asked of the chain through `client` (EIP-1271, ERC-6492).
  * Never another chain's smart accounts, which mainnet can't vouch for.
  */
-export async function siweSignatureValid(client: PublicClient, input: { message: string; signature: Hex; address: string; domain: string; nonce: string; chainId: number }): Promise<boolean> {
+export async function siweSignatureValid(client: EthereumClient, input: { message: string; signature: Hex; address: string; domain: string; nonce: string; chainId: number }): Promise<boolean> {
 	const address = getAddress(input.address.toLowerCase());
 	if (!validateSiweMessage({ message: parseSiweMessage(input.message), address, domain: input.domain, nonce: input.nonce })) return false;
 	const hash = hashMessage(input.message);
@@ -151,9 +155,9 @@ export async function siweSignatureValid(client: PublicClient, input: { message:
  * only where it resolves back to the address, if it is already normalized
  * (ENSIP-15), as a name shown to people should be; else undefined.
  */
-export async function ensName(client: PublicClient, address: string): Promise<string | undefined> {
+export async function ensName(client: EthereumClient, address: string): Promise<string | undefined> {
 	try {
-		const name = await client.getEnsName({ address: getAddress(address.toLowerCase()) });
+		const name = await getEnsName(client, { address: getAddress(address.toLowerCase()) });
 		if (!name || name.length > MAX_ENS_NAME_CHARS || normalize(name) !== name) return undefined;
 		return name;
 	} catch {
