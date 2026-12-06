@@ -198,7 +198,7 @@ it('a mirror writes no user the owner says it relays from this server: its own u
 	});
 });
 
-it('a mirror maps mentions both ways, through the users\' IDs on the owner', async () => {
+it('a mirror maps mentions both ways, through the users\' IDs on the owner, and never the text', async () => {
 	await mirrorOf('mirror-mention', async (mirror, store, state) => {
 		for (const [id, name] of [['bob', 'Bob'], ['dave', 'Dave']]) addUser(state, id, name);
 		// The owner knows Bob, from an earlier me; Dave has not written there yet.
@@ -207,20 +207,22 @@ it('a mirror maps mentions both ways, through the users\' IDs on the owner', asy
 		const fetched = vi.spyOn(globalThis, 'fetch');
 		try {
 			const params = await mirror.mapOut(OWNER, { id: 'x', method: 'message', params: { room_id: 'general', body: { text: '@bob @dave @carol@a.example see apron:?room=general', mentions: ['bob', 'dave', 'carol@a.example'] } } }, 'ops', 'bob');
+			// The text goes as Bob wrote it, references read relative to this server; only `mentions` is mapped.
 			expect(params.body).toEqual({
-				text: '@bob@demo.test @dave@demo.test @carol see apron:?server=wss://demo.test/ws&room=general',
+				text: '@bob @dave @carol@a.example see apron:?room=general',
 				mentions: ['bob@demo.test', 'dave@demo.test', 'carol'],
 			});
 			// Nothing was sent: no connection, and no me for Dave.
 			expect(fetched).not.toHaveBeenCalled();
 		} finally { vi.restoreAllMocks(); }
-		// Inbound: the owner's IDs as this server knows them, an unknown one by its form.
+		// Inbound: the owner's IDs as this server knows them, an unknown one by its form; the text as Carol wrote it, relative to the owner.
+		const text = '@bob@demo.test @carol @quinn @zed@c.example, see [ops](https://link.apron.chat/#room=ops) and `@carol`';
 		await mirror.apply(OWNER, { method: 'message', params: {
 			message_id: 'c2', log_id: '3002', room_id: 'ops', from: { user_id: 'carol', name: 'Carol' },
-			body: { text: '@bob@demo.test @carol @quinn @zed@c.example', mentions: ['bob@demo.test', 'carol', 'quinn', 'zed@c.example'] },
+			body: { text, format: 'markdown', mentions: ['bob@demo.test', 'carol', 'quinn', 'zed@c.example'] },
 		} });
 		const copy = snapshotOf(state, store.remote!.copyOf(OWNER, 'c2')!.messageId)!;
-		expect(copy.body).toMatchObject({ text: '@bob @carol@a.example @quinn@a.example @zed@c.example', mentions: ['bob', 'carol@a.example', 'quinn@a.example', 'zed@c.example'] });
+		expect(copy.body).toMatchObject({ text, format: 'markdown', mentions: ['bob', 'carol@a.example', 'quinn@a.example', 'zed@c.example'] });
 	});
 });
 

@@ -32,7 +32,6 @@ import {
 	remoteUserIdCandidate, requestId, sameAddress, wakeKey, wakeOrigin,
 } from "./address";
 import { LinkConnection, remoteReason, type ReplyFrame } from "./link-connection";
-import { addServerToLinks, rewriteMentions } from "./text";
 
 /** A connection as index.ts holds it: enough to act for its user. */
 export interface FederationClient {
@@ -1205,7 +1204,12 @@ export class Federation {
 
 	// ─────────────────────────── mirror: copies ───────────────────────────
 
-	/** The owner's body as this server shows it: IDs mapped, links given the owner's server, embeds as their links. */
+	/**
+	 * The owner's body as this server shows it: its `mentions` mapped to this
+	 * server's IDs, and its text as its author wrote it (the extension's
+	 * clients read references in it relative to the author's server), with
+	 * a line for each embed, which is not copied.
+	 */
 	private async mapIn(server: string, body: Record<string, unknown> | undefined): Promise<Record<string, unknown>> {
 		const source = body ?? {};
 		const markdown = source.format === "markdown";
@@ -1214,7 +1218,7 @@ export class Federation {
 			if (typeof id !== "string" || id.startsWith("~") || ids.has(id)) continue;
 			ids.set(id, this.localIdOf(server, id));
 		}
-		let text = typeof source.text === "string" ? addServerToLinks(rewriteMentions(source.text, ids, markdown), server, markdown) : "";
+		let text = typeof source.text === "string" ? source.text : "";
 		// The owner's embeds load from its own origins, and are not copied: each is a line with its link.
 		for (const embed of Array.isArray(source.embeds) ? source.embeds as Array<Record<string, unknown>> : []) text = `${text.replace(/\n+$/, "")}\n${embedLine(embed)}`.replace(/^\n+/, "");
 		return { text: text || "(attachment)", format: markdown ? "markdown" : "plain", ...(ids.size ? { mentions: [...new Set(ids.values())] } : {}) };
@@ -1481,7 +1485,7 @@ export class Federation {
 		return { name: ERROR_NAMES[error.code] ?? "internal_error", message: (error.message ?? "refused by the owner").slice(0, 200), ...(error.data ? { data: error.data } : {}) };
 	}
 
-	/** A local request's params with its IDs mapped to the owner's: rooms, messages (from the copies), users. */
+	/** A local request's params with its IDs mapped to the owner's: rooms, messages (from the copies), users; never its text. */
 	private async mapOut(server: string, request: RequestFrame, ownerRoom: string, userId: string): Promise<Record<string, unknown>> {
 		const params = request.params;
 		const ext = { remote: { user_id: userId } };
@@ -1512,14 +1516,14 @@ export class Federation {
 		if (replyOriginal) out.reply_to = { message_id: replyOriginal };
 		const body = params.body as Record<string, unknown> | undefined;
 		if (body && typeof body === "object") {
-			const markdown = body.format === "markdown";
 			const ids = new Map<string, string>();
 			for (const id of Array.isArray(body.mentions) ? body.mentions : []) {
 				if (typeof id !== "string" || ids.has(id)) continue;
 				ids.set(id, await this.ownerIdOf(server, id));
 			}
+			// The text goes as its author wrote it: only the IDs of `mentions` are mapped.
 			out.body = {
-				...(typeof body.text === "string" ? { text: addServerToLinks(rewriteMentions(body.text, ids, markdown), this.host.self, markdown) } : {}),
+				...(typeof body.text === "string" ? { text: body.text } : {}),
 				...(body.format !== undefined ? { format: body.format } : {}),
 				...(ids.size ? { mentions: [...new Set(ids.values())] } : {}),
 			};
