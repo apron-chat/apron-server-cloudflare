@@ -24,7 +24,18 @@ export interface StoredCredential {
 	 * they treat a passkey, but never offered to, or matched by, WebAuthn.
 	 */
 	external?: ExternalKind;
+	/**
+	 * An Ethereum sign-in's: what vouched for the signature that linked it,
+	 * the address's own key (`key`) or the chain, through AUTH_SIWE_ETH_RPC_URL,
+	 * for a smart account (`contract`). One linked by its key never takes
+	 * the chain's word again, so the RPC endpoint can't sign in to it.
+	 * Unset is `key`.
+	 */
+	signer?: EthereumSigner;
 }
+
+/** What vouched for a Sign-In with Ethereum signature: the address's key, or the chain for a smart account (StoredCredential.signer). */
+export type EthereumSigner = "key" | "contract";
 
 /** The sign-ins the `/oauth/authorize` page offers besides passkeys: Sign-In with Ethereum, and an AT Protocol (Bluesky) account. */
 export type ExternalKind = "ethereum" | "bluesky";

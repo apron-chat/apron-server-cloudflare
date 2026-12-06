@@ -261,6 +261,8 @@ export interface Credentials {
   signIns(userId: string, now?: number): Array<{ credentialId: string; createdMs: number; usedMs: number }>;
   /** The account an external sign-in belongs to, by its credential ID (externalCredentialId), or null. */
   externalOwner(credentialId: string): string | null;
+  /** An external sign-in by its credential ID, with what linked it (StoredCredential.signer), or null: one read, as externalOwner's. */
+  externalSignIn(credentialId: string): StoredCredential | null;
   /**
    * Removes one of the ways an identity signs in (a passkey or an external
    * sign-in), for `/logins remove`. Not the last one, which would leave the

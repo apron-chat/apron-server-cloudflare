@@ -134,10 +134,11 @@ import {
 	WAKE_SCOPES,
 	externalCredentialId,
 	externalSubject,
+	type EthereumSigner,
 	type ExternalKind,
 } from "./domain";
 import {
-	checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, SIWE_TTL_MS, siweMessage, siweSignatureValid, toHex,
+	checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, SIWE_TTL_MS, siweMessage, siweSigner, toHex,
 	wellFormedSignature,
 } from "./ethereum";
 import {
@@ -1180,10 +1181,17 @@ interface StoredSignInCode extends AuthorizationRequest {
 	 * Protocol DID it verified, which signs in to `userId` (`login`), is
 	 * added to it (`adds`), or creates it (`register`, named on the page).
 	 */
-	external?: { kind: ExternalKind; subject: string };
+	external?: ExternalSignIn;
 	/** A new account whose name the person chose on the page: the redeeming `auth`'s `name` does not replace it. */
 	named?: boolean;
 	expiresMs: number;
+}
+
+/** An external sign-in the page verified: its kind, the address or DID, and for Ethereum what vouched for it (StoredCredential.signer). */
+interface ExternalSignIn {
+	kind: ExternalKind;
+	subject: string;
+	signer?: EthereumSigner;
 }
 
 /** Where `/oauth/authorize` was opened, for its other sign-ins: the client's request, the page's query, and an addition's account. */
@@ -1227,6 +1235,7 @@ interface StoredNewAccount extends StoredAuthorizeContext {
 	v: 1;
 	kind: ExternalKind;
 	subject: string;
+	signer?: EthereumSigner;
 	/** The `user_id` the sign-in's own name makes (externalUserId): its Bluesky handle or ENS name. */
 	userId?: string;
 	expiresMs: number;
@@ -5166,7 +5175,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * as a credential (StoredCredential.external), with a WebAuthn user handle
 	 * for its sessions as a passkey account has.
 	 */
-	private async redeemExternalCode(code: StoredSignInCode, external: { kind: ExternalKind; subject: string }, repository: CredentialRepository, ipKey: string): Promise<{ identity: { user_id: string; name?: string } }> {
+	private async redeemExternalCode(code: StoredSignInCode, external: ExternalSignIn, repository: CredentialRepository, ipKey: string): Promise<{ identity: { user_id: string; name?: string } }> {
 		const credentialId = externalCredentialId(external.kind, external.subject);
 		if (code.action === "login") {
 			const gone = { name: "denied", message: "This sign-in is no longer on the account" } satisfies ProtocolError;
@@ -5177,7 +5186,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.store.credentials.updateCounter(credentialId, 0);
 			return { identity };
 		}
-		const credential: StoredCredential = { credentialId, userId: code.userId, publicKey: "", counter: 0, external: external.kind };
+		const credential: StoredCredential = { credentialId, userId: code.userId, publicKey: "", counter: 0, external: external.kind, ...(external.signer ? { signer: external.signer } : {}) };
 		if (code.adds) {
 			const handle = this.store.accounts.get(code.userId)?.userHandle || this.store.credentials.ensureHandle(code.userId, bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16))), nowMs());
 			if (!handle) throw { name: "denied", message: "Your account changed; reconnect and try again" } satisfies ProtocolError;
@@ -5712,8 +5721,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * server's name limits. A sign-in that belongs to another account is never
 	 * added to this one.
 	 */
-	private async externalSignedIn(context: StoredAuthorizeContext, who: { kind: ExternalKind; subject: string; label: string; suggest: () => Promise<string | undefined>; from: string }, origin: string): Promise<Record<string, unknown>> {
-		const external = { kind: who.kind, subject: who.subject };
+	private async externalSignedIn(context: StoredAuthorizeContext, who: ExternalSignIn & { label: string; suggest: () => Promise<string | undefined>; from: string }, origin: string): Promise<Record<string, unknown>> {
+		const external: ExternalSignIn = { kind: who.kind, subject: who.subject, ...(who.signer ? { signer: who.signer } : {}) };
 		const owner = this.store.credentials.externalOwner(externalCredentialId(who.kind, who.subject));
 		const fields = { v: 1 as const, page: "authorize" as const, ...context.request, external };
 		const what = who.kind === "ethereum" ? "Ethereum account" : "Bluesky account";
@@ -5740,7 +5749,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const preferred = externalUserId(found);
 		const userId = preferred && !this.store.accounts.idTaken(preferred) ? preferred : undefined;
 		await this.putSignInRecord(NEW_ACCOUNT_KEY_PREFIX + await sha256Hex(ticket), {
-			v: 1, ...context, kind: who.kind, subject: who.subject, ...(userId ? { userId } : {}), expiresMs: nowMs() + NEW_ACCOUNT_TTL_MS,
+			v: 1, ...context, kind: who.kind, subject: who.subject, ...(who.signer ? { signer: who.signer } : {}), ...(userId ? { userId } : {}), expiresMs: nowMs() + NEW_ACCOUNT_TTL_MS,
 		} satisfies StoredNewAccount);
 		await this.rescheduleAlarm();
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
@@ -5760,6 +5769,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const record = await this.takeSignInRecord<StoredNewAccount>(NEW_ACCOUNT_KEY_PREFIX + await sha256Hex(ticket));
 		if (record?.v !== 1 || !(record.expiresMs > nowMs()) || record.request.resource !== origin) return pageJson(400, { error: "This sign-in expired. Start again from the app." });
 		const credentialId = externalCredentialId(record.kind, record.subject);
+		const signer = record.signer ? { signer: record.signer } : {};
 		if (this.store.credentials.externalOwner(credentialId)) return pageJson(400, { error: "An account was made for this sign-in meanwhile. Start again from the app to sign in to it." });
 		// The sign-in's own name where it made one and it is still free, else one from the name chosen here.
 		const taken = (candidate: string) => this.store.accounts.idTaken(candidate);
@@ -5767,8 +5777,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const userHandle = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)));
 		const redirect = await this.issuePageCode({
 			v: 1, page: "authorize", ...record.request, action: "register", userId,
-			register: { name, userHandle, credential: { credentialId, userId, publicKey: "", counter: 0, external: record.kind } },
-			external: { kind: record.kind, subject: record.subject }, named: true,
+			register: { name, userHandle, credential: { credentialId, userId, publicKey: "", counter: 0, external: record.kind, ...signer } },
+			external: { kind: record.kind, subject: record.subject, ...signer }, named: true,
 		}, origin);
 		await this.rescheduleAlarm();
 		return pageJson(200, { redirect });
@@ -5817,10 +5827,15 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const record = await this.takeSignInRecord<StoredEthereumSignIn>(ETHEREUM_KEY_PREFIX + await sha256Hex(challengeId));
 		if (record?.v !== 1 || !(record.expiresMs > now) || record.request.resource !== origin) return pageJson(400, { error: "This sign-in expired. Try again." });
 		const client = ethereumClient(this.config.ethRpcUrl, this.outboundFetch);
-		const valid = await siweSignatureValid(client, { message: record.message, signature, address: record.address, domain: new URL(origin).host, nonce: record.nonce, chainId: record.chainId });
-		if (!valid) return pageJson(400, { error: "That signature isn't from the address the wallet shared. Try again." });
+		const signer = await siweSigner(client, { message: record.message, signature, address: record.address, domain: new URL(origin).host, nonce: record.nonce, chainId: record.chainId });
+		if (!signer) return pageJson(400, { error: "That signature isn't from the address the wallet shared. Try again." });
+		// An address linked by its key never takes the chain's (the RPC endpoint's) word for a signature again.
+		const linked = this.store.credentials.externalSignIn(externalCredentialId("ethereum", record.address));
+		if (linked && signer === "contract" && linked.signer !== "contract") {
+			return pageJson(400, { error: "This address signs in here with its own key. Sign the message with the wallet that holds it." });
+		}
 		return pageJson(200, await this.externalSignedIn(record, {
-			kind: "ethereum", subject: record.address, label: shortAddress(record.address), from: "your ENS name",
+			kind: "ethereum", subject: record.address, signer, label: shortAddress(record.address), from: "your ENS name",
 			suggest: async () => this.config.ethRpcUrl ? await ensName(client, record.address) : undefined,
 		}, origin));
 	}

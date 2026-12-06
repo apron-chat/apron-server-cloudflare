@@ -3116,9 +3116,14 @@ export class SqliteStore {
 
   /** The account an external sign-in belongs to, by its credential ID (externalCredentialId), or null. */
   externalOwner(credentialId: string): string | null {
+    return this.externalSignIn(credentialId)?.userId ?? null;
+  }
+
+  /** An external sign-in by its credential ID (externalCredentialId), with what linked it (StoredCredential.signer), or null. */
+  externalSignIn(credentialId: string): StoredCredential | null {
     this.ensureReady();
     if (!isExternalCredentialId(credentialId)) return null;
-    return this.reserved("externalOwner", { reads: 8 }, false, this.clock.now(), () => this.credentialValue(credentialId)?.userId ?? null);
+    return this.reserved("externalOwner", { reads: 8 }, false, this.clock.now(), () => this.credentialValue(credentialId));
   }
 
   private credentialValue(credentialId: string): StoredCredential | null {
@@ -3138,6 +3143,7 @@ export class SqliteStore {
       ...(typeof metadata.deviceType === "string" ? { deviceType: metadata.deviceType } : {}),
       ...(typeof metadata.backedUp === "boolean" ? { backedUp: metadata.backedUp } : {}),
       ...(metadata.external === "ethereum" || metadata.external === "bluesky" ? { external: metadata.external } : {}),
+      ...(metadata.signer === "key" || metadata.signer === "contract" ? { signer: metadata.signer } : {}),
     };
   }
 
@@ -5779,9 +5785,9 @@ function removedAtKey(position: number, userId: string): string {
   return `${META_REMOVED_AT_PREFIX}${String(position).padStart(16, "0")}:${userId}`;
 }
 
-/** A credential's stored metadata (`public_key_json`): a passkey's public key and what WebAuthn told of it, or an external sign-in's kind. */
+/** A credential's stored metadata (`public_key_json`): a passkey's public key and what WebAuthn told of it, or an external sign-in's kind (and an Ethereum one's signer). */
 function credentialMetadata(credential: StoredCredential): string {
-  if (credential.external) return JSON.stringify({ publicKey: "", external: credential.external });
+  if (credential.external) return JSON.stringify({ publicKey: "", external: credential.external, ...(credential.signer ? { signer: credential.signer } : {}) });
   return JSON.stringify({
     publicKey: credential.publicKey,
     ...(credential.transports ? { transports: credential.transports } : {}),

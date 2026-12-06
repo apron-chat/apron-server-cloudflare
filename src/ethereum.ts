@@ -12,11 +12,12 @@
  * (outbound.ts). Pure helpers and bounded requests only: what is kept, and
  * when, is the Durable Object's (index.ts, "Sign-in pages").
  */
-import { createClient, custom, getAddress, hashMessage, isAddress, type Client, type CustomTransport, type Hex } from "viem";
+import { createClient, custom, getAddress, hashMessage, isAddress, isAddressEqual, recoverAddress, type Client, type CustomTransport, type Hex } from "viem";
 import { getEnsName, verifyHash } from "viem/actions";
 import { mainnet } from "viem/chains";
 import { normalize } from "viem/ens";
 import { createSiweMessage, parseSiweMessage, validateSiweMessage } from "viem/siwe";
+import type { EthereumSigner } from "./domain";
 import { boundedText, publicHttpsUrl, type Fetcher } from "./outbound";
 
 /** How long the page has to get the message signed, from its begin: a wallet may ask to unlock first. */
@@ -146,21 +147,27 @@ export function ethereumClient(rpcUrl: string | undefined, fetcher: Fetcher): Et
 }
 
 /**
- * Whether `signature` is `address`'s over `message`, the SIWE message this
- * server made for that address, for `domain` (the server's host) and with
- * `nonce`, before its expiry: a key's, checked here; else, on chain 1, a
- * smart account's, asked of the chain through `client` (EIP-1271, ERC-6492).
- * Never another chain's smart accounts, which mainnet can't vouch for.
+ * Who vouches that `signature` is `address`'s over `message`, the SIWE
+ * message this server made for that address, for `domain` (the server's
+ * host) and with `nonce`, before its expiry: `key`, the address's key,
+ * checked here with no request; else `contract`, on chain 1 only, a smart
+ * account, asked of the chain through `client` (EIP-1271, ERC-6492), whose
+ * word is the RPC endpoint's; else undefined. Never another chain's smart
+ * accounts, which mainnet can't vouch for. The caller decides whether the
+ * chain's word is enough (StoredCredential.signer).
  */
-export async function siweSignatureValid(client: EthereumClient, input: { message: string; signature: Hex; address: string; domain: string; nonce: string; chainId: number }): Promise<boolean> {
+export async function siweSigner(client: EthereumClient, input: { message: string; signature: Hex; address: string; domain: string; nonce: string; chainId: number }): Promise<EthereumSigner | undefined> {
 	const address = getAddress(input.address.toLowerCase());
-	if (!validateSiweMessage({ message: parseSiweMessage(input.message), address, domain: input.domain, nonce: input.nonce })) return false;
+	if (!validateSiweMessage({ message: parseSiweMessage(input.message), address, domain: input.domain, nonce: input.nonce })) return undefined;
 	const hash = hashMessage(input.message);
 	try {
-		// `eoa`: the key's signature first, with no request; then the chain, unless it isn't mainnet.
-		return await verifyHash(input.chainId === 1 ? client : ethereumClient(undefined, () => Promise.reject(new Error("offline"))), { address, hash, signature: input.signature, mode: "eoa" });
+		if (isAddressEqual(await recoverAddress({ hash, signature: input.signature }), address)) return "key";
+	} catch { /* not a key's signature: a smart account's may be any length */ }
+	if (input.chainId !== 1) return undefined;
+	try {
+		return await verifyHash(client, { address, hash, signature: input.signature }) ? "contract" : undefined;
 	} catch {
-		return false;
+		return undefined;
 	}
 }
 

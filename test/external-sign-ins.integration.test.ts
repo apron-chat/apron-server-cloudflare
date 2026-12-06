@@ -265,6 +265,48 @@ it('signs in a smart account on chain 1, which the chain vouches for (ERC-6492),
 	expect(rpc.calls.length).toBe(calls);
 });
 
+it("never takes the chain's word for an address linked by its key, so the RPC endpoint can't sign in to it; a smart account's, linked by the chain, still signs in", async () => {
+	// An endpoint that vouches for any signature, as a compromised one could; ENS has no names.
+	const rpc = rpcEndpoint((to) => to === undefined ? `0x${'1'.padStart(64, '0')}` : Response.json({ jsonrpc: '2.0', id: 1, error: { code: 3, message: 'execution reverted', data: '0xef9c03ce' } }));
+	await configure({ siweSignIn: true, ethRpcUrl: 'https://rpc.example.com/v1' }, rpc.outbound);
+	const signUp = async (app: Client, made: { body: Record<string, any> }, name: string) => {
+		const created = await pagePost('/oauth/create', { ticket: made.body.create.ticket, name });
+		const { peer, result } = await redeemOnNewConnection(app, app.code(created.body.redirect));
+		peer.close();
+		return result.you.user_id as string;
+	};
+	const finish = async (app: Client, address: string, sign: (message: string) => Promise<string>) => {
+		const begun = await pagePost('/oauth/ethereum/begin', { query: app.query(), address, chain_id: '0x1' });
+		return pagePost('/oauth/ethereum/finish', { challenge_id: begun.body.challenge_id, signature: await sign(begun.body.message) });
+	};
+
+	// Linked by its key: another key's signature, which the endpoint vouches for, is refused before any code.
+	const owner = wallet();
+	const ownerApp = await client();
+	const userId = await signUp(ownerApp, await signInWithEthereum(ownerApp, owner), 'Ada');
+	const forger = wallet();
+	const calls = rpc.calls.length;
+	expect(await finish(await client(), owner.address, forger.sign)).toEqual({ status: 400, body: { error: 'This address signs in here with its own key. Sign the message with the wallet that holds it.' } });
+	expect(rpc.calls.length).toBe(calls + 1);
+	// Its own key still signs in.
+	const again = await client();
+	const back = await signInWithEthereum(again, owner);
+	const signedIn = await redeemOnNewConnection(again, again.code(back.body.redirect));
+	signedIn.peer.close();
+	expect(signedIn.result.you.user_id).toBe(userId);
+
+	// A smart account, which only the chain vouches for, signs in by the chain's word each time.
+	const smart = `0x${'5a'.repeat(20)}`;
+	const contractSignature = async () => `0x${'11'.repeat(97)}`;
+	const smartApp = await client();
+	const smartId = await signUp(smartApp, await finish(smartApp, smart, contractSignature), 'Safe');
+	const later = await client();
+	const smartBack = await finish(later, smart, contractSignature);
+	const smartIn = await redeemOnNewConnection(later, later.code(smartBack.body.redirect));
+	smartIn.peer.close();
+	expect(smartIn.result.you.user_id).toBe(smartId);
+});
+
 it('adds an Ethereum account to a signed-in account, and never another account\'s', async () => {
 	await configure({ siweSignIn: true });
 	// An account made with one address.
