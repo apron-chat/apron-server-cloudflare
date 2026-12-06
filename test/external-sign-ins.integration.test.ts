@@ -19,7 +19,7 @@ const stub = () => env.DEMO.getByName('public-demo-v1');
 const ip = () => `198.51.100.${nextIp++}`;
 const connect = () => open({ ip: ip(), origin: null, host: 'localhost' });
 
-type Switches = { siweSignIn?: boolean; blueskySignIn?: boolean; ethRpcUrl?: string };
+type Switches = { siweSignIn?: boolean; blueskySignIn?: boolean; ethRpcUrl?: string; passkeys?: boolean; passkeyPage?: boolean };
 type Outbound = (url: string, init?: RequestInit) => Promise<Response>;
 
 /** Turns `/oauth/authorize`'s sign-ins on in the object, with `outbound` for its requests to other hosts. */
@@ -35,7 +35,7 @@ async function configure(switches: Switches, outbound?: Outbound): Promise<void>
 afterEach(() => runInDurableObject(stub(), (instance) => {
 	const server = instance as unknown as { config: Record<string, unknown>; outboundFetch: Outbound };
 	const { ethRpcUrl: _, ...rest } = server.config;
-	server.config = { ...rest, externalSignIn: false, siweSignIn: false, blueskySignIn: false };
+	server.config = { ...rest, externalSignIn: false, siweSignIn: false, blueskySignIn: false, passkeys: true, passkeyPage: true };
 	server.outboundFetch = (url, init) => fetch(url, init);
 }));
 
@@ -456,4 +456,31 @@ it('lists its ways (ext:auth_external), and opens the page on the one a begin pr
 		expect(server.params.capabilities).not.toContain('ext:auth_external');
 		expect(server.params.ext.auth_external).toBeUndefined();
 	} finally { single.close(); }
+});
+
+it('without passkeys (AUTH_PASSKEY off), signs in only with the page\'s other ways, named by the one there is', async () => {
+	await configure({ passkeys: false, passkeyPage: false, blueskySignIn: true });
+	const peer = await connect();
+	try {
+		const { server } = await greeting(peer);
+		expect(server.params.auth).toEqual(['token', 'external', 'guest']);
+		expect(server.params.signup).toEqual(['token', 'external']);
+		// One way: no list of ways, but its name as external sign-in's label (§3.2).
+		expect(server.params.capabilities).not.toContain('ext:auth_external');
+		expect(server.params.labels).toEqual({ external: 'Bluesky' });
+		expect((await request(peer, 'pk', 'auth', { scheme: 'webauthn', action: 'login', step: 'begin' })).error).toMatchObject({ code: -32601 });
+	} finally { peer.close(); }
+
+	const noPasskeys = { ...env, AUTH_PASSKEY: 'false', AUTH_EXTERNAL: 'true', AUTH_BLUESKY: 'true' } as unknown as Env;
+	const get = (path: string) => fetchEntry(new Request(`${ORIGIN}${path}`, { headers: { 'CF-Connecting-IP': ip() } }), noPasskeys);
+	// The passkey page and its ceremony are gone; `/oauth/authorize` stays, with no passkey on it.
+	expect((await get('/passkey?action=login')).status).toBe(404);
+	expect((await fetchEntry(new Request(`${ORIGIN}/passkey/begin`, { method: 'POST', body: '{}', headers: { 'CF-Connecting-IP': ip(), Origin: ORIGIN } }), noPasskeys)).status).toBe(404);
+	const app = await client();
+	const html = await (await get(`/oauth/authorize?${app.query()}`)).text();
+	expect(html).not.toMatch(/<button[^>]*data-passkey/);
+	expect(html).not.toContain('data-screen="register"');
+	expect(html).not.toContain('<div id="register"');
+	expect(html).toContain('<div class="ways">\n<button type="button" data-bluesky>');
+	expect(html).toContain('<div class="actions"><button type="button" data-cancel>Cancel</button></div>');
 });

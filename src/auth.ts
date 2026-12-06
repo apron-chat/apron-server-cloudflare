@@ -246,6 +246,7 @@ export class WebAuthnService {
 
 	/** A ceremony's origin: one of `AUTH_PASSKEY_RP_ORIGINS`, or for the passkey page the server's own origin under the RP ID. */
 	private originAllowed(origin: string, page: boolean): boolean {
+		if (!this.config.passkeys) return false;
 		return page ? this.config.passkeyPage && pageOriginServes(origin, this.config.rpId) : this.config.rpOrigins.includes(origin);
 	}
 

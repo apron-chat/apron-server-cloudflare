@@ -3014,12 +3014,13 @@ async function handleSignIn(request: Request, env: Env, url: URL): Promise<Respo
 	// pages: on to the same path on localhost, where the sign-in began.
 	if (route === "bsky-callback" && url.protocol === "http:" && url.hostname === LOOPBACK_CALLBACK_HOST && config.blueskySignIn) {
 		const local = `http://localhost${url.port ? `:${url.port}` : ""}`;
-		if (config.passkeyPage && config.externalSignIn && pageOriginServes(local, config.rpId)) {
+		if (config.externalSignIn && pageOriginServes(local, config.rpId)) {
 			return new Response(null, { status: 303, headers: { Location: `${local}${url.pathname}${url.search}`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
 		}
 	}
-	if (!config.passkeyPage || !pageOriginServes(origin, config.rpId)) return null;
-	if (EXTERNAL_ROUTES.has(route) && !config.externalSignIn) return null;
+	if (!pageOriginServes(origin, config.rpId)) return null;
+	// The passkey page's routes need it; `/oauth/authorize`'s need AUTH_EXTERNAL.
+	if (EXTERNAL_ROUTES.has(route) ? !config.externalSignIn : !config.passkeyPage) return null;
 	if ((ETHEREUM_ROUTES.has(route) && !config.siweSignIn) || (BLUESKY_ROUTES.has(route) && !config.blueskySignIn)) return null;
 	// The Bluesky client's metadata document, which the account's sign-in server reads: from configuration, open to any origin.
 	if (route === "bsky-metadata") {
@@ -4128,6 +4129,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 				// existing users. A guest is a throwaway identity for one
 				// connection, not an account, so `guest` is listed only in `auth`.
 				signup: [...(this.passkeysOfferedTo(origin, endpoint) ? ["webauthn"] : []), "token", ...(external ? ["external"] : [])],
+				// External sign-in's one way, where its page has only one (ext:auth_external): its name, as a label (§3.2).
+				...(externalWays.length === 1 ? { labels: { external: externalWays[0].label } } : {}),
 				// For the sign-in screen (§3.2); the `~private` welcome below goes in a room.
 				welcome: general ?? this.signInWelcome(origin, endpoint),
 				// What the server is, for lists of servers (§3.1): what admins set
@@ -4172,7 +4175,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private externalWays(origin: string): Array<{ id: ExternalWay; label: string }> {
 		return [
-			{ id: "passkey", label: "Passkey" },
+			...(this.config.passkeyPage ? [{ id: "passkey" as const, label: "Passkey" }] : []),
 			...(this.config.siweSignIn ? [{ id: "ethereum" as const, label: "Ethereum" }] : []),
 			...(this.config.blueskySignIn && blueskyClient(origin) !== undefined ? [{ id: "bluesky" as const, label: "Bluesky" }] : []),
 		];
@@ -4880,24 +4883,25 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private passkeyPageOrigin(attachment: ConnectionAttachment): string | undefined {
 		const origin = originOfEndpoint(attachment.endpoint);
-		return origin && this.pageServes(origin) ? origin : undefined;
+		return origin && this.config.passkeyPage && this.pageServes(origin) ? origin : undefined;
 	}
 
-	/** Whether the sign-in pages are served on `origin`: the passkey page is on, and its host is the RP ID or under it. */
+	/** Whether sign-in pages are served on `origin`: the passkey page or `/oauth/authorize` is on, and its host is the RP ID or under it. */
 	private pageServes(origin: string): boolean {
-		return this.config.passkeyPage && pageOriginServes(origin, this.config.rpId);
+		return (this.config.passkeyPage || this.config.externalSignIn) && pageOriginServes(origin, this.config.rpId);
 	}
 
 	/** The server's origin for `external` on this connection, where it is offered (AUTH_EXTERNAL); else undefined. */
 	private externalOrigin(attachment: ConnectionAttachment): string | undefined {
-		return this.config.externalSignIn ? this.passkeyPageOrigin(attachment) : undefined;
+		const origin = originOfEndpoint(attachment.endpoint);
+		return this.config.externalSignIn && origin && this.pageServes(origin) ? origin : undefined;
 	}
 
 	/** Whether this connection is offered `webauthn`: in the client from one of AUTH_PASSKEY_RP_ORIGINS, or through the passkey page. */
 	private passkeysOfferedTo(origin: string | null, endpoint: string | undefined): boolean {
 		if (this.passkeysOffered(origin)) return true;
 		const server = originOfEndpoint(endpoint);
-		return server !== undefined && this.pageServes(server);
+		return server !== undefined && this.config.passkeyPage && this.pageServes(server);
 	}
 
 	/**
@@ -5121,7 +5125,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const ipKey = trustedIpKey(request);
 		if (!ipKey) return responseError(403, "Trusted client address unavailable");
 		const origin = request.headers.get(SERVER_ORIGIN_HEADER) ?? "";
-		if (!this.pageServes(origin) || (EXTERNAL_ROUTES.has(route) && !this.config.externalSignIn)) return responseError(404, "Not found");
+		if (!this.pageServes(origin) || (EXTERNAL_ROUTES.has(route) ? !this.config.externalSignIn : !this.config.passkeyPage)) return responseError(404, "Not found");
 		if ((ETHEREUM_ROUTES.has(route) && !this.config.siweSignIn) || (BLUESKY_ROUTES.has(route) && !this.config.blueskySignIn)) return responseError(404, "Not found");
 		const nonce = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)));
 		try {
@@ -5202,7 +5206,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			query,
 			deny: redirectWith(value.redirectUri, { error: "access_denied", state: value.state, iss: origin }),
 			...(page === "authorize" ? {
-				ways: { ethereum: this.config.siweSignIn, bluesky: this.config.blueskySignIn && blueskyClient(origin) !== undefined },
+				ways: { passkey: this.config.passkeyPage, ethereum: this.config.siweSignIn, bluesky: this.config.blueskySignIn && blueskyClient(origin) !== undefined },
 				// The way the client's user chose (ext:auth_external), if this page offers it.
 				...wayChosen(this.externalWays(origin), new URLSearchParams(query).get("provider")),
 				maxName: this.config.limits.maxNameCodePoints,
@@ -10978,7 +10982,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (args.remove === undefined) {
 			const lines = signIns.length
 				? ["Your sign-ins:", ...signIns.map((entry, index) => `${index + 1}. ${signInName(entry.credentialId)}, added ${day(entry.createdMs)}, last used ${day(entry.usedMs)}`)]
-				: ["Your account has no way to sign in but this session. Add a passkey while signed in."];
+				: [`Your account has no way to sign in but this session. Add ${this.config.passkeys ? "a passkey" : "a sign-in"} while signed in.`];
 			this.sendNotice(socket, roomId, [...note, ...lines].join("\n"));
 			this.reply(socket, request, {});
 			return;

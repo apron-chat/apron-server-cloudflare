@@ -123,9 +123,10 @@ simple = { limit = ${admission.liveReadsPerLocationMinute}, period = ${admission
  * With `liveText`, a configuration rule turns off the edge's request body
  * buffering for `PUT` on `/w/`, which would otherwise hold a slow writer's
  * first bytes, such as typed keys, until more arrive.
- * With `signIn`, where the server's hostname is its `AUTH_PASSKEY_RP_ID` or under it and
- * the passkey page is on (`AUTH_PASSKEY_PAGE`), the sign-in pages are allowed
- * too: `GET` of `/passkey` and `POST` of its begin and finish, and with
+ * With `signIn`, where the server's hostname is its `AUTH_PASSKEY_RP_ID` or under it, the
+ * sign-in pages are allowed too: with `signIn.passkey` (unless false; the
+ * passkey page, `AUTH_PASSKEY_PAGE`) `GET` of `/passkey` and `POST` of its
+ * begin and finish, and with
  * `signIn.external` (`AUTH_EXTERNAL`) `GET` of `/oauth/authorize`, the
  * token endpoint (`POST` and its preflight) and the authorization server
  * metadata (`GET`, `HEAD` and a preflight); with `signIn.ethereum`
@@ -261,11 +262,11 @@ function edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn }) {
 	const writes = (mediaHostname || liveText ? ' and not (http.request.method in {"PUT" "OPTIONS"} and starts_with(http.request.uri.path, "/w/"))' : '') +
 		(liveText ? ' and not (http.request.method in {"GET" "HEAD" "OPTIONS"} and starts_with(http.request.uri.path, "/live/"))' : '') +
 		(relatedOrigins ? ' and not (http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/.well-known/webauthn")' : '') +
-		(signIn ? ' and not (http.request.method eq "GET" and http.request.uri.path eq "/passkey") and not (http.request.method eq "POST" and http.request.uri.path in {"/passkey/begin" "/passkey/finish"})' : '') +
+		(signIn && signIn.passkey !== false ? ' and not (http.request.method eq "GET" and http.request.uri.path eq "/passkey") and not (http.request.method eq "POST" and http.request.uri.path in {"/passkey/begin" "/passkey/finish"})' : '') +
 		(signIn?.external ? ' and not (http.request.method eq "GET" and http.request.uri.path eq "/oauth/authorize") and not (http.request.method in {"POST" "OPTIONS"} and http.request.uri.path eq "/oauth/token") and not (http.request.method in {"GET" "HEAD" "OPTIONS"} and http.request.uri.path eq "/.well-known/oauth-authorization-server")' : '') +
 		(signIn?.external && (signIn.ethereum || signIn.bluesky) ? ` and not (http.request.method eq "POST" and http.request.uri.path in {${[...(signIn.ethereum ? ['"/oauth/ethereum/begin"', '"/oauth/ethereum/finish"'] : []), ...(signIn.bluesky ? ['"/oauth/bluesky/begin"'] : []), '"/oauth/create"'].join(' ')}})` : '') +
 		(signIn?.external && signIn.bluesky ? ' and not (http.request.method eq "GET" and http.request.uri.path eq "/oauth/bluesky/callback") and not (http.request.method in {"GET" "HEAD"} and http.request.uri.path eq "/oauth/bluesky/client-metadata.json")' : '');
-	const allowed = ['WebSocket handshakes', 'connection status probes', ...(mediaHostname ? ['upload writes'] : []), ...(liveText ? ['live text'] : []), ...(relatedOrigins ? ['passkey related origins'] : []), ...(signIn ? ['the passkey page'] : []), ...(signIn?.external ? ['external sign-in'] : [])];
+	const allowed = ['WebSocket handshakes', 'connection status probes', ...(mediaHostname ? ['upload writes'] : []), ...(liveText ? ['live text'] : []), ...(relatedOrigins ? ['passkey related origins'] : []), ...(signIn && signIn.passkey !== false ? ['the passkey page'] : []), ...(signIn?.external ? ['external sign-in'] : [])];
 	return { writes, allowed };
 }
 
@@ -465,15 +466,19 @@ export function wranglerSwitch(source, name, fallback) {
 
 /**
  * The sign-in pages the Worker serves on `hostname` (src/index.ts,
- * handleSignIn): with the passkey page on, where the hostname is the RP ID
- * or under it; `external` too with AUTH_EXTERNAL, and with it `ethereum`
+ * handleSignIn), where the hostname is the RP ID or under it: `passkey`,
+ * the passkey page (AUTH_PASSKEY and AUTH_PASSKEY_PAGE, both on by
+ * default); `external` with AUTH_EXTERNAL, and with it `ethereum`
  * (AUTH_SIWE) and `bluesky` (AUTH_BLUESKY). Undefined for none.
  */
 export function signInPages(source, hostname) {
 	const rpId = relyingPartyId(source);
-	if (!rpId || !wranglerSwitch(source, 'AUTH_PASSKEY_PAGE', true) || (hostname !== rpId && !hostname.endsWith(`.${rpId}`))) return undefined;
+	if (!rpId || (hostname !== rpId && !hostname.endsWith(`.${rpId}`))) return undefined;
+	const passkeys = wranglerSwitch(source, 'AUTH_PASSKEY', true);
+	const passkey = passkeys && wranglerSwitch(source, 'AUTH_PASSKEY_PAGE', passkeys);
 	const external = wranglerSwitch(source, 'AUTH_EXTERNAL', false);
-	return { external, ethereum: external && wranglerSwitch(source, 'AUTH_SIWE', false), bluesky: external && wranglerSwitch(source, 'AUTH_BLUESKY', false) };
+	if (!passkey && !external) return undefined;
+	return { passkey, external, ethereum: external && wranglerSwitch(source, 'AUTH_SIWE', false), bluesky: external && wranglerSwitch(source, 'AUTH_BLUESKY', false) };
 }
 
 function main() {

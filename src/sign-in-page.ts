@@ -44,8 +44,8 @@ export interface SignInPageView {
 	query: string;
 	/** Where Cancel goes: the redirect with `error=access_denied`. */
 	deny: string;
-	/** On `/oauth/authorize`, the sign-ins it offers besides passkeys. */
-	ways?: { ethereum?: boolean; bluesky?: boolean };
+	/** On `/oauth/authorize`, the ways it signs in: a passkey (unless `passkey` is false, AUTH_PASSKEY_PAGE off), Ethereum, Bluesky. */
+	ways?: { passkey?: boolean; ethereum?: boolean; bluesky?: boolean };
 	/** On `/oauth/authorize`, the way the client's user chose (ext:auth_external `prefer`, the page's `provider`): it leads, the others wait under "Other ways to sign in". */
 	provider?: "passkey" | "ethereum" | "bluesky";
 	/** On `/oauth/authorize`, a new account for an external sign-in, whose name the page asks for. */
@@ -149,7 +149,10 @@ code { font-size: 0.9em; }
 .or { display: flex; align-items: center; gap: 12px; margin: 24px 0 12px; color: var(--muted); font-size: 0.875rem; }
 .or::before, .or::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
 .ways { display: grid; gap: 10px; }
-.ways > button { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; }
+.ways > button { width: 100%; }
+/* A button with an icon before its label: both centred, side by side, wherever the button is. */
+button:has(> .i) { display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
+button > .i { flex: none; }
 .field { display: grid; gap: 8px; margin: 16px 0 0; }
 .field label { font-size: 0.9375rem; font-weight: 600; }
 .field .row { display: flex; gap: 8px; }
@@ -495,11 +498,12 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	const maxName = view.maxName ? ` maxlength="${view.maxName}"` : "";
 	// `/oauth/authorize`'s other sign-ins, under the passkey's buttons; or, where the client's user chose one
 	// (`provider`), that one first and the rest, the passkey's included, under "Other ways to sign in".
-	const offered = { passkey: true, ethereum: authorize && !!view.ways?.ethereum, bluesky: authorize && !!view.ways?.bluesky };
+	// Without passkeys (AUTH_PASSKEY_PAGE off), the other ways alone, side by side.
+	const offered = { passkey: !authorize || view.ways?.passkey !== false, ethereum: authorize && !!view.ways?.ethereum, bluesky: authorize && !!view.ways?.bluesky };
 	const chosen = authorize && view.provider && offered[view.provider] ? view.provider : undefined;
 	const blueskyField = (shown: boolean) => `<div id="bluesky-field" class="field"${shown ? "" : " hidden"}><label for="bluesky-handle">Your Bluesky handle</label><div class="row"><input id="bluesky-handle" type="text" inputmode="url" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="alice.bsky.social" maxlength="256"><button type="button" class="primary" data-bluesky-go>Continue</button></div></div>`;
 	const wayButtons = (passkey: string) => [
-		chosen && chosen !== "passkey" ? passkey.replace(' class="primary"', "") : "",
+		offered.passkey && chosen && chosen !== "passkey" ? passkey.replace(' class="primary"', "") : "",
 		offered.ethereum && chosen !== "ethereum" ? `<button type="button" data-ethereum>${icon("eth")}Continue with Ethereum</button>` : "",
 		offered.bluesky && chosen !== "bluesky" ? `<button type="button" data-bluesky>${icon("sky")}Continue with Bluesky</button>\n${blueskyField(false)}` : "",
 	].filter(Boolean).join("\n");
@@ -509,6 +513,8 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	};
 	/** A first screen's actions: the passkey's button (`passkey`) and Cancel, the other ways, and `tail`; the chosen way first where there is one. */
 	const firstActions = (passkey: string, tail: string) => {
+		if (!offered.passkey) tail = "";
+		if (!chosen && !offered.passkey) return `<div class="ways">\n${wayButtons(passkey)}\n</div>\n<div class="actions">${cancel}</div>`;
 		if (!chosen) return `<div class="actions">${passkey}${cancel}</div>\n${waysBlock(passkey)}${tail}`;
 		const lead = chosen === "passkey" ? `<div class="actions">${passkey}${cancel}</div>`
 			: chosen === "ethereum" ? `<div class="actions"><button type="button" class="primary" data-ethereum>${icon("eth")}Continue with Ethereum</button>${cancel}</div>`
@@ -517,13 +523,13 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 		return `${lead}${chosen === "passkey" ? tail : ""}${others ? `\n<p class="muted switch"><button type="button" class="link" data-other>Other ways to sign in</button></p>\n<div data-others hidden>${others}</div>` : ""}`;
 	};
 	// `/oauth/authorize`'s screens after the first: a new account's name before its passkey, and before an external sign-in's.
-	const more = authorize ? `<div id="register" hidden>
+	const more = authorize ? `${offered.passkey ? `<div id="register" hidden>
 <h1 tabindex="-1">Create an account on ${e(view.title)}</h1>
 <p>${who} wants to create an account for you on ${host}, with a new passkey. It will be able to read and send messages as you.</p>
 <div class="field"><label for="register-name">Your name</label><input id="register-name" type="text" autocomplete="nickname"${maxName}></div>
 <p class="muted">Others see this name. You can change it later.</p>
 <div class="actions"><button type="button" class="primary" data-passkey="register">Create passkey</button><button type="button" data-screen="first">Back</button></div>
-</div>
+</div>` : ""}
 <div id="create" hidden>
 <h1 tabindex="-1">Create an account on ${e(view.title)}</h1>
 <p>No account on ${host} signs in with <strong id="create-label"></strong> yet. ${who} wants to create one for you. It will be able to read and send messages as you.</p>
@@ -570,7 +576,7 @@ ${brand(e(view.title), e(view.host))}
 ${authorize ? `<div id="first"${view.start === "create" ? " hidden" : ""}>${screens[view.start === "create" ? "login" : view.start]}</div>` : screens[view.start as "login" | "register" | "add"]}
 ${more}
 ${legacy?.screen ?? ""}
-<noscript><p>This page needs JavaScript to use your passkey.</p></noscript>
+<noscript><p>This page needs JavaScript to sign you in.</p></noscript>
 ${legacy && (view.start === "login" || view.start === "create") ? "" : statusLine}
 </main>
 <script type="application/json" id="config">${scriptJson({

@@ -144,6 +144,17 @@ describe('configuration policy boundaries', () => {
 		return loadConfig({ ...base, ...extra } as Parameters<typeof loadConfig>[0], overrides);
 	}
 
+	it('turns passkeys off with AUTH_PASSKEY, the passkey page with them, and lets external sign-in go on without either', () => {
+		expect(config()).toMatchObject({ passkeys: true, passkeyPage: true });
+		const off = config({ AUTH_PASSKEY: 'false' });
+		expect(off).toMatchObject({ passkeys: false, passkeyPage: false, rpOrigins: [] });
+		expect(() => config({ AUTH_PASSKEY: 'false', AUTH_PASSKEY_PAGE: 'true' })).toThrow('AUTH_PASSKEY_PAGE needs AUTH_PASSKEY');
+		expect(() => config({ AUTH_PASSKEY: 'false', AUTH_EXTERNAL: 'true' })).toThrow('AUTH_EXTERNAL needs a way to sign in on its page: AUTH_PASSKEY_PAGE, AUTH_SIWE or AUTH_BLUESKY');
+		expect(config({ AUTH_PASSKEY: 'false', AUTH_EXTERNAL: 'true', AUTH_SIWE: 'true' })).toMatchObject({ passkeys: false, externalSignIn: true, siweSignIn: true });
+		// Without passkeys, ALLOWED_ORIGINS * needs no passkey origins.
+		expect(config({ AUTH_PASSKEY: 'false', ALLOWED_ORIGINS: '*' }).rpOrigins).toEqual([]);
+	});
+
 	it('refuses a sign-in variable under its old name, naming the new one', () => {
 		expect(() => config({ EXTERNAL_SIGN_IN: 'true' })).toThrow('EXTERNAL_SIGN_IN is now AUTH_EXTERNAL (docs/configuration.md)');
 		expect(() => config({ RP_ID: 'chat.example' })).toThrow('RP_ID is now AUTH_PASSKEY_RP_ID');

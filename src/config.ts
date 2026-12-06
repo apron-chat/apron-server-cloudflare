@@ -54,10 +54,18 @@ export interface RuntimeConfig {
 	 */
 	presence: boolean;
 	/**
+	 * Passkeys (`webauthn`, protocol §4.10): in clients on
+	 * `AUTH_PASSKEY_RP_ORIGINS`, on the passkey page, and on
+	 * `/oauth/authorize`. `AUTH_PASSKEY`, default on. Off, no passkey signs
+	 * in or is made, and `external` signs in only with its other ways.
+	 */
+	passkeys: boolean;
+	/**
 	 * The passkey page (`/passkey`, protocol §4.10.1): a `webauthn`
 	 * begin carries `external` with its URL, so clients that cannot use the RP
 	 * ID sign in with a passkey on the server's own origin. Served only on a
-	 * host that is the RP ID or under it. `AUTH_PASSKEY_PAGE`, default on.
+	 * host that is the RP ID or under it. `AUTH_PASSKEY_PAGE`, default on;
+	 * off with `AUTH_PASSKEY`. `/oauth/authorize` offers a passkey only with it.
 	 */
 	passkeyPage: boolean;
 	/**
@@ -82,8 +90,9 @@ export interface RuntimeConfig {
 	 * The `external` scheme (protocol §4.12), with this server as its own
 	 * authorization server: `/oauth/authorize` signs in with a passkey, and
 	 * `/.well-known/oauth-authorization-server` and `/oauth/token` are
-	 * served. For clients that implement only `external`; it needs the
-	 * passkey page's host. `AUTH_EXTERNAL`, default off.
+	 * served. For clients that implement only `external`, on a host that is
+	 * the RP ID or under it. `AUTH_EXTERNAL`, default off; it needs a way to
+	 * sign in: the passkey page, `AUTH_SIWE` or `AUTH_BLUESKY`.
 	 */
 	externalSignIn: boolean;
 	/**
@@ -333,6 +342,7 @@ type EnvLike = {
 	ACTIVITY?: string;
 	GUEST_POSTING?: string;
 	PRESENCE?: string;
+	AUTH_PASSKEY?: string;
 	AUTH_PASSKEY_PAGE?: string;
 	AUTH_PASSKEY_SIGNAL_UNKNOWN?: string;
 	AUTH_EXTERNAL?: string;
@@ -716,19 +726,21 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	}
 	validateLimits(limits);
 
+	const passkeys = parseSwitch(env.AUTH_PASSKEY, "AUTH_PASSKEY", true);
 	const hasConfiguredOrigins = env.ALLOWED_ORIGINS !== undefined || env.AUTH_PASSKEY_RP_ORIGINS !== undefined;
 	const developmentDefaults = String(env.ENVIRONMENT ?? "").toLowerCase() === "development" || String(env.NODE_ENV ?? "").toLowerCase() === "test";
 	if (!hasConfiguredOrigins && !developmentDefaults) throw new ConfigError("ALLOWED_ORIGINS and AUTH_PASSKEY_RP_ORIGINS must be configured");
 	const allowedOrigins = splitList(env.ALLOWED_ORIGINS, ["http://localhost:5173", "http://localhost:8787"]);
 	const allowAnyOrigin = allowedOrigins.length === 1 && allowedOrigins[0] === "*";
-	const rpOrigins = splitList(env.AUTH_PASSKEY_RP_ORIGINS, allowedOrigins);
+	// Without passkeys, no client runs a ceremony.
+	const rpOrigins = passkeys ? splitList(env.AUTH_PASSKEY_RP_ORIGINS, allowedOrigins) : [];
 	if (!allowAnyOrigin && (allowedOrigins.length === 0 || allowedOrigins.some((origin) => !validOrigin(origin)))) {
 		throw new ConfigError("ALLOWED_ORIGINS must contain exact HTTP(S) origins or a standalone *");
 	}
-	if (allowAnyOrigin && env.AUTH_PASSKEY_RP_ORIGINS === undefined) throw new ConfigError("AUTH_PASSKEY_RP_ORIGINS must be explicit when ALLOWED_ORIGINS is *");
+	if (passkeys && allowAnyOrigin && env.AUTH_PASSKEY_RP_ORIGINS === undefined) throw new ConfigError("AUTH_PASSKEY_RP_ORIGINS must be explicit when ALLOWED_ORIGINS is *");
 	// URL parsing takes `*` as a host character, so a would-be wildcard such
 	// as https://*.example.com is refused here rather than matching nothing.
-	if (rpOrigins.length === 0 || rpOrigins.some((origin) => !validOrigin(origin) || origin.includes("*"))) {
+	if ((passkeys && rpOrigins.length === 0) || rpOrigins.some((origin) => !validOrigin(origin) || origin.includes("*"))) {
 		throw new ConfigError("AUTH_PASSKEY_RP_ORIGINS must contain exact HTTP(S) origins");
 	}
 	if (!allowAnyOrigin && rpOrigins.some((origin) => !allowedOrigins.includes(origin))) throw new ConfigError("AUTH_PASSKEY_RP_ORIGINS must be a subset of ALLOWED_ORIGINS");
@@ -741,14 +753,16 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	const activityEnabled = parseSwitch(env.ACTIVITY, "ACTIVITY", DEFAULT_FEATURES.activity);
 	const guestPosting = parseSwitch(env.GUEST_POSTING, "GUEST_POSTING", DEFAULT_FEATURES.guestPosting);
 	const presence = parseSwitch(env.PRESENCE, "PRESENCE", DEFAULT_FEATURES.presence);
-	const passkeyPage = parseSwitch(env.AUTH_PASSKEY_PAGE, "AUTH_PASSKEY_PAGE", true);
+	const passkeyPageSwitch = parseSwitch(env.AUTH_PASSKEY_PAGE, "AUTH_PASSKEY_PAGE", passkeys);
+	if (passkeyPageSwitch && !passkeys) throw new ConfigError("AUTH_PASSKEY_PAGE needs AUTH_PASSKEY");
+	const passkeyPage = passkeys && passkeyPageSwitch;
 	const signalUnknownPasskeys = parseSwitch(env.AUTH_PASSKEY_SIGNAL_UNKNOWN, "AUTH_PASSKEY_SIGNAL_UNKNOWN", false);
 	const externalSignIn = parseSwitch(env.AUTH_EXTERNAL, "AUTH_EXTERNAL", false);
-	if (externalSignIn && !passkeyPage) throw new ConfigError("AUTH_EXTERNAL needs AUTH_PASSKEY_PAGE, whose passkey ceremony its page runs");
 	const siweSignIn = parseSwitch(env.AUTH_SIWE, "AUTH_SIWE", false);
 	if (siweSignIn && !externalSignIn) throw new ConfigError("AUTH_SIWE needs AUTH_EXTERNAL, whose page offers it");
 	const blueskySignIn = parseSwitch(env.AUTH_BLUESKY, "AUTH_BLUESKY", false);
 	if (blueskySignIn && !externalSignIn) throw new ConfigError("AUTH_BLUESKY needs AUTH_EXTERNAL, whose page offers it");
+	if (externalSignIn && !passkeyPage && !siweSignIn && !blueskySignIn) throw new ConfigError("AUTH_EXTERNAL needs a way to sign in on its page: AUTH_PASSKEY_PAGE, AUTH_SIWE or AUTH_BLUESKY");
 	const ethRpcUrl = env.AUTH_SIWE_ETH_RPC_URL === undefined || env.AUTH_SIWE_ETH_RPC_URL === "" ? undefined : String(env.AUTH_SIWE_ETH_RPC_URL);
 	if (ethRpcUrl !== undefined && !/^https:\/\/[^\s/]+(\/\S*)?$/.test(ethRpcUrl)) throw new ConfigError("AUTH_SIWE_ETH_RPC_URL must be an https URL");
 	const { legacyRpId, error: legacyRpIdError } = loadLegacyRpId(env.AUTH_PASSKEY_LEGACY_RP_ID, rpId, passkeyPage);
@@ -796,6 +810,7 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 		activityEnabled,
 		guestPosting,
 		presence,
+		passkeys,
 		passkeyPage,
 		signalUnknownPasskeys,
 		externalSignIn,

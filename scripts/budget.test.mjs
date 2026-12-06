@@ -251,7 +251,7 @@ test('where the server hostname serves the passkey page, its paths pass the inva
 	assert.match(external.custom.rules[0].description, /the passkey page, and external sign-in$/);
 	assert.deepEqual(external.custom.rules.slice(1), plain.custom.rules.slice(1));
 	assert.doesNotMatch(external.custom.rules[0].expression, /ethereum|bluesky|create/);
-	const ways = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true, false, undefined, { external: true, ethereum: true, bluesky: true });
+	const ways = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true, false, undefined, { passkey: true, external: true, ethereum: true, bluesky: true });
 	assert.match(ways.custom.rules[0].expression, /http\.request\.method eq "POST" and http\.request\.uri\.path in \{"\/oauth\/ethereum\/begin" "\/oauth\/ethereum\/finish" "\/oauth\/bluesky\/begin" "\/oauth\/create"\}/);
 	assert.match(ways.custom.rules[0].expression, /method eq "GET" and http\.request\.uri\.path eq "\/oauth\/bluesky\/callback"/);
 	assert.match(ways.custom.rules[0].expression, /\{"GET" "HEAD"\} and http\.request\.uri\.path eq "\/oauth\/bluesky\/client-metadata\.json"/);
@@ -260,12 +260,20 @@ test('where the server hostname serves the passkey page, its paths pass the inva
 	assert.doesNotMatch(ethereumOnly.custom.rules[0].expression, /bluesky/);
 	// The production host is under AUTH_PASSKEY_RP_ID: the page is on unless AUTH_PASSKEY_PAGE says otherwise.
 	const production = '[vars]\nAUTH_PASSKEY_RP_ID = "example.test"\n';
-	assert.deepEqual(signInPages(production, 'chat.example.test'), { external: false, ethereum: false, bluesky: false });
-	assert.deepEqual(signInPages(production, 'example.test'), { external: false, ethereum: false, bluesky: false });
-	assert.deepEqual(signInPages(`${production}AUTH_EXTERNAL = "true"\n`, 'chat.example.test'), { external: true, ethereum: false, bluesky: false });
-	assert.deepEqual(signInPages(`${production}AUTH_EXTERNAL = "true"\nAUTH_SIWE = "true"\nAUTH_BLUESKY = "true"\n`, 'chat.example.test'), { external: true, ethereum: true, bluesky: true });
-	assert.deepEqual(signInPages(`${production}AUTH_SIWE = "true"\n`, 'chat.example.test'), { external: false, ethereum: false, bluesky: false });
+	assert.deepEqual(signInPages(production, 'chat.example.test'), { passkey: true, external: false, ethereum: false, bluesky: false });
+	assert.deepEqual(signInPages(production, 'example.test'), { passkey: true, external: false, ethereum: false, bluesky: false });
+	assert.deepEqual(signInPages(`${production}AUTH_EXTERNAL = "true"\n`, 'chat.example.test'), { passkey: true, external: true, ethereum: false, bluesky: false });
+	assert.deepEqual(signInPages(`${production}AUTH_EXTERNAL = "true"\nAUTH_SIWE = "true"\nAUTH_BLUESKY = "true"\n`, 'chat.example.test'), { passkey: true, external: true, ethereum: true, bluesky: true });
+	assert.deepEqual(signInPages(`${production}AUTH_SIWE = "true"\n`, 'chat.example.test'), { passkey: true, external: false, ethereum: false, bluesky: false });
 	assert.equal(signInPages(`${production}AUTH_PASSKEY_PAGE = "false"\n`, 'chat.example.test'), undefined);
+	// Without passkeys, external sign-in's page alone, and none of the passkey page's paths.
+	assert.equal(signInPages(`${production}AUTH_PASSKEY = "false"\n`, 'chat.example.test'), undefined);
+	const noPasskeys = signInPages(`${production}AUTH_PASSKEY = "false"\nAUTH_EXTERNAL = "true"\nAUTH_BLUESKY = "true"\n`, 'chat.example.test');
+	assert.deepEqual(noPasskeys, { passkey: false, external: true, ethereum: false, bluesky: true });
+	const externalOnly = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, true, false, undefined, noPasskeys);
+	assert.doesNotMatch(externalOnly.custom.rules[0].expression, /passkey/);
+	assert.match(externalOnly.custom.rules[0].expression, /"\/oauth\/authorize"/);
+	assert.match(externalOnly.custom.rules[0].description, /live text, and external sign-in$/);
 	assert.equal(signInPages(production, 'chat.other.test'), undefined);
 	assert.equal(signInPages(production, 'badexample.test'), undefined);
 	assert.equal(signInPages('[vars]\n', 'chat.example.test'), undefined);
@@ -368,8 +376,8 @@ test('a Wrangler config\'s Previews are read apart from production\'s settings',
 	assert.deepEqual(wranglerVars(previews), { AUTH_PASSKEY_RP_ID: 'previews.example.test', AUTH_EXTERNAL: 'true' });
 	assert.deepEqual(wranglerVars(production), { AUTH_PASSKEY_RP_ID: 'example.test' });
 	// Production's switches are its own: the Previews' AUTH_EXTERNAL does not reach its rule.
-	assert.deepEqual(signInPages(production, 'chat.example.test'), { external: false, ethereum: false, bluesky: false });
-	assert.deepEqual(signInPages(previews, 'previews.example.test'), { external: true, ethereum: false, bluesky: false });
+	assert.deepEqual(signInPages(production, 'chat.example.test'), { passkey: true, external: false, ethereum: false, bluesky: false });
+	assert.deepEqual(signInPages(previews, 'previews.example.test'), { passkey: true, external: true, ethereum: false, bluesky: false });
 	assert.equal(relyingPartyId(production), 'example.test');
 	assert.deepEqual(customDomains(source), [
 		{ pattern: 'chat.example.test', enabled: true, previews: false },
