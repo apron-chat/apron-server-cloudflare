@@ -712,17 +712,26 @@ export class Federation {
 	/**
 	 * Registers this mirror's webhook on the owner (the recipe: kind
 	 * `webhook`, trigger `records`, mode `thin`, at a URL on this server's
-	 * host and port), where the owner offers it; keeps its `endpoint_id` and
-	 * the owner's signature keys, to answer the verification and check each
-	 * call. Whether it did: without one the mirror stays connected.
+	 * host and port), where the owner offers webhooks at all: an owner that
+	 * lets only links use `records` need not list it, and one that refuses
+	 * the registration leaves this mirror connected. Keeps its
+	 * `endpoint_id` and the owner's signature keys, to answer the
+	 * verification and check each call. Whether it did: without one the
+	 * mirror stays connected. A mirror that stays connected anyway (no
+	 * linger) removes the webhooks an earlier start registered
+	 * (`push_unregister` by kind), which the owner would call for each record.
 	 */
 	private async registerWebhook(server: string, connection: LinkConnection): Promise<boolean> {
-		if (this.host.lingerMs <= 0) return false;
-		const offered = (connection.server.push as Record<string, unknown> | undefined)?.webhook as Record<string, unknown> | undefined;
-		const keys = Array.isArray(offered?.signature_keys) ? offered.signature_keys.filter((key): key is string => typeof key === "string" && key.startsWith(WEBHOOK_PUBLIC_KEY_PREFIX)) : [];
-		const triggers = Array.isArray(offered?.triggers) ? offered.triggers : [];
-		const modes = Array.isArray(offered?.modes) ? offered.modes : ["full"];
-		if (!keys.length || !triggers.includes("records") || !modes.includes("thin")) return false;
+		const offered = (connection.server.push as Record<string, unknown> | undefined)?.webhook;
+		if (!offered || typeof offered !== "object" || Array.isArray(offered)) return false;
+		if (this.host.lingerMs <= 0) {
+			const removed = await connection.call("push_unregister", { kind: "webhook" }, await requestId(`mirror-webhook-off:${this.now()}`));
+			if (removed.error) console.warn(JSON.stringify({ event: "remote_webhook_not_removed", server, error: removed.error.message ?? removed.error.code }));
+			return false;
+		}
+		const signatureKeys = (offered as Record<string, unknown>).signature_keys;
+		const keys = Array.isArray(signatureKeys) ? signatureKeys.filter((key): key is string => typeof key === "string" && key.startsWith(WEBHOOK_PUBLIC_KEY_PREFIX)) : [];
+		if (!keys.length) return false;
 		this.updateServer(server, (entry) => { entry.keys = keys; });
 		const url = `${wakeOrigin(this.host.self)}${WAKE_ROUTE}${await wakeKey(server)}`;
 		const registered = await connection.call("push_register", { kind: "webhook", url, triggers: ["records"], mode: "thin" }, await requestId(`mirror-webhook:${this.now()}`));
@@ -1595,7 +1604,8 @@ export class Federation {
 	/**
 	 * The wake route (`POST /remote/wake/<key>`, index.ts): an owner's
 	 * webhook call or verification. 410 for a key this server no longer
-	 * serves; 401 for a signature that does not verify; a verification is
+	 * serves (no room of that owner mirrored, or its token revoked), which
+	 * removes the registration there; 401 for a signature that does not verify; a verification is
 	 * answered with the challenge's response, and a call with 204, after
 	 * which the mirror reads that owner, unless it is connected.
 	 */

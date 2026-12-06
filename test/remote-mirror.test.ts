@@ -75,7 +75,10 @@ function snapshotOf(state: DurableObjectState, messageId: string): MessageSnapsh
  * and a fetch that upgrades to it. `answer` may first send records of its
  * own with `send`, as an owner sends a write's records before its result.
  */
-function standIn(answer: (frame: Record<string, any>, send: (frame: Record<string, unknown>) => void) => Record<string, unknown> | undefined): { requests: Array<Record<string, any>>; close(): void } {
+function standIn(
+	answer: (frame: Record<string, any>, send: (frame: Record<string, unknown>) => void) => Record<string, unknown> | undefined,
+	server: Record<string, unknown> = {},
+): { requests: Array<Record<string, any>>; close(): void } {
 	const pair = new WebSocketPair();
 	const owner = pair[1];
 	owner.accept();
@@ -88,7 +91,7 @@ function standIn(answer: (frame: Record<string, any>, send: (frame: Record<strin
 		if (result) send({ id: frame.id, result });
 	});
 	vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-		setTimeout(() => owner.send(JSON.stringify({ method: 'server', params: { apron: 11 } })), 0);
+		setTimeout(() => owner.send(JSON.stringify({ method: 'server', params: { apron: 11, ...server } })), 0);
 		return new Response(null, { status: 101, webSocket: pair[0] });
 	});
 	return { requests, close: () => owner.close() };
@@ -376,7 +379,50 @@ it('a mirror\'s webhook answers the owner\'s verification, checks each call\'s s
 		} finally { vi.restoreAllMocks(); }
 		// A key it does not serve: 410, which removes the registration on the owner.
 		expect((await mirror.wake('AAAAAAAAAAAAAAAA', await signed('{}'), '{}')).status).toBe(410);
+		// Nor one whose token /remote revoke forgot, signed as it is.
+		const revoked = store.remote!.mirror();
+		revoked.servers[OWNER].token = '';
+		store.remote!.setMirror(revoked);
+		expect((await mirror.wake(path, await signed('{}'), '{}')).status).toBe(410);
 	});
+});
+
+it('a mirror registers its webhook wherever the owner offers webhooks, and one that stays connected removes its own', async () => {
+	const key = await importWebhookSigningKey('whsk_AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=');
+	// An owner that lists no `records` (it lets only links use it) and no `thin`.
+	const push = { push: { webhook: { signature_keys: [key.publicText], triggers: ['mentions', 'replies'], modes: ['full'] } } };
+	const answer = (frame: Record<string, any>) => {
+		if (frame.method === 'push_register') return { endpoint_id: 'wh_mirror' };
+		if (frame.method === 'room_list') return { joined: [{ room_id: 'ops' }] };
+		if (frame.method === 'history') return { latest_log_id: '1', history_log_id: '1', messages: [], more: false };
+		return {};
+	};
+	const connect = async (mirror: Internals, requests: Array<Record<string, any>>) => {
+		try {
+			await mirror.ensure(OWNER);
+			return requests.filter((frame) => frame.method === 'push_register' || frame.method === 'push_unregister').map((frame) => [frame.method, frame.params]);
+		} finally {
+			(mirror.sessions.get(OWNER) as { connection?: LinkConnection } | undefined)?.connection?.close();
+			vi.restoreAllMocks();
+		}
+	};
+	await mirrorOf('mirror-webhook-any', async (mirror, store) => {
+		const owner = standIn(answer, push);
+		expect(await connect(mirror, owner.requests)).toEqual([
+			['push_register', { kind: 'webhook', url: `https://demo.test/remote/wake/${await wakeKey(OWNER)}`, triggers: ['records'], mode: 'thin' }],
+		]);
+		expect(store.remote!.mirror().servers[OWNER]).toMatchObject({ endpoint_id: 'wh_mirror', keys: [key.publicText] });
+	});
+	// No linger: it stays connected, and removes what an earlier start registered, which the owner would call for each record.
+	await mirrorOf('mirror-webhook-off', async (mirror) => {
+		const owner = standIn(answer, push);
+		expect(await connect(mirror, owner.requests)).toEqual([['push_unregister', { kind: 'webhook' }]]);
+	}, { lingerMs: 0 });
+	// An owner that offers no webhook is sent neither.
+	await mirrorOf('mirror-webhook-none', async (mirror) => {
+		const owner = standIn(answer);
+		expect(await connect(mirror, owner.requests)).toEqual([]);
+	}, { lingerMs: 0 });
 });
 
 /** Bob as an owner has him: this server's user, by its remote. */
