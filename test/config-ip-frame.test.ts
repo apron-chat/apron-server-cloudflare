@@ -257,10 +257,9 @@ describe('configuration policy boundaries', () => {
 		expect(config().limits.threads).toBe(DEFAULT_LIMITS.threads);
 		expect(config({ LIMIT_THREADS: '250', LIMIT_THREADS_PER_USER: '50' }).limits).toMatchObject({ threads: 250, threadsPerUser: 50 });
 		// At the default room metadata limits a worst-case listing, the caller's
-		// private rooms and the joined rooms read by id (each at roomMetadataBytes)
-		// included, fits up to 299 threads.
-		expect(config({ LIMIT_THREADS: '299' }).limits.threads).toBe(299);
-		expect(() => config({ LIMIT_THREADS: '300' })).toThrow(/threads \(the thread limit\) is too large for a room listing/);
+		// private rooms and the joined rooms read by id included, fits up to 513 threads.
+		expect(config({ LIMIT_THREADS: '513' }).limits.threads).toBe(513);
+		expect(() => config({ LIMIT_THREADS: '514' })).toThrow(/threads \(the thread limit\) is too large for a room listing/);
 		// Smaller room fields leave a listing room for more threads.
 		expect(config({ LIMIT_THREADS: '1000', LIMIT_ROOM_METADATA_BYTES: '512', LIMIT_ROOM_METADATA_MIN_BYTES: '128', LIMIT_ROOM_METADATA_TOTAL_BYTES: '65536' }).limits.threads).toBe(1000);
 		expect(() => config({ LIMIT_THREADS_PER_USER: String(DEFAULT_LIMITS.threads + 1) })).toThrow(/threadsPerUser must be between 1 and the thread limit/);

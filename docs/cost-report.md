@@ -315,6 +315,17 @@ bookkeeping is one written row, the budget row with the effective clock.
   at most `MAX_LISTED_USER_ROOMS` (369) rooms, 1,492 reads, and none when the
   listing names them all, as it does unless a server has more threads than a
   listing names.
+- Every room's fields past the minimum are one `_meta` row
+  (`room_fields_excess`) that triggers on the rooms table keep: a room made,
+  saved or removed reads and writes it once more, and writes one row of the
+  index on the fields' size. Posting does not touch it (only writes to
+  `fields_json` fire the save trigger). A save that grows its room's excess
+  reads that row instead of scanning the listed rooms, within the same
+  reservation; one refused reads at most `3 + 1 + PRIVATE_ROOM_ROWS` index
+  rows to name the largest rooms. After the minimum changes, or once in an
+  object made before the count, the first cleanup counts every room again:
+  `32 + 3 × rooms` reads and `16 + rooms` writes (the index), charged to
+  maintenance.
 - A 180-record fixture mixing room, message, and reaction records returned a
   50-record forward page (`more: true`, `first_log_id`/`last_log_id`
   spanning all kinds) at 55/1 against its 272/48 reservation.
@@ -378,8 +389,8 @@ posts.
   `1 + 16 + 2 × threads` public rooms and the caller's private ones, and
   reads by `room_id` the caller's joined rooms it does not name (at most 369
   more): at 100 about 606 rooms and about 245,000 reads, about 100 times the
-  foreground reads a day; at the most the config check allows (299 on Paid)
-  about 1,004 rooms and about 406,000 reads, about 60 times. A room whose page of registered members is full also reads its
+  foreground reads a day; at the most the config check allows (513 on Paid)
+  about 1,432 rooms and about 579,000 reads, about 43 times. A room whose page of registered members is full also reads its
   `member_count` (one row, within the per-room slack).
 - Adding a passkey while signed in (§4.10) is one reservation of 96 reads
   and 48 writes, charged as a registration (the per-IP and daily

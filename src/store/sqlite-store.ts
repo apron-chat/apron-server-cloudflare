@@ -40,7 +40,7 @@ import {
   BUDGET_COLUMNS, type BudgetCost, type BudgetDelta, BudgetLedger, type BudgetSnapshot, type CostEstimate, type RawBudgetRow,
 } from "../budget-ledger";
 import {
-  META_ACCOUNT_USAGE, META_ACCOUNTING_GUARD, META_ACCOUNTING_UNSAFE, META_ANNOUNCED_TIER, META_BOT_SWEEP, META_EFFECTIVE_NOW,
+  META_ACCOUNT_USAGE, META_ACCOUNTING_GUARD, META_ACCOUNTING_UNSAFE, META_ANNOUNCED_TIER, META_BOT_SWEEP, META_EFFECTIVE_NOW, META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN,
   META_GUEST_NUMBER_MARK, META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_PUBLISHED,
   META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_IDLE_ACTIVITY_SINCE, META_IDLE_PRUNE_DAY, META_IDLE_PRUNED, META_PURGE_ROOMS,
   META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
@@ -52,7 +52,7 @@ import {
 import { SettledMeta } from "../settled-meta";
 import { contentPolicy, type ContentPolicy } from "../content/policy";
 import {
-  lastActiveSql, MEMBER_TABLES, privateRange, PUBLIC_ROOMS, ROOM_COLUMNS, ROOM_INDEX_DDL, roomKind, SCHEMA_10_COPIED_COLUMNS,
+  lastActiveSql, MEMBER_TABLES, privateRange, PUBLIC_ROOMS, ROOM_COLUMNS, ROOM_FIELDS_BYTES, ROOM_FIELDS_TOTAL_DDL, ROOM_INDEX_DDL, roomKind, SCHEMA_10_COPIED_COLUMNS,
   SCHEMA_10_DROPPED_INDEXES, SCHEMA_9_INDEXES, SCHEMA_DDL, SCHEMA_VERSION, SEEN_COLUMN_PROBE, UPGRADABLE_SCHEMA_VERSION,
 } from "./schema";
 import {
@@ -126,6 +126,8 @@ export class SqliteStore {
   private inTransaction = false;
   /** Whether this wake's first cleanup made sure of the rooms' kind indexes (ensureRoomKindIndexes). */
   private roomKindIndexReady = false;
+  /** Whether this wake found every room's fields counted for the configured minimum (ensureRoomFieldsTotal). */
+  private roomFieldsTotalReady = false;
   private observed = {
     reads: 0,
     writes: 0,
@@ -408,6 +410,10 @@ export class SqliteStore {
       now + this.config.cleanupIntervalMs,
       SCHEMA_VERSION,
     );
+    // Every room's fields counted from the first, `general` included (ROOM_FIELDS_TOTAL_DDL).
+    this.writeMeta(META_ROOM_FIELDS_MIN, String(this.config.roomMetadataMinBytes));
+    this.writeMeta(META_ROOM_FIELDS_EXCESS, "0");
+    for (const ddl of ROOM_FIELDS_TOTAL_DDL) this.rawExec(ddl);
     this.seedGeneralRoom({ last_log_id: 0, history_floor: 1, last_commit_ms: 0 }, now);
   }
 
@@ -424,6 +430,49 @@ export class SqliteStore {
     if (this.roomKindIndexReady) return;
     for (const ddl of ROOM_INDEX_DDL) this.rawExec(ddl);
     this.roomKindIndexReady = true;
+  }
+
+  /**
+   * Makes sure every room's fields are counted for the configured
+   * roomMetadataMinBytes (META_ROOM_FIELDS_EXCESS): in an object made before
+   * the count, or after the minimum changed, it adds the rooms table's index
+   * and triggers (ROOM_FIELDS_TOTAL_DDL) and counts every room once, charged
+   * to maintenance. Run by cleanup, once a wake; until then
+   * checkRoomFieldsTotal counts only the rooms a listing names, as before.
+   */
+  private ensureRoomFieldsTotal(now: number): void {
+    if (this.roomFieldsTotalReady) return;
+    const min = String(this.config.roomMetadataMinBytes);
+    try {
+      const rooms = this.reserved("roomFieldsTotalCheck", { reads: 8 }, true, now, () =>
+        this.roomFieldsExcess() !== undefined ? 0 : 1 + MAX_CREATED_ROOMS + this.metaNumber("thread_count") + this.metaNumber("private_count"));
+      if (rooms > 0) {
+        // The index and the count read every room once; the index writes one row each.
+        this.reserved("roomFieldsTotalCount", { reads: 32 + 3 * rooms, writes: 16 + rooms }, true, now, () => {
+          this.writeMeta(META_ROOM_FIELDS_MIN, min);
+          for (const ddl of ROOM_FIELDS_TOTAL_DDL) this.rawExec(ddl);
+          const total = this.rawRows<{ total: number }>(
+            `SELECT COALESCE(SUM(MAX(0, ${ROOM_FIELDS_BYTES} - ?)), 0) AS total FROM rooms`, this.config.roomMetadataMinBytes,
+          )[0]?.total;
+          this.writeMeta(META_ROOM_FIELDS_EXCESS, String(integerColumn(total)));
+        });
+      }
+      this.roomFieldsTotalReady = true;
+    } catch (error) {
+      // Over the day's maintenance budget: the next cleanup tries again.
+      if (!(error instanceof StoreError && error.code === "retry_after")) throw error;
+    }
+  }
+
+  /** Every room's fields past roomMetadataMinBytes together, or undefined while they are not counted for it (ensureRoomFieldsTotal). */
+  private roomFieldsExcess(): number | undefined {
+    const rows = this.rawRows<{ key: string; value: string }>(
+      "SELECT key, value FROM _meta WHERE key IN (?, ?)", META_ROOM_FIELDS_MIN, META_ROOM_FIELDS_EXCESS,
+    );
+    const value = (key: string) => rows.find((row) => row.key === key)?.value;
+    const excess = value(META_ROOM_FIELDS_EXCESS);
+    if (value(META_ROOM_FIELDS_MIN) !== String(this.config.roomMetadataMinBytes) || excess === undefined || !/^-?\d+$/.test(excess)) return undefined;
+    return Math.max(0, Number(excess));
   }
 
   requiresReset(): boolean {
@@ -4742,8 +4791,32 @@ export class SqliteStore {
     const added = excess(utf8Bytes(JSON.stringify(fields)));
     const before = existing ? excess(utf8Bytes(JSON.stringify(clientRoomFields(existing.fields_json)))) : 0;
     if (added === 0 || added <= before) return;
-    // The rooms a listing names (listedRoomRows) past the minimum, with what
-    // each holds past it: older rooms, which no listing names, never reach one.
+    const full = () => new StoreError("too_large", `Long room descriptions together are at this server's limit; keep this one within ${Math.floor(floor / 1024 * 10) / 10} KiB, or shorten another room's`);
+    const counted = this.roomFieldsExcess();
+    if (counted !== undefined) {
+      // Every room, those no listing names included (META_ROOM_FIELDS_EXCESS).
+      const others = counted - before;
+      if (others + added <= this.config.roomMetadataTotalBytes) {
+        this.roomNotesCheck = { total: others + added };
+        return;
+      }
+      // The largest public rooms, by the fields' size index: private ones are
+      // never named, and at most PRIVATE_ROOM_ROWS of them are passed over.
+      const largest = this.rawRows<{ room_id: string; fields_json: string; bytes: number }>(
+        `SELECT room_id, fields_json, ${ROOM_FIELDS_BYTES} AS bytes FROM rooms WHERE ${ROOM_FIELDS_BYTES} > ? ORDER BY ${ROOM_FIELDS_BYTES} DESC LIMIT ?`,
+        floor, ROOM_NOTES_NAMED + 1 + PRIVATE_ROOM_ROWS,
+      );
+      const rooms = largest.filter((row) => row.room_id !== existing?.room_id && !isPrivateRoomId(row.room_id))
+        .slice(0, ROOM_NOTES_NAMED)
+        .map((row) => {
+          const title = clientRoomFields(row.fields_json).title;
+          return { room_id: row.room_id, ...(typeof title === "string" ? { title } : {}), bytes: integerColumn(row.bytes) - floor };
+        });
+      this.roomNotesCheck = { total: counted, full: true, rooms };
+      throw full();
+    }
+    // Not yet counted (ensureRoomFieldsTotal): the rooms a listing names
+    // (listedRoomRows) past the minimum, with what each holds past it.
     const rows = this.listedRoomRows(true)
       .filter((row) => row.room_id !== existing?.room_id)
       .map((row) => {
@@ -4762,7 +4835,7 @@ export class SqliteStore {
       .sort((a, b) => b.bytes - a.bytes || a.room_id.localeCompare(b.room_id))
       .slice(0, ROOM_NOTES_NAMED);
     this.roomNotesCheck = { total: others + before, full: true, rooms };
-    throw new StoreError("too_large", `Long room descriptions together are at this server's limit; keep this one within ${Math.floor(floor / 1024 * 10) / 10} KiB, or shorten another room's`);
+    throw full();
   }
 
   /**
@@ -5154,6 +5227,7 @@ export class SqliteStore {
       throw error;
     }
     const { maintenance, state, effective } = gate;
+    this.ensureRoomFieldsTotal(effective);
     const previousFloor = state.history_floor;
     const previousPublished = gate.published;
     // A start the watermark made is due now, whatever the schedule says.

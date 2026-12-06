@@ -1339,7 +1339,7 @@ IP's minute), per-type throttles 60/minute, frame blocks
 minute), `room_list` registered members 200 per room, guest-number blocks
 10,000 numbers, SQL writes 10,500,000/day, SQL reads 120,000,000/day,
 database high-water 768 MiB and hard target 1 GiB, cleanup 100 records,
-the thread limit by the room listing it sizes (4 MiB at worst,
+the thread limit by the room listing it sizes (2 MiB at worst,
 `roomListingWorstBytes`), a room's client fields 16 KiB and every room's past the
 minimum together 256 KiB, private rooms 200 and 50
 memberships per user, reactions 64 users per message
@@ -1578,16 +1578,15 @@ holding any role (one an admin gave, as for `trustedPostsPerMinute`) is held
 only to `threads`, since a moderator re-threading conversations starts
 many. `threads` has no fixed ceiling: a room listing names twice as many
 threads (at least 200) and is sent whole, so its worst case must stay
-within 4 MiB (`roomListingWorstBytes`, `MAX_ROOM_LISTING_BYTES`): every
-room it names (the caller's private rooms, at most
-`privateMembershipsPerUser`, among them) at `roomMetadataMinBytes` plus 256
-bytes, and `roomMetadataTotalBytes` besides, which bounds only those; and
-the caller's joined rooms it does not name, read by `room_id` so `joined`
-is complete, at most `MAX_LISTED_USER_ROOMS` (369), each at
-`roomMetadataBytes` plus 256 bytes. At the default room metadata limits
-that is about 3.5 MiB at 100 threads and allows up to 299, and it keeps
-`roomMetadataBytes` at most about 9.3 KiB; a typical listing is a few KiB
-(a thread with a short description adds about 300 bytes). Listing and room-count reservations
+within 2 MiB (`roomListingWorstBytes`, `MAX_ROOM_LISTING_BYTES`): every
+room it holds at `roomMetadataMinBytes` plus 256 bytes, and
+`roomMetadataTotalBytes` besides. It holds the rooms it names (the caller's
+private rooms, at most `privateMembershipsPerUser`, among them) and the
+caller's joined rooms it does not, read by `room_id` so `joined` is
+complete, at most `MAX_LISTED_USER_ROOMS` (369). At the default room
+metadata limits that is about 1 MiB at 100 threads and allows up to 513; a
+typical listing is a few KiB (a thread with a short description adds about
+300 bytes). Listing and room-count reservations
 scale with it; what a user's own listing and a connection's attachment carry
 (`MAX_USER_ROOMS`, `MAX_LISTED_USER_ROOMS`) stays fixed, calibrated at 100
 (`CALIBRATED_THREAD_LIMIT`).
@@ -1602,18 +1601,27 @@ another evergreen document. Every bulk path carries every room's fields:
 the joined `room_list` at every connection, a parent's thread listing, and
 the retention `room_update`. So what rooms hold past `roomMetadataMinBytes`
 (1 KiB) counts against `roomMetadataTotalBytes` (256 KiB), all rooms
-together, private rooms included. A `room_set` that would grow that total
+together, private rooms and those no listing names included. A `room_set` that would grow that total
 past it is `too_large`. A room within the minimum, or a save that does not
 grow its room's excess, is always accepted: a full total stops only long
 room notes, never a new or renamed room (a title and a thread's quoted first
-message fit 1 KiB), and rooms can shrink under a lowered limit. The rooms
-a listing names are then at most the minimum each plus the total; a joined
-room it does not name, read by `room_id`, is counted at
-`roomMetadataBytes` (`roomListingWorstBytes`). The
-check is one scan of the capped rooms table, made only by a save that grows
-its excess. The first save it refuses tells the admins (see Admin alert
-under [Budget guard](#budget-guard)), naming the public rooms holding the
-most past the minimum, so they know which to shorten. All three are set in the `[vars]` of `wrangler.toml` and
+message fit 1 KiB), and rooms can shrink under a lowered limit. A listing
+is then at most the minimum per room plus the total. The total is one
+`_meta` row (`room_fields_excess`) that SQLite keeps itself: triggers on
+the rooms table add or take away a room's excess whenever a room is made,
+saved or removed, whatever made the change (a save, an import, a purge,
+cleanup), each one `_meta` row read and written. The check reads that row,
+and only a save that grows its excess makes it. The total is counted for
+one `roomMetadataMinBytes`: after the minimum changes, or in an object made
+before the count, the first cleanup counts every room again (one read of
+each); until then the check counts only the rooms a listing names. The
+first save it refuses tells the admins (see Admin alert under [Budget
+guard](#budget-guard)), naming the public rooms holding the most past the
+minimum, found by an index on the fields' size, however old, so they know
+which to shorten.
+FIXME: reconsider these limits once the protocol lets a listing carry a
+room's description cut short, with the whole one read on request
+(`MAX_ROOM_LISTING_BYTES` in `src/budget.ts`). All three are set in the `[vars]` of `wrangler.toml` and
 `wrangler.production.toml` (`LIMIT_ROOM_METADATA_BYTES`, `LIMIT_ROOM_METADATA_MIN_BYTES`,
 `LIMIT_ROOM_METADATA_TOTAL_BYTES`). A user's `ext` is at most 512 bytes serialized
 (`MAX_USER_EXT_BYTES` in `src/content/user.ts`, not configurable: every connection

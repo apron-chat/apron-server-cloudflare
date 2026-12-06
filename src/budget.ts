@@ -671,31 +671,35 @@ export function listedThreads(threads: number): number {
  * (roomListingWorstBytes, checked by validateLimits). The runtime allows
  * far larger messages; this keeps a listing a modest frame for clients and
  * for the object's memory.
+ *
+ * FIXME: reconsider these limits (this one, roomMetadataMinBytes and
+ * roomMetadataTotalBytes, and roomListingWorstBytes) once the protocol lets
+ * a listing carry a room's description cut short, with the whole one read
+ * on request: a listing could then hold a fixed size per room, and the
+ * server-wide total could go.
  */
-export const MAX_ROOM_LISTING_BYTES = 4 * 1024 * 1024;
+export const MAX_ROOM_LISTING_BYTES = 2 * 1024 * 1024;
 /** A listed room's bytes besides its client fields (room_id, parent, counts, JSON), once boundedListing has dropped members. */
 export const ROOM_LISTING_ENTRY_BYTES = 256;
 /**
- * A room listing's worst size: every room it names (`general`, the created
+ * A room listing's worst size: every room it holds at roomMetadataMinBytes
+ * each, and what every room holds past that together (roomMetadataTotalBytes,
+ * checkRoomFieldsTotal). It holds the rooms it names (`general`, the created
  * rooms, listedThreads, and the caller's private rooms, at most
- * privateMembershipsPerUser) at roomMetadataMinBytes each, and what they hold
- * past that together (roomMetadataTotalBytes); and the caller's joined rooms
- * it does not name, read by room_id so `joined` is complete (§4.2.1), at most
- * MAX_LISTED_USER_ROOMS, each at roomMetadataBytes: no total bounds the rooms
- * no listing names (checkRoomFieldsTotal). At the defaults, about 3.5 MiB,
- * though only a user in hundreds of quiet threads, each filled to the limit,
- * comes near it; with them, `threads` may go up to 299.
+ * privateMembershipsPerUser) and the caller's joined rooms it does not,
+ * read by room_id so `joined` is complete (§4.2.1), at most
+ * MAX_LISTED_USER_ROOMS. At the defaults, about 1 MiB; with them, `threads`
+ * may go up to 513. (An object made before every room was counted counts
+ * only the rooms a listing names until its first cleanup: ensureRoomFieldsTotal.)
  */
-export function roomListingWorstBytes(limits: Pick<Limits, "threads" | "privateMembershipsPerUser" | "roomMetadataBytes" | "roomMetadataMinBytes" | "roomMetadataTotalBytes">): number {
-	const named = 1 + MAX_CREATED_ROOMS + listedThreads(limits.threads) + limits.privateMembershipsPerUser;
-	return named * (limits.roomMetadataMinBytes + ROOM_LISTING_ENTRY_BYTES) + limits.roomMetadataTotalBytes
-		+ MAX_LISTED_USER_ROOMS * (limits.roomMetadataBytes + ROOM_LISTING_ENTRY_BYTES);
+export function roomListingWorstBytes(limits: Pick<Limits, "threads" | "privateMembershipsPerUser" | "roomMetadataMinBytes" | "roomMetadataTotalBytes">): number {
+	const rooms = 1 + MAX_CREATED_ROOMS + listedThreads(limits.threads) + limits.privateMembershipsPerUser + MAX_LISTED_USER_ROOMS;
+	return rooms * (limits.roomMetadataMinBytes + ROOM_LISTING_ENTRY_BYTES) + limits.roomMetadataTotalBytes;
 }
 // A room's client fields must fit one frame (validateLimits). What rooms hold
-// past roomMetadataMinBytes is bounded together by at most one history
-// response, so the rooms a listing names are at most the minimum each plus
-// that, and the joined rooms it reads by room_id at most roomMetadataBytes
-// each (roomListingWorstBytes).
+// past roomMetadataMinBytes, every room's together, is bounded by at most one
+// history response, so a listing is at most the minimum per room plus that
+// (roomListingWorstBytes).
 export const MAX_ROOM_METADATA_LIMIT = 16 * 1024;
 export const MAX_ROOM_METADATA_TOTAL_LIMIT = MAX_HISTORY_RESPONSE_BYTES;
 // Private rooms share the rooms table with the threads, outside the ranges the

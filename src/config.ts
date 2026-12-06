@@ -605,7 +605,7 @@ function validateLimits(limits: Limits): void {
 	}
 	// The thread limit has no fixed ceiling: the listing it sizes must fit (budget.ts).
 	if (budget.roomListingWorstBytes(limits) > budget.MAX_ROOM_LISTING_BYTES) {
-		fail("threads (the thread limit) is too large for a room listing with these room metadata limits; lower it, roomMetadataBytes, roomMetadataMinBytes or roomMetadataTotalBytes");
+		fail("threads (the thread limit) is too large for a room listing with these room metadata limits; lower it, roomMetadataMinBytes or roomMetadataTotalBytes");
 	}
 	if (!Number.isSafeInteger(limits.threadsPerUser) || limits.threadsPerUser < 1 || limits.threadsPerUser > limits.threads) {
 		fail("threadsPerUser must be between 1 and the thread limit (threads)");
