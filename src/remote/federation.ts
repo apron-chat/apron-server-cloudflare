@@ -1245,7 +1245,7 @@ export class Federation {
 			ids.set(id, this.localIdOf(server, id));
 		}
 		const text = typeof source.text === "string" ? source.text : "";
-		const embeds = (Array.isArray(source.embeds) ? source.embeds : []).filter((embed): embed is Record<string, unknown> => isObject(embed) && !liveText(embed));
+		const embeds = (Array.isArray(source.embeds) ? source.embeds : []).filter((embed): embed is Record<string, unknown> => isObject(embed) && !unfinished(embed));
 		return {
 			text, format: markdown ? "markdown" : "plain", ...(embeds.length ? { embeds: structuredClone(embeds) } : {}),
 			...(ids.size ? { mentions: [...new Set(ids.values())] } : {}),
@@ -1775,9 +1775,12 @@ function fitName(name: string): string {
 	return [...name].slice(0, 64).join("");
 }
 
-/** Whether an owner's embed is a live text still being written (§4.8.5): an `append`, or a `terminal` without its `output`. */
-function liveText(embed: Record<string, unknown>): boolean {
-	return embed.kind === "append" || (embed.kind === "terminal" && embed.output === undefined);
+/**
+ * Whether an owner's embed is still being written, which a copy leaves out until it ends: a live text (§4.8.5), an
+ * `append` or a `terminal` without its `output`; or an `upload` without its `url` (§4.8.4).
+ */
+function unfinished(embed: Record<string, unknown>): boolean {
+	return embed.kind === "append" || (embed.kind === "terminal" && embed.output === undefined) || (embed.kind === "upload" && embed.url === undefined);
 }
 
 /** A `history` result's records across its arrays, in `log_id` order, a room record before others of its `log_id` (a thread before its messages). */

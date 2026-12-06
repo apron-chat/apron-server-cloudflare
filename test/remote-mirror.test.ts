@@ -778,7 +778,7 @@ it('a mirror carries an owner\'s embeds as embeds, og media included, with its o
 	}, {}, 0, 0, EMBEDS_ON);
 });
 
-it('a mirror carries an owner\'s live text only once it has ended', async () => {
+it('a mirror carries an owner\'s live text and uploads only once they have ended', async () => {
 	await mirrorOf('mirror-live', async (mirror, store, state) => {
 		let logId = 9_500;
 		const owner = (messageId: string, fields: Record<string, unknown>) => mirror.copyMessage(OWNER, {
@@ -799,6 +799,15 @@ it('a mirror carries an owner\'s live text only once it has ended', async () => 
 		expect(copy('a1')!.body).toMatchObject({ text: 'Notes\n\n', embeds: [] });
 		await owner('a1', { body: { text: 'Notes\n\nall done', format: 'markdown' } });
 		expect(copy('a1')!.body).toMatchObject({ text: 'Notes\n\nall done', embeds: [] });
+		// An upload the owner has yet to write: the copy has the text alone, then the upload once it has its url.
+		const pending = { embed_id: 'embed_4_0', kind: 'upload', title: 'dots.png' };
+		await owner('u1', { body: { text: 'a file', embeds: [pending] } });
+		expect(copy('u1')!.body).toMatchObject({ text: 'a file', embeds: [] });
+		const written = { ...pending, url: 'https://a.example/media/u/dots', og: { title: 'dots.png' } };
+		await owner('u1', { body: { text: 'a file', embeds: [written] } });
+		const uploaded = copy('u1')!.body!.embeds as Array<Record<string, unknown>>;
+		expect(uploaded).toHaveLength(1);
+		expect(uploaded[0]).toMatchObject({ kind: 'upload', title: 'dots.png', url: written.url, og: written.og });
 		// Nothing here started a live text, as nothing did an upload.
 		expect(state.storage.sql.exec("SELECT value FROM _meta WHERE key = 'live_texts'").toArray().map((row) => JSON.parse(String(row.value)))).not.toContainEqual(expect.arrayContaining([expect.anything()]));
 		expect(state.storage.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM uploads').one().n).toBe(0);
