@@ -26,8 +26,14 @@ export const MAX_MENTION_BYTES = 256;
 /** A body as kept: its text, format and embeds always present, mentions when given. */
 export type MessageBody = Record<string, unknown> & { text: string; format: "plain" | "markdown"; embeds: Record<string, unknown>[]; mentions?: string[] };
 
-/** A client's body as this server keeps it, or why it is refused. */
-export function normalizeBody(value: unknown, limits: BodyLimits): Verdict<MessageBody> {
+/**
+ * A client's body as this server keeps it, or why it is refused. With
+ * `ogAsSent` (a mirror's copy of an owner's message, extension `ext:remote`),
+ * each embed's `og` is kept as the owner sent it, media included: clients
+ * load `og` media only from their own server's origins (§4.8.1), so the
+ * owner's is theirs to decide on.
+ */
+export function normalizeBody(value: unknown, limits: BodyLimits, options: { ogAsSent?: boolean } = {}): Verdict<MessageBody> {
 	if (!isPlainObject(value)) return refuse("invalid_params", "body must be an object");
 	const body = value;
 	const text = body.text === undefined ? accept("") : boundedText(body.text, "body.text", limits.maxTextBytes);
@@ -57,8 +63,15 @@ export function normalizeBody(value: unknown, limits: BodyLimits): Verdict<Messa
 		mentions = [...unique];
 	}
 	// `output_ref` is the server's alone (output-ref.ts): a client's is dropped.
-	const clientEmbeds = (cloneJson(embeds) as Record<string, unknown>[]).map(({ output_ref: _ref, ...embed }) => withCleanOg(embed, limits.ogMediaHosts));
+	const clientEmbeds = (cloneJson(embeds) as Record<string, unknown>[]).map(({ output_ref: _ref, ...embed }) => options.ogAsSent ? withOgAsSent(embed) : withCleanOg(embed, limits.ogMediaHosts));
 	return accept({ ...cloneJson(body), text: text.value, format, embeds: clientEmbeds, ...(mentions ? { mentions } : {}) } as MessageBody);
+}
+
+/** `embed` with its `og` as sent, when it is an object; without one that isn't. */
+function withOgAsSent(embed: Record<string, unknown>): Record<string, unknown> {
+	if (embed.og === undefined || isPlainObject(embed.og)) return embed;
+	const { og: _og, ...rest } = embed;
+	return rest;
 }
 
 /**

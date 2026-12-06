@@ -16,6 +16,7 @@ import { buildHistoryChain, historyLayout } from "../../src/history/config";
 import type { HistorySchedule } from "../../src/history/schedule";
 import { chainStateStore } from "../../src/history/state";
 import { type OlderReference, type Store } from "../../src/store";
+import type { FederationHost } from "../../src/remote/federation";
 import { connect, greeting, request } from "../helpers/socket";
 import { expectRetryAfter } from "../helpers/store";
 import { sqliteOf } from "../../src/store/open";
@@ -450,5 +451,52 @@ it("refuses a reply to a message whose thread was removed, though its creation w
 		// Nothing is looked up for it, and what was found of its creation below wouldn't make it repliable either.
 		expect(await older("p", reply)).toBeUndefined();
 		expect(() => mutate("p", "message", reply, { message_id: message.message_id, room_id: "general", author_id: "mia" })).toThrow(/refers to a message that is unknown or no longer kept/);
+	});
+});
+
+// Extension `ext:remote`: a reply to a message that left SQLite for D1 works
+// for a link's remote user as for anyone (its lookup checked and charged as
+// that user's), and a mirror user's reply to a copy there, whose
+// remote_copies row went with its state, maps to the copy's original from
+// the copy's `ext.remote`, as history serves it.
+it("finds a message below the hot floor for a link's remote user's reply, and a copy's original for a mirror user's", async () => {
+	await inObject("older-remote", 100, async (object) => {
+		const { runtime } = object;
+		const owner = "wss://owner.example/ws";
+		type Older = {
+			olderReference(attachment: Record<string, unknown>, request: Record<string, unknown>, identity?: Record<string, unknown>): Promise<OlderReference | undefined>;
+			federationHost(self: string): FederationHost;
+		};
+		const internals = runtime as unknown as Older;
+		const copy = runtime.store.messages.mutate({
+			userId: "carol@owner.example", ipKey: "ip", method: "message", now: Date.now(), system: true,
+			params: { room_id: "general", body: { format: "plain", text: "copied" } }, identity: { user_id: "carol@owner.example", name: "Carol" },
+			remote: { message: { server: owner, room_id: "ops", message_id: "900" }, copy: { server: owner, message_id: "900" } },
+		}).message!;
+		const [plain] = await object.post(1);
+		await sleep(2);
+		await object.post(6);
+		await object.cycles(4);
+		expect(object.hotLogs()).not.toContain(Number(copy.log_id));
+		expect(object.hotLogs()).not.toContain(plain);
+
+		// A link's remote user replies to a message below: found for it, and a retry of its accepted post looks up nothing.
+		const link = { userId: "link_1", ipKey: "ip-link", tier: "registered" };
+		const remoteUser = { user_id: "zed@b.example", tier: "registered" };
+		const reply = { room_id: "general", body: { format: "plain", text: "re" }, reply_to: { message_id: String(plain) } };
+		const found = await internals.olderReference(link, { method: "message", id: "r-1", params: reply }, remoteUser);
+		expect(found).toEqual({ message_id: String(plain), room_id: "general", author_id: "p" });
+		runtime.store.messages.mutate({
+			userId: remoteUser.user_id, ipKey: "ip-link", requestId: "r-1", method: "message", now: Date.now(), params: reply,
+			identity: { user_id: remoteUser.user_id, tier: "registered" }, olderReference: found,
+		});
+		expect(await internals.olderReference(link, { method: "message", id: "r-1", params: reply }, remoteUser)).toBeUndefined();
+
+		// A mirror user's reply to the copy: its original, by the copy's `ext.remote`; a message that is no copy has none, and a guest looks nothing up.
+		const host = internals.federationHost("wss://self.example/ws");
+		const client = { userId: "p", tier: "registered", ipKey: "ip-p" };
+		expect(await host.olderOriginal(client, copy.message_id)).toEqual({ server: owner, originalId: "900" });
+		expect(await host.olderOriginal(client, String(plain))).toBeUndefined();
+		expect(await host.olderOriginal({ ...client, tier: "anonymous" }, copy.message_id)).toBeUndefined();
 	});
 });

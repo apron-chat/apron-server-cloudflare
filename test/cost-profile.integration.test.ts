@@ -39,6 +39,15 @@ const adapter = {
 		server.config = { ...server.config, activityEnabled: true };
 	},
 	/**
+	 * Turns extension `ext:remote` off, as a deployment without REMOTE_SELF
+	 * (the public demo) runs; vitest.config.ts sets it for test/remote*.
+	 */
+	disableRemote(instance: unknown): void {
+		const server = instance as { config: Record<string, unknown>; remote: unknown };
+		server.config = { ...server.config, remoteSelf: undefined };
+		server.remote = undefined;
+	},
+	/**
 	 * Raises the per-minute posting limits on the store, so the scenario's
 	 * ~60 posts in a few seconds are not refused. The limiter writes the same
 	 * rows whatever the limit (only whether a charge is admitted changes).
@@ -119,6 +128,7 @@ it('profiles the storage cost of a typical session', async () => {
 	const cold = await runtime((instance) => {
 		alarm = adapter.holdAlarms(instance, held);
 		adapter.enableActivity(instance);
+		adapter.disableRemote(instance);
 		adapter.raisePostingLimits(instance);
 		return adapter.accounting(instance);
 	});
