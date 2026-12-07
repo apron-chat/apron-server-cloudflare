@@ -66,7 +66,11 @@ async function connect(options: ConnectOptions): Promise<Connected> {
 	};
 }
 
-/** Whether `url`, from the wallet, can be the page's "Open <wallet>" link: `https:` or an app's own scheme. */
+/**
+ * Whether `url`, from the wallet, can be the page's "Open <wallet>" link: a
+ * URL whose scheme neither runs in the page nor reaches this device's files
+ * (`https:`, or an app's own scheme such as `metamask:`).
+ */
 function appLink(url: string | undefined): url is string {
 	if (!url) return false;
 	try {

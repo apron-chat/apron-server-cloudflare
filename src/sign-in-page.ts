@@ -604,7 +604,9 @@ async function signIn(wallet, waiting, wanted = () => true) {
 		const signature = await wallet.request({ method: "personal_sign", params: [toHex(begun.message), address] });
 		if (!wanted()) return;
 		hint("Checking the signature…");
-		outcome(await post(${JSON.stringify(ETHEREUM_FINISH_PATH)}, { challenge_id: begun.challenge_id, signature }));
+		const result = await post(${JSON.stringify(ETHEREUM_FINISH_PATH)}, { challenge_id: begun.challenge_id, signature });
+		if (!wanted()) return;
+		outcome(result);
 	} catch (error) {
 		if (!wanted()) return;
 		busy(false);
