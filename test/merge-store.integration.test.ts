@@ -231,11 +231,17 @@ it('lists each user_id change since a position with the account it stands for no
 		for (let n = 0; n < 10; n++) sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', `renamed:long_${n}`, `long_${n + 1}`);
 		sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', `renamed_at:${String(before).padStart(16, '0')}:start_1`, 'long_0');
 		expect(store.accounts.renamedSince(before, 10).map((change) => change.from)).not.toContain('start_1');
-		// Purged after the change and made anew (a bot can be), the account is not the one the records went to.
-		sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', 'purged:ian_1', String(head() + 1));
+		// Removed by /purge after the change and made anew (a bot can be), the account is not the one the records went to.
+		sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', 'removed:ian_1', String(head() + 1));
 		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: null }, { from: 'gus_1', to: null }]);
-		// Purged before the change, it was made anew first, and the change went to that account.
-		sql.exec("UPDATE _meta SET value = ? WHERE key = 'purged:ian_1'", String(before - 1));
+		// Removed at the position of the first change (nothing logged between) is after it; the second came later.
+		sql.exec("UPDATE _meta SET value = ? WHERE key = 'removed:ian_1'", String(before));
+		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: 'ian_1' }, { from: 'gus_1', to: null }]);
+		// Removed before the change, it was made anew first, and the change went to that account.
+		sql.exec("UPDATE _meta SET value = ? WHERE key = 'removed:ian_1'", String(before - 1));
+		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: 'ian_1' }, { from: 'gus_1', to: 'ian_1' }]);
+		// A `purged:` marker raised past the change, as logging what a retired id left again raises it, is no removal.
+		sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', 'purged:ian_1', String(head() + 1));
 		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: 'ian_1' }, { from: 'gus_1', to: 'ian_1' }]);
 	});
 });
@@ -295,6 +301,27 @@ it('republishes the current messages and reaction sets a move took, as the accou
 	});
 });
 
+it('republishes a set of the account merged into that a later clear of the merged account removed, as cleared', async () => {
+	await withStore('republish-cleared', ROOMY, (store, clock, state) => {
+		const sql = state.storage.sql;
+		register(store, clock, 'eli_1');
+		register(store, clock, 'fin_1');
+		const message = String(act(store, clock, 'fin_1', 'post', 'message', { room_id: 'general', body: { text: 'hi' } }).result.message_id);
+		act(store, clock, 'fin_1', 'react-1', 'reactions', { message_id: message, emojis: ['👍'] });
+		act(store, clock, 'eli_1', 'react-2', 'reactions', { message_id: message, emojis: ['🎉'] });
+		act(store, clock, 'eli_1', 'react-3', 'reactions', { message_id: message, emojis: [] });
+		const [moved] = store.accounts.move({ moves: [{ from: 'eli_1', to: 'fin_1', into: 'existing' }], now: clock.value });
+		// Eli's clear came last, so fin's set goes (the log replays so), and clients that hold it are told.
+		expect(stateOf(sql).reactions[message]).toBeUndefined();
+		expect(replayOf(sql).reactions).toEqual(stateOf(sql).reactions);
+		expect(moved.republished).toEqual({ messages: 0, reactions: 1, left: { messages: 0, reactions: 0 } });
+		expect(moved.broadcasts.map((record) => record.params.reactions)).toEqual([
+			[{ from: { user_id: 'eli_1', name: 'Name of eli_1' }, emojis: [] }, { from: { user_id: 'fin_1', name: 'Name of fin_1' }, emojis: [] }],
+		]);
+		expect(store.ops.accountingGuard().overruns).toBe(0);
+	});
+});
+
 it('republishes at most REPUBLISH_LIMIT records a move, the newest messages first, and counts what it left', async () => {
 	await withStore('republish-limit', ROOMY, (store, clock, state) => {
 		const sql = state.storage.sql;
@@ -302,9 +329,10 @@ it('republishes at most REPUBLISH_LIMIT records a move, the newest messages firs
 		register(store, clock, 'dee_1');
 		const target = String(act(store, clock, 'dee_1', 'post', 'message', { room_id: 'general', body: { text: 'dee' } }).result.message_id);
 		act(store, clock, 'cal_1', 'react', 'reactions', { message_id: target, emojis: ['👍'] });
-		// More messages of cal's than a move republishes, written straight into the log, older than what is there.
-		const base = Number(target) - 10 * (REPUBLISH_LIMIT + 5);
-		for (let n = 0; n < REPUBLISH_LIMIT + 5; n++) {
+		// Ten times as many messages of cal's as a move republishes, written straight into the log, older than what is there.
+		const total = 10 * REPUBLISH_LIMIT;
+		const base = Number(target) - 10 * total;
+		for (let n = 0; n < total; n++) {
 			const id = base + n;
 			sql.exec("INSERT INTO records (room_id, log_id, commit_ms, kind, record_json) VALUES ('general', ?, ?, 'message', ?)", id, id,
 				JSON.stringify({ log_id: String(id), message_id: String(id), room_id: 'general', from: { user_id: 'cal_1', name: 'Cal' }, body: { format: 'plain', text: `n${n}` } }));
@@ -312,10 +340,10 @@ it('republishes at most REPUBLISH_LIMIT records a move, the newest messages firs
 		}
 		const [moved] = store.accounts.move({ moves: [{ from: 'cal_1', to: 'dee_1', into: 'existing' }], now: clock.value });
 		// The newest REPUBLISH_LIMIT messages, logged oldest first, and no room for the reaction set.
-		expect(moved.republished).toEqual({ messages: REPUBLISH_LIMIT, reactions: 0, left: { messages: 5, reactions: 1 } });
+		expect(moved.republished).toEqual({ messages: REPUBLISH_LIMIT, reactions: 0, left: { messages: total - REPUBLISH_LIMIT, reactions: 1 } });
 		expect(moved.broadcasts).toHaveLength(REPUBLISH_LIMIT);
-		expect(moved.broadcasts[0].params.message_id).toBe(String(base + 5));
-		expect(moved.broadcasts.at(-1)!.params.message_id).toBe(String(base + REPUBLISH_LIMIT + 4));
+		expect(moved.broadcasts[0].params.message_id).toBe(String(base + total - REPUBLISH_LIMIT));
+		expect(moved.broadcasts.at(-1)!.params.message_id).toBe(String(base + total - 1));
 		// Within its reservation: nothing overran.
 		expect(store.ops.accountingGuard().overruns).toBe(0);
 	});

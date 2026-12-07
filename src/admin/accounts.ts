@@ -130,6 +130,9 @@ function republishedLine(from: string, to: string, moved: MovedIdentity): string
 	].join(" ");
 }
 
+/** One move of a rename or merge (Store.move). */
+type Pair = { from: string; to: string; into: "new" | "existing" | "either" };
+
 /** Every `user_id` `/purge` takes: the user's, and their bot's when they are not one. */
 function withBot(userId: string): string[] {
 	return isBotId(userId) ? [userId] : [userId, BOT_ID_PREFIX + userId];
@@ -176,6 +179,10 @@ export class AccountAdmin {
 		const rooms = new Set(userIds.flatMap((id) => [...(host.liveRoomsOf(id) ?? []), ...(accounts.get(id)?.rooms ?? [])]));
 		// Those of them that exist or were retired (a user may have no bot): only they are announced gone.
 		const existing = userIds.filter(known);
+		// And each id a rename or merge retired into them: what those moves rewrote to them goes too, and clients
+		// that still hold it under the old id forget it (§3.3.3). Read before the purge, which leaves the markers,
+		// so that once it commits nothing stops what follows it.
+		const retiredInto = accounts.retiredInto(existing);
 		for (const id of userIds) host.closeConnectionsOf(id, "Removed by an admin");
 		let purged = { messages: 0, reactions: 0, deletedUploads: [] as string[] };
 		await host.runMutation(async () => {
@@ -186,9 +193,7 @@ export class AccountAdmin {
 			}
 			purged = accounts.purge({ userIds, now: Date.now() });
 		});
-		// And each id a rename or merge retired into them: what those moves rewrote to them went too, and clients
-		// that still hold it under the old id forget it (§3.3.3).
-		for (const id of [...existing, ...accounts.retiredInto(existing)]) host.announceRemoved(id);
+		for (const id of [...existing, ...retiredInto]) host.announceRemoved(id);
 		for (const roomId of rooms) host.removeIfEmpty(roomId);
 		host.deleteMedia(purged.deletedUploads);
 		// The tiers below purge what they hold on the next alarm, in a second.
@@ -226,9 +231,7 @@ export class AccountAdmin {
 		if (host.fixedUserId(from)) throw { name: "denied", message: "Links and remote users have a fixed user_id" } satisfies ProtocolError;
 		if (isBotId(from)) throw { name: "denied", message: "Bots are renamed with their owner" } satisfies ProtocolError;
 		const { pairs, moved, settled } = await host.withSessionLock(async () => {
-			// Found where nothing interleaves before the move: a bot made meanwhile moves too.
-			const pairs = this.pairs(from, to, "new");
-			const moved = await this.moveAndFollow(pairs, undefined);
+			const { pairs, moved } = await this.moveAndFollow(() => this.pairs(from, to, "new"), undefined);
 			return { pairs, moved, settled: await this.settleAfterMove() };
 		});
 		host.historySoon();
@@ -281,9 +284,7 @@ export class AccountAdmin {
 				if (devices > MAX_DEVICE_TOKENS) {
 					throw { name: "denied", message: `Users can hold at most ${MAX_DEVICE_TOKENS} device tokens: merging ${from} into ${to} would make ${devices}`.slice(0, 200) } satisfies ProtocolError;
 				}
-				// Found where nothing interleaves before the move: a bot made meanwhile moves too.
-				const pairs = this.pairs(from, to, "existing");
-				const moved = await this.moveAndFollow(pairs, self, () => { committed = true; });
+				const { pairs, moved } = await this.moveAndFollow(() => this.pairs(from, to, "existing"), self, () => { committed = true; });
 				return { pairs, moved, reports: await this.settleAfterMove() };
 			});
 			host.historySoon();
@@ -308,18 +309,28 @@ export class AccountAdmin {
 	}
 
 	/**
-	 * Commits the moves (Store.move) and follows each (follow) with no await
-	 * between, so nothing on this object acts as a retired user_id; then
-	 * delivers what they republished, after the `user` frames that tell
-	 * clients of the change. In the mutation queue, so those records go out
-	 * in log order with everyone else's. They go out even when following
-	 * failed, whose error is then the command's: they are committed.
+	 * In the mutation queue, where nothing interleaves: finds the moves
+	 * (`pairsOf`, so a bot made meanwhile moves too), commits them
+	 * (Store.move) and follows each (follow) with no await between, so
+	 * nothing on this object acts as a retired user_id; then delivers what
+	 * they republished, after the `user` frames that tell clients of the
+	 * change, in log order with everyone else's records. They go out even
+	 * when following failed, whose error is then the command's: they are
+	 * committed. A refusal before the commit is the command's too, not the
+	 * queue's (which would close every connection).
 	 */
-	private async moveAndFollow(pairs: Array<{ from: string; to: string; into: "new" | "existing" | "either" }>, keep: unknown, committed?: () => void): Promise<MovedIdentity[]> {
+	private async moveAndFollow(pairsOf: () => Pair[], keep: unknown, committed?: () => void): Promise<{ pairs: Pair[]; moved: MovedIdentity[] }> {
 		const { host } = this;
+		let pairs: Pair[] = [];
 		let moved: MovedIdentity[] = [];
 		let failed: { error: unknown } | undefined;
 		await host.runMutation(async () => {
+			try {
+				pairs = pairsOf();
+			} catch (error) {
+				failed = { error };
+				return;
+			}
 			moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
 			committed?.();
 			host.tokenMovesOwed();
@@ -331,7 +342,7 @@ export class AccountAdmin {
 			await host.broadcastRecords(moved.flatMap((result) => result.broadcasts));
 		});
 		if (failed) throw failed.error;
-		return moved;
+		return { pairs, moved };
 	}
 
 	/**
@@ -354,7 +365,7 @@ export class AccountAdmin {
 	 * (`bot_<from>`, where it exists) moves with its owner, to whatever
 	 * `bot_<to>` is (`either`: merged into it, or renamed to it).
 	 */
-	private pairs(from: string, to: string, into: "new" | "existing"): Array<{ from: string; to: string; into: "new" | "existing" | "either" }> {
+	private pairs(from: string, to: string, into: "new" | "existing"): Pair[] {
 		const { accounts } = this.host.store;
 		const bot = !isBotId(from) && accounts.exists(BOT_ID_PREFIX + from);
 		// A bot ID retired by a /purge or /rename is never given again, so the bot can't follow its owner there.

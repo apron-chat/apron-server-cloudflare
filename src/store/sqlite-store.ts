@@ -2015,10 +2015,11 @@ export class SqliteStore {
         if (step === MAX_RENAME_CHAIN) return [];
         current = next;
       }
-      // Purged since the change, its records went with it: an account made anew under that id (a bot) is not it.
+      // Removed by /purge at or after the change, its records went with it: an account made anew under that id (a bot)
+      // is not it. `removed:` moves only with a removal (`purged:` also moves as what it left is logged again).
       const at = Number(row.key.slice(start, row.key.indexOf(":", start)));
-      const purged = this.metaValue(META_PURGED_PREFIX + current);
-      const gone = purged !== "" && Number(purged) > at;
+      const removed = this.metaValue(META_REMOVED_PREFIX + current);
+      const gone = removed !== "" && Number(removed) >= at;
       return [{ from: row.key.slice(row.key.indexOf(":", start) + 1), to: !gone && this.identityRow(current) ? current : null }];
     });
   }
@@ -2664,13 +2665,15 @@ export class SqliteStore {
     // limiter rows, and each user's rooms read for the result.
     const membershipRows = 2 * MAX_MEMBERSHIP_ROWS;
     const moved = 2 * membershipRows + rows + 2 * scopes.length + 2 * WEBHOOK_LIMITS.perUser;
-    // The republish (republishMoved): `from`'s message and reaction rows scanned four times to find and count them, each
-    // found message's record read; then up to REPUBLISH_LIMIT records, each appended with its index (a room's head
-    // with it) and its state row updated, a reaction's message read first.
+    // The republish (republishable, republishMoved): `from`'s message and reaction rows scanned five times to find and
+    // count them (neither table is indexed by user), each of `from`'s messages joined to its room and latest record
+    // twice (to choose the newest, and to count them all), and each set `from`'s later clear removes looked up; then up
+    // to REPUBLISH_LIMIT records, each appended with its index (a room's head with it) and its state row updated, a
+    // reaction's message read first. `rows` counts `from`'s message and reaction rows, among others.
     const republish = Math.min(REPUBLISH_LIMIT, rows);
     const cost = {
       // Each move reads every room row for its creator (the creator_id rewrite).
-      reads: 64 + input.moves.length * (64 + 12 * records + 4 * moved + 2 * this.userRoomsReads() + 2 * (this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS) + 12 * republish) + 4 * records,
+      reads: 64 + input.moves.length * (64 + 13 * records + 4 * moved + 2 * this.userRoomsReads() + 2 * (this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS) + 10 * rows + 12 * republish) + 4 * records,
       writes: 32 + input.moves.length * (32 + 4 * moved + 8 * republish) + 2 * records,
     };
     return this.reserved("moveIdentities", cost, false, now, () => this.transaction(() => input.moves.map((move) => this.moveIdentity(move, now, scopes))));
@@ -2753,9 +2756,19 @@ export class SqliteStore {
     const renamed = (user: Identity): Identity => user.user_id === from ? { ...user, user_id: to } : user;
     // Reaction sets: `from`'s where it reacted last, else `to`'s (or none, where the later set was empty).
     // Where `from`'s set is later, `to`'s goes first: `from`'s takes its place, or none does where it was empty.
+    // `to`'s sets that `from`'s later clear removes: none of `from`'s takes their place, so republishMoved clears them.
+    const fromSets = new Set(republish.reactions.map((set) => set.message_id));
+    const cleared: string[] = [];
     for (const [messageId, logId] of latest.from) {
-      if (logId > (latest.to.get(messageId) ?? -1)) this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", messageId, to);
+      if (logId <= (latest.to.get(messageId) ?? -1)) continue;
+      const held = this.rawRows<{ log_id: number }>("SELECT log_id FROM reaction_state WHERE message_id = ? AND user_id = ? LIMIT 1", messageId, to)[0];
+      this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", messageId, to);
+      if (held && integerColumn(held.log_id) >= republish.floor && !fromSets.has(messageId)) cleared.push(messageId);
     }
+    const room = REPUBLISH_LIMIT - republish.messages.length - republish.reactions.length;
+    const fromJson = JSON.stringify(recordedUser(from, identity.name));
+    republish.reactions.push(...cleared.slice(0, room).map((messageId) => ({ message_id: messageId, from_json: fromJson })));
+    republish.left.reactions += Math.max(0, cleared.length - room);
     for (const row of this.rawRows<{ message_id: string; log_id: number; from_json: string }>("SELECT message_id, log_id, from_json FROM reaction_state WHERE user_id = ?", from)) {
       if (Math.max(latest.from.get(row.message_id) ?? -1, integerColumn(row.log_id)) > (latest.to.get(row.message_id) ?? -1)) {
         this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", row.message_id, to);
@@ -2828,7 +2841,7 @@ export class SqliteStore {
     this.writeMeta(renamedAtKey(this.logState().last_log_id, from), to);
     // The key-value tokens move after the commit (TokenStore.moveLocked); until they have, the move is owed.
     this.writeMeta(META_TOKEN_MOVES, JSON.stringify([...this.owedTokenMoves(), { from, to }]));
-    const republished = this.republishMoved(to, republish, now);
+    const republished = this.republishMoved(recordedUser(to, kept.name), republish, now);
     const avatar = liveAvatar(kept, now);
     const ext = this.userExt(to, kept.ext_json);
     return {
@@ -2844,7 +2857,8 @@ export class SqliteStore {
    * `from`'s records are rewritten and before its rows move: `from`'s
    * newest current messages that the hot log holds and that are not
    * deleted, with their snapshots as rewritten; then the messages `from`
-   * has a reaction set on, newest set first; REPUBLISH_LIMIT in all. And
+   * has a reaction set on, newest set first (moveIdentity adds those where
+   * `from`'s later clear removed `to`'s set); REPUBLISH_LIMIT in all. And
    * how many it leaves: its other messages (past the limit, or whose
    * latest record is below the hot log, some of which may be deleted), and
    * its other reaction sets.
@@ -2873,14 +2887,17 @@ export class SqliteStore {
    * After a move to `to` (moveIdentity), within its transaction: a new
    * snapshot of each message found (republishable), now `to`'s, and a
    * reactions record on each message `from` reacted to, clearing `from`'s
-   * set and giving `to`'s (protocol §4.7: each set replaces its user's).
+   * set and giving `to`'s as it is now, empty where it has none (protocol
+   * §4.7: each set replaces its user's). A republished message's last
+   * editor stays retired as long as the new snapshot names it.
    * Each kind is logged oldest first, as clients would have seen it.
    * Clients that hold copies logged under `from` take these, as a later
    * `log_id` (§3.5.3), where they would not take the records rewritten in
    * place; a client that loads them anew gets the same. A deleted message
    * is not republished, nor reactions on one: clients hide those.
    */
-  private republishMoved(to: string, found: Republishable, now: number): { republished: MovedIdentity["republished"]; broadcasts: Broadcast[] } {
+  private republishMoved(toIdentity: Identity, found: Republishable, now: number): { republished: MovedIdentity["republished"]; broadcasts: Broadcast[] } {
+    const to = toIdentity.user_id;
     const state = this.logState();
     const startLogId = state.last_log_id;
     const context: CommitContext = { state, commitMs: Math.max(now, state.last_commit_ms), touched: new Map() };
@@ -2893,16 +2910,22 @@ export class SqliteStore {
       const next: MessageSnapshot = { ...rest, log_id: idString(logId), prev_log_id: idString(message.latest_log_id) };
       this.appendRecord(context, [message.room_id], "message", logId, JSON.stringify(next));
       this.rawExec("UPDATE message_state SET latest_log_id = ? WHERE message_id = ?", logId, message.message_id);
+      // Its last editor, logged again, may have been removed since: their id stays retired until this expires too.
+      const editedBy = isPlainObject(next.ext?.editors) ? (next.ext.editors as Record<string, unknown>).edited_by : undefined;
+      if (typeof editedBy === "string" && editedBy !== to) this.noteRetiredRelog([editedBy], logId);
       broadcasts.push({ method: "message", params: clone(next) as unknown as Record<string, unknown>, rooms: [message.room_id] });
     }
     let reactions = 0;
     for (const set of [...found.reactions].reverse()) {
       const message = this.currentMessage(set.message_id, found.floor);
       if (!message || parseJson<MessageSnapshot>(message.snapshot_json).deleted === true) continue;
-      // `to`'s set now: `from`'s moved to it, or its own where it reacted later; none where that one was empty.
-      const kept = this.rawRows<RawReactionRow>(
+      // `to`'s set now: `from`'s moved to it, or its own where it reacted later; none where the later one was empty
+      // (or its row is below the hot log, awaiting cleanup: a set no longer kept). Given either way, so clients that
+      // hold an older set of `to`'s replace it too.
+      const row = this.rawRows<RawReactionRow>(
         "SELECT message_id, user_id, log_id, from_json, emojis_json FROM reaction_state WHERE message_id = ? AND user_id = ? LIMIT 1", set.message_id, to,
       )[0];
+      const kept = row && integerColumn(row.log_id) >= found.floor ? row : undefined;
       const logId = this.allocateLogId(context);
       const record: ReactionsRecord = {
         log_id: idString(logId),
@@ -2910,7 +2933,7 @@ export class SqliteStore {
         room_id: message.room_id,
         reactions: [
           { from: parseJson<Identity>(set.from_json), emojis: [] },
-          ...kept ? [{ from: parseJson<Identity>(kept.from_json), emojis: parseJson<string[]>(kept.emojis_json) }] : [],
+          kept ? { from: parseJson<Identity>(kept.from_json), emojis: parseJson<string[]>(kept.emojis_json) } : { from: toIdentity, emojis: [] },
         ],
       };
       this.appendRecord(context, [message.room_id], "reactions", logId, JSON.stringify(record));
