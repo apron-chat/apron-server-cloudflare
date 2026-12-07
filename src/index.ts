@@ -938,7 +938,7 @@ function historyArgs(words: readonly string[], usage: string): HistoryArgs {
 	throw usageError(`Usage: ${usage}`);
 }
 /** Why a guest's post, reaction, join, leave, or room change is denied while guests only read. */
-const GUEST_READ_ONLY = "Guests can only read here; sign in to post or join rooms";
+const GUEST_READ_ONLY = "Guests can only read. Sign in or register to post or join rooms";
 /**
  * A registered user's bot is `bot_` plus the owner's `user_id`. Guests are
  * `guest_<n>` and registered users `<name>_<digits>` or `u_…`, never starting

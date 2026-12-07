@@ -127,8 +127,8 @@ missed a ping, then the oldest.
 | `denied` "Accounts hold at most 8 passkeys and other sign-ins" | 8 passkeys and external sign-ins together; 5 device tokens per account | Registering a new passkey on every sign-in. |
 
 Guests get a new `guest_<n>` identity on every connection, and on the demo
-they can only read: writes are `denied` ("Guests can only read here; sign in
-to post or join rooms"), and the guest's `you` carries
+they can only read: writes are `denied` ("Guests can only read. Sign in or
+register to post or join rooms"), and the guest's `you` carries
 `ext.permissions` `{"write": false}`.
 
 ## Requests

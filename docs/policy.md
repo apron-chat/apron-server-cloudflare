@@ -524,8 +524,8 @@ Guests only read unless the deployment sets `GUEST_POSTING=true` (a guest's
 own `you` says which, with `ext.permissions` `{"write": false}`): they can list rooms, read any room's
 history without joining it, and run `/help`, and stay in `general`, where
 authentication put them. Posting, reacting, joining, leaving, and creating or
-editing threads are writes, `denied` ("Guests can only read here; sign in to
-post or join rooms"). Every connection gets a `~private` welcome
+editing threads are writes, `denied` ("Guests can only read. Sign in or register
+to post or join rooms"). Every connection gets a `~private` welcome
 right after the `server` frame, before any `auth`, with no `room_id`
 (protocol Appendix B): the server version, and, while guests only read, that
 they do. The `server` frame's `welcome`, for the sign-in screen, is
