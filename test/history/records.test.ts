@@ -62,9 +62,9 @@ describe("rewrites", () => {
 		const membership = { kind: "membership", record_json: JSON.stringify({ members: [{ user: { user_id: "a" }, joined: true }] }) };
 		expect(purgedRecord(membership, ["a"], [])).toBeNull();
 		const message = { kind: "message", record_json: JSON.stringify({ message_id: "m1", from: { user_id: "a", name: "A" } }) };
-		expect(JSON.parse(renamedRecord(message, "a", "b")).from).toEqual({ user_id: "b", name: "A" });
-		expect(JSON.parse(renamedRecord(reactions, "a", "c")).reactions.map((set: { from: { user_id: string } }) => set.from.user_id)).toEqual(["c", "b"]);
-		expect(JSON.parse(renamedRecord(membership, "a", "d")).members[0].user.user_id).toBe("d");
+		expect(JSON.parse(renamedRecord(message, "a", "b")!).from).toEqual({ user_id: "b", name: "A" });
+		expect(JSON.parse(renamedRecord(reactions, "a", "c")!).reactions.map((set: { from: { user_id: string } }) => set.from.user_id)).toEqual(["c", "b"]);
+		expect(JSON.parse(renamedRecord(membership, "a", "d")!).members[0].user.user_id).toBe("d");
 		// Rewrites pending for a tier, applied in order to what a page read from it.
 		const at = (logId: number, kind: string, value: object) => ({ room_id: "general", log_id: logId, commit_ms: logId, kind, record_json: JSON.stringify(value) });
 		const records = [

@@ -90,7 +90,7 @@ async function command(peer: Peer, id: string, text: string): Promise<{ frame: F
  * null for a command that takes nothing to get wrong. Every command in the
  * registry has an entry (checked below), so a new command needs one.
  */
-type Users = { alice: string; kicked: string; purged: string; resetting: string; renamed: string; renamedTo: string; invited: string };
+type Users = { alice: string; kicked: string; purged: string; resetting: string; renamed: string; renamedTo: string; invited: string; merged: string; mergedInto: string };
 const LINES: Record<string, { run?: (users: Users) => string; target?: (users: Users) => string | undefined; usage: string | null }> = {
 	'admin': { run: (u) => `/admin @${u.alice}`, target: (u) => u.alice, usage: '/admin' },
 	'avatar': { usage: '/avatar' },
@@ -106,6 +106,7 @@ const LINES: Record<string, { run?: (users: Users) => string; target?: (users: U
 	'invite-token': { run: (u) => `/invite-token ${u.invited}`, target: (u) => u.invited, usage: '/invite-token' },
 	'kick': { run: (u) => `/kick ${u.kicked}`, target: (u) => u.kicked, usage: '/kick' },
 	'logins': { usage: '/logins remove' },
+	'merge-accounts': { run: (u) => `/merge-accounts @${u.merged} @${u.mergedInto}`, target: (u) => `${u.merged} -> ${u.mergedInto}`, usage: '/merge-accounts x' },
 	'passkeys': { usage: '/passkeys remove' },
 	'purge': { run: (u) => `/purge ${u.purged}`, target: (u) => u.purged, usage: '/purge' },
 	'remote': { run: () => '/remote list', target: () => undefined, usage: '/remote bogus' },
@@ -144,7 +145,7 @@ describe('the command registry', () => {
 		const owner = await signedIn(ownerId);
 		const bot = await botOf(owner);
 		const visitor = await guest();
-		const users: Users = { alice: ownerId, kicked: ownerId, purged: ownerId, resetting: ownerId, renamed: ownerId, renamedTo: unique('moved'), invited: unique('invited') };
+		const users: Users = { alice: ownerId, kicked: ownerId, purged: ownerId, resetting: ownerId, renamed: ownerId, renamedTo: unique('moved'), invited: unique('invited'), merged: ownerId, mergedInto: unique('into') };
 		try {
 			for (const [label, peer] of [['guest', visitor], ['registered', owner], ['bot', bot]] as const) {
 				for (const spec of adminCommands()) {
@@ -172,9 +173,9 @@ describe('the command registry', () => {
 		const admin = await signedInAdmin();
 		const users: Users = {
 			alice: unique('alice'), kicked: unique('kicked'), purged: unique('purged'), resetting: unique('resetting'),
-			renamed: unique('renamed'), renamedTo: unique('renamedto'), invited: unique('invited'),
+			renamed: unique('renamed'), renamedTo: unique('renamedto'), invited: unique('invited'), merged: unique('merged'), mergedInto: unique('mergedinto'),
 		};
-		const peers = await Promise.all([users.alice, users.kicked, users.purged, users.resetting, users.renamed].map(signedIn));
+		const peers = await Promise.all([users.alice, users.kicked, users.purged, users.resetting, users.renamed, users.merged, users.mergedInto].map(signedIn));
 		try {
 			for (const spec of adminCommands()) {
 				events = [];
@@ -391,8 +392,12 @@ describe('the source', () => {
 		}
 		// The privileged methods all take one.
 		const index = files.find(([path]) => path === 'src/index.ts')![1];
-		for (const method of ['purge', 'rename', 'grantAdmin', 'role', 'changeRole', 'kick', 'toggle', 'inviteToken', 'inviteReset', 'invite', 'serverCommand', 'sendStatus', 'historyCommand', 'historyJob']) {
+		for (const method of ['grantAdmin', 'role', 'changeRole', 'kick', 'toggle', 'invite', 'serverCommand', 'sendStatus', 'historyCommand', 'historyJob']) {
 			expect(index, method).toMatch(new RegExp(`^\\t(?:private )?(?:async )?${method}\\(cap: AdminCapability, `, 'm'));
+		}
+		const accounts = files.find(([path]) => path === 'src/admin/accounts.ts')![1];
+		for (const method of ['purge', 'rename', 'merge', 'inviteToken', 'inviteReset']) {
+			expect(accounts, method).toMatch(new RegExp(`^\\t(?:private )?(?:async )?${method}\\(cap: AdminCapability, `, 'm'));
 		}
 		expect(index).toMatch(/^\tprivate async emojiCommand\(grant: RoleCapability, /m);
 	});

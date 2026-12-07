@@ -14,6 +14,18 @@ import { type UserIdRules, defaultUserIdRules } from "@apron/archive";
 export const ADMIN_USER_ID = "admin";
 
 /**
+ * A registered user's bot is `bot_` plus the owner's `user_id`. Guests are
+ * `guest_<n>` and registered users `<name>_<digits>` or `u_…`, never starting
+ * `guest_` or `bot_`, so the prefix names bots alone.
+ */
+export const BOT_ID_PREFIX = "bot_";
+
+/** Whether a `user_id` is an owner's bot's (`bot_<owner>`); a user may also be a bot by role (`isBot`). */
+export function isBotId(userId: string | undefined): boolean {
+	return userId?.startsWith(BOT_ID_PREFIX) === true;
+}
+
+/**
  * The shape of a `user_id` an admin may issue (`/invite-token`, `/rename`):
  * 1 to 64 letters, digits, `_`, `.` or `-`, starting with a letter or digit
  * and ending with a letter, digit or `_`, so that `@` and the whole ID make

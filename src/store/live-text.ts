@@ -56,6 +56,28 @@ export class LiveTextModule {
     return gone.map((entry) => entry.key);
   }
 
+  /**
+   * `/rename` and `/merge-accounts`: `from`'s open live texts become `to`'s,
+   * with `name` (what `to` is called now) on a message not yet posted. Each
+   * user holds one at a time, so a merge of two who both hold one is
+   * refused until one of them ends.
+   */
+  moveOwner(sql: Sql, from: string, to: string, name: string, now: number): void {
+    const entries = this.liveTexts(sql);
+    if (!entries.some((entry) => entry.owner === from)) return;
+    const holding = entries.filter((entry) => liveHolds(entry, now));
+    if (holding.some((entry) => entry.owner === from) && holding.some((entry) => entry.owner === to)) {
+      const soonest = Math.min(...holding.filter((entry) => entry.owner === from || entry.owner === to).map(liveDeadline));
+      throw new StoreError("retry_after", `${from} and ${to} both have a live text open`.slice(0, 200), { retryAfterMs: Math.max(1_000, soonest - now) });
+    }
+    for (const entry of entries) {
+      if (entry.owner !== from) continue;
+      entry.owner = to;
+      if (entry.post) entry.post.identity = { ...entry.post.identity, user_id: to, name };
+    }
+    this.saveLiveTexts(sql, entries);
+  }
+
   /** Live text: configured, and on unless an admin turned it off (or on, against the default). */
   private liveTextOn(sql: Sql): boolean {
     const live = this.core.config.liveText;

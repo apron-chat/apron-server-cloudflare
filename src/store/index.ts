@@ -58,7 +58,7 @@ export { MAX_LINKS } from "./remote";
 export type { WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
 export { RECORDS_TRIGGER, webhookAccount, webhookStopped } from "./webhooks";
 export type {
-  AccountingGuard, Broadcast, ClaimedPush, EmojiDraft, EmojiEdit, EmojiEntry, Identity, LiveEntry, LiveFinish, MessageSnapshot, OverrunNotice,
+  AccountingGuard, Broadcast, ClaimedPush, EmojiDraft, EmojiEdit, EmojiEntry, Identity, LiveEntry, LiveFinish, MessageSnapshot, MovedIdentity, OverrunNotice,
   PendingHistory, PendingUpload, PushCandidate, StoreRemoteInput, PushClaim, PushRegistrationState, PushSubscriptionRecord, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord,
   OlderReference, OlderReferenceQuery, StoreCleanupResult, UnreadPushClaim, StoredServerMetadata, StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored,
   UploadFinish, UploadWrite,

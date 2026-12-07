@@ -20,13 +20,13 @@ import { UploadsModule } from "./uploads";
 import { ReadsModule } from "./reads";
 import { AdmissionModule } from "./admission";
 import { PushModule } from "./push";
-import { WebhooksModule } from "./webhooks";
+import { WEBHOOK_CALL_SCOPE, WebhooksModule } from "./webhooks";
 import { MAX_LINKS, RemoteModule, REMOTE_USER_TABLES, storedRemote, type RemoteUserRecord } from "./remote";
 import { isRemoteForm } from "../remote/address";
 /** The `user_id`s a new remote user tries, past its own, before it is refused (SqliteStore.ensureRemoteUser). */
 const MAX_REMOTE_ID_CANDIDATES = 16;
 import type {
-  AccountingGuard, Broadcast, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
+  AccountingGuard, Broadcast, MovedIdentity, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
   MessageSnapshot, MutationMethod, OlderReference, OlderReferenceQuery, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
   StoreMutationResult, Tier,
 } from "./types";
@@ -81,8 +81,9 @@ import {
 import type { AccountUsageSnapshot } from "../account-usage";
 import type { ChatRecord } from "../history/records";
 import {
-  type ArchivedRoom, type ArchivedUser, parseLogId, type ReplayedMembership, replayRecords, roomClientFields, type RoomListing,
+  type ArchivedRoom, type ArchivedUser, type MembershipDrops, parseLogId, renamedRecord, type ReplayedMembership, replayRecords, roomClientFields, type RoomListing,
 } from "@apron/archive";
+import { WEBHOOK_LIMITS } from "../webhook";
 import { clientUserExt, MAX_USER_EXT_BYTES, mergeExt, recordedUser, userExtFits, withoutRemoteExt } from "../content/user";
 import { isEmptyBody, type MessageBody } from "../content/body";
 import { hasAppend, messageContent, sharesText, withEditedBy } from "../content/snapshot";
@@ -1899,6 +1900,12 @@ export class SqliteStore {
    * Whether `/purge` removed this `user_id` and what it left (`removed:`),
    * not yet freed: nothing is logged under it since. One `_meta` read.
    */
+  /** Where `/rename` or `/merge-accounts` moved the account `userId` held (`renamed:`), if either did. */
+  movedUserId(userId: string, now = this.clock.now()): string | undefined {
+    this.ensureReady();
+    return this.reserved("movedUserId", { reads: 8 }, true, now, () => this.metaValue(META_RENAMED_PREFIX + userId) || undefined);
+  }
+
   removedUserId(userId: string, now = this.clock.now()): boolean {
     this.ensureReady();
     return this.reserved("removedUserId", { reads: 8 }, true, now, () => {
@@ -2482,112 +2489,229 @@ export class SqliteStore {
     return this.identityRow(userId) !== null || this.metaValue(META_RENAMED_PREFIX + userId) !== "" || this.metaValue(META_PURGED_PREFIX + userId) !== "";
   }
 
+  /** `/rename`: one move to a new `user_id` (moveIdentities). */
+  renameIdentity(input: { from: string; to: string; now?: number }): MovedIdentity {
+    return this.moveIdentities({ moves: [{ from: input.from, to: input.to, into: "new" }], ...(input.now !== undefined ? { now: input.now } : {}) })[0];
+  }
+
   /**
-   * `/rename`: moves a registered user to a new `user_id`: the identity row,
-   * its credential (so its passkey signs in as the new id), its stored
-   * memberships, and its roles (a column of the row), and rewrites what they
-   * left under the old id to the new one: the `from` of their logged message
-   * snapshots and current messages (so they can still edit them), their
-   * reaction sets, logged and current, and their logged membership changes,
-   * keeping the recorded names; the rooms they created; their uploads; their push subscriptions, status and mutes;
-   * their limiter windows; and their dedup rows. Nothing is announced: clients see the new id when they
-   * load history again. Other users' `body.mentions`, sessions and the user's
-   * bot stay under the old id. The old `user_id` is retired, never reissued.
-   * Returns the user's name, joined rooms, and roles. A bot's is fixed.
+   * `/rename` and `/merge-accounts`: moves each account `from` to `to`, in
+   * order, in one transaction. A rename is a move to a `user_id` no one
+   * holds or held (`into: "new"`); a merge, to an account that exists
+   * (`"existing"`); `"either"` takes whichever `to` is (an owner's bot
+   * following its owner's merge). Everything held under `from` becomes
+   * `to`'s: its passkeys and other sign-ins (so they sign in as `to`), its
+   * memberships, read cursors, created rooms, uploads, push registrations,
+   * status, mutes, webhooks, open live texts, limiter and dedup rows; and
+   * its records (renamedRecord, the function every history tier rewrites
+   * with), keeping their recorded names. The old `user_id` is retired
+   * (`renamed:`), never reissued.
    *
-   * Finding the user's records scans the retained log, as `/purge` does; the
-   * rewrite is then charged by what was found. Both steps run without
-   * yielding, so nothing commits between them.
+   * Where `to` holds something of its own (a merge), the result is what
+   * replaying the rewritten log gives, so every tier agrees without knowing
+   * what the others hold:
+   * - Identity: `to`'s profile, roles, user handle and `ext` stay; `from`'s
+   *   row goes. Its unfinished avatar uploads go too, so none replaces
+   *   `to`'s avatar when it finishes.
+   * - Reactions: per message, the set of whichever account reacted last
+   *   (each set replaces its user's, protocol §4.7); within one record, `to`'s.
+   * - Memberships: the union. Membership records follow MembershipDrops,
+   *   so each room's history ends in what `to` is now.
+   * - Rows keyed by user and something else (status, mutes, webhooks,
+   *   limiter and dedup rows): `to`'s wins; read cursors keep the later.
+   *   Push registrations of `from` go: its devices signed out, and register
+   *   again when they sign in as `to`.
+   * A merge past a cap that reservations rely on (sign-ins, memberships,
+   * private rooms, mutes, webhooks, uploads) is refused, as are accounts of
+   * different kinds: a person, a bot by role, an owner's bot (`bot_…`).
+   * Nothing is announced. Returns each move's result.
+   *
+   * Finding each user's records scans the retained log, as `/purge` does,
+   * and the rewrite is charged by what was found. A sizing pass reserves
+   * first; the transaction then finds and applies each move in turn.
    */
-  renameIdentity(input: { from: string; to: string; now?: number }): { name: string; avatar?: string; ext?: Record<string, unknown>; rooms: string[]; roles: string[] } {
+  moveIdentities(input: { moves: ReadonlyArray<{ from: string; to: string; into: "new" | "existing" | "either" }>; now?: number }): MovedIdentity[] {
     this.ensureReady();
     const now = input.now ?? this.clock.now();
-    const { from, to } = input;
     const records = this.retainedRecords(now);
-    const found = this.reserved("renameIdentity", { reads: 64 + 8 * records + 2 * (MAX_PUSH_SUBSCRIPTIONS_PER_USER + MAX_PUSH_WAKES_PER_USER + 1 + MAX_ROOM_MUTES_PER_USER) + 2 * (this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS) }, false, now, () => {
-      const identity = this.identityRow(from);
-      if (!identity || identity.tier !== "registered") throw new StoreError("invalid_params", `${from} is not a registered user`.slice(0, 200));
-      if (parseRoles(identity.roles_json).includes("bot")) throw new StoreError("denied", "Bot user_id is fixed");
-      if (this.idTaken(to)) throw new StoreError("invalid_params", `user_id ${to} is taken`.slice(0, 200));
-      const count = (sql: string) => integerColumn(this.rawRows<{ count: number }>(sql, from)[0]?.count);
-      return {
-        identity,
-        records: this.rawRows<{ room_id: string; log_id: number; kind: RecordKind; record_json: string }>(
-          `SELECT room_id, log_id, kind, record_json FROM records WHERE
-             (kind = 'message' AND json_extract(record_json, '$.from.user_id') = ?1)
-             OR (kind = 'reactions' AND EXISTS (SELECT 1 FROM json_each(record_json, '$.reactions') WHERE json_extract(value, '$.from.user_id') = ?1))
-             OR (kind = 'membership' AND EXISTS (SELECT 1 FROM json_each(record_json, '$.members') WHERE json_extract(value, '$.user.user_id') = ?1))`,
-          from,
-        ),
-        messages: this.rawRows<{ message_id: string }>("SELECT message_id FROM message_state WHERE author_id = ?", from),
-        reactions: this.rawRows<{ message_id: string; from_json: string }>("SELECT message_id, from_json FROM reaction_state WHERE user_id = ?", from),
-        // Every room row is read: the creator is kept in its JSON, unindexed.
-        created: this.rawRows<{ room_id: string; fields_json: string }>("SELECT room_id, fields_json FROM rooms WHERE json_extract(fields_json, '$.creator_id') = ?", from),
-        uploads: count("SELECT COUNT(*) AS count FROM uploads INDEXED BY uploads_owner_idx WHERE owner_id = ?"),
-        pushes: count("SELECT COUNT(*) AS count FROM push_subscriptions WHERE user_id = ?") +
-          count("SELECT COUNT(*) AS count FROM push_wakes WHERE user_id = ?") +
-          count("SELECT COUNT(*) AS count FROM user_status WHERE user_id = ?") +
-          count("SELECT COUNT(*) AS count FROM room_mutes WHERE user_id = ?"),
-        requests: count("SELECT COUNT(*) AS count FROM accepted_requests WHERE user_id = ?"),
-      };
+    const scopes = [...USER_LIMIT_SCOPES, "live", WEBHOOK_CALL_SCOPE] as const;
+    const count = (sql: string, ...params: unknown[]) => integerColumn(this.rawRows<{ count: number }>(sql, ...params)[0]?.count);
+    // The rows each move touches, counted for its reservation: both users', since a merge resolves `to`'s against `from`'s.
+    const perUser = (userId: string) =>
+      count("SELECT COUNT(*) AS count FROM message_state WHERE author_id = ?", userId) +
+      count("SELECT COUNT(*) AS count FROM reaction_state WHERE user_id = ?", userId) +
+      count("SELECT COUNT(*) AS count FROM uploads INDEXED BY uploads_owner_idx WHERE owner_id = ?", userId) +
+      count("SELECT COUNT(*) AS count FROM push_subscriptions WHERE user_id = ?", userId) +
+      count("SELECT COUNT(*) AS count FROM push_wakes WHERE user_id = ?", userId) +
+      count("SELECT COUNT(*) AS count FROM user_status WHERE user_id = ?", userId) +
+      count("SELECT COUNT(*) AS count FROM room_mutes WHERE user_id = ?", userId) +
+      count("SELECT COUNT(*) AS count FROM accepted_requests WHERE user_id = ?", userId) +
+      count("SELECT COUNT(*) AS count FROM credentials WHERE user_id = ?", userId);
+    const sizingReads = 64 + input.moves.length * (2 * (8 * MAX_MEMBERSHIP_ROWS + MAX_PUSH_SUBSCRIPTIONS_PER_USER + MAX_PUSH_WAKES_PER_USER + 1 + MAX_ROOM_MUTES_PER_USER + MAX_PASSKEYS_PER_USER + 64) + this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS);
+    const rows = this.reserved("moveIdentities", { reads: sizingReads }, false, now, () => {
+      this.webhooks.ensureTable(this.sqlHandle);
+      return input.moves.reduce((sum, { from, to }) => sum + perUser(from) + perUser(to) +
+        count("SELECT COUNT(*) AS count FROM rooms WHERE json_extract(fields_json, '$.creator_id') = ?", from), 0);
     });
-    const membershipRows = MAX_MEMBERSHIP_ROWS;
-    // Moving a row keyed or indexed by the user_id reads its index entry and
-    // row and rewrites both (measured: about 2 reads and 3 writes each);
-    // rewriting a record's JSON in place is one write.
-    // Memberships, and as many read cursors at most.
-    const moved = 2 * membershipRows + found.reactions.length + found.uploads + found.pushes + found.requests + USER_LIMIT_SCOPES.length;
-    const rewritten = found.records.length + found.messages.length + found.created.length;
-    const cost = { reads: 64 + 4 * moved + 2 * rewritten + this.userRoomsReads(), writes: 32 + 4 * moved + 2 * rewritten };
-    return this.reserved("renameIdentity", cost, false, now, () => this.transaction(() => {
-      const renamed = (user: Identity): Identity => user.user_id === from ? { ...user, user_id: to } : user;
+    // Per move: the log scanned (each record read through its index and row, its JSON read), memberships and read cursors
+    // of both users, every row counted above moved or deleted (about 2 reads and 3 writes each, with its index), the
+    // limiter rows, and each user's rooms read for the result.
+    const membershipRows = 2 * MAX_MEMBERSHIP_ROWS;
+    const moved = 2 * membershipRows + rows + 2 * scopes.length + 2 * WEBHOOK_LIMITS.perUser;
+    const cost = {
+      reads: 64 + input.moves.length * (64 + 8 * records + 4 * moved + 2 * this.userRoomsReads()) + 4 * records,
+      writes: 32 + input.moves.length * (32 + 4 * moved) + 2 * records,
+    };
+    return this.reserved("moveIdentities", cost, false, now, () => this.transaction(() => input.moves.map((move) => this.moveIdentity(move, now, scopes))));
+  }
+
+  /** One move of moveIdentities, inside its transaction. */
+  private moveIdentity(move: { from: string; to: string; into: "new" | "existing" | "either" }, now: number, scopes: readonly string[]): MovedIdentity {
+    const { from, to } = move;
+    const count = (sql: string, ...params: unknown[]) => integerColumn(this.rawRows<{ count: number }>(sql, ...params)[0]?.count);
+    const identity = this.identityRow(from);
+    if (!identity || (identity.tier !== "registered" && identity.tier !== "bot")) throw new StoreError("invalid_params", `${from} is not a registered user`.slice(0, 200));
+    const kind = (row: RawIdentityRow) => row.tier === "bot" ? "owner bot" : parseRoles(row.roles_json).includes("bot") ? "bot" : "person";
+    const target = from === to ? identity : this.identityRow(to);
+    if (from === to) throw new StoreError("invalid_params", "Accounts can't be merged into themselves");
+    const merging = target !== null;
+    if (merging && move.into === "new") throw new StoreError("invalid_params", `user_id ${to} is taken`.slice(0, 200));
+    if (!merging && move.into === "existing") throw new StoreError("invalid_params", `${to} is not a registered user`.slice(0, 200));
+    if (!merging) {
+      if (this.idTaken(to)) throw new StoreError("invalid_params", `user_id ${to} is taken`.slice(0, 200));
+      // A bot by role keeps its user_id; an owner's bot moves only to another owner's bot ID, with its owner.
+      if (kind(identity) === "bot" || (identity.tier === "bot") !== to.startsWith(BOT_PREFIX)) throw new StoreError("denied", "Bot user_id is fixed");
+    } else {
+      if (target.tier !== "registered" && target.tier !== "bot") throw new StoreError("invalid_params", `${to} is not a registered user`.slice(0, 200));
+      if (kind(identity) !== kind(target)) throw new StoreError("denied", "Bots merge only into bots of their kind, and people only into people");
+      const over = (what: string, limit: number, total: number) => {
+        if (total > limit) throw new StoreError("denied", `${what} at most ${limit}: merging ${from} into ${to} would make ${total}`.slice(0, 200));
+      };
+      over("Accounts hold passkeys and other sign-ins", MAX_PASSKEYS_PER_USER,
+        count("SELECT COUNT(*) AS count FROM credentials WHERE user_id IN (?, ?)", from, to));
+      over("Users are in rooms", MAX_MEMBERSHIPS_PER_USER,
+        count("SELECT COUNT(DISTINCT room_id) AS count FROM memberships WHERE user_id IN (?, ?)", from, to));
+      over("Users are in private rooms", this.config.maxPrivateMembershipsPerUser,
+        count(`SELECT COUNT(DISTINCT m.room_id) AS count FROM memberships m JOIN rooms r ON r.room_id = m.room_id WHERE m.user_id IN (?, ?) AND ${privateRange("m.room_id")}`, from, to));
+      over("Users mute rooms", MAX_ROOM_MUTES_PER_USER,
+        count("SELECT COUNT(DISTINCT room_id) AS count FROM room_mutes WHERE user_id IN (?, ?)", from, to));
+      over("Accounts hold webhooks", WEBHOOK_LIMITS.perUser,
+        count("SELECT COUNT(DISTINCT url) AS count FROM webhooks WHERE user_id IN (?, ?)", from, to));
+      over("Accounts keep uploads", this.uploads.uploadsPerOwner(to),
+        count("SELECT COUNT(*) AS count FROM uploads INDEXED BY uploads_owner_idx WHERE owner_id IN (?, ?) AND NOT (owner_id = ? AND purpose = 'avatar' AND state <> 'done')", from, to, from));
+    }
+    const fromRooms = this.rawRows<{ room_id: string }>("SELECT room_id FROM memberships INDEXED BY memberships_user_idx WHERE user_id = ?", from).map((row) => row.room_id);
+    const toRooms = merging ? this.rawRows<{ room_id: string }>("SELECT room_id FROM memberships INDEXED BY memberships_user_idx WHERE user_id = ?", to).map((row) => row.room_id) : [];
+    const toRoomSet = new Set(toRooms);
+    const gained = fromRooms.filter((roomId) => !toRoomSet.has(roomId));
+    // Records may be deleted (a membership record left empty): the head is written first, as /purge does.
+    const drops: MembershipDrops = merging ? { fromIn: toRooms, toIn: gained, through: this.writeLogHead().last_log_id } : {};
+    const found = this.rawRows<{ room_id: string; log_id: number; kind: RecordKind; record_json: string }>(
+      `SELECT room_id, log_id, kind, record_json FROM records WHERE
+         (kind = 'message' AND json_extract(record_json, '$.from.user_id') = ?1)
+         OR (kind = 'reactions' AND EXISTS (SELECT 1 FROM json_each(record_json, '$.reactions') WHERE json_extract(value, '$.from.user_id') IN (?1, ?2)))
+         OR (kind = 'membership' AND EXISTS (SELECT 1 FROM json_each(record_json, '$.members') WHERE json_extract(value, '$.user.user_id') = ?1))
+         OR (kind = 'membership' AND room_id IN (SELECT value FROM json_each(?3)) AND EXISTS (SELECT 1 FROM json_each(record_json, '$.members') WHERE json_extract(value, '$.user.user_id') = ?2))
+       ORDER BY log_id`,
+      from, merging ? to : from, JSON.stringify(drops.toIn ?? []),
+    );
+    // Each user's latest set on each message, empty ones included, by log ID; a record holding both is `to`'s.
+    const latest = { from: new Map<string, number>(), to: new Map<string, number>() };
+    for (const row of found) {
+      if (row.kind !== "reactions") continue;
+      const record = parseJson<ReactionsRecord>(row.record_json);
+      const ids = new Set(record.reactions.map((set) => set.from.user_id));
+      if (ids.has(from) && !ids.has(to)) latest.from.set(record.message_id, row.log_id);
+      if (ids.has(to)) latest.to.set(record.message_id, row.log_id);
+    }
+    for (const row of found) {
+      const json = renamedRecord(row, from, to, drops);
+      if (json !== row.record_json) this.rewriteRecord(row, json);
+    }
+    this.historyLog.queueHistoryRewrites(this.sqlHandle, [{ user: from, into: to, ...(merging ? { drops } : {}) }]);
+    const renamed = (user: Identity): Identity => user.user_id === from ? { ...user, user_id: to } : user;
+    // Reaction sets: `from`'s where it reacted last, else `to`'s (or none, where the later set was empty).
+    for (const row of this.rawRows<{ message_id: string; log_id: number; from_json: string }>("SELECT message_id, log_id, from_json FROM reaction_state WHERE user_id = ?", from)) {
+      if ((latest.from.get(row.message_id) ?? row.log_id) > (latest.to.get(row.message_id) ?? -1)) {
+        this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", row.message_id, to);
+        this.rawExec("UPDATE reaction_state SET user_id = ?, from_json = ? WHERE message_id = ? AND user_id = ?", to, JSON.stringify(renamed(parseJson<Identity>(row.from_json))), row.message_id, from);
+      } else {
+        this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", row.message_id, from);
+      }
+    }
+    if (merging) {
+      // A later empty set of `from`'s clears `to`'s.
+      for (const [messageId, logId] of latest.from) {
+        if (logId > (latest.to.get(messageId) ?? -1)) this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", messageId, to);
+      }
+    }
+    // Identity: a rename moves the row; a merge keeps `to`'s, with the later activity and `seen`.
+    const deletedUploads: string[] = [];
+    if (!merging) {
       this.rawExec("UPDATE identities SET user_id = ?, updated_ms = ? WHERE user_id = ?", to, this.effectiveNow(now), from);
-      this.rawExec("UPDATE credentials SET user_id = ? WHERE user_id = ?", to, from);
-      this.rawExec("UPDATE memberships SET user_id = ? WHERE user_id = ?", to, from);
-      this.rawExec("UPDATE read_cursors SET user_id = ? WHERE user_id = ?", to, from);
-      for (const row of found.created) {
-        this.rawExec("UPDATE rooms SET fields_json = ? WHERE room_id = ?", JSON.stringify({ ...parseJson<Record<string, unknown>>(row.fields_json, {}), creator_id: to }), row.room_id);
+    } else {
+      this.rawExec("UPDATE identities SET updated_ms = MAX(updated_ms, ?), seen_ms = MAX(seen_ms, ?) WHERE user_id = ?",
+        integerColumn(identity.updated_ms), integerColumn(identity.seen_ms), to);
+      this.rawExec("DELETE FROM identities WHERE user_id = ?", from);
+      this.adjustCount("identity_count", -1);
+      // An unfinished avatar of `from`'s would replace `to`'s when it finished.
+      const pending = this.rawRows<RawUploadRow>(
+        `SELECT upload_key, owner_id, purpose, message_id, embed_id, state, bytes, write_expires_ms, expires_ms
+         FROM uploads INDEXED BY uploads_owner_idx WHERE owner_id = ? AND purpose = 'avatar' AND state <> 'done'`, from,
+      );
+      deletedUploads.push(...this.uploads.releaseUploadRows(this.sqlHandle, pending));
+    }
+    this.rawExec("UPDATE credentials SET user_id = ? WHERE user_id = ?", to, from);
+    // Memberships: the union; a room both are in loses one member.
+    for (const roomId of fromRooms) {
+      if (toRoomSet.has(roomId)) {
+        this.rawExec("DELETE FROM memberships WHERE room_id = ? AND user_id = ?", roomId, from);
+        this.rawExec("UPDATE rooms SET member_count = MAX(0, member_count - 1) WHERE room_id = ?", roomId);
+      } else {
+        this.rawExec("UPDATE memberships SET user_id = ? WHERE room_id = ? AND user_id = ?", to, roomId, from);
       }
-      for (const row of found.records) {
-        const record = parseJson<Record<string, unknown>>(row.record_json);
-        if (row.kind === "message") {
-          const message = record as unknown as MessageSnapshot;
-          this.rewriteRecord(row, JSON.stringify({ ...message, from: renamed(message.from) }));
-        } else if (row.kind === "reactions") {
-          const reactions = record as unknown as ReactionsRecord;
-          this.rewriteRecord(row, JSON.stringify({ ...reactions, reactions: reactions.reactions.map((set) => ({ ...set, from: renamed(set.from) })) }));
-        } else {
-          const membership = record as unknown as MembershipRecord;
-          this.rewriteRecord(row, JSON.stringify({ ...membership, members: membership.members.map((member) => ({ ...member, user: renamed(member.user) })) }));
-        }
-      }
-      this.historyLog.queueHistoryRewrites(this.sqlHandle, [{ user: from, into: to }]);
-      // A message's current snapshot is its latest record, renamed above.
-      for (const row of found.messages) this.rawExec("UPDATE message_state SET author_id = ? WHERE message_id = ?", to, row.message_id);
-      for (const row of found.reactions) {
-        this.rawExec(
-          "UPDATE reaction_state SET user_id = ?, from_json = ? WHERE message_id = ? AND user_id = ?",
-          to, JSON.stringify(renamed(parseJson<Identity>(row.from_json))), row.message_id, from,
-        );
-      }
-      if (found.uploads) this.rawExec("UPDATE uploads SET owner_id = ? WHERE owner_id = ?", to, from);
-      if (found.pushes) {
-        this.rawExec("UPDATE push_subscriptions SET user_id = ? WHERE user_id = ?", to, from);
-        this.rawExec("UPDATE push_wakes SET user_id = ? WHERE user_id = ?", to, from);
-        this.rawExec("UPDATE user_status SET user_id = ? WHERE user_id = ?", to, from);
-        this.rawExec("UPDATE room_mutes SET user_id = ? WHERE user_id = ?", to, from);
-      }
-      if (found.requests) this.rawExec("UPDATE accepted_requests SET user_id = ? WHERE user_id = ?", to, from);
-      // The rows move in SQL: write what their cached copies hold first, and uncache them.
-      for (const scope of USER_LIMIT_SCOPES) this.limiters.writeOut(scope, `user:${from}`, now);
-      for (const scope of USER_LIMIT_SCOPES) {
-        this.rawExec("UPDATE principal_limits SET principal_key = ? WHERE scope = ? AND principal_key = ?", `user:${to}`, scope, `user:${from}`);
-      }
-      this.writeMeta(META_RENAMED_PREFIX + from, to);
-      const avatar = liveAvatar(found.identity, now);
-      const ext = this.userExt(to, found.identity.ext_json);
-      return { name: found.identity.name, ...(avatar ? { avatar } : {}), ...(ext ? { ext } : {}), rooms: this.userRooms(to), roles: parseRoles(found.identity.roles_json) };
-    }));
+    }
+    this.rawExec(
+      `UPDATE read_cursors SET message_id = MAX(message_id, (SELECT f.message_id FROM read_cursors f WHERE f.user_id = ? AND f.room_id = read_cursors.room_id))
+       WHERE user_id = ? AND room_id IN (SELECT room_id FROM read_cursors WHERE user_id = ?)`, from, to, from,
+    );
+    this.rawExec("UPDATE message_state SET author_id = ? WHERE author_id = ?", to, from);
+    this.rawExec("UPDATE rooms SET fields_json = json_set(fields_json, '$.creator_id', ?) WHERE json_extract(fields_json, '$.creator_id') = ?", to, from);
+    this.rawExec("UPDATE uploads SET owner_id = ? WHERE owner_id = ?", to, from);
+    if (merging) {
+      this.rawExec("DELETE FROM push_subscriptions WHERE user_id = ?", from);
+      this.rawExec("DELETE FROM push_wakes WHERE user_id = ?", from);
+    }
+    // Rows keyed by user and something else: `to`'s wins a clash (a rename has none), and what is left of `from`'s goes.
+    for (const table of ["read_cursors", "push_subscriptions", "push_wakes", "user_status", "room_mutes", "accepted_requests", "webhooks"]) {
+      this.rawExec(`UPDATE OR IGNORE ${table} SET user_id = ? WHERE user_id = ?`, to, from);
+      this.rawExec(`DELETE FROM ${table} WHERE user_id = ?`, from);
+    }
+    this.webhooks.invalidate();
+    // Limiter rows move in SQL: their cached copies are written out and dropped first, both users'.
+    for (const scope of scopes) {
+      this.limiters.writeOut(scope, `user:${from}`, now);
+      this.limiters.writeOut(scope, `user:${to}`, now);
+      this.rawExec("UPDATE OR IGNORE principal_limits SET principal_key = ? WHERE scope = ? AND principal_key = ?", `user:${to}`, scope, `user:${from}`);
+    }
+    const scopeMarks = scopes.map(() => "?").join(", ");
+    const leftover = count(`SELECT COUNT(*) AS count FROM principal_limits WHERE scope IN (${scopeMarks}) AND principal_key = ?`, ...scopes, `user:${from}`);
+    if (leftover) {
+      this.rawExec(`DELETE FROM principal_limits WHERE scope IN (${scopeMarks}) AND principal_key = ?`, ...scopes, `user:${from}`);
+      this.adjustCount("principal_limit_count", -leftover);
+    }
+    this.limiters.dropPrincipal(`user:${from}`);
+    this.limiters.dropPrincipal(`user:${to}`);
+    const kept = merging ? target : { ...identity, user_id: to };
+    this.live.moveOwner(this.sqlHandle, from, to, kept.name, this.effectiveNow(now));
+    this.writeMeta(META_RENAMED_PREFIX + from, to);
+    const avatar = liveAvatar(kept, now);
+    const ext = this.userExt(to, kept.ext_json);
+    return {
+      name: kept.name, ...(avatar ? { avatar } : {}), ...(ext ? { ext } : {}),
+      rooms: this.userRooms(to), roles: parseRoles(kept.roles_json),
+      merged: merging, gained: merging ? gained : [], fromName: identity.name, fromRoles: parseRoles(identity.roles_json), deletedUploads,
+    };
   }
 
   /**
@@ -5293,6 +5417,11 @@ export class SqliteStore {
           return value;
         };
         const tier: Tier = this.identityRow(input.userId) ? "registered" : "anonymous";
+        // A connection that read its account before a /rename, /merge-accounts or /purge took it
+        // away commits nothing under the retired ID: it could not be rewritten again.
+        if (tier === "anonymous" && !input.userId.startsWith("guest_") && this.retiredUserId(input.userId)) {
+          throw new StoreError("denied", "Account was renamed, merged or removed by an admin");
+        }
         const link = input.remote?.link !== undefined ? { link: input.remote.link } : {};
         if (!input.system) this.admission.chargePosting(this.sqlHandle, { userId: input.userId, tier, ipKey: input.ipKey, now: effective, uncategorized: method === "me", ...link });
         // A link's new message as a remote user also counts toward its bound on them (ext:remote).

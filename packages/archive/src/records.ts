@@ -64,12 +64,67 @@ export function purgedValue(kind: string, record: RecordValue, userIds: readonly
 	return record;
 }
 
-/** A record naming `to` wherever it named `from`, as a server's `/rename` rewrites it. */
-export function renamedValue(kind: string, record: RecordValue, from: string, to: string): RecordValue {
+/**
+ * Where a merge drops membership entries rather than renaming them, by
+ * room, so that in each room the membership records of `to` end in what it
+ * is now, and none says it left a room it never left (a rename has none):
+ * - `fromIn`, rooms `to` is a member of: `from`'s entries go, so only
+ *   `to`'s own history remains there, ending in its join.
+ * - `toIn`, rooms `from` is a member of and `to` is not: `to`'s leaves go,
+ *   so `from`'s history, now `to`'s, ends in its join.
+ * - `through`, the log head at the merge: records after it are `to`'s
+ *   own, and kept whole.
+ * Applying a merge again to records it already rewrote (a tier taking them
+ * from one that had) can only drop more leaves in `toIn` rooms: every
+ * room still ends in the same join.
+ */
+export interface MembershipDrops {
+	fromIn?: readonly string[];
+	toIn?: readonly string[];
+	through?: number;
+}
+
+/** Where a record is, for MembershipDrops: its room and log ID. */
+export interface RecordPlace {
+	roomId?: string;
+	logId?: number;
+}
+
+/**
+ * A record naming `to` wherever it named `from`, as a server's `/rename`
+ * and `/merge-accounts` rewrite it; null if a membership record is left
+ * with no members. Where `to` already holds an entry of its own (a merge):
+ * a reactions record holding both sets keeps `to`'s (each set replaces its
+ * user's, so the two can't both stand); membership entries follow `drops`
+ * (MembershipDrops) at `place`, and of two left for `to` in one record, a
+ * join is kept over a leave, else `to`'s own. A rename finds no entry of
+ * `to`'s, so none of this applies.
+ */
+export function renamedValue(kind: string, record: RecordValue, from: string, to: string, drops: MembershipDrops = {}, place: RecordPlace = {}): RecordValue | null {
 	const renamed = (user: Identity): Identity => user.user_id === from ? { ...user, user_id: to } : user;
 	if (kind === "message") return record.from ? { ...record, from: renamed(record.from as Identity) } : record;
-	if (kind === "reactions") return { ...record, reactions: ((record.reactions as Array<{ from: Identity }>) ?? []).map((set) => ({ ...set, from: renamed(set.from) })) };
-	if (kind === "membership") return { ...record, members: ((record.members as Array<{ user: Identity }>) ?? []).map((member) => ({ ...member, user: renamed(member.user) })) };
+	if (kind === "reactions") {
+		const sets = (record.reactions as Array<{ from: Identity }>) ?? [];
+		const both = sets.some((set) => set.from.user_id === to);
+		return { ...record, reactions: sets.filter((set) => !both || set.from.user_id !== from).map((set) => ({ ...set, from: renamed(set.from) })) };
+	}
+	if (kind === "membership") {
+		type Entry = { user: Identity; joined?: boolean };
+		const { roomId, logId } = place;
+		const applies = roomId !== undefined && (drops.through === undefined || (logId !== undefined && logId <= drops.through));
+		const dropFrom = applies && drops.fromIn?.includes(roomId) === true;
+		const dropLeaves = applies && !dropFrom && drops.toIn?.includes(roomId) === true;
+		let members = ((record.members as Entry[]) ?? []).filter((member) =>
+			!(dropFrom && member.user.user_id === from) && !(dropLeaves && member.user.user_id === to && member.joined === false));
+		const fromEntry = members.find((member) => member.user.user_id === from);
+		const toEntry = members.find((member) => member.user.user_id === to);
+		if (fromEntry && toEntry) {
+			const dropped = fromEntry.joined !== false && toEntry.joined === false ? toEntry : fromEntry;
+			members = members.filter((member) => member !== dropped);
+		}
+		members = members.map((member) => ({ ...member, user: renamed(member.user) }));
+		return members.length ? { ...record, members } : null;
+	}
 	return record;
 }
 
@@ -79,9 +134,10 @@ export function purgedRecord(row: Pick<ChatRecord, "kind" | "record_json">, user
 	return value ? JSON.stringify(value) : null;
 }
 
-/** renamedValue of a stored record, as JSON. */
-export function renamedRecord(row: Pick<ChatRecord, "kind" | "record_json">, from: string, to: string): string {
-	return JSON.stringify(renamedValue(row.kind, JSON.parse(row.record_json) as RecordValue, from, to));
+/** renamedValue of a stored record, as JSON; null if the record goes. */
+export function renamedRecord(row: Pick<ChatRecord, "kind" | "record_json"> & { room_id?: string; log_id?: number }, from: string, to: string, drops: MembershipDrops = {}): string | null {
+	const value = renamedValue(row.kind, JSON.parse(row.record_json) as RecordValue, from, to, drops, { roomId: row.room_id, logId: row.log_id });
+	return value ? JSON.stringify(value) : null;
 }
 
 /** The message IDs of the message snapshots among `records` sent by `userIds`. */
