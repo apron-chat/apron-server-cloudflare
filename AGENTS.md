@@ -2,7 +2,7 @@
 
 ## Error messages
 
-Write an error `message` that clients show along the style guide in shazow/apron's AGENTS.md: prose, an explicit subject, plain terms, and the protocol's current names (`triggers`, not version 10's `wake`, except where it repeats a field the client sent).
+Write an error `message` that clients show along the style guide in shazow/apron's AGENTS.md: prose, an explicit subject, plain terms, and the protocol's current names (`triggers`, not version 10's `wake`).
 
 - Start it with what it is about, so a reader can tell at a glance: no leading "A", "An" or "The". "Record is not a JSON object"; a general rule reads in the plural, "Bots can't be admins".
 - Start it with a capital letter: "Unknown room", "New message needs a body".

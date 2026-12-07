@@ -1613,7 +1613,7 @@ it("falls back to general's description as server.description, re-announced whil
 	const fresh = async () => { const peer = await connect(); try { return (await peer.next()).params; } finally { peer.close(); } };
 	try {
 		await watcher.next();
-		// The admin's sign-in may have sent it a new server frame (wake scope joined).
+		// The admin's sign-in may have sent it a new server frame (trigger joined).
 		await command(admin, 'drain', '/help');
 		await setVariables({});
 		// Unset: general's description, sent to every connection when it changes.

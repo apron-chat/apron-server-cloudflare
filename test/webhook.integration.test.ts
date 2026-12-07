@@ -214,8 +214,8 @@ describe('webhook registration', () => {
 				['a port', { url: 'https://bot.example:8443/apron' }, -32602],
 				['empty triggers', { url: 'https://bot.example/apron', triggers: [] }, -32602],
 				['only unknown triggers', { url: 'https://bot.example/apron', triggers: ['records', 'ext:x'] }, -32602],
+				['only web push\'s unread', { url: 'https://bot.example/apron', triggers: ['unread'] }, -32602],
 				['an unknown mode', { url: 'https://bot.example/apron', mode: 'mail' }, -32602],
-				['the old mode name', { url: 'https://bot.example/apron', mode: 'knock' }, -32602],
 				['a long url', { url: `https://bot.example/${'x'.repeat(600)}` }, -32003],
 			];
 			// Two bad requests per connection, below the repeated-violation close.

@@ -138,7 +138,7 @@ describe('push over the socket', () => {
 		} finally { peer.close(); }
 	});
 
-	it('lists wake scope joined only to connections whose user may wake for it, with a new server frame when that changes', async () => {
+	it('lists trigger joined only to connections whose user may push for it, with a new server frame when that changes', async () => {
 		const wakeOf = (frame: Frame) => frame.params.push.webpush.triggers;
 		// A role change is an admin's: the capability `/role` would carry, its audit event dropped.
 		const changeRole = (userId: string, on: boolean) => runInDurableObject(stub(), (instance) => {
@@ -161,7 +161,7 @@ describe('push over the socket', () => {
 			const signedInFrame = await until(moderator, (frame) => frame.method === 'server');
 			expect(signedInFrame.skipped.filter((frame) => frame.id !== undefined)).toEqual([]);
 			expect(wakeOf(signedInFrame.frame)).toEqual(['mentions', 'replies', 'private', 'joined', 'unread']);
-			// A role change sends `you`, then the server frame with the wake scopes it now has.
+			// A role change sends `you`, then the server frame with the triggers it now has.
 			await changeRole(regularId, true);
 			const granted = await until(regular, (frame) => frame.method === 'server');
 			expect(granted.skipped.some((frame) => frame.method === 'user' && frame.params.you?.user_id === regularId)).toBe(true);
@@ -693,7 +693,7 @@ describe('push over the socket', () => {
 	});
 });
 
-describe('wake scopes', () => {
+describe('triggers', () => {
 	/** A message by `userId` in general, straight into the store; its message_id. */
 	async function authored(userId: string, text: string): Promise<string> {
 		return runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.messages.mutate({
