@@ -175,6 +175,11 @@ function invitePointer(stored: StoredInvitePointer | undefined): StoredInvitePoi
 	return stored?.v === 1 && typeof stored.tokenKey === "string" ? stored : undefined;
 }
 
+/** A bot's pointer to its token, if well formed. */
+function botPointer(stored: StoredBot | undefined): StoredBot | undefined {
+	return stored?.v === 1 && typeof stored.tokenKey === "string" ? stored : undefined;
+}
+
 /** Whether an invite pointer names a one-time token that has expired. */
 function expired(pointer: StoredInvitePointer, now: number): boolean {
 	return typeof pointer.expiresMs === "number" && !(pointer.expiresMs > now);
@@ -285,84 +290,93 @@ export class TokenStore {
 	 *   last used, under a free id (freeDeviceId) where `to` uses theirs.
 	 * - Bot token: moves to `to` (a bot) when it has none, else it is
 	 *   revoked: a bot has one token, which its owner replaces.
-	 * The caller holds the lock, and checked the device count
-	 * (devicesAfterMoveLocked) against MAX_DEVICE_TOKENS.
+	 * A pointer whose token is gone (a revoke cut short) is dropped, never
+	 * its token put back. Its writes commit as one, and running it again
+	 * after it ran changes nothing, so an owed move (Store accounts.tokenMoves)
+	 * is finished by running it again. The caller holds the lock, and checked
+	 * the device count (devicesAfterMoveLocked) against MAX_DEVICE_TOKENS.
 	 */
 	async moveLocked(from: string, to: string, now: number): Promise<TokenMoveReport> {
 		const { storage } = this.host;
 		const report: TokenMoveReport = { oneTimeInvite: false, botToken: false };
-		await this.host.meter.foreground({ reads: 6 + MAX_DEVICE_TOKENS, writes: 2 * MAX_DEVICE_TOKENS + 12 }, async () => {
+		await this.host.meter.foreground({ reads: 8 + 2 * MAX_DEVICE_TOKENS, writes: 2 * MAX_DEVICE_TOKENS + 12 }, async () => {
 			const keys = [INVITE_KEY_PREFIX + from, INVITE_KEY_PREFIX + to, DEVICES_KEY_PREFIX + from, DEVICES_KEY_PREFIX + to, BOT_KEY_PREFIX + from, BOT_KEY_PREFIX + to];
 			const read = await storage.get<StoredInvitePointer | StoredDevices | StoredBot>(keys);
 			let fromInvite = invitePointer(read.get(INVITE_KEY_PREFIX + from) as StoredInvitePointer | undefined);
 			let toInvite = invitePointer(read.get(INVITE_KEY_PREFIX + to) as StoredInvitePointer | undefined);
 			const fromDevices = storedDevices(read.get(DEVICES_KEY_PREFIX + from) as StoredDevices | undefined);
 			const toDevices = storedDevices(read.get(DEVICES_KEY_PREFIX + to) as StoredDevices | undefined);
-			const remove: string[] = [];
+			const fromBot = botPointer(read.get(BOT_KEY_PREFIX + from) as StoredBot | undefined);
+			const toBot = botPointer(read.get(BOT_KEY_PREFIX + to) as StoredBot | undefined);
+			// The tokens `from`'s pointers name, so none that is gone comes back.
+			const named = [...fromInvite ? [fromInvite.tokenKey] : [], ...fromDevices.map((device) => device.tokenKey), ...fromBot ? [fromBot.tokenKey] : []];
+			const tokens = named.length ? await storage.get<StoredDeviceToken | StoredInviteToken | StoredBotToken>(named) : new Map<string, never>();
+			const remove = new Set<string>([INVITE_KEY_PREFIX + from, DEVICES_KEY_PREFIX + from, BOT_KEY_PREFIX + from]);
+			// `from`'s last /invite-reset ended sessions of an ID that is retired now.
+			remove.add(AUTH_RESET_KEY_PREFIX + from);
 			const put: Record<string, unknown> = {};
 			// An expired one-time token is dropped, not moved, since its sign-in may have dropped it already.
-			if (fromInvite && expired(fromInvite, now)) {
-				remove.push(fromInvite.tokenKey, INVITE_KEY_PREFIX + from);
+			if (fromInvite && (expired(fromInvite, now) || !tokens.has(fromInvite.tokenKey))) {
+				remove.add(fromInvite.tokenKey);
 				fromInvite = undefined;
 			}
+			// One already moved (an owed move run again) is `to`'s own.
+			if (fromInvite && toInvite?.tokenKey === fromInvite.tokenKey) fromInvite = undefined;
 			if (toInvite && expired(toInvite, now)) {
-				remove.push(toInvite.tokenKey, INVITE_KEY_PREFIX + to);
+				remove.add(toInvite.tokenKey);
+				// `from`'s takes its place below, or it goes.
+				if (!fromInvite) remove.add(INVITE_KEY_PREFIX + to);
 				toInvite = undefined;
 			}
 			const devices = [...toDevices];
 			const taken = new Set(toDevices.map((device) => device.name));
-			const listed: Array<{ name: string; tokenKey: string }> = [];
+			const held = new Set(toDevices.map((device) => device.tokenKey));
 			for (const device of fromDevices) {
+				if (held.has(device.tokenKey)) continue;
+				const stored = tokens.get(device.tokenKey);
+				if (!stored) continue;
 				const name = freeDeviceId(device.name, taken);
 				taken.add(name);
-				listed.push({ name, tokenKey: device.tokenKey });
+				held.add(device.tokenKey);
+				devices.push({ name, tokenKey: device.tokenKey });
+				// Each token keeps when it was minted and last used; an invite token listed here keeps its own shape.
+				put[device.tokenKey] = device.tokenKey.startsWith(INVITE_TOKEN_KEY_PREFIX)
+					? { v: 1, userId: to } satisfies StoredInviteToken
+					: { ...stored as StoredDeviceToken, v: 1, userId: to, device: name } satisfies StoredDeviceToken;
 			}
 			if (fromInvite) {
-				remove.push(INVITE_KEY_PREFIX + from);
 				if (!toInvite) {
 					// A one-time token keeps its expiry, which the pointer repeats.
 					put[fromInvite.tokenKey] = { v: 1, userId: to, ...(typeof fromInvite.expiresMs === "number" ? { expiresMs: fromInvite.expiresMs } : {}) } satisfies StoredInviteToken;
 					put[INVITE_KEY_PREFIX + to] = fromInvite;
 				} else if (fromInvite.expiresMs !== undefined) {
-					remove.push(fromInvite.tokenKey);
+					remove.add(fromInvite.tokenKey);
 					report.oneTimeInvite = true;
-				} else {
+				} else if (!held.has(fromInvite.tokenKey)) {
 					const name = freeDeviceId(mergedInviteDeviceId(from), taken);
 					taken.add(name);
 					put[fromInvite.tokenKey] = { v: 1, userId: to } satisfies StoredInviteToken;
 					devices.push({ name, tokenKey: fromInvite.tokenKey });
 				}
 			}
-			if (listed.length) {
-				// Each token keeps when it was minted and last used; an invite token listed here keeps its own shape.
-				const tokens = await storage.get<StoredDeviceToken | StoredInviteToken>(listed.map((device) => device.tokenKey));
-				for (const device of listed) {
-					const stored = tokens.get(device.tokenKey);
-					put[device.tokenKey] = device.tokenKey.startsWith(INVITE_TOKEN_KEY_PREFIX)
-						? { v: 1, userId: to } satisfies StoredInviteToken
-						: { ...stored, v: 1, userId: to, device: device.name } satisfies StoredDeviceToken;
-				}
-				devices.push(...listed);
-			}
-			if (fromDevices.length) remove.push(DEVICES_KEY_PREFIX + from);
 			if (devices.length !== toDevices.length) put[DEVICES_KEY_PREFIX + to] = { v: 1, devices } satisfies StoredDevices;
-			const fromBot = read.get(BOT_KEY_PREFIX + from) as StoredBot | undefined;
-			const toBot = read.get(BOT_KEY_PREFIX + to) as StoredBot | undefined;
-			if (fromBot?.v === 1 && typeof fromBot.tokenKey === "string") {
-				remove.push(BOT_KEY_PREFIX + from);
-				if (toBot?.v === 1 && typeof toBot.tokenKey === "string") {
-					remove.push(fromBot.tokenKey);
+			if (fromBot && fromBot.tokenKey !== toBot?.tokenKey) {
+				if (!tokens.has(fromBot.tokenKey)) {
+					// Revoked already.
+				} else if (toBot) {
+					remove.add(fromBot.tokenKey);
 					report.botToken = true;
 				} else {
 					put[fromBot.tokenKey] = { v: 1, botId: to, ownerId: to.slice(BOT_ID_PREFIX.length) } satisfies StoredBotToken;
 					put[BOT_KEY_PREFIX + to] = fromBot;
 				}
 			}
-			// `from`'s last /invite-reset ended sessions of an ID that is retired now.
-			remove.push(AUTH_RESET_KEY_PREFIX + from);
-			// Puts before deletes: a failure between them leaves a token signing in as `to`, never one lost.
-			if (Object.keys(put).length) await storage.put(put);
-			if (remove.length) await storage.delete(remove);
+			// A key written here is never also deleted.
+			for (const key of Object.keys(put)) remove.delete(key);
+			// No await between them, so they commit together.
+			const written = Object.keys(put).length ? storage.put(put) : Promise.resolve();
+			const deleted = storage.delete([...remove]);
+			await Promise.all([written, deleted]);
 		});
 		return report;
 	}

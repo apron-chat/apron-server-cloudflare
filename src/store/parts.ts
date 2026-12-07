@@ -36,10 +36,13 @@ export interface Accounts {
   /** Whether `/purge` removed this `user_id` and what it left, not yet freed: one `_meta` read. */
   removed(userId: string): boolean;
   /**
-   * Where `/rename` or `/merge-accounts` moved the account `userId` held:
-   * the `user_id` it moved to, which may have moved on since. One `_meta` read.
+   * The key-value token moves a `/rename` or `/merge-accounts` still owes,
+   * oldest first: each move writes one with its commit, and tokenMoveDone
+   * clears it once its tokens moved (TokenStore.moveLocked). One `_meta` read.
    */
-  movedTo(userId: string): string | undefined;
+  tokenMoves(): Array<{ from: string; to: string }>;
+  /** Clears an owed token move (tokenMoves) once its tokens moved. */
+  tokenMoveDone(move: { from: string; to: string }): void;
   /** The `user_id`s `/purge` removed at or after log position `after`, not yet freed, at most `limit`. */
   removedSince(after: number, limit: number): string[];
   /**

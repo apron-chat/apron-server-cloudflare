@@ -198,10 +198,6 @@ export interface RoomRecord {
 }
 
 /**
- * A committed record, in log order, ready to deliver as a notification to the
- * members of `rooms`: its room, and for a move both rooms (§3.4, §4.3.1).
- */
-/**
  * What a move of an account to another `user_id` left (Store.moveIdentities):
  * the profile `to` has now (`from`'s after a rename, `to`'s own after a
  * merge), its rooms, and for a merge the rooms `to` joined by it and what
@@ -221,6 +217,10 @@ export interface MovedIdentity {
   deletedUploads: string[];
 }
 
+/**
+ * A committed record, in log order, ready to deliver as a notification to the
+ * members of `rooms`: its room, and for a move both rooms (§3.4, §4.3.1).
+ */
 export interface Broadcast {
   /** A membership record is delivered in `room_update` `memberships` (§4.2.3), not as its own notification. */
   method: "message" | "reactions" | "membership";

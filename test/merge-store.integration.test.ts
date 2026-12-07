@@ -97,7 +97,10 @@ it('merges one account into another so that its state is what replaying the rewr
 		expect(new Set(moved.rooms)).toEqual(new Set(['general', shared, gained]));
 		expect(store.accounts.exists('ada_1')).toBe(false);
 		expect(store.accounts.idTaken('ada_1')).toBe(true);
-		expect(store.accounts.movedTo('ada_1')).toBe('bea_1');
+		// The key-value tokens are the runtime's to move: the move is owed until it says they did.
+		expect(store.accounts.tokenMoves()).toEqual([{ from: 'ada_1', to: 'bea_1' }]);
+		store.accounts.tokenMoveDone({ from: 'ada_1', to: 'bea_1' });
+		expect(store.accounts.tokenMoves()).toEqual([]);
 		expect(store.credentials.get('cred-ada_1')?.userId).toBe('bea_1');
 		expect(Number(sql.exec<{ member_count: number }>('SELECT member_count FROM rooms WHERE room_id = ?', shared).one().member_count)).toBe(membersBefore - 1);
 
@@ -139,7 +142,7 @@ it('refuses a merge of different kinds of account, past a cap, into itself, or i
 		}
 		let message = '';
 		try { move('cy_1', 'dee_1')(); } catch (error) { message = (error as Error).message; }
-		expect(message).toBe('Accounts hold passkeys and other sign-ins at most 8: merging cy_1 into dee_1 would make 9');
+		expect(message).toBe('Accounts can hold at most 8 passkeys and other sign-ins: merging cy_1 into dee_1 would make 9');
 		// Nothing changed.
 		expect(store.accounts.exists('cy_1')).toBe(true);
 		expect(store.accounts.get('dee_1')?.rooms).toEqual(['general']);
@@ -177,5 +180,20 @@ it('merges within its reservation with the most membership rows two users can ha
 		}
 		expect(store.accounts.move({ moves: [{ from: 'big_1', to: 'big_2', into: 'existing' }], now: clock.value })[0].merged).toBe(true);
 		expect(store.ops.accountingStatus().unsafe).toBe(false);
+	});
+});
+
+it('keeps the later reaction set when the record of it is no longer in the hot log', async () => {
+	await withStore('merge-reaction-below', ROOMY, (store, clock, state) => {
+		const sql = state.storage.sql;
+		register(store, clock, 'hal_1');
+		register(store, clock, 'ivy_1');
+		const messageId = String(act(store, clock, 'hal_1', 'post', 'message', { room_id: 'general', body: { text: 'hi' } }).result.message_id);
+		act(store, clock, 'hal_1', 'react-1', 'reactions', { message_id: messageId, emojis: ['🎉'] });
+		act(store, clock, 'ivy_1', 'react-2', 'reactions', { message_id: messageId, emojis: ['👀'] });
+		// Both records have gone below the hot log; the sets stay in reaction_state.
+		sql.exec("DELETE FROM records WHERE kind = 'reactions'");
+		store.accounts.move({ moves: [{ from: 'hal_1', to: 'ivy_1', into: 'existing' }], now: clock.value });
+		expect(stateOf(sql).reactions[messageId]).toEqual({ ivy_1: ['👀'] });
 	});
 });

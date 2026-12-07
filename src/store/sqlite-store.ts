@@ -47,7 +47,7 @@ import {
   META_ACCOUNT_USAGE, META_ACCOUNTING_GUARD, META_ACCOUNTING_UNSAFE, META_ANNOUNCED_TIER, META_BOT_SWEEP, META_EFFECTIVE_NOW, META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN,
   META_GUEST_NUMBER_MARK, META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_PUBLISHED,
   META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_IDLE_ACTIVITY_SINCE, META_IDLE_PRUNE_DAY, META_IDLE_PRUNED, META_PURGE_ROOMS,
-  META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
+  META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
 } from "./meta";
 import {
   ACCOUNTING_UNCERTAIN, BREAKER_ALERT_ONLY, BREAKER_EXEMPT, BREAKER_MS, BREAKER_OVERRUNS, BREAKER_WINDOW_MS, DEGRADED, emptyGuard,
@@ -1875,6 +1875,27 @@ export class SqliteStore {
     }), true);
   }
 
+  /** The key-value token moves owed (META_TOKEN_MOVES), oldest first. */
+  tokenMoves(now = this.clock.now()): Array<{ from: string; to: string }> {
+    this.ensureReady();
+    return this.reserved("tokenMoves", { reads: 4 }, true, now, () => this.owedTokenMoves());
+  }
+
+  /** Clears an owed token move once the tokens moved. */
+  tokenMoveDone(move: { from: string; to: string }, now = this.clock.now()): void {
+    this.ensureReady();
+    this.reserved("tokenMoveDone", { reads: 4, writes: 4 }, true, now, () => this.transaction(() => {
+      const left = this.owedTokenMoves().filter((owed) => owed.from !== move.from || owed.to !== move.to);
+      this.writeMeta(META_TOKEN_MOVES, left.length ? JSON.stringify(left) : null);
+    }));
+  }
+
+  private owedTokenMoves(): Array<{ from: string; to: string }> {
+    return this.metaJson(META_TOKEN_MOVES, (value) => Array.isArray(value)
+      ? value.filter((move): move is { from: string; to: string } => typeof move?.from === "string" && typeof move.to === "string")
+      : undefined, []);
+  }
+
   /**
    * Whether `userId` is retired and may not be issued again:
    * `/rename` moved its account away (`renamed:`, for good), or `/purge` or
@@ -1900,12 +1921,6 @@ export class SqliteStore {
    * Whether `/purge` removed this `user_id` and what it left (`removed:`),
    * not yet freed: nothing is logged under it since. One `_meta` read.
    */
-  /** Where `/rename` or `/merge-accounts` moved the account `userId` held (`renamed:`), if either did. */
-  movedUserId(userId: string, now = this.clock.now()): string | undefined {
-    this.ensureReady();
-    return this.reserved("movedUserId", { reads: 8 }, true, now, () => this.metaValue(META_RENAMED_PREFIX + userId) || undefined);
-  }
-
   removedUserId(userId: string, now = this.clock.now()): boolean {
     this.ensureReady();
     return this.reserved("removedUserId", { reads: 8 }, true, now, () => {
@@ -2559,7 +2574,8 @@ export class SqliteStore {
     const membershipRows = 2 * MAX_MEMBERSHIP_ROWS;
     const moved = 2 * membershipRows + rows + 2 * scopes.length + 2 * WEBHOOK_LIMITS.perUser;
     const cost = {
-      reads: 64 + input.moves.length * (64 + 8 * records + 4 * moved + 2 * this.userRoomsReads()) + 4 * records,
+      // Each move reads every room row for its creator (the creator_id rewrite).
+      reads: 64 + input.moves.length * (64 + 8 * records + 4 * moved + 2 * this.userRoomsReads() + 2 * (this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS)) + 4 * records,
       writes: 32 + input.moves.length * (32 + 4 * moved) + 2 * records,
     };
     return this.reserved("moveIdentities", cost, false, now, () => this.transaction(() => input.moves.map((move) => this.moveIdentity(move, now, scopes))));
@@ -2584,20 +2600,20 @@ export class SqliteStore {
     } else {
       if (target.tier !== "registered" && target.tier !== "bot") throw new StoreError("invalid_params", `${to} is not a registered user`.slice(0, 200));
       if (kind(identity) !== kind(target)) throw new StoreError("denied", "Bots merge only into bots of their kind, and people only into people");
-      const over = (what: string, limit: number, total: number) => {
-        if (total > limit) throw new StoreError("denied", `${what} at most ${limit}: merging ${from} into ${to} would make ${total}`.slice(0, 200));
+      const over = (what: (limit: number) => string, limit: number, total: number) => {
+        if (total > limit) throw new StoreError("denied", `${what(limit)}: merging ${from} into ${to} would make ${total}`.slice(0, 200));
       };
-      over("Accounts hold passkeys and other sign-ins", MAX_PASSKEYS_PER_USER,
+      over((n) => `Accounts can hold at most ${n} passkeys and other sign-ins`, MAX_PASSKEYS_PER_USER,
         count("SELECT COUNT(*) AS count FROM credentials WHERE user_id IN (?, ?)", from, to));
-      over("Users are in rooms", MAX_MEMBERSHIPS_PER_USER,
+      over((n) => `Users can be in at most ${n} rooms`, MAX_MEMBERSHIPS_PER_USER,
         count("SELECT COUNT(DISTINCT room_id) AS count FROM memberships WHERE user_id IN (?, ?)", from, to));
-      over("Users are in private rooms", this.config.maxPrivateMembershipsPerUser,
+      over((n) => `Users can be in at most ${n} private rooms`, this.config.maxPrivateMembershipsPerUser,
         count(`SELECT COUNT(DISTINCT m.room_id) AS count FROM memberships m JOIN rooms r ON r.room_id = m.room_id WHERE m.user_id IN (?, ?) AND ${privateRange("m.room_id")}`, from, to));
-      over("Users mute rooms", MAX_ROOM_MUTES_PER_USER,
+      over((n) => `Users can mute at most ${n} rooms`, MAX_ROOM_MUTES_PER_USER,
         count("SELECT COUNT(DISTINCT room_id) AS count FROM room_mutes WHERE user_id IN (?, ?)", from, to));
-      over("Accounts hold webhooks", WEBHOOK_LIMITS.perUser,
+      over((n) => `Accounts can hold at most ${n} webhooks`, WEBHOOK_LIMITS.perUser,
         this.webhooks.urlsOf(this.sqlHandle, [from, to]));
-      over("Accounts keep uploads", this.uploads.uploadsPerOwner(to),
+      over((n) => `Accounts can keep at most ${n} uploads`, this.uploads.uploadsPerOwner(to),
         count("SELECT COUNT(*) AS count FROM uploads INDEXED BY uploads_owner_idx WHERE owner_id IN (?, ?) AND NOT (owner_id = ? AND purpose = 'avatar' AND state <> 'done')", from, to, from));
     }
     const fromRooms = this.rawRows<{ room_id: string }>("SELECT room_id FROM memberships INDEXED BY memberships_user_idx WHERE user_id = ?", from).map((row) => row.room_id);
@@ -2616,13 +2632,19 @@ export class SqliteStore {
       from, merging ? to : from, JSON.stringify(drops.toIn ?? []),
     );
     // Each user's latest set on each message, empty ones included, by log ID; a record holding both is `to`'s.
+    // A set of `to`'s whose record has gone below the hot log (or expired) is known by its row.
     const latest = { from: new Map<string, number>(), to: new Map<string, number>() };
+    if (merging) {
+      for (const row of this.rawRows<{ message_id: string; log_id: number }>("SELECT message_id, log_id FROM reaction_state WHERE user_id = ?", to)) {
+        latest.to.set(row.message_id, integerColumn(row.log_id));
+      }
+    }
     for (const row of found) {
       if (row.kind !== "reactions") continue;
       const record = parseJson<ReactionsRecord>(row.record_json);
       const ids = new Set(record.reactions.map((set) => set.from.user_id));
-      if (ids.has(from) && !ids.has(to)) latest.from.set(record.message_id, row.log_id);
-      if (ids.has(to)) latest.to.set(record.message_id, row.log_id);
+      if (ids.has(from) && !ids.has(to)) latest.from.set(record.message_id, Math.max(row.log_id, latest.from.get(record.message_id) ?? -1));
+      if (ids.has(to)) latest.to.set(record.message_id, Math.max(row.log_id, latest.to.get(record.message_id) ?? -1));
     }
     for (const row of found) {
       const json = renamedRecord(row, from, to, drops);
@@ -2636,7 +2658,7 @@ export class SqliteStore {
       if (logId > (latest.to.get(messageId) ?? -1)) this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", messageId, to);
     }
     for (const row of this.rawRows<{ message_id: string; log_id: number; from_json: string }>("SELECT message_id, log_id, from_json FROM reaction_state WHERE user_id = ?", from)) {
-      if ((latest.from.get(row.message_id) ?? row.log_id) > (latest.to.get(row.message_id) ?? -1)) {
+      if (Math.max(latest.from.get(row.message_id) ?? -1, integerColumn(row.log_id)) > (latest.to.get(row.message_id) ?? -1)) {
         this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", row.message_id, to);
         this.rawExec("UPDATE reaction_state SET user_id = ?, from_json = ? WHERE message_id = ? AND user_id = ?", to, JSON.stringify(renamed(parseJson<Identity>(row.from_json))), row.message_id, from);
       } else {
@@ -2703,6 +2725,8 @@ export class SqliteStore {
     const kept = merging ? target : { ...identity, user_id: to };
     this.live.moveOwner(this.sqlHandle, from, to, kept.name, this.effectiveNow(now));
     this.writeMeta(META_RENAMED_PREFIX + from, to);
+    // The key-value tokens move after the commit (TokenStore.moveLocked); until they have, the move is owed.
+    this.writeMeta(META_TOKEN_MOVES, JSON.stringify([...this.owedTokenMoves(), { from, to }]));
     const avatar = liveAvatar(kept, now);
     const ext = this.userExt(to, kept.ext_json);
     return {

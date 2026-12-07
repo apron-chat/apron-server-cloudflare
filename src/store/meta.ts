@@ -91,6 +91,13 @@ export const META_GUEST_NUMBER_MARK = "guest_number_mark";
  */
 export const META_RENAMED_PREFIX = "renamed:";
 /**
+ * `_meta` key of the key-value token moves a `/rename` or `/merge-accounts`
+ * still owes: a JSON list of `{from, to}`, oldest first, written with the
+ * move and cleared once the tokens moved (TokenStore.moveLocked); absent
+ * while none is owed.
+ */
+export const META_TOKEN_MOVES = "token_moves";
+/**
  * `_meta` key prefix recording a `/purge` or an idle prune: `purged:<user_id>`
  * retires the id, so a passkey session still held for it (sessions are
  * found by token, not by user) can never sign in as a later user given it.

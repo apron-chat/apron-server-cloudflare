@@ -179,3 +179,25 @@ it('/rename moves the owner\'s bot with them', async () => {
 		again.close();
 	} finally { admin.close(); cat.close(); bot.peer.close(); }
 });
+
+it('finishes a token move a merge still owes before a token signs in', async () => {
+	const ownerId = unique('dan');
+	const intoId = unique('eli');
+	const dan = await signedIn(ownerId);
+	const eli = await signedIn(intoId);
+	const bot = await botOf(dan);
+	dan.close(); eli.close(); bot.peer.close();
+	// The store moved the accounts, and the object restarted before the tokens moved.
+	await runInDurableObject(stub(), (instance) => {
+		const runtime = instance as unknown as { store: Store; tokenMovesOwed?: boolean };
+		runtime.store.accounts.move({ moves: [{ from: `bot_${ownerId}`, to: `bot_${intoId}`, into: 'either' }, { from: ownerId, to: intoId, into: 'existing' }], now: Date.now() });
+		runtime.tokenMovesOwed = undefined;
+	});
+	const again = await connect(null);
+	await again.next();
+	expect((await request(again, 'auth', 'auth', { scheme: 'token', token: bot.token })).result.you.user_id).toBe(`bot_${intoId}`);
+	again.close();
+	await runInDurableObject(stub(), (instance) => {
+		expect((instance as unknown as { store: Store }).store.accounts.tokenMoves()).toEqual([]);
+	});
+});

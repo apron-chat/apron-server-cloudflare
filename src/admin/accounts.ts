@@ -92,6 +92,12 @@ export interface AccountAdminHost {
 	 * membership record: their rooms are `rooms` from now on.
 	 */
 	gainRooms(userId: string, gained: readonly string[], rooms: readonly string[]): void;
+	/**
+	 * Under the session lock: finishes the token moves a rename or merge
+	 * still owes (Store accounts.tokenMoves), `force` reading them even when
+	 * none is known to be owed; what each revoked, by `from`.
+	 */
+	settleTokenMovesLocked(force?: boolean): Promise<Map<string, TokenMoveReport>>;
 	/** Whether `userId` is a link's or a remote user's, whose `user_id` is fixed (ext:remote). */
 	fixedUserId(userId: string): boolean;
 }
@@ -159,6 +165,8 @@ export class AccountAdmin {
 		host.historySoon();
 		// A text left open by a failure here ends at its time limit, publishing nothing.
 		await host.endLiveOf(userIds).catch(() => undefined);
+		// A token a rename or merge still owes them is revoked with theirs.
+		await host.withSessionLock(() => host.settleTokenMovesLocked());
 		await host.tokens.forget(userIds);
 		// A sign-in that read the identity before the purge and finished after
 		// the closes above would stay connected as a deleted user: close again.
@@ -192,7 +200,8 @@ export class AccountAdmin {
 			const moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
 			// No await from the commit on: nothing on this object acts as a retired user_id.
 			for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], undefined);
-			for (const pair of pairs) await host.tokens.moveLocked(pair.from, pair.to, Date.now());
+			// The store owes the token moves from its commit on: they finish here, or at the next sign-in or revoke.
+			await host.settleTokenMovesLocked(true);
 			return { pairs, moved };
 		});
 		host.historySoon();
@@ -233,19 +242,20 @@ export class AccountAdmin {
 		if (isBotId(from) !== isBotId(to)) throw { name: "denied", message: "Bots merge only into bots of their kind, and people only into people" } satisfies ProtocolError;
 		const self = admin.userId === from ? admin.socket : undefined;
 		const { pairs, moved, reports } = await host.withSessionLock(async () => {
+			await host.settleTokenMovesLocked();
 			// Under the lock, so no token is minted between the count and the move. An owner's
 			// bot holds no device tokens (/invite-device), so only the accounts named are counted.
 			const devices = await host.tokens.devicesAfterMoveLocked(from, to, Date.now());
 			if (devices > MAX_DEVICE_TOKENS) {
-				throw { name: "denied", message: `Users hold at most ${MAX_DEVICE_TOKENS} device tokens: merging ${from} into ${to} would make ${devices}`.slice(0, 200) } satisfies ProtocolError;
+				throw { name: "denied", message: `Users can hold at most ${MAX_DEVICE_TOKENS} device tokens: merging ${from} into ${to} would make ${devices}`.slice(0, 200) } satisfies ProtocolError;
 			}
 			// Found where nothing interleaves before the move: a bot made meanwhile moves too.
 			const pairs = this.pairs(from, to, "existing");
 			const moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
 			// No await from the commit on: nothing on this object acts as a retired user_id.
 			for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], self);
-			const reports: TokenMoveReport[] = [];
-			for (const pair of pairs) reports.push(await host.tokens.moveLocked(pair.from, pair.to, Date.now()));
+			// The store owes the token moves from its commit on: they finish here, or at the next sign-in or revoke.
+			const reports = await host.settleTokenMovesLocked(true);
 			return { pairs, moved, reports };
 		});
 		host.historySoon();
@@ -255,8 +265,8 @@ export class AccountAdmin {
 			const what = result.merged ? `Merged \`${pair.from}\` into \`${pair.to}\`.` : `Moved \`${pair.from}\` to \`${pair.to}\`.`;
 			const roles = result.merged && result.fromRoles.length ? ` \`${pair.from}\` had the roles ${result.fromRoles.map((role) => `\`${role}\``).join(", ")}; \`${pair.to}\` keeps its own.` : "";
 			const revoked = [
-				...reports[index].oneTimeInvite ? [`its unused reset token (\`${pair.to}\` has an invite token)`] : [],
-				...reports[index].botToken ? [`its bot token (\`${pair.to}\` has one; its owner can replace it with /invite-bot)`] : [],
+				...reports.get(pair.from)?.oneTimeInvite ? [`its unused reset token (\`${pair.to}\` has an invite token)`] : [],
+				...reports.get(pair.from)?.botToken ? [`its bot token (\`${pair.to}\` has one; its owner can replace it with /invite-bot)`] : [],
 			];
 			return `${what}${roles}${revoked.length ? ` Revoked ${revoked.join(" and ")}.` : ""}`;
 		}).reverse();
@@ -271,7 +281,12 @@ export class AccountAdmin {
 	 * `bot_<to>` is (`either`: merged into it, or renamed to it).
 	 */
 	private pairs(from: string, to: string, into: "new" | "existing"): Array<{ from: string; to: string; into: "new" | "existing" | "either" }> {
-		const bot = !isBotId(from) && this.host.store.accounts.exists(BOT_ID_PREFIX + from);
+		const { accounts } = this.host.store;
+		const bot = !isBotId(from) && accounts.exists(BOT_ID_PREFIX + from);
+		// A bot ID retired by a /purge or /rename is never given again, so the bot can't follow its owner there.
+		if (bot && !accounts.exists(BOT_ID_PREFIX + to) && accounts.idTaken(BOT_ID_PREFIX + to)) {
+			throw { name: "denied", message: `${BOT_ID_PREFIX}${to} is retired, so ${BOT_ID_PREFIX}${from} can't move there`.slice(0, 200) } satisfies ProtocolError;
+		}
 		return [...bot ? [{ from: BOT_ID_PREFIX + from, to: BOT_ID_PREFIX + to, into: into === "new" ? "new" as const : "either" as const }] : [], { from, to, into }];
 	}
 
@@ -351,6 +366,8 @@ export class AccountAdmin {
 			await host.withSessionLock(async () => {
 				// A `/rename` or `/purge` may have run since the command began.
 				if (!host.store.accounts.exists(userId)) throw { name: "denied", message: "That account changed; try again" } satisfies ProtocolError;
+				// A token a rename or merge still owes them is revoked with theirs.
+				await host.settleTokenMovesLocked();
 				const now = Date.now();
 				await host.tokens.resetLocked(userId, key, expiresMs, now);
 				// Clearing the user handle ends the sessions issued under it.

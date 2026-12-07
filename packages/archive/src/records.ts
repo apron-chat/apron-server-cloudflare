@@ -51,6 +51,8 @@ export function namedUsers(record: ChatRecord): string[] {
 
 /** A reactions or membership record without the purged users' entries (null if none is left), as a server's `/purge` rewrites it. */
 export function purgedValue(kind: string, record: RecordValue, userIds: readonly string[], messageIds: readonly string[]): RecordValue | null {
+	// The rules for a record naming both (reactions, and two membership entries in one) need no
+	// `drops.through`: no record after a merge names `from`, the retired ID.
 	if (kind === "reactions") {
 		const sets = (record.reactions as Array<{ from: Identity }>) ?? [];
 		const kept = messageIds.includes(record.message_id as string) ? [] : sets.filter((set) => !userIds.includes(set.from.user_id));

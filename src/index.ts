@@ -185,7 +185,7 @@ import {
 import { pageHeaders, renderErrorPage, renderSignInPage, type NewAccountView, type SignInPageView } from "./sign-in-page";
 import { Deadline } from "./deadline";
 import { AccountAdmin, type AccountAdminHost, type AdminRequest } from "./admin/accounts";
-import { AUTH_RESET_KEY_PREFIX, BOT_KEY_PREFIX, BOT_TOKEN_KEY_PREFIX, BOT_TOKEN_PREFIX, CREDENTIAL_KEY_PATTERN, DEVICES_KEY_PREFIX, DEVICE_ID_PATTERN, DEVICE_TOKEN_KEY_PREFIX, DEVICE_TOKEN_PREFIX, INVITE_KEY_PREFIX, INVITE_TOKEN_KEY_PREFIX, INVITE_TOKEN_PREFIX, MAX_DEVICE_TOKENS, TokenStore, storedDevices, type StoredAuthReset, type StoredBot, type StoredBotToken, type StoredDeviceToken, type StoredDevices, type StoredInvitePointer, type StoredInviteToken, bytesToBase64Url, sha256Hex } from "./tokens";
+import { AUTH_RESET_KEY_PREFIX, BOT_KEY_PREFIX, BOT_TOKEN_KEY_PREFIX, BOT_TOKEN_PREFIX, CREDENTIAL_KEY_PATTERN, DEVICES_KEY_PREFIX, DEVICE_ID_PATTERN, DEVICE_TOKEN_KEY_PREFIX, DEVICE_TOKEN_PREFIX, INVITE_KEY_PREFIX, INVITE_TOKEN_KEY_PREFIX, INVITE_TOKEN_PREFIX, MAX_DEVICE_TOKENS, type TokenMoveReport, TokenStore, storedDevices, type StoredAuthReset, type StoredBot, type StoredBotToken, type StoredDeviceToken, type StoredDevices, type StoredInvitePointer, type StoredInviteToken, bytesToBase64Url, sha256Hex } from "./tokens";
 
 const OBJECT_NAME = "public-demo-v1";
 /** Characters of finished terminals' outputs the object keeps in memory (Store.finishLiveText, withOutputs): about 8 MB. */
@@ -283,8 +283,6 @@ const BOT_ACTIVE_WRITE_MS = 60 * 60_000;
 /** The limiter key the idle bot sweep's room leaves are charged to, as an admin's `/kick` is to the admin's IP. */
 const BOT_SWEEP_KEY = "bot-sweep";
 const MAX_SESSION_TOKEN_CHARS = 256;
-/** Moves a token follows to its account at most (tokenIdentity): more than a chain of renames and merges would leave unmoved. */
-const MAX_TOKEN_MOVES = 4;
 /** Longest avatar URL a connection keeps: the media origin and an object key. */
 const MAX_AVATAR_CHARS = 512;
 
@@ -3370,6 +3368,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private readonly pendingWakes = new Set<PendingWake>();
 	/** Pushes claimed with an `unread` by this instance, so a sign-in can tell whether one came while it read (afterSignIn). */
 	private unreadClaims = 0;
+	/** Whether a key-value token move may be owed (settleTokenMovesLocked): unknown until read once after a wake. */
+	private tokenMovesOwed: boolean | undefined;
 	/**
 	 * Each user's pushes for changes of their unread count that are not a
 	 * message's (trigger `unread`, §4.9.2), waiting out
@@ -6002,22 +6002,24 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * The account a token stored for `userId` signs in as: its own, or where
-	 * `/rename` or `/merge-accounts` moved it (accounts.movedTo), a few moves
-	 * on at most. Those move the tokens too (TokenStore.moveLocked), under
-	 * the session lock with the account; this covers a move whose tokens
-	 * did not follow, as when the object restarted between the two.
+	 * Finishes the key-value token moves a `/rename` or `/merge-accounts`
+	 * still owes (Store accounts.tokenMoves), in order, so every token
+	 * signs in as, and is revoked with, the account it belongs to now. The
+	 * caller holds the session lock: every token sign-in and every command
+	 * that revokes tokens runs this first, and a move finishes its own at
+	 * once. Owed moves are known on this object (tokenMovesOwed), so none
+	 * costs a read until one is made; `force` reads them anyway. Returns
+	 * what each move revoked, by `from`.
 	 */
-	private tokenIdentity(userId: string): ReturnType<Store["accounts"]["get"]> {
-		let id = userId;
-		for (let hop = 0; hop <= MAX_TOKEN_MOVES; hop += 1) {
-			const identity = this.store.accounts.get(id);
-			if (identity) return identity;
-			const next = this.store.accounts.movedTo(id);
-			if (!next) return null;
-			id = next;
+	private async settleTokenMovesLocked(force = false): Promise<Map<string, TokenMoveReport>> {
+		const reports = new Map<string, TokenMoveReport>();
+		if (!force && this.tokenMovesOwed === false) return reports;
+		for (const move of this.store.accounts.tokenMoves()) {
+			reports.set(move.from, await this.tokens.moveLocked(move.from, move.to, nowMs()));
+			this.store.accounts.tokenMoveDone(move);
 		}
-		return null;
+		this.tokenMovesOwed = false;
+		return reports;
 	}
 
 	/**
@@ -6029,11 +6031,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return this.withSessionLock(async () => {
 			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
+			await this.settleTokenMovesLocked();
 			const key = BOT_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredBotToken>(key));
 			const invalid = { name: "denied", message: "Bot token is not valid; its owner can get a new one with /invite-bot" } satisfies ProtocolError;
 			if (!stored || stored.v !== 1 || !isBotId(stored.botId)) throw invalid;
-			const identity = this.tokenIdentity(stored.botId);
+			const identity = this.store.accounts.get(stored.botId);
 			if (!identity) throw invalid;
 			await this.signInKeyless(socket, attachment, request, identity, undefined, false, key);
 		});
@@ -6048,12 +6051,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return this.withSessionLock(async () => {
 			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
+			await this.settleTokenMovesLocked();
 			const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredInviteToken>(key));
 			const invalid = { name: "denied", message: "This invite token is not valid; ask an admin for a new one" } satisfies ProtocolError;
 			if (!stored || stored.v !== 1 || typeof stored.userId !== "string") throw invalid;
-			// A one-time token signs in only as its own account: spending it replaces that account's pointer.
-			const identity = stored.expiresMs === undefined ? this.tokenIdentity(stored.userId) : this.store.accounts.get(stored.userId);
+			const identity = this.store.accounts.get(stored.userId);
 			if (!identity) throw invalid;
 			if (stored.expiresMs === undefined) return void await this.signInKeyless(socket, attachment, request, identity, undefined, false, key);
 			// A one-time token from `/invite-reset`: an expired one is dropped when
@@ -6118,6 +6121,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return this.withSessionLock(async () => {
 			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
+			await this.settleTokenMovesLocked();
 			const key = DEVICE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredDeviceToken>(key));
 			const invalid = { name: "denied", message: "This device token is not valid; get a new one with /invite-device add on a signed-in device" } satisfies ProtocolError;
@@ -6131,7 +6135,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				await this.tokens.forgetDevice(stored.userId, key);
 				throw { name: "denied", message: "This device token expired after going unused; get a new one with /invite-device add on a signed-in device" } satisfies ProtocolError;
 			}
-			const identity = this.tokenIdentity(stored.userId);
+			const identity = this.store.accounts.get(stored.userId);
 			if (!identity) throw invalid;
 			await this.signInKeyless(socket, attachment, request, identity, undefined, false, key);
 			// When it was last used, at most once a UTC day, for `/invite-device list`.
@@ -11791,6 +11795,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				}
 			},
 			gainRooms: (userId, gained, rooms) => this.gainRooms(userId, gained, rooms),
+			settleTokenMovesLocked: (force) => this.settleTokenMovesLocked(force),
 			fixedUserId: (userId) => isRemoteForm(userId) || this.remote?.linkServer(userId) !== undefined,
 		};
 	}
@@ -12734,6 +12739,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (state) this.closePolicy(peer, state, 1008, "Signed out after a week without signing in or posting");
 		}
 		for (const roomId of this.store.accounts.get(userId)?.rooms ?? []) await this.removeMember({ ipKey: BOT_SWEEP_KEY }, roomId, userId);
+		// A token a move still owes this bot is revoked with its own.
+		await this.withSessionLock(() => this.settleTokenMovesLocked());
 		await this.tokens.forget([userId]);
 		this.store.accounts.markBotSignedOut(userId);
 		console.log(JSON.stringify({ event: "idle_bot_signed_out", user_id: userId }));
@@ -12999,7 +13006,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const key = DEVICE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 		const pointerKey = DEVICES_KEY_PREFIX + userId;
 		const now = nowMs();
-		const { id, previous } = await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: 3 }, async () => {
+		const { id, previous } = await this.withSessionLock(async () => { await this.settleTokenMovesLocked(); return this.store.meter.foreground({ reads: 1, writes: 3 }, async () => {
 			// A `/rename` or `/purge` of the user may have run since this command
 			// began; a token for the old `user_id` would never sign in, and the
 			// connections it replaces would not be found under it.
@@ -13019,7 +13026,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			await this.ctx.storage.put<StoredDeviceToken>(key, { v: 1, userId, device: id, createdMs: now });
 			await this.ctx.storage.put<StoredDevices>(pointerKey, { v: 1, devices: [...devices.filter((device) => device !== previous), { name: id, tokenKey: key }] });
 			return { id, previous: previous?.tokenKey };
-		}));
+		}); });
 		const replaced = previous !== undefined;
 		// The asking connection stays open even if it signed in with the old
 		// token: it is where the new one goes, so it now counts as signed in
