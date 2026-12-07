@@ -26,24 +26,24 @@ export function legacyPageParts(view: { legacyRpId: string; rpId: string; host: 
 	return {
 		button: `<button type="button" class="primary" data-legacy="auto">Continue with passkey</button>`,
 		// Shown with the checklist: why there's more than one place to look.
-		tries: `<p id="tries-why" class="muted tries-why" hidden>This server supports additional passkey namespaces for older accounts.</p>
+		tries: `<p id="tries-why" class="muted tries-why" hidden>Older accounts may have a passkey for <span class="v">${legacy}</span>.</p>
 <div id="tries" class="keys tries" hidden>
 ${row("login", e(view.rpId), "Check for passkey?")}
 ${row("legacy", legacy, "Check for older passkey?")}
 </div>
 <p id="tries-said" class="sr-only" role="status" aria-live="polite"></p>`,
-		screen: `<div id="upgrade" hidden>
+		screen: `<div id="upgrade" class="screen" hidden>
 <h1 tabindex="-1">Save a new passkey</h1>
-<p>You signed in with an older passkey. ${e(view.title)} has moved to <strong>${host}</strong>: save a new passkey for it, and use that one from now on.</p>
+<p><span class="v">${e(view.title)}</span> moved to <span class="v">${host}</span>.</p>
 ${chips(`Older passkey used; next a new one for ${host}`, [
 	chip({ icon: "check", name: legacy, note: "Your older passkey", tag: "Used", kind: "past ok" }),
 	chip({ icon: "key", name: host, note: "Your new passkey", tag: "Save this", kind: "pick next" }),
 ])}
 <div class="actions"><button type="button" class="primary" data-legacy="upgrade">Save passkey</button><button type="button" data-skip>Not now</button></div>
 </div>
-<div id="unsaved" hidden>
+<div id="unsaved" class="screen" hidden>
 <h1 tabindex="-1">Your new passkey wasn’t saved</h1>
-<p>You’re signed in. You can add a passkey later in the app’s settings. If your password manager saved an entry for <strong>${host}</strong>, you can delete it.</p>
+<p>You’re signed in. You can add one later in the app’s settings. If your password manager saved a <span class="v">${host}</span> entry, delete it.</p>
 <div class="actions"><button type="button" class="primary" data-continue>Continue</button></div>
 </div>`,
 		script: `<script nonce="${nonce}">${legacyScript(paths)}</script>`,
@@ -188,15 +188,12 @@ async function run(kind) {
 	show("upgrade");
 	prepare("upgrade");
 }
-// Shows the screen \`id\` in place of the rest, keeping the brand line and the status, which moves (empty) above
-// the screen's buttons, so what it says next is under the screen's heading.
+// Shows the screen \`id\` in place of the rest, keeping the brand line (the toast is outside <main>).
 function show(id) {
 	const screen = $(id);
-	for (const element of screen.parentElement.children) if (element !== screen && element.id !== "status" && !element.classList.contains("brand")) element.hidden = true;
+	for (const element of screen.parentElement.children) if (element !== screen && !element.classList.contains("brand")) element.hidden = true;
 	screen.hidden = false;
 	status("");
-	const actions = screen.querySelector(".actions");
-	if (actions) actions.before($("status"));
 	screen.querySelector("h1").focus();
 	busy(false);
 }

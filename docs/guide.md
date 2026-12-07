@@ -631,7 +631,7 @@ differs from production in:
   mix with production's (`server.apron.chat`, and `apron.chat` before it). No client is on that RP ID, so every
   client, `web.apron.chat` included, signs in through the
   [passkey page](policy.md#passkey-page) on the Preview's host, which warns
-  that the host has not verified the app. `AUTH_EXTERNAL` is on too, so
+  "Unverified app." `AUTH_EXTERNAL` is on too, so
   Previews exercise the `external` scheme, which production leaves off, with
   `AUTH_SIWE` and `AUTH_BLUESKY`: Ethereum wallets, with ENS names and
   contract wallets through the public `AUTH_SIWE_ETH_RPC_URL`, and Bluesky.

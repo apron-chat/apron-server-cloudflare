@@ -89,12 +89,6 @@ export function checksumAddress(address: string): string {
 	return getAddress(address.toLowerCase());
 }
 
-/** An address as people read it: `0x1234…abcd`. */
-export function shortAddress(address: string): string {
-	const checksummed = checksumAddress(address);
-	return `${checksummed.slice(0, 6)}…${checksummed.slice(-4)}`;
-}
-
 /** Whether `signature` is a well-formed hex signature, as a key's or a smart account's may be. */
 export function wellFormedSignature(signature: unknown): signature is Hex {
 	return typeof signature === "string" && SIGNATURE_PATTERN.test(signature);

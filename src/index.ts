@@ -138,7 +138,7 @@ import {
 	type ExternalKind,
 } from "./domain";
 import {
-	checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, SIWE_TTL_MS, siweMessage, siweSigner, siweStatement, toHex,
+	checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, SIWE_TTL_MS, siweMessage, siweSigner, siweStatement, toHex,
 	wellFormedSignature,
 } from "./ethereum";
 import {
@@ -5158,7 +5158,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const failure = error as { name?: string; code?: string; message?: string; retryAfterMs?: number };
 			const kind = failure instanceof StoreError ? failure.code : failure.name;
 			if (route === "token") return tokenError(kind === "retry_after" ? 429 : 400, kind === "retry_after" ? "slow_down" : "invalid_grant");
-			if (PAGE_ROUTES.has(route)) return new Response(renderErrorPage("Try again later", "The server cannot take this sign-in right now.", nonce), { status: 503, headers: pageHeaders(nonce) });
+			if (PAGE_ROUTES.has(route)) return new Response(renderErrorPage("Try again later", "The server cannot take this sign-in right now.", nonce, this.pageBrand(origin)), { status: 503, headers: pageHeaders(nonce) });
 			if (kind === "retry_after") return pageJson(429, { error: "Too many attempts. Wait a minute, then try again." });
 			if (error instanceof AuthError) return pageJson(400, { error: "That passkey didn't work here. Try again, or use another passkey." });
 			return pageJson(kind === "denied" || kind === "invalid_params" || kind === "too_large" ? 400 : 503, {
@@ -5174,7 +5174,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async signInPage(query: URLSearchParams, page: SignInPage, origin: string, nonce: string): Promise<Response> {
 		const refuse = (message: string, title = "This sign-in link doesn't work") =>
-			new Response(renderErrorPage(title, message, nonce), { status: 400, headers: pageHeaders(nonce) });
+			new Response(renderErrorPage(title, message, nonce, this.pageBrand(origin)), { status: 400, headers: pageHeaders(nonce) });
 		const parsed = page === "passkey" ? parsePasskeyPageRequest(query, origin) : parseAuthorizePageRequest(query, origin);
 		if (!parsed.ok) return refuse(parsed.error);
 		const value: PasskeyPageRequest = { action: "login", ...parsed.value };
@@ -5187,6 +5187,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return this.renderPage(page, value, query.toString(), origin, nonce, { ...(account ? { account } : {}) });
 	}
 
+	/** A sign-in page's brand line: the server's title (an admin's `/server` title, where it can be read) and host. */
+	private pageBrand(origin: string): { title: string; host: string } {
+		return { title: { ...this.config.server, ...this.storedServerMetadata() }.title ?? this.config.rpName, host: new URL(origin).host };
+	}
+
 	/**
 	 * A sign-in page for a request already checked: the first screen, or on
 	 * `/oauth/authorize`, a new account's name (`create`) or a problem to
@@ -5196,13 +5201,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		extra: { account?: { userId: string; name: string }; create?: NewAccountView; notice?: string }): Promise<Response> {
 		const { account } = extra;
 		const redirect = redirectTarget(value.redirectUri)!;
-		const { who, client, where } = clientLabel(redirect);
+		const { who, client } = clientLabel(redirect);
 		const view: SignInPageView = {
 			page,
 			start: extra.create ? "create" : account ? "add" : value.action,
-			title: this.serverMetadata().title ?? this.config.rpName,
-			host: new URL(origin).host,
-			who, client, where,
+			...this.pageBrand(origin),
+			who, client,
 			recognised: recognisedClient(redirect, this.config.rpOrigins),
 			...(account ? { account } : {}),
 			// A sign-in screen that also finds passkeys for AUTH_PASSKEY_LEGACY_RP_ID (src/legacy-passkeys.ts), asking first
@@ -5261,7 +5265,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// `/oauth/authorize`'s new account, named on the page (its `register` screen).
 		if (page === "authorize" && chosen === "register" && !parsed.value.request && body.name !== undefined) {
 			const name = typeof body.name === "string" ? body.name.trim() : "";
-			if (!name || name.length > 256) return pageJson(400, { error: "Enter the name others will see." });
+			if (!name || name.length > 256) return pageJson(400, { error: "Enter a display name." });
 			(parsed.value as PasskeyPageRequest).name = name;
 		}
 		// A sign-in with a passkey for AUTH_PASSKEY_LEGACY_RP_ID (`legacy`), or after one, a new passkey (`upgrade`): src/legacy-passkeys.ts.
@@ -5580,7 +5584,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * server's name limits. A sign-in that belongs to another account is never
 	 * added to this one.
 	 */
-	private async externalSignedIn(context: StoredAuthorizeContext, who: ExternalSignIn & { label: string; suggest: () => Promise<string | undefined>; from: string }, origin: string): Promise<Record<string, unknown>> {
+	private async externalSignedIn(context: StoredAuthorizeContext, who: ExternalSignIn & { suggest: () => Promise<string | undefined> }, origin: string): Promise<Record<string, unknown>> {
 		const external: ExternalSignIn = { kind: who.kind, subject: who.subject, ...(who.signer ? { signer: who.signer } : {}) };
 		const owner = this.store.credentials.externalOwner(externalCredentialId(who.kind, who.subject));
 		const fields = { v: 1 as const, page: "authorize" as const, ...context.request, external };
@@ -5613,7 +5617,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		await this.rescheduleAlarm();
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
 		const name = found && [...found].length <= maxNameCodePoints && utf8Bytes(found) <= maxNameBytes ? found : "";
-		return { create: { ticket, kind: who.kind, label: who.label, name, ...(name ? { from: who.from } : {}), ...(userId ? { userId } : {}) } satisfies NewAccountView };
+		return { create: { ticket, kind: who.kind, name, ...(userId ? { userId } : {}) } satisfies NewAccountView };
 	}
 
 	/** `POST /oauth/create`: a new account for an external sign-in, under the name the person chose on the page; the code that creates it when the client redeems it. */
@@ -5622,7 +5626,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!ticket) return pageJson(400, { error: "The request was not understood." });
 		const name = typeof body.name === "string" ? body.name.trim() : "";
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
-		if (!name) return pageJson(400, { error: "Enter the name others will see." });
+		if (!name) return pageJson(400, { error: "Enter a display name." });
 		if ([...name].length > maxNameCodePoints || utf8Bytes(name) > maxNameBytes) return pageJson(400, { error: `Names are at most ${maxNameCodePoints} characters. Choose a shorter one.` });
 		this.store.admission.reserveAuthAttempt({ ipKey, now: nowMs() });
 		const record = await this.takeSignInRecord<StoredNewAccount>(NEW_ACCOUNT_KEY_PREFIX + await sha256Hex(ticket));
@@ -5694,7 +5698,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return pageJson(400, { error: "This address signs in here with its own key. Sign the message with the wallet that holds it." });
 		}
 		return pageJson(200, await this.externalSignedIn(record, {
-			kind: "ethereum", subject: record.address, signer, label: shortAddress(record.address), from: "your ENS name",
+			kind: "ethereum", subject: record.address, signer,
 			suggest: async () => this.config.ethRpcUrl ? await ensName(client, record.address) : undefined,
 		}, origin));
 	}
@@ -5742,7 +5746,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * start with). Anything else opens the page again, saying what happened.
 	 */
 	private async blueskyCallback(query: URLSearchParams, origin: string, ipKey: string, nonce: string): Promise<Response> {
-		const refuse = (message: string) => new Response(renderErrorPage("This sign-in didn't finish", message, nonce), { status: 400, headers: pageHeaders(nonce) });
+		const refuse = (message: string) => new Response(renderErrorPage("This sign-in didn't finish", message, nonce, this.pageBrand(origin)), { status: 400, headers: pageHeaders(nonce) });
 		const state = query.getAll("state").length === 1 ? query.get("state")! : undefined;
 		if (!state || state.length > 128) return refuse("Bluesky sent you back without the sign-in it was for.");
 		const now = nowMs();
@@ -5770,7 +5774,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		if (did !== record.did) return again("Bluesky signed in another account than the handle you entered. Try again.");
 		const result = await this.externalSignedIn(record, {
-			kind: "bluesky", subject: did, label: record.handle ? `@${record.handle}` : did, from: "your Bluesky handle",
+			kind: "bluesky", subject: did,
 			suggest: async () => record.handle,
 		}, origin);
 		if (typeof result.redirect === "string") return new Response(null, { status: 303, headers: { Location: result.redirect, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });

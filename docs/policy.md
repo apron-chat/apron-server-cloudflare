@@ -450,8 +450,8 @@ on any connection.
   `redirect_uri` that is not `https`, a private-use scheme with a `.`, or
   loopback `http`; no PKCE `S256`; a `resource` other than this server.
 - It says who is asking (the redirect's host, or "An app on this device"),
-  that the server has not verified the app (unless its redirect is on one of
-  `AUTH_PASSKEY_RP_ORIGINS`), and to continue only if you just started signing in there,
+  "Unverified app." (unless its redirect is on one of
+  `AUTH_PASSKEY_RP_ORIGINS`), and "Only continue if you started this sign-in.",
   all on one screen before the passkey: "Sign in to … on …?" with "Continue
   with passkey" for a login, "Create passkey" for a new account or an
   addition (which names the account). A verified passkey goes straight back
