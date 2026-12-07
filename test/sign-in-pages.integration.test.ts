@@ -320,7 +320,7 @@ it('validates the authorization request on the page itself, and never redirects 
 	expect(loopbackHtml).toContain('<h1>Sign in to Apron Demo on an app on this device?</h1>');
 	expect(loopbackHtml).toContain('Only continue if you just started signing in on an app on this device.');
 	const registerHtml = await (await page(app.url(`${ORIGIN}/passkey?action=register&name=Ada`))).text();
-	expect(registerHtml).toContain('<strong>An app on this device (com.example.myapp)</strong> wants to create an account for you on <strong>localhost</strong>, with a new passkey. It will be able to read and send messages as you.');
+	expect(registerHtml).toContain('<strong>An app on this device (com.example.myapp)</strong> wants to create an account for you. It will be able to read and send messages as you.');
 	expect(registerHtml).toContain('<button type="button" class="primary" data-passkey>Create passkey</button><button type="button" data-cancel>Cancel</button>');
 	expect(registerHtml.match(/<h1>/g)).toHaveLength(1);
 
@@ -416,7 +416,7 @@ it('adds a passkey through the page only to the account whose connection began i
 		// The page names the account, on one screen.
 		const app = await client();
 		const html = await (await page(app.url(url.href))).text();
-		expect(html).toContain(`<strong>An app on this device (com.example.myapp)</strong> wants to add a passkey to <strong>Cy (@${userId})</strong>’s account on <strong>localhost</strong>.`);
+		expect(html).toContain(`<strong>An app on this device (com.example.myapp)</strong> wants to add a passkey to <strong>Cy (@${userId})</strong>.`);
 		expect(html).toContain('Create passkey');
 
 		const passkey = await softPasskey(ORIGIN);

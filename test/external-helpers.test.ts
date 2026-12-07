@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, siweMessage, siweStatement, wellFormedSignature } from '../src/ethereum';
+import { checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, siweMessage, siweStatement, wellFormedSignature } from '../src/ethereum';
 import { blueskyClient, blueskyClientMetadata, BlueskyError, parseAccountInput, resolveHandle } from '../src/atproto';
 import { externalCredentialId, externalSubject, isExternalCredentialId } from '../src/domain';
 import { externalUserId, issuableShape } from '../src/user-ids';
@@ -10,7 +10,6 @@ describe('Ethereum helpers', () => {
 		for (const address of ['0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed', '0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359', '0xdbF03B407c01E7cD3CBea99509d93f8DDDC8C6FB']) {
 			expect(checksumAddress(address.toLowerCase())).toBe(address);
 		}
-		expect(shortAddress('0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed')).toBe('0x5aAe…eAed');
 	});
 
 	it('writes the EIP-4361 message a wallet shows', () => {

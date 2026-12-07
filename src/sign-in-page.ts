@@ -67,8 +67,6 @@ export interface NewAccountView {
 	/** The handle that names it to `POST /oauth/create`. */
 	ticket: string;
 	kind: ExternalKind;
-	/** The sign-in, as people read it: `0x1234…abcd` or `@alice.bsky.social`. */
-	label: string;
 	/** The name the page suggests: the ENS name or the handle, or empty. */
 	name: string;
 	/** The account's `user_id`, where the sign-in's own name makes it (`alice.bsky.social`, `vitalik.eth`). */
@@ -545,11 +543,9 @@ function screen(id) {
 let ticket = config.create ? config.create.ticket : null;
 function create(account) {
 	ticket = account.ticket;
-	// The lede: the username the sign-in's own name makes, else the sign-in itself, new here.
+	// The username, where the sign-in's own name makes it; else the server picks one from the name.
 	$("create-username").hidden = !account.userId;
 	$("create-user-id").textContent = account.userId ? "@" + account.userId : "";
-	$("create-new").hidden = !!account.userId;
-	$("create-label").textContent = account.label;
 	$("create-name").value = account.name || "";
 	screen("create");
 	$("create-name").select();
@@ -647,7 +643,7 @@ function ethereum() {
 ${WALLETCONNECT_SLOT}
 async function bluesky() {
 	const handle = $("bluesky-handle").value.trim();
-	if (!handle) { status("Enter your handle, such as alice.bsky.social."); $("bluesky-handle").focus(); return; }
+	if (!handle) { status("Enter your Bluesky handle."); $("bluesky-handle").focus(); return; }
 	busy(true);
 	hint("Finding your account…");
 	const result = await post(${JSON.stringify(BLUESKY_BEGIN_PATH)}, { query: config.query, handle });
@@ -693,7 +689,6 @@ function authorizeScript(walletConnect: boolean): string {
 export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	const e = escapeHtml;
 	const who = `<strong>${e(view.who)}</strong>`;
-	const host = `<strong>${e(view.host)}</strong>`;
 	// One paragraph: the warning, where the client isn't recognised, then "Only continue if …", which the legacy checklist hides.
 	const onlyContinue = `Only continue if you just started signing in on ${e(view.where)}.`;
 	const caution = view.recognised ? `<p class="muted" data-only-continue>${onlyContinue}</p>`
@@ -739,16 +734,14 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	};
 	// `/oauth/authorize`'s screens after the first: a new account's name before its passkey, and before an external sign-in's.
 	const more = authorize ? `${offered.passkey ? `<div id="register" class="screen" hidden>
-<h1 tabindex="-1">Create an account on ${e(view.title)}</h1>
-<p>${who} wants to create an account for you on ${host}, with a new passkey. It will be able to read and send messages as you.</p>
-<div class="field"><label for="register-name">Display name</label><input id="register-name" type="text" autocomplete="nickname"${maxName}><p class="muted">Others see this name. You can change it later.</p></div>
+<h1 tabindex="-1">Create your account</h1>
+<div class="field"><label for="register-name">Display name</label><input id="register-name" type="text" autocomplete="nickname"${maxName}><p class="muted">You can change it later.</p></div>
 <div class="actions"><button type="button" class="primary" data-passkey="register">Create passkey</button><button type="button" data-screen="first">Back</button></div>
 </div>` : ""}
 <div id="create" class="screen" hidden>
 <h1 tabindex="-1">Create your account</h1>
-<p><span id="create-username">Your username on ${e(view.title)} will be <strong id="create-user-id"></strong>.</span><span id="create-new"><strong id="create-label"></strong> is new to ${e(view.title)}.</span></p>
-<div class="field"><label for="create-name">Display name</label><input id="create-name" type="text" autocomplete="nickname"${maxName}><p class="muted">Others see this name. You can change it later.</p></div>
-<p class="muted">${who} will be able to read and send messages as you.</p>
+<p id="create-username" hidden>Your username will be <strong id="create-user-id"></strong>.</p>
+<div class="field"><label for="create-name">Display name</label><input id="create-name" type="text" autocomplete="nickname"${maxName}><p class="muted">You can change it later.</p></div>
 <div class="actions"><button type="button" class="primary" data-create>Create account</button>${cancel}</div>
 </div>${offered.ethereum ? `
 <div id="wallets" class="screen" hidden>
@@ -765,26 +758,22 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 		// `/oauth/authorize` is always this screen, with a new account's passkey besides.
 		login: `<h1>Sign in to ${e(view.title)} on ${e(view.client)}?</h1>
 <p>It will be able to read and send messages as you.</p>
-${chips(`${e(view.client)} signing in to ${e(view.title)}`, [chip({ icon: "app", name: e(view.client), note: "Wants to sign in as you" })])}
 ${caution}
 ${legacy ? `${legacy.tries}\n${statusLine}` : ""}
 ${authorize ? firstActions(signIn, `<p class="muted switch">New here? <button type="button" class="link" data-screen="register">Create an account</button></p>`) : `<div class="actions">${signIn}${cancel}</div>`}`,
-		register: `<h1>Create an account on ${e(view.title)}</h1>
-<p>${who} wants to create an account for you on ${host}, with a new passkey. It will be able to read and send messages as you.</p>
-${chips(`${e(view.client)} creating an account`, [chip({ icon: "app", name: e(view.client), note: "Wants to create an account for you" })])}
+		register: `<h1>Create your account</h1>
+<p>${who} wants to create an account for you. It will be able to read and send messages as you.</p>
 ${caution}
 <div class="actions"><button type="button" class="primary" data-passkey>Create passkey</button>${cancel}</div>`,
 		add: authorize ? `<h1>Add a sign-in</h1>
-<p>${who} wants to add a way to sign in to <strong>${e(account)}</strong>’s account on ${host}.</p>
-${chips(`${e(view.client)} adding a sign-in`, [chip({ icon: "app", name: e(view.client), note: `Wants to add a sign-in to ${e(account)}` })])}
+<p>${who} wants to add a sign-in to <strong>${e(account)}</strong>.</p>
 ${caution}
 ${firstActions(`<button type="button" class="primary" data-passkey>Create passkey</button>`, "")}` : `<h1>Add a passkey</h1>
-<p>${who} wants to add a passkey to <strong>${e(account)}</strong>’s account on ${host}.</p>
-${chips(`${e(view.client)} adding a passkey`, [chip({ icon: "app", name: e(view.client), note: `Wants to add a passkey to ${e(account)}` })])}
+<p>${who} wants to add a passkey to <strong>${e(account)}</strong>.</p>
 ${caution}
 <div class="actions"><button type="button" class="primary" data-passkey>Create passkey</button>${cancel}</div>`,
 	};
-	const pageTitle = view.start === "add" ? (authorize ? "Add a sign-in" : "Add a passkey") : view.start === "create" ? `Create an account on ${view.title}` : view.start === "register" ? `Create an account on ${view.title}` : `Sign in to ${view.title}`;
+	const pageTitle = view.start === "add" ? (authorize ? "Add a sign-in" : "Add a passkey") : view.start === "create" || view.start === "register" ? `Create your account on ${view.title}` : `Sign in to ${view.title}`;
 	return `<!doctype html>
 <html lang="en">
 <head>
@@ -831,7 +820,7 @@ export function renderErrorPage(title: string, message: string, nonce: string, s
 ${server ? brand(escapeHtml(server.title), escapeHtml(server.host)) : ""}
 <h1>${escapeHtml(title)}</h1>
 <p>${escapeHtml(message)}</p>
-<p class="muted">Close this window and start again from the app you were signing in to.</p>
+<p class="muted">Close this window and start again from the app.</p>
 </main>
 </body>
 </html>`;

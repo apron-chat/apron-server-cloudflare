@@ -131,7 +131,7 @@ it('signs in with Ethereum: a new account named on the page, then the same accou
 	expect(lines.find((line) => line.startsWith('Nonce: '))).toMatch(/^Nonce: [0-9a-f]{24}$/);
 	// No account has this address: the page asks the new account's name, with none to suggest without AUTH_SIWE_ETH_RPC_URL.
 	expect(first.status).toBe(200);
-	expect(first.body.create).toMatchObject({ kind: 'ethereum', name: '', label: expect.stringMatching(/^0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4}$/) });
+	expect(first.body.create).toMatchObject({ kind: 'ethereum', name: '' });
 	expect(first.body.create.from).toBeUndefined();
 
 	expect((await pagePost('/oauth/create', { ticket: first.body.create.ticket, name: ' ' })).body.error).toBe('Enter the name others will see.');
@@ -485,7 +485,7 @@ it('signs in with Bluesky through the account\'s own sign-in server, suggesting 
 	expect(b64(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))))).toBe(pushed.form!.get('code_challenge'));
 	expect(redeemed!.get('code')).toBe('c1');
 	const create = pageConfig(await callback.text()).create;
-	expect(create).toMatchObject({ kind: 'bluesky', label: '@alice.bsky.social', name: 'alice.bsky.social', userId: 'alice.bsky.social' });
+	expect(create).toMatchObject({ kind: 'bluesky', name: 'alice.bsky.social', userId: 'alice.bsky.social' });
 
 	const created = await pagePost('/oauth/create', { ticket: create.ticket, name: create.name });
 	const signedUp = await redeemOnNewConnection(app, app.code(created.body.redirect));

@@ -138,7 +138,7 @@ import {
 	type ExternalKind,
 } from "./domain";
 import {
-	checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, SIWE_TTL_MS, siweMessage, siweSigner, siweStatement, toHex,
+	checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, SIWE_TTL_MS, siweMessage, siweSigner, siweStatement, toHex,
 	wellFormedSignature,
 } from "./ethereum";
 import {
@@ -5584,7 +5584,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * server's name limits. A sign-in that belongs to another account is never
 	 * added to this one.
 	 */
-	private async externalSignedIn(context: StoredAuthorizeContext, who: ExternalSignIn & { label: string; suggest: () => Promise<string | undefined> }, origin: string): Promise<Record<string, unknown>> {
+	private async externalSignedIn(context: StoredAuthorizeContext, who: ExternalSignIn & { suggest: () => Promise<string | undefined> }, origin: string): Promise<Record<string, unknown>> {
 		const external: ExternalSignIn = { kind: who.kind, subject: who.subject, ...(who.signer ? { signer: who.signer } : {}) };
 		const owner = this.store.credentials.externalOwner(externalCredentialId(who.kind, who.subject));
 		const fields = { v: 1 as const, page: "authorize" as const, ...context.request, external };
@@ -5617,7 +5617,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		await this.rescheduleAlarm();
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
 		const name = found && [...found].length <= maxNameCodePoints && utf8Bytes(found) <= maxNameBytes ? found : "";
-		return { create: { ticket, kind: who.kind, label: who.label, name, ...(userId ? { userId } : {}) } satisfies NewAccountView };
+		return { create: { ticket, kind: who.kind, name, ...(userId ? { userId } : {}) } satisfies NewAccountView };
 	}
 
 	/** `POST /oauth/create`: a new account for an external sign-in, under the name the person chose on the page; the code that creates it when the client redeems it. */
@@ -5698,7 +5698,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return pageJson(400, { error: "This address signs in here with its own key. Sign the message with the wallet that holds it." });
 		}
 		return pageJson(200, await this.externalSignedIn(record, {
-			kind: "ethereum", subject: record.address, signer, label: shortAddress(record.address),
+			kind: "ethereum", subject: record.address, signer,
 			suggest: async () => this.config.ethRpcUrl ? await ensName(client, record.address) : undefined,
 		}, origin));
 	}
@@ -5774,7 +5774,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		if (did !== record.did) return again("Bluesky signed in another account than the handle you entered. Try again.");
 		const result = await this.externalSignedIn(record, {
-			kind: "bluesky", subject: did, label: record.handle ? `@${record.handle}` : did,
+			kind: "bluesky", subject: did,
 			suggest: async () => record.handle,
 		}, origin);
 		if (typeof result.redirect === "string") return new Response(null, { status: 303, headers: { Location: result.redirect, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
