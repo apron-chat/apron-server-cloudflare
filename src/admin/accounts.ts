@@ -22,7 +22,7 @@ export type RewriteLease = HistoryLease<{ kind: "rewrite" }>;
 export const RESET_TOKEN_TTL_MS = 7 * 86_400_000;
 
 /** Said after a rename or merge whose token moves are still owed (AccountAdmin.settleAfterMove). */
-const TOKENS_OWED = " Its tokens could not be moved yet: they move before any token signs in or is revoked";
+const TOKENS_OWED = "\n\nSome tokens could not be moved yet: they move before any token signs in or is revoked";
 
 /** A user object as `user` notifications carry it (§3.3). */
 export interface AnnouncedUser {
@@ -105,6 +105,8 @@ export interface AccountAdminHost {
 	 * none is known to be owed; what each revoked, by `from`.
 	 */
 	settleTokenMovesLocked(force?: boolean): Promise<Map<string, TokenMoveReport>>;
+	/** Notes that a committed move owes token moves, so the next settle reads them whatever happens before it. */
+	tokenMovesOwed(): void;
 	/** Whether `userId` is a link's or a remote user's, whose `user_id` is fixed (ext:remote). */
 	fixedUserId(userId: string): boolean;
 }
@@ -205,6 +207,7 @@ export class AccountAdmin {
 			// Found where nothing interleaves before the move: a bot made meanwhile moves too.
 			const pairs = this.pairs(from, to, "new");
 			const moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
+			host.tokenMovesOwed();
 			// No await from the commit on: nothing on this object acts as a retired user_id.
 			for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], undefined);
 			return { pairs, moved, settled: await this.settleAfterMove() };
@@ -259,8 +262,9 @@ export class AccountAdmin {
 				// Found where nothing interleaves before the move: a bot made meanwhile moves too.
 				const pairs = this.pairs(from, to, "existing");
 				const moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
-				// No await from the commit on: nothing on this object acts as a retired user_id.
 				committed = true;
+				host.tokenMovesOwed();
+				// No await from the commit on: nothing on this object acts as a retired user_id.
 				for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], self);
 				return { pairs, moved, reports: await this.settleAfterMove() };
 			});
@@ -293,7 +297,8 @@ export class AccountAdmin {
 	private async settleAfterMove(): Promise<Map<string, TokenMoveReport> | undefined> {
 		try {
 			return await this.host.settleTokenMovesLocked(true);
-		} catch {
+		} catch (error) {
+			console.warn(JSON.stringify({ event: "token_moves_owed", error: error instanceof Error ? error.message : String(error) }));
 			return undefined;
 		}
 	}

@@ -149,7 +149,7 @@ it('refuses a merge of different kinds of account, past a cap, into itself, or i
 	});
 });
 
-it('refuses to move a link, with ext:remote off as well as on', async () => {
+it('refuses to move a link or a remote user, with ext:remote off', async () => {
 	await withStore('merge-link', ROOMY, (store, clock, state) => {
 		register(store, clock, 'link_1');
 		register(store, clock, 'fay_1');
@@ -159,6 +159,7 @@ it('refuses to move a link, with ext:remote off as well as on', async () => {
 		expect(errorCode(move('fay_1', 'link_1', 'existing'))).toBe('denied');
 		expect(errorCode(move('link_1', 'fay_1', 'existing'))).toBe('denied');
 		expect(errorCode(move('link_1', 'link_2', 'new'))).toBe('denied');
+		expect(errorCode(move('fay_1', 'fay@peer.example', 'new'))).toBe('denied');
 		expect(store.accounts.exists('fay_1') && store.accounts.exists('link_1')).toBe(true);
 	});
 });

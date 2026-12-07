@@ -11761,6 +11761,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			gainRooms: (userId, gained, rooms) => this.gainRooms(userId, gained, rooms),
 			settleTokenMovesLocked: (force) => this.settleTokenMovesLocked(force),
+			tokenMovesOwed: () => { this.tokenMovesOwed = undefined; },
 			fixedUserId: (userId) => isRemoteForm(userId) || this.remote?.linkServer(userId) !== undefined,
 		};
 	}
