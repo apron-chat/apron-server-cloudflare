@@ -660,12 +660,16 @@ The production backend at `wss://server.apron.chat/` uses
 `wrangler.production.toml`. The frontend is deployed separately at
 `https://web.apron.chat` from [apron-chat/apron-web](https://github.com/apron-chat/apron-web)
 using its `wrangler.toml`; `apron.chat` is
-reserved for static documentation. The production backend has no static assets.
+reserved for static documentation. The production backend's only static
+assets are the sign-in page's WalletConnect script and its licences
+(`/oauth/wallet-connect.js`, built by `scripts/wallet-connect.mjs` before each
+`wrangler dev` and `wrangler deploy`); `npm run budget:check` refuses any
+other, since a static asset answers ahead of the Worker.
 WebSocket upgrades use `/` or `/ws`.
 The default development Worker (`wrangler.toml`) is `apron-cloudflare-demo-dev`;
 it is separate from the production Worker `apron-cloudflare-demo`. Like
-production, it binds no static assets: the frontend's development server
-proxies to it. Keep bindings, migrations, and compatibility settings in sync.
+production, its only static asset is that script: the frontend's development
+server proxies to it. Keep bindings, migrations, and compatibility settings in sync.
 The production Worker's Custom Domain configures DNS and HTTPS through
 Cloudflare, and its workers.dev and preview URLs are disabled (`npm run
 budget:check` refuses a production config without that); its

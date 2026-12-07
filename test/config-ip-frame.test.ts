@@ -154,6 +154,12 @@ describe('configuration policy boundaries', () => {
 		expect(() => config({ AUTH_PASSKEY: 'false', AUTH_PASSKEY_PAGE: 'true' })).toThrow('AUTH_PASSKEY_PAGE needs AUTH_PASSKEY');
 		expect(() => config({ AUTH_PASSKEY: 'false', AUTH_EXTERNAL: 'true' })).toThrow('AUTH_EXTERNAL needs a way to sign in on its page: AUTH_PASSKEY_PAGE, AUTH_SIWE or AUTH_BLUESKY');
 		expect(config({ AUTH_PASSKEY: 'false', AUTH_EXTERNAL: 'true', AUTH_SIWE: 'true' })).toMatchObject({ passkeys: false, externalSignIn: true, siweSignIn: true });
+		// A WalletConnect project ID: Reown's, 32 lowercase hex digits.
+		expect(config({ AUTH_EXTERNAL: 'true', AUTH_SIWE: 'true', AUTH_SIWE_WALLETCONNECT_PROJECT_ID: '0123456789abcdef0123456789abcdef' }).walletConnectProjectId).toBe('0123456789abcdef0123456789abcdef');
+		expect(config({ AUTH_SIWE_WALLETCONNECT_PROJECT_ID: '' }).walletConnectProjectId).toBeUndefined();
+		for (const bad of ['0123456789ABCDEF0123456789ABCDEF', '0123456789abcdef', 'https://relay.walletconnect.org']) {
+			expect(() => config({ AUTH_SIWE_WALLETCONNECT_PROJECT_ID: bad })).toThrow('AUTH_SIWE_WALLETCONNECT_PROJECT_ID must be a WalletConnect project ID: 32 lowercase hex digits');
+		}
 		// Without passkeys, ALLOWED_ORIGINS * needs no passkey origins.
 		expect(config({ AUTH_PASSKEY: 'false', ALLOWED_ORIGINS: '*' }).rpOrigins).toEqual([]);
 	});

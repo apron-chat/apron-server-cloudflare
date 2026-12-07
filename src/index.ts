@@ -5355,6 +5355,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			deny: redirectWith(value.redirectUri, { error: "access_denied", state: value.state, iss: origin }),
 			...(page === "authorize" ? {
 				ways: { passkey: this.config.passkeyPage, ethereum: this.config.siweSignIn, bluesky: this.config.blueskySignIn && blueskyClient(origin) !== undefined },
+				...(this.config.siweSignIn && this.config.walletConnectProjectId ? { walletConnect: { projectId: this.config.walletConnectProjectId } } : {}),
 				// The way the client's user chose (ext:auth_external), if this page offers it.
 				...wayChosen(this.externalWays(origin), new URLSearchParams(query).get("provider")),
 				maxName: this.config.limits.maxNameCodePoints,
@@ -5362,7 +5363,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			...(extra.create ? { create: extra.create } : {}),
 			...(extra.notice ? { notice: extra.notice } : {}),
 		};
-		return new Response(renderSignInPage(view, nonce), { headers: pageHeaders(nonce) });
+		const wallets = page === "authorize" && this.config.siweSignIn;
+		return new Response(renderSignInPage(view, nonce), { headers: pageHeaders(nonce, { wallets, walletConnect: wallets && view.walletConnect !== undefined }) });
 	}
 
 	/**

@@ -49,7 +49,10 @@ During an authorized deployment:
    `/oauth/` by prefix rather than path by path, so turning `AUTH_SIWE` or
    `AUTH_BLUESKY` on or off needs no change to the rule. The Worker answers
    a sign-in path or method it doesn't serve with a 404 or 405, before any
-   limiter or storage read: a billed request, and no more. With `REMOTE_SELF` (extension
+   limiter or storage read: a billed request, and no more. Under the same
+   prefix, `/oauth/wallet-connect.js` (the sign-in page's WalletConnect
+   script, `AUTH_SIWE_WALLETCONNECT_PROJECT_ID`) is a static asset, which
+   Cloudflare serves before the Worker: no Worker request. With `REMOTE_SELF` (extension
    `ext:remote`), it lets through `POST` of `/remote/wake/<key>`, an owner's
    webhook call for this server's mirror rooms. With Previews, the same rule
    covers the Preview hosts, each host with what its own configuration

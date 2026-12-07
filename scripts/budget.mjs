@@ -8,6 +8,9 @@ import { DATASET_PATTERN } from '../src/active-users.ts';
 const root = new URL('../', import.meta.url);
 const begin = '# BEGIN GENERATED ADMISSION BUDGET';
 const end = '# END GENERATED ADMISSION BUDGET';
+/** The production Worker's only static assets, and the build that makes them (scripts/wallet-connect.mjs). */
+const WALLETCONNECT_ASSETS = './dist/assets';
+const WALLETCONNECT_BUILD = 'node scripts/wallet-connect.mjs';
 /** The web client a browser opening the server's address is sent to (renderEdgeRules). */
 const WEB_CLIENT = 'https://web.apron.chat/';
 
@@ -357,7 +360,12 @@ export function validateDeploymentConfiguration({ development, production: sourc
 	}
 	if (production.workers_dev !== false) throw new Error('Production Wrangler config must disable workers.dev');
 	if (production.preview_urls !== false) throw new Error('Production Wrangler config must disable preview URLs');
-	if (production.assets !== undefined) throw new Error('Production Worker must not bind static assets');
+	// Static assets are served ahead of the Worker, so one at `/` would answer the WebSocket upgrade's
+	// path: the only ones are the sign-in page's WalletConnect script, built into dist/assets/oauth.
+	if (production.assets !== undefined && !(Object.keys(production.assets).join() === 'directory' && production.assets.directory === WALLETCONNECT_ASSETS)) {
+		throw new Error(`Production Worker must not bind static assets other than ${WALLETCONNECT_ASSETS} (scripts/wallet-connect.mjs)`);
+	}
+	if (production.assets !== undefined && production.build?.command !== WALLETCONNECT_BUILD) throw new Error(`Production static assets need [build] command = "${WALLETCONNECT_BUILD}"`);
 	if (!customDomains(production).some((domain) => domain.pattern === 'server.apron.chat' && domain.enabled)) {
 		throw new Error('Production Wrangler config must use the server custom domain');
 	}

@@ -118,6 +118,18 @@ test('deployment configuration isolates development and protects production sele
 	}), /static assets/);
 	assert.throws(() => validateDeploymentConfiguration({
 		development: 'name = "apron-cloudflare-demo-dev"\n',
+		production: 'name = "apron-cloudflare-demo"\nworkers_dev = false\npreview_urls = false\nroutes = [{ pattern = "server.apron.chat", custom_domain = true }]\n[assets]\ndirectory = "./dist/assets"\nnot_found_handling = "single-page-application"\n',
+		packageJson,
+		workflow,
+	}), /static assets/);
+	assert.throws(() => validateDeploymentConfiguration({
+		development: 'name = "apron-cloudflare-demo-dev"\n',
+		production: 'name = "apron-cloudflare-demo"\nworkers_dev = false\npreview_urls = false\nroutes = [{ pattern = "server.apron.chat", custom_domain = true }]\n[assets]\ndirectory = "./dist/assets"\n',
+		packageJson,
+		workflow,
+	}), /\[build\] command/);
+	assert.throws(() => validateDeploymentConfiguration({
+		development: 'name = "apron-cloudflare-demo-dev"\n',
 		production: 'name = "apron-cloudflare-demo"\nworkers_dev = false\npreview_urls = false\nroutes = [{ pattern = "server.apron.chat", custom_domain = true }]\n',
 		packageJson,
 		workflow: '      - run: npx wrangler deploy\n',
