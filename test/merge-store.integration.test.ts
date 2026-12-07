@@ -51,7 +51,7 @@ function stateOf(sql: SqlStorage): { members: Record<string, string[]>; reaction
 
 /** What replaying the log gives, in stateOf's shape. */
 function replayOf(sql: SqlStorage): ReturnType<typeof stateOf> {
-	const records = sql.exec<ChatRecord>('SELECT room_id, log_id, commit_ms, kind, record_json FROM records').toArray();
+	const records = sql.exec('SELECT room_id, log_id, commit_ms, kind, record_json FROM records').toArray() as unknown as ChatRecord[];
 	const replayed = replayRecords(records);
 	const members: Record<string, string[]> = {};
 	for (const [roomId, ids] of replayed.members) if (ids.size) members[roomId] = [...ids].sort();

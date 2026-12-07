@@ -363,7 +363,7 @@ server's own storage is moved down at once, so posting pauses for minutes,
 not a day. Without the tiers below it, only those
 4,000 are kept and older records expire; 24 hours on Workers Free. Messages
 below the server's own storage can be read in history but not edited,
-reacted to or replied to. An admin's `/purge` or `/rename` reaches the
+reacted to or replied to. An admin's `/purge`, `/rename` or `/merge-accounts` reaches the
 server's own storage and the D1 tier, and is applied to everything read or
 exported from the cold tier, whose stored chunks keep the old records until
 they are trimmed. Cleanup runs once a day

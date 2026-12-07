@@ -186,13 +186,14 @@ export class AccountAdmin {
 		// A remote user's user_id is its server's user's, and a link's its binding's key (ext:remote).
 		if (host.fixedUserId(from)) throw { name: "denied", message: "Links and remote users have a fixed user_id" } satisfies ProtocolError;
 		if (isBotId(from)) throw { name: "denied", message: "Bots are renamed with their owner" } satisfies ProtocolError;
-		const pairs = this.pairs(from, to, "new");
-		const moved = await host.withSessionLock(async () => {
-			const moved = host.store.accounts.move({ moves: pairs.map(({ from, to, into }) => ({ from, to, into })), now: Date.now() });
+		const { pairs, moved } = await host.withSessionLock(async () => {
+			// Found where nothing interleaves before the move: a bot made meanwhile moves too.
+			const pairs = this.pairs(from, to, "new");
+			const moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
 			// No await from the commit on: nothing on this object acts as a retired user_id.
 			for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], undefined);
 			for (const pair of pairs) await host.tokens.moveLocked(pair.from, pair.to, Date.now());
-			return moved;
+			return { pairs, moved };
 		});
 		host.historySoon();
 		host.deleteMedia(moved.flatMap((result) => result.deletedUploads));
@@ -230,22 +231,22 @@ export class AccountAdmin {
 		if (from === ADMIN_USER_ID || to === ADMIN_USER_ID) throw { name: "denied", message: "Admin user can't be merged" } satisfies ProtocolError;
 		if (host.fixedUserId(from) || host.fixedUserId(to)) throw { name: "denied", message: "Links and remote users can't be merged" } satisfies ProtocolError;
 		if (isBotId(from) !== isBotId(to)) throw { name: "denied", message: "Bots merge only into bots of their kind, and people only into people" } satisfies ProtocolError;
-		const pairs = this.pairs(from, to, "existing");
 		const self = admin.userId === from ? admin.socket : undefined;
-		const { moved, reports } = await host.withSessionLock(async () => {
-			// Under the lock, so no token is minted between the count and the move.
-			for (const pair of pairs) {
-				const devices = await host.tokens.devicesAfterMoveLocked(pair.from, pair.to, Date.now());
-				if (devices > MAX_DEVICE_TOKENS) {
-					throw { name: "denied", message: `Users hold at most ${MAX_DEVICE_TOKENS} device tokens: merging ${pair.from} into ${pair.to} would make ${devices}`.slice(0, 200) } satisfies ProtocolError;
-				}
+		const { pairs, moved, reports } = await host.withSessionLock(async () => {
+			// Under the lock, so no token is minted between the count and the move. An owner's
+			// bot holds no device tokens (/invite-device), so only the accounts named are counted.
+			const devices = await host.tokens.devicesAfterMoveLocked(from, to, Date.now());
+			if (devices > MAX_DEVICE_TOKENS) {
+				throw { name: "denied", message: `Users hold at most ${MAX_DEVICE_TOKENS} device tokens: merging ${from} into ${to} would make ${devices}`.slice(0, 200) } satisfies ProtocolError;
 			}
-			const moved = host.store.accounts.move({ moves: pairs.map(({ from, to, into }) => ({ from, to, into })), now: Date.now() });
+			// Found where nothing interleaves before the move: a bot made meanwhile moves too.
+			const pairs = this.pairs(from, to, "existing");
+			const moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
 			// No await from the commit on: nothing on this object acts as a retired user_id.
 			for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], self);
 			const reports: TokenMoveReport[] = [];
 			for (const pair of pairs) reports.push(await host.tokens.moveLocked(pair.from, pair.to, Date.now()));
-			return { moved, reports };
+			return { pairs, moved, reports };
 		});
 		host.historySoon();
 		host.deleteMedia(moved.flatMap((result) => result.deletedUploads));
