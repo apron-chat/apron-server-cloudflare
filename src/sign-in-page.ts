@@ -113,7 +113,7 @@ export const STYLE = `
 @media (prefers-color-scheme: dark) { :root { --bg: #121316; --chip: #1c1e23; --text: #eceae6; --muted: #a5a6ac; --line: #34363d; --accent: #ec8a5f; --on-accent: #1a0c05; --ok: #86cf9e; --err: #f4907f; --focus: #eceae6; } }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-body { margin: 0; min-height: 100vh; padding: clamp(24px, 10vh, 72px) 16px 32px; background: var(--bg); color: var(--text); font: 17px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+body { margin: 0; min-height: 100vh; padding: 72px 16px 32px; background: var(--bg); color: var(--text); font: 17px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 main { max-width: 26rem; margin: 0 auto; }
 /* One vertical rhythm: a page and each of its screens is a column, 16px between blocks (a hidden one takes none),
    8px from a heading to its lede and within a field, 24px before buttons and dividers, 32px under the brand. */
@@ -162,16 +162,16 @@ button.link { border: 0; padding: 0; min-height: 0; border-radius: 0; font-size:
 button:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
 button:disabled { opacity: 0.6; cursor: default; }
 /* The page's one message, errors and progress alike: a toast at the top, out of the flow, so it never moves the screen.
+   The status itself is the box (no :has(), so an older browser hides an empty one too); the wrapper only places it.
    An error has the error colour and a dismiss button; progress ("Finding your account…") neither. Empty, it's gone. */
-.toast { position: fixed; z-index: 1; top: 12px; left: 50%; translate: -50% 0; width: min(26rem, calc(100% - 32px)); display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 16px; min-height: 48px; border: 1px solid var(--line); border-radius: 14px; background: var(--chip); box-shadow: 0 8px 24px rgb(0 0 0 / 0.2); transition: opacity 0.15s, translate 0.15s; }
-.toast:has(> .status:empty) { opacity: 0; translate: -50% -8px; pointer-events: none; }
-.toast:has(> .status.error) { border-color: var(--err); }
-.toast:not(:has(> .status.error)) > button { display: none; }
-.status { flex: 1; margin: 0; font-size: 0.9375rem; }
-.status.error { color: var(--err); font-weight: 600; }
-.toast > button { flex: none; width: 32px; min-height: 32px; padding: 0; border: 0; border-radius: 8px; color: var(--muted); }
+.toast { position: fixed; z-index: 1; top: 12px; left: 50%; translate: -50% 0; width: min(26rem, calc(100% - 32px)); pointer-events: none; }
+.status { margin: 0; min-height: 48px; padding: 12px 16px; font-size: 0.9375rem; border: 1px solid var(--line); border-radius: 14px; background: var(--chip); box-shadow: 0 8px 24px rgb(0 0 0 / 0.2); pointer-events: auto; transition: opacity 0.15s, translate 0.15s; }
+.status:empty { opacity: 0; translate: 0 -8px; pointer-events: none; box-shadow: none; }
+.status.error { padding-right: 52px; border-color: var(--err); color: var(--err); font-weight: 600; }
+.toast > button { position: absolute; top: 2px; right: 2px; width: 44px; min-height: 44px; padding: 0; border: 0; border-radius: 12px; color: var(--muted); pointer-events: auto; }
+.status:not(.error) + button { display: none; }
 .toast > button > .i { width: 18px; height: 18px; }
-@media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .status { transition: none; } }
 /* Data, as the server or the client gave it (a name, a host, an account): in the accent colour, apart from the page's own words. No box, so a value that wraps stays light. */
 .v { color: var(--accent); }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
@@ -206,7 +206,6 @@ const ICONS = {
 	key: '<circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3 20 3m-3 3 2.5 2.5M14.5 8.5l2 2"/>',
 	check: '<circle cx="12" cy="12" r="9"/><path d="m8 12.4 2.8 2.8L16 10"/>',
 	search: '<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4M8.8 11h4.4"/>',
-	app: '<rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 8h18M8 21h8"/>',
 	down: '<path d="M12 5v14m-5-5 5 5 5-5"/>',
 	eth: '<path d="M12 2 5 12.3 12 16l7-3.7z"/><path d="m5 13.8 7 8.2 7-8.2-7 3.7z"/>',
 	sky: '<path d="M12 11.2C10.6 8.5 6.9 3.4 3.6 2.9 2.4 2.7 2 3.6 2 5.2c0 1 .5 5.4.8 6.3 1 3.2 4.3 3.9 7.3 3.4-4.4.7-5.5 3.2-3.1 5.7 4.6 4.7 6.6-1.2 7-2.6l.1-.3.1.3c.4 1.4 2.4 7.3 7 2.6 2.4-2.5 1.3-5-3.1-5.7 3 .5 6.3-.2 7.3-3.4.3-.9.8-5.3.8-6.3 0-1.6-.4-2.5-1.6-2.3-3.3.5-7 5.6-8.4 8.3z"/>',
@@ -419,7 +418,12 @@ for (const button of document.querySelectorAll("[data-passkey]")) button.addEven
 for (const button of document.querySelectorAll("[data-cancel]")) button.addEventListener("click", () => { busy(true); location.assign(config.deny); });
 // With AUTH_PASSKEY_LEGACY_RP_ID, the page's sign-in button is the legacy script's, which prepares its own ceremony.
 if (document.querySelector('[data-passkey=""]')) prepare(primary);
-for (const button of document.querySelectorAll("[data-dismiss]")) button.addEventListener("click", () => status(""));
+// Dismiss, then focus back on the screen (the button itself is gone): its first control that shows.
+for (const button of document.querySelectorAll("[data-dismiss]")) button.addEventListener("click", () => {
+	status("");
+	const next = [...document.querySelectorAll("main input, main button")].find((control) => control.offsetParent !== null && !control.disabled);
+	if (next) next.focus();
+});
 `;
 
 /**
