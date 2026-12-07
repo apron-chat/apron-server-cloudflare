@@ -271,10 +271,10 @@ export interface Credentials {
    */
   removeSignIn(input: { userId: string; credentialId: string; now?: number }): boolean;
   /**
-   * Removes every passkey of an identity and clears its WebAuthn user
-   * handle, for `/invite-reset`: the passkey sessions issued under the old
-   * handle no longer resume, and a passkey registered later takes a new one.
-   * Returns how many passkeys were removed.
+   * Removes every sign-in of an identity (passkeys and external ones) and
+   * clears its WebAuthn user handle, for `/invite-reset`: the sessions issued
+   * under the old handle no longer resume, and a sign-in added later takes a
+   * new one. Returns how many sign-ins were removed.
    */
   resetAuth(input: { userId: string; now?: number }): number;
   /** The credential IDs of a user's passkeys. */
@@ -740,16 +740,17 @@ export interface Lifecycle {
    * Used whenever the stored schema version differs from this code's, in
    * either direction; there is no data migration.
    *
-   * Registered passkeys survive: up to MAX_CARRIED_PASSKEYS of the most
-   * recently used are read before the wipe and written back, with their
-   * identities (same `user_id`, name, and WebAuthn user handle) and their
-   * `general` membership, so users sign in again with the passkey they have
-   * rather than deleting it and registering anew. The rows the carry reads
+   * Registered sign-ins survive, passkeys and external ones alike: up to
+   * MAX_CARRIED_PASSKEYS of the most recently used are read before the wipe
+   * and written back, with their identities (same `user_id`, name, and
+   * WebAuthn user handle) and their `general` membership, so users sign in
+   * again with the passkey, wallet or Bluesky account they have rather than
+   * deleting it and signing up anew. The rows the carry reads
    * and writes are charged to the day's maintenance reservation below, with their roles
-   * (but `bot`, which no passkey holder has). Not their avatar, `ext` or
+   * (but `bot`, which no sign-in holder has). Not their avatar, `ext` or
    * `seen` (`seen_ms` starts at 0, none recorded, so a carried user is
    * listed `offline` without `seen` until they next go offline). Older
-   * passkeys past the cap, bots, and every session are dropped.
+   * sign-ins past the cap, bots, and every session are dropped.
    *
    * The guest-number high-water mark is carried over, so a guest ID is never
    * reissued across a reset (a wipe does not restart guests at `guest_1`).

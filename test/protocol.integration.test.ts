@@ -1144,11 +1144,11 @@ it('speaks protocol v11: a sign-in welcome, no email sign-in, and ~private notic
 		const { server, welcome } = await greeting(withPasskeys);
 		expect(server.params).toMatchObject({ apron: 11, agent: 'apron-cloudflare-demo/11', auth: ['webauthn', 'token', 'guest'] });
 		// `server.welcome` is for the sign-in screen (§3.2), worded for this origin.
-		expect(server.params.welcome).toMatch(/Create a passkey/);
+		expect(server.params.welcome).toMatch(/\*\*Sign in with a passkey\*\*/);
 		expect(welcome.params.from).toEqual({ user_id: '~private', name: 'System message to you' });
 		const other = (await greeting(bot)).server.params;
 		expect(other.auth).toEqual(['token', 'guest']);
-		expect(other.welcome).toMatch(/Passkeys work on the server's own site/);
+		expect(other.welcome).toMatch(/Sign-ins work on the server's own site/);
 	} finally { withPasskeys.close(); bot.close(); }
 });
 

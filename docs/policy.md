@@ -126,7 +126,7 @@ within it:
   sets the server's title, description and avatar (below),
   `/toggle activity|uploads|presence|addmember|livetext`, and
   `/invite-reset @user`, which signs a user out everywhere, removes their
-  passkeys and tokens, and gives the admin a one-time token for them, good
+  passkeys, external sign-ins and tokens, and gives the admin a one-time token for them, good
   for 7 days, which they trade for their own token when they sign in. `/help`
   lists commands alphabetically, each form on its own line (such as
   `/emoji add :<name>:` and `/emoji remove :<name>:`), and marks the admins'
@@ -524,13 +524,13 @@ Guests only read unless the deployment sets `GUEST_POSTING=true` (a guest's
 own `you` says which, with `ext.permissions` `{"write": false}`): they can list rooms, read any room's
 history without joining it, and run `/help`, and stay in `general`, where
 authentication put them. Posting, reacting, joining, leaving, and creating or
-editing threads are writes, `denied` ("Guests can only read here; sign in with
-a passkey to post or join rooms"). Every connection gets a `~private` welcome
+editing threads are writes, `denied` ("Guests can only read here; sign in to
+post or join rooms"). Every connection gets a `~private` welcome
 right after the `server` frame, before any `auth`, with no `room_id`
 (protocol Appendix B): the server version, and, while guests only read, that
 they do. The `server` frame's `welcome`, for the sign-in screen, is
 `general`'s description; while it has none, it is a summary of how guests,
-passkeys, invites, and bot tokens fit together, and how long messages are
+sign-ins (passkeys, and Ethereum or Bluesky where offered), invites, and bot tokens fit together, and how long messages are
 kept. There is no email sign-in, and `external` only with
 `AUTH_EXTERNAL` (above).
 

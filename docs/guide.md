@@ -210,7 +210,7 @@ deployment sets `AUTH_EXTERNAL`); `signup` names the schemes that create an acco
 (`webauthn`, and `token` for an admin's `/invite-code`
 sign-up token, whose `auth` result carries the new user's own token to save).
 A user who signed up with a token can add a passkey by registering one while
-signed in. `web.apron.chat` runs the passkey ceremony itself; every other
+signed in, or, with `AUTH_EXTERNAL`, an Ethereum or Bluesky sign-in. `web.apron.chat` runs the passkey ceremony itself; every other
 frontend gets only `external` in its `webauthn` begin result: the passkey
 page on `https://server.apron.chat/passkey`, which it opens with an OAuth
 authorization request (PKCE, `state`, `resource=https://server.apron.chat`)

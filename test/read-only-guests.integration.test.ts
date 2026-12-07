@@ -62,7 +62,7 @@ it('tells a guest it only reads, then denies its writes, joins and leaves includ
 		// Where guests only read, it says so after the server version.
 		expect(welcome.params.room_id).toBeUndefined();
 		expect(welcome.params.message_id).toBeUndefined();
-		expect(welcome.params.body.text).toMatch(/\n\nGuests can read\. \*Sign in with passkey\* to participate\.$/);
+		expect(welcome.params.body.text).toMatch(/\n\nGuests can read\. \*Sign in\* with a passkey to participate\.$/);
 		guest.send({ id: 'auth', method: 'auth', params: { scheme: 'guest' } });
 		const auth = await guest.next();
 		expect(auth.id).toBe('auth');

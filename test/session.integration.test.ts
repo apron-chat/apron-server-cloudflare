@@ -513,7 +513,7 @@ it('resumes a session from before sessions carried a handle only for an account 
 		} finally { peer.close(); }
 	};
 	// The account was created now, after sessions began carrying handles: it may be one under a freed user_id.
-	expect((await resume()).error.message).toBe('Session expired; sign in with your passkey');
+	expect((await resume()).error.message).toBe('Session expired; sign in again');
 	// An account from before then resumes its own, which gains the handle.
 	const legacy = await runInDurableObject(stub(), async (_instance, state) => {
 		state.storage.sql.exec('UPDATE identities SET created_ms = ? WHERE user_id = ?', Date.parse('2026-10-01T00:00:00Z'), userId);
