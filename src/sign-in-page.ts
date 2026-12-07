@@ -27,11 +27,10 @@ export interface SignInPageView {
 	title: string;
 	/** The server's host, such as `server.apron.chat`. */
 	host: string;
-	/** Who is asking, at the start of a sentence and within one, and where they started (clientLabel). */
+	/** Who is asking, at the start of a sentence and within one (clientLabel). */
 	who: string;
 	client: string;
-	where: string;
-	/** Whether the server recognises the client, which drops "has not verified this app". */
+	/** Whether the server recognises the client, which drops "Unverified app." */
 	recognised: boolean;
 	/** The account an addition adds to. */
 	account?: { userId: string; name: string };
@@ -176,7 +175,7 @@ code { font-size: 0.9em; }
 button:has(> .i) { display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
 button > .i { flex: none; }
 .field { display: grid; gap: 8px; }
-.field label { font-size: 0.9375rem; font-weight: 600; }
+.field label, .field .label { font-size: 0.9375rem; font-weight: 600; }
 .field .row { display: flex; gap: 8px; }
 .field .row input { flex: 1; min-width: 0; }
 input[type="text"] { font: inherit; font-size: 1rem; padding: 11px 14px; min-height: 48px; border-radius: 12px; border: 1px solid var(--line); background: var(--chip); color: var(--text); }
@@ -689,10 +688,10 @@ function authorizeScript(walletConnect: boolean): string {
 export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	const e = escapeHtml;
 	const who = `<strong>${e(view.who)}</strong>`;
-	// One paragraph: the warning, where the client isn't recognised, then "Only continue if …", which the legacy checklist hides.
-	const onlyContinue = `Only continue if you just started signing in on ${e(view.where)}.`;
+	// One line: "Unverified app." where the client isn't recognised, then "Only continue if …", which the legacy checklist hides.
+	const onlyContinue = "Only continue if you started this sign-in.";
 	const caution = view.recognised ? `<p class="muted" data-only-continue>${onlyContinue}</p>`
-		: `<p class="muted"><span class="warn">${e(view.host)} has not verified this app.</span> <span data-only-continue>${onlyContinue}</span></p>`;
+		: `<p class="muted"><span class="warn">Unverified app.</span> <span data-only-continue>${onlyContinue}</span></p>`;
 	const cancel = `<button type="button" data-cancel>Cancel</button>`;
 	// The page's status (a live region): with AUTH_PASSKEY_LEGACY_RP_ID, on the login screen, under the checklist it speaks for.
 	const statusLine = `<p id="status" class="status" role="status" aria-live="polite"></p>`;
@@ -740,7 +739,7 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 </div>` : ""}
 <div id="create" class="screen" hidden>
 <h1 tabindex="-1">Create your account</h1>
-<p id="create-username" hidden>Your username will be <strong id="create-user-id"></strong>.</p>
+<div class="field" id="create-username" hidden><span class="label">Username</span><span id="create-user-id"></span></div>
 <div class="field"><label for="create-name">Display name</label><input id="create-name" type="text" autocomplete="nickname"${maxName}><p class="muted">You can change it later.</p></div>
 <div class="actions"><button type="button" class="primary" data-create>Create account</button>${cancel}</div>
 </div>${offered.ethereum ? `
@@ -757,12 +756,12 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	const screens = {
 		// `/oauth/authorize` is always this screen, with a new account's passkey besides.
 		login: `<h1>Sign in to ${e(view.title)} on ${e(view.client)}?</h1>
-<p>It will be able to read and send messages as you.</p>
+<p>It can read and send messages as you.</p>
 ${caution}
 ${legacy ? `${legacy.tries}\n${statusLine}` : ""}
 ${authorize ? firstActions(signIn, `<p class="muted switch">New here? <button type="button" class="link" data-screen="register">Create an account</button></p>`) : `<div class="actions">${signIn}${cancel}</div>`}`,
-		register: `<h1>Create your account</h1>
-<p>${who} wants to create an account for you. It will be able to read and send messages as you.</p>
+		register: `<h1>Join ${e(view.title)} on ${e(view.client)}?</h1>
+<p>It can read and send messages as you.</p>
 ${caution}
 <div class="actions"><button type="button" class="primary" data-passkey>Create passkey</button>${cancel}</div>`,
 		add: authorize ? `<h1>Add a sign-in</h1>
@@ -773,7 +772,7 @@ ${firstActions(`<button type="button" class="primary" data-passkey>Create passke
 ${caution}
 <div class="actions"><button type="button" class="primary" data-passkey>Create passkey</button>${cancel}</div>`,
 	};
-	const pageTitle = view.start === "add" ? (authorize ? "Add a sign-in" : "Add a passkey") : view.start === "create" || view.start === "register" ? `Create your account on ${view.title}` : `Sign in to ${view.title}`;
+	const pageTitle = view.start === "add" ? (authorize ? "Add a sign-in" : "Add a passkey") : view.start === "create" ? "Create your account" : view.start === "register" ? `Join ${view.title}` : `Sign in to ${view.title}`;
 	return `<!doctype html>
 <html lang="en">
 <head>

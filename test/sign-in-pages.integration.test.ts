@@ -299,9 +299,9 @@ it('validates the authorization request on the page itself, and never redirects 
 	expect(shown.headers.get('Referrer-Policy')).toBe('no-referrer');
 	const html = await shown.text();
 	// One screen, before the passkey: who is asking, what they get, and the caution.
-	expect(html).toContain('<h1>Sign in to Apron Demo on an app on this device (com.example.myapp)?</h1>\n<p>It will be able to read and send messages as you.</p>');
-	expect(html).toContain('localhost has not verified this app.');
-	expect(html).toContain('Only continue if you just started signing in on an app on this device.');
+	expect(html).toContain('<h1>Sign in to Apron Demo on an app on this device (com.example.myapp)?</h1>\n<p>It can read and send messages as you.</p>');
+	expect(html).toContain('<span class="warn">Unverified app.</span>');
+	expect(html).toContain('Only continue if you started this sign-in.');
 	expect(html).toContain('<button type="button" class="primary" data-passkey>Continue with passkey</button><button type="button" data-cancel>Cancel</button>');
 	expect(html.match(/<h1>/g)).toHaveLength(1);
 	for (const gone of ['Allow access', '>Allow<', 'Not you?', 'Use another passkey', 'Create an account']) expect(html).not.toContain(gone);
@@ -314,13 +314,13 @@ it('validates the authorization request on the page itself, and never redirects 
 	const web = await client('https://chat.alice.dev/callback', 'https://chat.alice.dev/client.json');
 	const webHtml = await (await page(web.url(base))).text();
 	expect(webHtml).toContain('<h1>Sign in to Apron Demo on chat.alice.dev?</h1>');
-	expect(webHtml).toContain('Only continue if you just started signing in on chat.alice.dev.');
+	expect(webHtml).toContain('Only continue if you started this sign-in.');
 	const loopback = await client('http://127.0.0.1:53682/callback');
 	const loopbackHtml = await (await page(loopback.url(base))).text();
 	expect(loopbackHtml).toContain('<h1>Sign in to Apron Demo on an app on this device?</h1>');
-	expect(loopbackHtml).toContain('Only continue if you just started signing in on an app on this device.');
+	expect(loopbackHtml).toContain('Only continue if you started this sign-in.');
 	const registerHtml = await (await page(app.url(`${ORIGIN}/passkey?action=register&name=Ada`))).text();
-	expect(registerHtml).toContain('<strong>An app on this device (com.example.myapp)</strong> wants to create an account for you. It will be able to read and send messages as you.');
+	expect(registerHtml).toContain('<h1>Join Apron Demo on an app on this device (com.example.myapp)?</h1>\n<p>It can read and send messages as you.</p>');
 	expect(registerHtml).toContain('<button type="button" class="primary" data-passkey>Create passkey</button><button type="button" data-cancel>Cancel</button>');
 	expect(registerHtml.match(/<h1>/g)).toHaveLength(1);
 

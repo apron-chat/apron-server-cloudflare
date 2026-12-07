@@ -5201,12 +5201,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		extra: { account?: { userId: string; name: string }; create?: NewAccountView; notice?: string }): Promise<Response> {
 		const { account } = extra;
 		const redirect = redirectTarget(value.redirectUri)!;
-		const { who, client, where } = clientLabel(redirect);
+		const { who, client } = clientLabel(redirect);
 		const view: SignInPageView = {
 			page,
 			start: extra.create ? "create" : account ? "add" : value.action,
 			...this.pageBrand(origin),
-			who, client, where,
+			who, client,
 			recognised: recognisedClient(redirect, this.config.rpOrigins),
 			...(account ? { account } : {}),
 			// A sign-in screen that also finds passkeys for AUTH_PASSKEY_LEGACY_RP_ID (src/legacy-passkeys.ts), asking first
