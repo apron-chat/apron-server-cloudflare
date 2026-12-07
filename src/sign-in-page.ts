@@ -431,14 +431,16 @@ const WALLETCONNECT_SCRIPT = `
 // Its script (browser/wallet-connect.ts) is the server's own, loaded with this page's nonce when first needed.
 const nonce = document.currentScript ? document.currentScript.nonce : "";
 let walletConnectScript = null;
+// An error whose message the page shows as it is.
+const pageError = (text) => Object.assign(new Error(text), { page: true });
 function loadWalletConnect() {
 	if (window.apronWalletConnect) return Promise.resolve(window.apronWalletConnect);
 	if (!walletConnectScript) walletConnectScript = new Promise((resolve, reject) => {
 		const script = document.createElement("script");
 		script.src = "/oauth/wallet-connect.js";
 		script.nonce = nonce;
-		script.onload = () => window.apronWalletConnect ? resolve(window.apronWalletConnect) : reject(new Error("WalletConnect didn't start"));
-		script.onerror = () => { walletConnectScript = null; reject(new Error("WalletConnect couldn't load")); };
+		script.onload = () => window.apronWalletConnect ? resolve(window.apronWalletConnect) : reject(pageError("WalletConnect couldn't start."));
+		script.onerror = () => { walletConnectScript = null; reject(pageError("WalletConnect couldn't load.")); };
 		document.head.append(script);
 	});
 	return walletConnectScript;
@@ -471,6 +473,7 @@ async function walletConnect() {
 				clearTimeout(slow);
 				pairing = uri;
 				$("wc-qr").innerHTML = library.qrSvg(uri);
+				$("wc-qr").hidden = false;
 				$("wc-open").href = uri;
 				$("wc-open").hidden = false;
 				document.querySelector("[data-wc-copy]").hidden = false;
@@ -481,7 +484,7 @@ async function walletConnect() {
 		clearTimeout(slow);
 		if (attempt !== mine) return;
 		$("wc-qr").hidden = true;
-		status(rejected(error) ? "The wallet didn't connect." : "WalletConnect couldn't connect" + (error && error.message ? ": " + error.message : "."));
+		status(rejected(error) ? "The wallet didn't connect." : error && error.page ? error.message : "WalletConnect couldn't connect" + (error && error.message ? ": " + error.message : "."));
 		return;
 	}
 	if (attempt !== mine) { connected.close(); return; }
@@ -494,14 +497,25 @@ async function walletConnect() {
 		$("wc-open").textContent = "Open " + name;
 	} else $("wc-open").hidden = true;
 	$("wc-title").textContent = "Continue in " + name;
-	await signIn(connected, "");
+	// A wallet on another device may never answer: Back stays usable, and lets it go.
+	mine.close = connected.close;
+	const signing = signIn(connected, "", () => attempt === mine);
+	document.querySelector("[data-wc-back]").disabled = false;
+	await signing;
 	connected.close();
-	if (attempt === mine) attempt = null;
+	if (attempt !== mine) return;
+	attempt = null;
 	// A link stays usable while the page waits on the wallet; busy() only reaches buttons.
 	$("wc-open").hidden = true;
 }
 if ($("walletconnect")) {
-	document.querySelector("[data-wc-back]").addEventListener("click", () => { attempt = null; busy(false); screen("first"); });
+	document.querySelector("[data-wc-back]").addEventListener("click", () => {
+		if (attempt && attempt.close) attempt.close();
+		attempt = null;
+		busy(false);
+		hint("");
+		screen("first");
+	});
 	document.querySelector("[data-wc-copy]").addEventListener("click", () => {
 		if (!pairing || !navigator.clipboard) return;
 		navigator.clipboard.writeText(pairing).then(() => hint("Link copied."), () => status("Couldn't copy the link."));
@@ -575,19 +589,24 @@ setTimeout(availability, 1000);
 const toHex = (text) => "0x" + Array.from(new TextEncoder().encode(text), (byte) => byte.toString(16).padStart(2, "0")).join("");
 const rejected = (error) => !!error && (error.code === 4001 || error.code === 5000 || /reject/i.test(String(error.message || "")));
 // Signs in with \`wallet\`, an EIP-1193 provider: its account, its chain, and the server's message signed.
-async function signIn(wallet, waiting) {
+// Once \`wanted()\` is false (the person went back), a late answer is let go.
+async function signIn(wallet, waiting, wanted = () => true) {
 	busy(true);
 	hint(waiting === undefined ? "Continue in your wallet." : waiting);
 	try {
 		const accounts = await wallet.request({ method: "eth_requestAccounts" });
 		const address = Array.isArray(accounts) ? accounts[0] : undefined;
 		const chainId = await wallet.request({ method: "eth_chainId" });
+		if (!wanted()) return;
 		const begun = await post(${JSON.stringify(ETHEREUM_BEGIN_PATH)}, { query: config.query, address, chain_id: chainId });
+		if (!wanted()) return;
 		if (begun.error) { busy(false); status(begun.error); return; }
 		const signature = await wallet.request({ method: "personal_sign", params: [toHex(begun.message), address] });
+		if (!wanted()) return;
 		hint("Checking the signature…");
 		outcome(await post(${JSON.stringify(ETHEREUM_FINISH_PATH)}, { challenge_id: begun.challenge_id, signature }));
 	} catch (error) {
+		if (!wanted()) return;
 		busy(false);
 		status(rejected(error) ? "The wallet didn't sign in. Try again when you're ready." : "Your wallet couldn't sign in" + (error && error.message ? ": " + error.message : "."));
 	}

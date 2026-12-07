@@ -48,10 +48,10 @@ async function connect(options: ConnectOptions): Promise<Connected> {
 	const [, chain, address] = (accounts.find((account) => account.startsWith("eip155:1:")) ?? accounts[0] ?? "").split(":");
 	if (!chain || !address) {
 		await provider.disconnect().catch(() => {});
-		throw new Error("The wallet shared no Ethereum account");
+		throw Object.assign(new Error("Your wallet didn't share an Ethereum account."), { page: true });
 	}
 	const peer = session?.peer.metadata;
-	const link = peer?.redirect?.universal || peer?.redirect?.native;
+	const link = [peer?.redirect?.universal, peer?.redirect?.native].find(appLink);
 	return {
 		async request({ method, params }) {
 			if (method === "eth_requestAccounts" || method === "eth_accounts") return [address];
@@ -64,6 +64,16 @@ async function connect(options: ConnectOptions): Promise<Connected> {
 			await provider.disconnect().catch(() => {});
 		},
 	};
+}
+
+/** Whether `url`, from the wallet, can be the page's "Open <wallet>" link: `https:` or an app's own scheme. */
+function appLink(url: string | undefined): url is string {
+	if (!url) return false;
+	try {
+		return !["javascript:", "data:", "vbscript:", "blob:", "file:", "http:"].includes(new URL(url).protocol);
+	} catch {
+		return false;
+	}
 }
 
 /** `text` as a QR code, as SVG markup: no image request, so the page's CSP allows it. */
