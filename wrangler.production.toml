@@ -74,9 +74,10 @@ AUTH_BLUESKY = "true"
 # For Ethereum sign-in: ENS names and smart accounts, through a public
 # mainnet JSON-RPC endpoint without a key.
 AUTH_SIWE_ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
-# WalletConnect's project ID (AUTH_SIWE_WALLETCONNECT_PROJECT_ID) is a Worker
-# secret, not a var here, so other deployments of this repository don't use
-# server.apron.chat's Reown project (docs/configuration.md).
+# WalletConnect is off. To turn it on, set its project ID
+# (AUTH_SIWE_WALLETCONNECT_PROJECT_ID) as a Worker secret, not a var here, so
+# other deployments of this repository don't use our Reown project
+# (docs/configuration.md).
 
 # ---- Server identity ----
 # The server frame's title, description and avatar (the Apron icon, square at
