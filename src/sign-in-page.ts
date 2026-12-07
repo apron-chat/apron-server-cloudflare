@@ -71,8 +71,6 @@ export interface NewAccountView {
 	label: string;
 	/** The name the page suggests: the ENS name or the handle, or empty. */
 	name: string;
-	/** Where `name` came from, for the note under the field: "ENS", "Bluesky". */
-	from?: string;
 	/** The account's `user_id`, where the sign-in's own name makes it (`alice.bsky.social`, `vitalik.eth`). */
 	userId?: string;
 }
@@ -120,18 +118,22 @@ export const STYLE = `
 [hidden] { display: none !important; }
 body { margin: 0; min-height: 100vh; padding: clamp(24px, 10vh, 72px) 16px 32px; background: var(--bg); color: var(--text); font: 17px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 main { max-width: 26rem; margin: 0 auto; }
-.brand { display: flex; align-items: center; gap: 8px; margin: 0 0 32px; font-size: 0.875rem; color: var(--muted); }
+/* One vertical rhythm: a page and each of its screens is a column, 16px between blocks (a hidden one takes none),
+   8px from a heading to its lede and within a field, 24px before buttons and dividers, 32px under the brand. */
+main, .screen, [data-others] { display: flex; flex-direction: column; gap: 16px; }
+.brand { display: flex; align-items: center; gap: 8px; margin: 0 0 16px; font-size: 0.875rem; color: var(--muted); }
 .brand b { color: var(--text); }
 .mark { width: 24px; height: 24px; flex: none; }
 .mark rect { fill: var(--accent); }
 .mark path { fill: var(--bg); }
-h1 { font-size: 1.875rem; line-height: 1.15; letter-spacing: -0.02em; margin: 0 0 8px; }
+h1 { font-size: 1.875rem; line-height: 1.15; letter-spacing: -0.02em; margin: 0; }
 h1:focus { outline: none; }
-p { margin: 0 0 12px; }
+p { margin: 0; }
+h1 + p { margin-top: -8px; }
 .muted { color: var(--muted); font-size: 0.9375rem; }
 .warn { color: var(--warn); font-size: 0.9375rem; }
 .i { width: 22px; height: 22px; }
-.keys { margin: 24px 0 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; justify-items: center; }
+.keys { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; justify-items: center; }
 .keys > .i { width: 18px; height: 18px; color: var(--muted); }
 .key { width: 100%; display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--chip); font-size: 0.9375rem; line-height: 1.3; overflow-wrap: anywhere; }
 .key > .i { flex: none; color: var(--muted); }
@@ -145,7 +147,7 @@ p { margin: 0 0 12px; }
 .key.ok em, .key.ok > .i { color: var(--ok); }
 /* The RP IDs tried on a sign-in (src/legacy-passkeys-page.ts): a key, or once it found none, a cross and a Retry.
    A list, not cards: lighter than the client's card above, so it reads as progress, not another party. */
-.tries-why { margin: 16px 0 8px; }
+.tries-why + .tries { margin-top: -8px; }
 .tries { margin: 0; gap: 0; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
 .tries .key { border: 0; border-radius: 0; background: none; padding: 10px 14px; font-size: 0.9375rem; }
 .tries .key + .key { border-top: 1px solid var(--line); }
@@ -156,26 +158,26 @@ p { margin: 0 0 12px; }
 .tries .key > .i:nth-of-type(2), .tries .key.gone > .i:first-of-type { display: none; }
 .tries .key.gone > .i:nth-of-type(2) { display: block; }
 .tries .key .retry { margin-left: auto; font-size: 0.8125rem; min-width: 44px; min-height: 32px; }
-.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 24px; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
 button { font: inherit; font-size: 1rem; font-weight: 600; border-radius: 999px; padding: 12px 22px; min-height: 48px; cursor: pointer; border: 1px solid var(--line); background: transparent; color: var(--text); }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 button.link { border: 0; padding: 0; min-height: 0; border-radius: 0; font-size: inherit; font-weight: 500; background: none; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 button:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
 button:disabled { opacity: 0.6; cursor: default; }
-.status { margin: 16px 0 0; font-size: 0.9375rem; color: var(--err); font-weight: 600; }
+.status { margin: 0; font-size: 0.9375rem; color: var(--err); font-weight: 600; }
 .status.hint { color: var(--muted); font-weight: 400; }
 .status:empty { display: none; }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
-.switch { margin: 24px 0 0; }
+.switch { margin-top: 8px; }
 code { font-size: 0.9em; }
-.or { display: flex; align-items: center; gap: 12px; margin: 24px 0 12px; color: var(--muted); font-size: 0.875rem; }
+.or { display: flex; align-items: center; gap: 12px; margin-top: 8px; color: var(--muted); font-size: 0.875rem; }
 .or::before, .or::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
 .ways { display: grid; gap: 10px; }
 .ways > button { width: 100%; }
 /* A button with an icon before its label: both centred, side by side, wherever the button is. */
 button:has(> .i) { display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
 button > .i { flex: none; }
-.field { display: grid; gap: 8px; margin: 16px 0 0; }
+.field { display: grid; gap: 8px; }
 .field label { font-size: 0.9375rem; font-weight: 600; }
 .field .row { display: flex; gap: 8px; }
 .field .row input { flex: 1; min-width: 0; }
@@ -183,8 +185,8 @@ input[type="text"] { font: inherit; font-size: 1rem; padding: 11px 14px; min-hei
 input[type="text"]:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
 /* Ethereum's wallets: each one's own icon (EIP-6963), and WalletConnect's QR code and links. */
 img.i { border-radius: 6px; }
-.actions + [data-ethereum-none] { margin: 8px 0 0; }
-.qr { width: min(100%, 16rem); margin: 16px 0 0; padding: 8px; border-radius: 14px; background: #ffffff; line-height: 0; }
+.actions + [data-ethereum-none] { margin-top: -8px; }
+.qr { width: min(100%, 16rem); padding: 8px; border-radius: 14px; background: #ffffff; line-height: 0; }
 .qr svg { width: 100%; height: auto; }
 .qr:empty { aspect-ratio: 1; background: var(--chip); border: 1px dashed var(--line); }
 a.button { display: inline-flex; align-items: center; justify-content: center; font-size: 1rem; font-weight: 600; border-radius: 999px; padding: 12px 22px; min-height: 48px; text-decoration: none; border: 1px solid var(--accent); background: var(--accent); color: var(--on-accent); }
@@ -543,11 +545,12 @@ function screen(id) {
 let ticket = config.create ? config.create.ticket : null;
 function create(account) {
 	ticket = account.ticket;
+	// The lede: the username the sign-in's own name makes, else the sign-in itself, new here.
+	$("create-username").hidden = !account.userId;
+	$("create-user-id").textContent = account.userId ? "@" + account.userId : "";
+	$("create-new").hidden = !!account.userId;
 	$("create-label").textContent = account.label;
 	$("create-name").value = account.name || "";
-	$("create-from").textContent = account.from ? "Suggested from " + account.from + ". Others see this name; you can change it later." : "Others see this name. You can change it later.";
-	$("create-user-id").hidden = !account.userId;
-	$("create-user-id").textContent = account.userId ? "Your username is @" + account.userId + "." : "";
 	screen("create");
 	$("create-name").select();
 }
@@ -674,6 +677,8 @@ if (config.provider === "bluesky" && $("bluesky-handle") && !$("bluesky-field").
 for (const button of document.querySelectorAll("[data-create]")) button.addEventListener("click", finishCreate);
 if ($("create-name")) $("create-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); finishCreate(); } });
 if ($("register-name")) $("register-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); document.querySelector('#register [data-passkey="register"]').click(); } });
+// The status goes under the first screen's buttons, as screen() puts it, unless the legacy checklist holds it.
+if ($("status").parentElement.tagName === "MAIN" && $("first").querySelector(".actions")) $("first").querySelector(".actions").after($("status"));
 if (config.create) create(config.create);
 if (config.notice) status(config.notice);
 })();
@@ -689,8 +694,10 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	const e = escapeHtml;
 	const who = `<strong>${e(view.who)}</strong>`;
 	const host = `<strong>${e(view.host)}</strong>`;
-	const caution = `${view.recognised ? "" : `<p class="warn">${e(view.host)} has not verified this app.</p>`}
-<p class="muted" data-only-continue>Only continue if you just started signing in on ${e(view.where)}.</p>`;
+	// One paragraph: the warning, where the client isn't recognised, then "Only continue if …", which the legacy checklist hides.
+	const onlyContinue = `Only continue if you just started signing in on ${e(view.where)}.`;
+	const caution = view.recognised ? `<p class="muted" data-only-continue>${onlyContinue}</p>`
+		: `<p class="muted"><span class="warn">${e(view.host)} has not verified this app.</span> <span data-only-continue>${onlyContinue}</span></p>`;
 	const cancel = `<button type="button" data-cancel>Cancel</button>`;
 	// The page's status (a live region): with AUTH_PASSKEY_LEGACY_RP_ID, on the login screen, under the checklist it speaks for.
 	const statusLine = `<p id="status" class="status" role="status" aria-live="polite"></p>`;
@@ -707,7 +714,9 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	const chosen = authorize && view.provider && offered[view.provider] ? view.provider : undefined;
 	// Ethereum without a wallet in this browser and without WalletConnect: said before the click, under the button (the script shows it).
 	const noWallet = `<p class="muted" data-ethereum-none hidden>No wallet found in this browser.</p>`;
-	const blueskyField = (shown: boolean) => `<div id="bluesky-field" class="field"${shown ? "" : " hidden"}><label for="bluesky-handle">Your Bluesky handle</label><div class="row"><input id="bluesky-handle" type="text" inputmode="url" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="alice.bsky.social" maxlength="256"><button type="button" class="primary" data-bluesky-go>Continue</button></div></div>`;
+	// Bluesky's handle field: opened among the other ways, with its Continue beside it; leading (`provider`), above the screen's own buttons.
+	const handleInput = `<input id="bluesky-handle" type="text" inputmode="url" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="alice.bsky.social" maxlength="256">`;
+	const blueskyField = (leads: boolean) => `<div id="bluesky-field" class="field"${leads ? "" : " hidden"}><label for="bluesky-handle">Bluesky handle</label>${leads ? handleInput : `<div class="row">${handleInput}<button type="button" class="primary" data-bluesky-go>Continue</button></div>`}</div>`;
 	const wayButtons = (passkey: string) => [
 		offered.passkey && chosen && chosen !== "passkey" ? passkey.replace(' class="primary"', "") : "",
 		offered.ethereum && chosen !== "ethereum" ? `<button type="button" data-ethereum>${icon("eth")}Continue with Ethereum</button>\n${noWallet}` : "",
@@ -724,32 +733,30 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 		if (!chosen) return `<div class="actions">${passkey}${cancel}</div>\n${waysBlock(passkey)}${tail}`;
 		const lead = chosen === "passkey" ? `<div class="actions">${passkey}${cancel}</div>`
 			: chosen === "ethereum" ? `<div class="actions"><button type="button" class="primary" data-ethereum>${icon("eth")}Continue with Ethereum</button>${cancel}</div>\n${noWallet}`
-			: `${blueskyField(true)}\n<div class="actions">${cancel}</div>`;
+			: `${blueskyField(true)}\n<div class="actions"><button type="button" class="primary" data-bluesky-go>Continue</button>${cancel}</div>`;
 		const others = `${waysBlock(passkey)}${chosen === "passkey" ? "" : tail}`;
 		return `${lead}${chosen === "passkey" ? tail : ""}${others ? `\n<p class="muted switch"><button type="button" class="link" data-other>Other ways to sign in</button></p>\n<div data-others hidden>${others}</div>` : ""}`;
 	};
 	// `/oauth/authorize`'s screens after the first: a new account's name before its passkey, and before an external sign-in's.
-	const more = authorize ? `${offered.passkey ? `<div id="register" hidden>
+	const more = authorize ? `${offered.passkey ? `<div id="register" class="screen" hidden>
 <h1 tabindex="-1">Create an account on ${e(view.title)}</h1>
 <p>${who} wants to create an account for you on ${host}, with a new passkey. It will be able to read and send messages as you.</p>
-<div class="field"><label for="register-name">Your name</label><input id="register-name" type="text" autocomplete="nickname"${maxName}></div>
-<p class="muted">Others see this name. You can change it later.</p>
+<div class="field"><label for="register-name">Display name</label><input id="register-name" type="text" autocomplete="nickname"${maxName}><p class="muted">Others see this name. You can change it later.</p></div>
 <div class="actions"><button type="button" class="primary" data-passkey="register">Create passkey</button><button type="button" data-screen="first">Back</button></div>
 </div>` : ""}
-<div id="create" hidden>
-<h1 tabindex="-1">Create an account on ${e(view.title)}</h1>
-<p>No account on ${host} signs in with <strong id="create-label"></strong> yet. ${who} wants to create one for you. It will be able to read and send messages as you.</p>
-<div class="field"><label for="create-name">Your name</label><input id="create-name" type="text" autocomplete="nickname"${maxName}></div>
-<p class="muted" id="create-from"></p>
-<p class="muted" id="create-user-id" hidden></p>
+<div id="create" class="screen" hidden>
+<h1 tabindex="-1">Create your account</h1>
+<p><span id="create-username">Your username on ${e(view.title)} will be <strong id="create-user-id"></strong>.</span><span id="create-new"><strong id="create-label"></strong> is new to ${e(view.title)}.</span></p>
+<div class="field"><label for="create-name">Display name</label><input id="create-name" type="text" autocomplete="nickname"${maxName}><p class="muted">Others see this name. You can change it later.</p></div>
+<p class="muted">${who} will be able to read and send messages as you.</p>
 <div class="actions"><button type="button" class="primary" data-create>Create account</button>${cancel}</div>
 </div>${offered.ethereum ? `
-<div id="wallets" hidden>
+<div id="wallets" class="screen" hidden>
 <h1 tabindex="-1">Choose a wallet</h1>
 <div class="ways" id="wallet-list">${view.walletConnect ? `<button type="button" data-walletconnect>${icon("qr")}WalletConnect</button>` : ""}</div>
 <div class="actions"><button type="button" data-screen="first">Back</button></div>
 </div>` : ""}${offered.ethereum && view.walletConnect ? `
-<div id="walletconnect" hidden>
+<div id="walletconnect" class="screen" hidden>
 <h1 tabindex="-1" id="wc-title">Connect your wallet</h1>
 <div class="qr" id="wc-qr" role="img" aria-label="WalletConnect QR code"></div>
 <div class="actions"><a class="button" id="wc-open" hidden>Open wallet app</a><button type="button" data-wc-copy hidden>Copy link</button><button type="button" data-wc-back>Back</button></div>
@@ -790,7 +797,7 @@ ${caution}
 <body>
 <main>
 ${brand(e(view.title), e(view.host))}
-${authorize ? `<div id="first"${view.start === "create" ? " hidden" : ""}>${screens[view.start === "create" ? "login" : view.start]}</div>` : screens[view.start as "login" | "register" | "add"]}
+${authorize ? `<div id="first" class="screen"${view.start === "create" ? " hidden" : ""}>${screens[view.start === "create" ? "login" : view.start]}</div>` : screens[view.start as "login" | "register" | "add"]}
 ${more}
 ${legacy?.screen ?? ""}
 <noscript><p>This page needs JavaScript to sign you in.</p></noscript>
@@ -810,7 +817,7 @@ ${legacy?.script ?? ""}
 }
 
 /** A page for a request that cannot go on: shown here, never redirected (the return address may not be safe). */
-export function renderErrorPage(title: string, message: string, nonce: string): string {
+export function renderErrorPage(title: string, message: string, nonce: string, server?: { title: string; host: string }): string {
 	return `<!doctype html>
 <html lang="en">
 <head>
@@ -821,6 +828,7 @@ export function renderErrorPage(title: string, message: string, nonce: string): 
 </head>
 <body>
 <main>
+${server ? brand(escapeHtml(server.title), escapeHtml(server.host)) : ""}
 <h1>${escapeHtml(title)}</h1>
 <p>${escapeHtml(message)}</p>
 <p class="muted">Close this window and start again from the app you were signing in to.</p>

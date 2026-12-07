@@ -151,7 +151,7 @@ it('signs in on the passkey page with a passkey made for the legacy RP ID, then 
 		expect(html).toContain('<button type="button" class="primary" data-legacy="auto">Continue with passkey</button>');
 		expect(html).not.toContain('data-passkey>Continue with passkey');
 		expect(html).not.toContain('localhost</button>');
-		expect(html).toContain('<div id="upgrade" hidden>');
+		expect(html).toContain('<div id="upgrade" class="screen" hidden>');
 
 		// The usual sign-in is for the new RP ID; the legacy one, asked for, for the old,
 		// on the page's origin, the new host's, under both. It issues no code yet.

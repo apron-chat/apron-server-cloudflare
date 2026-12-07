@@ -175,7 +175,7 @@ it('offers the browser\'s wallets, and with a WalletConnect project ID a wallet 
 	expect(csp).toContain('img-src data:;');
 	expect(csp).toContain("connect-src 'self';");
 	expect(csp).not.toContain('walletconnect');
-	expect(html).toContain('<div id="wallets" hidden>');
+	expect(html).toContain('<div id="wallets" class="screen" hidden>');
 	// Said under the button, where the script finds no wallet.
 	expect(html).toContain('<p class="muted" data-ethereum-none hidden>');
 	expect(html).not.toContain('id="walletconnect"');
@@ -194,7 +194,7 @@ it('offers the browser\'s wallets, and with a WalletConnect project ID a wallet 
 	expect(csp).toContain("connect-src 'self' wss://relay.walletconnect.org https://verify.walletconnect.org;");
 	expect(csp).toContain('frame-src https://verify.walletconnect.org;');
 	expect(csp).toMatch(/script-src 'nonce-[^' ]+';/);
-	expect(html).toContain('<div id="walletconnect" hidden>');
+	expect(html).toContain('<div id="walletconnect" class="screen" hidden>');
 	expect(html).toContain('<button type="button" data-walletconnect>');
 	expect(html).toContain('"/oauth/wallet-connect.js"');
 	expect(pageConfig(html).walletConnect).toEqual({ projectId: project, name: 'Apron Demo' });
@@ -266,7 +266,7 @@ it("suggests the address's ENS name for a new account, where AUTH_SIWE_ETH_RPC_U
 	const app = await client();
 	const named = await signInWithEthereum(app, account);
 	// The name is the new account's user_id too, as it is.
-	expect(named.body.create).toMatchObject({ name: 'satoshi.eth', from: 'your ENS name', userId: 'satoshi.eth' });
+	expect(named.body.create).toMatchObject({ name: 'satoshi.eth', userId: 'satoshi.eth' });
 	// A key's signature takes no request: the one call is the name's.
 	expect(rpc.calls).toEqual([UNIVERSAL_RESOLVER]);
 	// Whatever display name is chosen on the page.
@@ -485,7 +485,7 @@ it('signs in with Bluesky through the account\'s own sign-in server, suggesting 
 	expect(b64(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))))).toBe(pushed.form!.get('code_challenge'));
 	expect(redeemed!.get('code')).toBe('c1');
 	const create = pageConfig(await callback.text()).create;
-	expect(create).toMatchObject({ kind: 'bluesky', label: '@alice.bsky.social', name: 'alice.bsky.social', from: 'your Bluesky handle', userId: 'alice.bsky.social' });
+	expect(create).toMatchObject({ kind: 'bluesky', label: '@alice.bsky.social', name: 'alice.bsky.social', userId: 'alice.bsky.social' });
 
 	const created = await pagePost('/oauth/create', { ticket: create.ticket, name: create.name });
 	const signedUp = await redeemOnNewConnection(app, app.code(created.body.redirect));

@@ -32,7 +32,7 @@ ${row("login", e(view.rpId), "Check for passkey?")}
 ${row("legacy", legacy, "Check for older passkey?")}
 </div>
 <p id="tries-said" class="sr-only" role="status" aria-live="polite"></p>`,
-		screen: `<div id="upgrade" hidden>
+		screen: `<div id="upgrade" class="screen" hidden>
 <h1 tabindex="-1">Save a new passkey</h1>
 <p>You signed in with an older passkey. ${e(view.title)} has moved to <strong>${host}</strong>: save a new passkey for it, and use that one from now on.</p>
 ${chips(`Older passkey used; next a new one for ${host}`, [
@@ -41,7 +41,7 @@ ${chips(`Older passkey used; next a new one for ${host}`, [
 ])}
 <div class="actions"><button type="button" class="primary" data-legacy="upgrade">Save passkey</button><button type="button" data-skip>Not now</button></div>
 </div>
-<div id="unsaved" hidden>
+<div id="unsaved" class="screen" hidden>
 <h1 tabindex="-1">Your new passkey wasn’t saved</h1>
 <p>You’re signed in. You can add a passkey later in the app’s settings. If your password manager saved an entry for <strong>${host}</strong>, you can delete it.</p>
 <div class="actions"><button type="button" class="primary" data-continue>Continue</button></div>
