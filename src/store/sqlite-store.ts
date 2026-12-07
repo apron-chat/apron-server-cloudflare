@@ -5220,7 +5220,8 @@ export class SqliteStore {
    * public top-level room it can see other than its own: this server has no
    * nested threads, and nothing moves into or out of a private room, whose
    * threads do not exist here either (`denied`). An unknown or hidden
-   * destination, or the thread itself, is `invalid_params`.
+   * destination, or the thread itself, is `invalid_params`. Nor does a
+   * thread move into or out of a room shared with another server (`denied`).
    */
   private threadMove(input: StoreMutationInput, existing: RawRoomRow): string | undefined {
     const parentId = input.params.parent_room_id;
@@ -5237,7 +5238,24 @@ export class SqliteStore {
     if (isPrivateRoomId(parent.room_id)) throw new StoreError("denied", "Threads cannot be moved into a private room");
     if (parent.parent_room_id === existing.room_id) throw new StoreError("invalid_params", "Threads cannot be moved into their own threads");
     if (parent.parent_room_id !== null) throw new StoreError("denied", "Threads cannot be nested on this server");
+    // A mirror keeps each thread under the mirror room where it started (ext:remote).
+    for (const roomId of [existing.parent_room_id, parent.room_id]) {
+      if (this.sharedRoom(roomId)) throw new StoreError("denied", "Threads cannot be moved into or out of a room shared with another server");
+    }
     return existing.parent_room_id;
+  }
+
+  /**
+   * Whether a room is shared with another server (ext:remote): a mirror
+   * room, or an owner's room with a link in it. Its stored `ext.remote` says
+   * so (a mirror room's origin, the links that share it), and a link's
+   * membership too, before syncLinks writes it.
+   */
+  private sharedRoom(roomId: string): boolean {
+    const remote = parseJson<{ ext?: { remote?: unknown } }>(this.roomRow(roomId)?.fields_json ?? "", {}).ext?.remote;
+    if (isPlainObject(remote) && Object.keys(remote).length > 0) return true;
+    if (!this.config.remote) return false;
+    return Object.keys(this.remote.links()).some((linkId) => this.isMember(roomId, linkId));
   }
 
   /** Whether a registered user has a membership row in `roomId`. */
