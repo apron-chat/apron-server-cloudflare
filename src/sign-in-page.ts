@@ -109,8 +109,8 @@ function scriptJson(value: unknown): string {
 }
 
 export const STYLE = `
-:root { color-scheme: light dark; --bg: #faf8f4; --chip: #ffffff; --text: #161a23; --muted: #5b6170; --line: #dfd9cf; --accent: #a63d17; --on-accent: #ffffff; --ok: #2d6a45; --err: #a3261b; --warn: #8a4b00; --focus: #161a23; }
-@media (prefers-color-scheme: dark) { :root { --bg: #121316; --chip: #1c1e23; --text: #eceae6; --muted: #a5a6ac; --line: #34363d; --accent: #ec8a5f; --on-accent: #1a0c05; --ok: #86cf9e; --err: #f4907f; --warn: #f0b35a; --focus: #eceae6; } }
+:root { color-scheme: light dark; --bg: #faf8f4; --chip: #ffffff; --text: #161a23; --muted: #5b6170; --line: #dfd9cf; --accent: #a63d17; --on-accent: #ffffff; --ok: #2d6a45; --err: #a3261b; --focus: #161a23; }
+@media (prefers-color-scheme: dark) { :root { --bg: #121316; --chip: #1c1e23; --text: #eceae6; --muted: #a5a6ac; --line: #34363d; --accent: #ec8a5f; --on-accent: #1a0c05; --ok: #86cf9e; --err: #f4907f; --focus: #eceae6; } }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; min-height: 100vh; padding: clamp(24px, 10vh, 72px) 16px 32px; background: var(--bg); color: var(--text); font: 17px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
@@ -128,7 +128,7 @@ h1:focus { outline: none; }
 p { margin: 0; }
 h1 + p { margin-top: -8px; }
 .muted { color: var(--muted); font-size: 0.9375rem; }
-.warn { color: var(--warn); font-size: 0.9375rem; }
+.warn { color: var(--err); font-weight: 600; }
 .i { width: 22px; height: 22px; }
 .keys { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; justify-items: center; }
 .keys > .i { width: 18px; height: 18px; color: var(--muted); }
@@ -172,8 +172,8 @@ button:disabled { opacity: 0.6; cursor: default; }
 .toast > button { flex: none; width: 32px; min-height: 32px; padding: 0; border: 0; border-radius: 8px; color: var(--muted); }
 .toast > button > .i { width: 18px; height: 18px; }
 @media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
-/* Data, as the server or the client gave it (a name, a host, an account): set apart from the page's own words. */
-.v { padding: 0 0.2em; border-radius: 0.25em; color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+/* Data, as the server or the client gave it (a name, a host, an account): in the accent colour, apart from the page's own words. No box, so a value that wraps stays light. */
+.v { color: var(--accent); }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .switch { margin-top: 8px; }
 code { font-size: 0.9em; }
