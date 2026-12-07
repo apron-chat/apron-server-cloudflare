@@ -1499,9 +1499,9 @@ over days. It removes none until activity has been recorded for that long
 (`idle_activity_since` in `_meta`, set by its first run): sign-ins were not
 recorded before it, so an account active only by session resume or while
 invisible is never taken for idle. Activity is an account's creation, profile changes and sign-ins
-(a passkey, a session resume or a token, recorded at most once a day, and
-hourly for those connected), its last departure (`seen`), a passkey's last
-use, and its bot's activity, so it holds whether or not user status is on.
+(a passkey, an external sign-in, a session resume or a token, recorded at most once a day, and
+hourly for those connected), its last departure (`seen`), a passkey's or
+external sign-in's last use, and its bot's activity, so it holds whether or not user status is on.
 Receiving pushes alone is not activity. It never removes one of the
 `keptActiveAccounts` (100) most recently active, one with a role, the admin
 user, a remote user (an `@` in its id, extension `ext:remote`), one

@@ -232,8 +232,9 @@ export interface Credentials {
   /** A passkey by credential ID, or null: never an external sign-in, which WebAuthn must not match. */
   get(credentialId: string): StoredCredential | null;
   /**
-   * Adds a passkey to a registered identity that is signed in (§4.10): a
-   * registration on a connection already signed in adds to that account.
+   * Adds a sign-in, a passkey or an external one, to a registered identity
+   * that is signed in (§4.10, §4.12): a registration on a connection already
+   * signed in adds to that account.
    * Bots sign in with their token and take none. At most
    * MAX_PASSKEYS_PER_USER per identity; a credential already registered
    * anywhere is `invalid_params`. Charged as a registration against the

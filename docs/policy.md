@@ -48,7 +48,7 @@ The implementation follows the current repository protocol. Local policy
 within it:
 
 - Rooms: every public room is visible to every client, and a connection
-  receives deliveries only for the rooms its user has joined. A new guest or passkey
+  receives deliveries only for the rooms its user has joined. A new guest or registered
   identity has joined `general`; posting to a room does not require joining it.
   Anyone may create a thread under a top-level room with `room_set`, and an
   `admin` or `mod` may also create a top-level room (others' are `denied`, as
@@ -407,9 +407,10 @@ within it:
 An authenticated guest may begin registration while retaining guest rights.
 A guest is not an account, so its new credential creates a separate
 registered identity; it does not transfer ownership of guest messages. A
-registration on a connection already signed in as a registered user (a
-passkey user or an invited user, but not a bot or the `admin` user) instead
-adds the passkey to that account (protocol §4.10), at most 8 per account,
+registration on a connection already signed in as a registered user (one
+who signed in with a passkey, an external sign-in or an invite, but not a
+bot or the `admin` user) instead adds the passkey, or the external sign-in,
+to that account (protocol §4.10), at most 8 per account,
 each charged as a registration against the per-IP and daily caps. The
 account's other connections are told, and `/logins` lists the account's
 passkeys and other sign-ins and removes any but the last. A registered
@@ -530,8 +531,7 @@ right after the `server` frame, before any `auth`, with no `room_id`
 (protocol Appendix B): the server version, and, while guests only read, that
 they do. The `server` frame's `welcome`, for the sign-in screen, is
 `general`'s description; while it has none, it is a summary of how guests,
-sign-ins, invites, and bot tokens fit together, and how long messages are
-kept. There is no email sign-in, and `external` only with
+sign-ins, invites, and bot tokens fit together. There is no email sign-in, and `external` only with
 `AUTH_EXTERNAL` (above).
 
 A registered user's `/invite-bot` creates or renames their bot, `bot_<their

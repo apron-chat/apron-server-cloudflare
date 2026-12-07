@@ -208,7 +208,7 @@ it('ext:command_list follows who may run each command: bots, guests, mods, and b
 		// Such a guest is told it only reads, with room_id or without.
 		for (const params of [{ room_id: 'general' }, {}]) {
 			const { frame } = await exchange(guest, `guest-terminal-${Object.keys(params).length}`, 'command', { ...params, body: { text: '/embed-terminal build' } });
-			expect(frame.error).toMatchObject({ code: -32001, message: expect.stringMatching(/^Guests can only read here/) });
+			expect(frame.error).toMatchObject({ code: -32001, message: expect.stringMatching(/^Guests can only read\. Sign in or register/) });
 		}
 	} finally {
 		await setGuestPosting(true);

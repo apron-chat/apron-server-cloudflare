@@ -950,7 +950,7 @@ type ToggleFeature = "activity" | "uploads" | "presence" | "addmember" | "livete
 /**
  * The registered user `APRON_ADMIN_TOKEN` signs in as (ADMIN_USER_ID, `admin`)
  * is always an admin. Registered users are `<name>_<digits>` or `u_…`, so no
- * passkey user can take its id, and it never holds a passkey.
+ * registered user can take its id, and it never holds a passkey.
  */
 const ADMIN_USER_NAME = "Admin";
 /** `Retry-After` on a 503 that names no delay of its own: a minute. */
@@ -10863,7 +10863,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}),
 		adminCommand({
 			name: "invite-reset", usageErrors: "reply",
-			forms: [{ hint: "@user", description: "Sign a user out everywhere, remove their passkeys and tokens, and get a new token for them" }],
+			forms: [{ hint: "@user", description: "Sign a user out everywhere, remove every way they sign in, and get a new token for them" }],
 			// A second leading `@` is taken off too, as this command always has.
 			parse: ({ words, usage }) => {
 				arity(words, 1, usage);
@@ -10874,7 +10874,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}),
 		adminCommand({
 			name: "invite-token", usageErrors: "reply",
-			forms: [{ hint: "<user_id>", description: "Create a user who signs in with a token instead of a passkey, and get the token" }],
+			forms: [{ hint: "<user_id>", description: "Create a user who signs in with a token, and get the token" }],
 			// A second leading `@` is taken off too, as this command always has.
 			parse: ({ words, usage }) => {
 				arity(words, 1, usage);
@@ -11222,7 +11222,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (args.remove === undefined) {
 			const lines = signIns.length
 				? ["Your sign-ins:", ...signIns.map((entry, index) => `${index + 1}. ${signInName(entry.credentialId)}, added ${day(entry.createdMs)}, last used ${day(entry.usedMs)}`)]
-				: [`Your account has no way to sign in but this session. Add ${this.config.passkeys ? "a passkey" : "a sign-in"} while signed in.`];
+				: [`Your account has no way to sign in but this session. Add another way to sign in while signed in.`];
 			this.sendNotice(socket, roomId, [...note, ...lines].join("\n"));
 			this.reply(socket, request, {});
 			return;
@@ -12082,7 +12082,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			await this.ctx.storage.put<StoredBot>(INVITE_KEY_PREFIX + userId, { v: 1, tokenKey: key });
 		}));
 		this.sendNotice(socket, roomId, [
-			`Created \`${userId}\`, who signs in with this token instead of a passkey. It does not expire, and anyone who has it signs in as \`${userId}\`, so hand it over privately. \`/purge ${userId}\` removes them and the token.`,
+			`Created \`${userId}\`, who signs in with this token. It does not expire, and anyone who has it signs in as \`${userId}\`, so hand it over privately. \`/purge ${userId}\` removes them and the token.`,
 			"```\n" + token + "\n```",
 			...this.tokenLink(socket, token, "Or send them this link, which signs them in with any Apron app", attachment.endpoint, true),
 			`To sign in, authenticate with the token scheme: \`{"method": "auth", "params": {"scheme": "token", "token": "${token}"}}\``,
@@ -12093,8 +12093,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/**
 	 * `/invite-reset <user_id>` (a leading `@` is allowed): takes away every
 	 * way a registered user signs in (their passkeys and external sign-ins,
-	 * the sessions those made,
-	 * device tokens and invite token), closes their connections, deletes
+	 * the sessions those made, device tokens and invite token), closes
+	 * their connections, deletes
 	 * their push registrations, and mints them a new invite token, which the
 	 * sender gets in a `~private` notice before the result (§1): first in a
 	 * link that any Apron app opens (Appendix A.4), in code so it is copied
