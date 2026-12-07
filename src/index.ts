@@ -8523,9 +8523,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * other kind is `invalid_params`. For `webpush`: `{kind: "webpush", url,
 	 * subscription_keys: {p256dh, auth}, push_id?, triggers?}`, the
 	 * browser's `PushSubscription.toJSON()` endpoint and `keys`, with `kind`
-	 * added (`expirationTime` is ignored); version 10's `keys` and `wake`
-	 * are not read. `push_id`, 1 to 64 letters, digits,
-	 * `_` or `-`, goes unchanged into every push to this registration.
+	 * added (`expirationTime` is ignored). `push_id`, 1 to 64 letters,
+	 * digits, `_` or `-`, goes unchanged into every push to this registration.
 	 * `triggers` lists what it pushes for (§4.9.2): at most
 	 * MAX_TRIGGER_ENTRIES strings of at most 64 characters; triggers this
 	 * server does not implement are ignored, and so is `joined` for a user

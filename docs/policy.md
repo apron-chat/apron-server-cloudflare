@@ -264,8 +264,7 @@ within it:
   it is ignored); `{kind}` without `url` removes all of the user's
   registrations of that kind (for a bot's `webhook`s, as removing each
   does); with neither it is refused (`invalid_params`), so a forgotten
-  `url` never removes everything. Version 10's names (`keys`, `wake`) are
-  not read. Registrations are each user's own, and lapse after 7
+  `url` never removes everything. Registrations are each user's own, and lapse after 7
   days without being registered again (clients register on every
   connection). Endpoints must be public `https` hosts on an allowed push
   service (the browsers' own, plus `push.stupidtech.net` on the demo), not

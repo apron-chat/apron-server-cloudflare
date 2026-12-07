@@ -133,9 +133,8 @@ describe('push over the socket', () => {
 		try {
 			const server = await peer.next();
 			// Before sign-in, without `joined`: only admins and mods push for it. Each kind
-			// carries its own triggers (v11; version 10's names are gone, test/push-v10-names.integration.test.ts).
+			// carries its own triggers (§4.9.2).
 			expect(server.params.push).toMatchObject({ webpush: { vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private', 'unread'] } });
-			expect(server.params.push.webpush).not.toHaveProperty('wake');
 		} finally { peer.close(); }
 	});
 
@@ -262,6 +261,31 @@ describe('push over the socket', () => {
 			expect((await request(peer, 'unregister-none', 'push_unregister', {})).error.code).toBe(-32602);
 			expect(await subscriptionsOf(userId)).toEqual([]);
 		} finally { peer.close(); }
+	}, 20_000);
+
+	it('registers with subscription_keys and triggers, pushes, and refuses triggers that select nothing', async () => {
+		const browser = await testBrowser();
+		const keys = { p256dh: browser.p256dh, auth: browser.auth };
+		const userId = unique('eleven');
+		const peer = await signedIn(userId);
+		const poster = await signedIn(unique('poster'));
+		try {
+			const url = `https://push.example.net/v11/${crypto.randomUUID()}`;
+			expect((await request(peer, 'register', 'push_register', { kind: 'webpush', url, subscription_keys: keys, triggers: ['mentions', 'ext:x'] })).result).toEqual({ state: 'on' });
+			expect((await subscriptionsOf(userId)).map((row) => [row.url, row.wake])).toEqual([[url, ['mentions']]]);
+			// None that this server supports for the user, `[]` included, is invalid_params (§4.9.2): `joined` is for admins and mods.
+			for (const triggers of [[], ['joined']]) {
+				const refused = await request(peer, 'register-none', 'push_register', { kind: 'webpush', url, subscription_keys: keys, triggers });
+				expect(refused.error, JSON.stringify(triggers)).toMatchObject({ code: -32602, message: 'triggers does not select a trigger that this server supports for webpush' });
+			}
+			expect((await subscriptionsOf(userId)).map((row) => row.url)).toEqual([url]);
+			const pushes = capturePushes();
+			await setIdle(peer, true);
+			await post(poster, 'mention', { room_id: 'general', body: { text: 'hi', mentions: [userId] } });
+			await vi.waitFor(() => expect(pushes.filter((push) => push.url === url)).toHaveLength(1), { timeout: 5_000 });
+			expect((await request(peer, 'unregister', 'push_unregister', { url })).result).toEqual({});
+			expect(await subscriptionsOf(userId)).toEqual([]);
+		} finally { peer.close(); poster.close(); }
 	}, 20_000);
 
 	it('tracks status idle per connection: only idle false ends it', async () => {

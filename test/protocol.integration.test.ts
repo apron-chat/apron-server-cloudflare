@@ -134,20 +134,20 @@ it('rejects an auth scheme the spec does not define, email, and external as unsu
 		peer.send({ id: 'ext', method: 'auth', params: { scheme: 'ext:foo' } });
 		expect((await peer.next()).error.code).toBe(-32601);
 		// `email` and `external` are defined, but not offered here: unsupported (§3.2),
-		// proposals and approvals alike.
+		// each request of their flows alike (§4.11, §4.12).
 		peer.send({ id: 'email', method: 'auth', params: { scheme: 'email', email: 'ada@example.com', state: 'q8Rz' } });
 		expect((await peer.next()).error.code).toBe(-32601);
 		peer.send({ id: 'email-token', method: 'auth', params: { scheme: 'email', token: 'Hk41x9' } });
 		expect((await peer.next()).error.code).toBe(-32601);
-		peer.send({ id: 'external', method: 'auth', params: { scheme: 'external', return_url: 'https://web.apron.chat/', state: 'q8Rz' } });
+		peer.send({ id: 'external', method: 'auth', params: { scheme: 'external' } });
 		expect((await peer.next()).error.code).toBe(-32601);
-		peer.send({ id: 'external-token', method: 'auth', params: { scheme: 'external', token: 'Hk41x9' } });
+		peer.send({ id: 'external-code', method: 'auth', params: { scheme: 'external', code: 'Hk41x9', code_verifier: 'dBjftJ' } });
 		expect((await peer.next()).error.code).toBe(-32601);
 		peer.send({ id: 'auth', method: 'auth', params: { scheme: 'guest' } });
 		expect((await peer.next()).result.you.user_id).toMatch(/^guest_/);
 		peer.send({ id: 'ext2', method: 'auth', params: { scheme: 'ext:foo' } });
 		expect((await peer.next()).error.code).toBe(-32601);
-		// Still unsupported once signed in, where a proposal would be an addition (§4.11.1).
+		// Still unsupported once signed in (§3.2).
 		peer.send({ id: 'external2', method: 'auth', params: { scheme: 'external' } });
 		expect((await peer.next()).error.code).toBe(-32601);
 	} finally { peer.close(); }

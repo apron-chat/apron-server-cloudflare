@@ -869,8 +869,8 @@ export interface Push {
    * and up to two membership probes, for those considered for it); then only its
    * unexpired registrations whose `wake` includes one of those scopes count,
    * and one with none is passed over without taking a wake; so is one that a
-   * mute or a `dnd` status silences (protocol §4.9: a silenced push
-   * goes only to `badge` registrations, which this server does not have):
+   * mute or a `dnd` status silences (protocol §4.9.3: a silenced message
+   * is not pushed):
    * its unscoped mute, or its mute of the room or, for a thread, of the
    * thread's parent, which lets only `mentions` through, as in other chat
    * apps; one woken for this room within `coalesceSeconds` is
