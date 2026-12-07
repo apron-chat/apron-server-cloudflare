@@ -614,7 +614,7 @@ describe('live text end to end', () => {
 		try {
 			await guest.next();
 			await request(guest, 'auth', 'auth', { scheme: 'guest' });
-			expect((await command(guest, 'term', '/embed-terminal')).frame.error).toMatchObject({ code: -32001, message: 'Guests can only read here; sign in with a passkey to post or join rooms' });
+			expect((await command(guest, 'term', '/embed-terminal')).frame.error).toMatchObject({ code: -32001, message: 'Guests can only read. Sign in or register to post or join rooms' });
 			const help = await command(guest, 'help', '/help');
 			expect(help.skipped.find(fromUser('~private'))!.params.body.text).not.toContain('/embed-');
 		} finally { guest.close(); }

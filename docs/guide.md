@@ -161,7 +161,8 @@ after the `server` frame, before any `auth`, and `message`, `reactions`,
 `room_set`, `room_join`, and `room_leave` are `denied`; `room_list` and
 `history` work for any public room without joining it. To exercise posting,
 editing, deletion/restoration, moves, threads, and reactions from your own
-client, sign in on the demo with a passkey, run `/invite-bot`, and connect with
+client, sign in on the demo (with a passkey, or Ethereum or Bluesky where offered),
+run `/invite-bot`, and connect with
 the token it gives you (see [Bots](#bots)).
 
 A new guest has joined `general`, and receives only the rooms it has joined
@@ -210,7 +211,9 @@ deployment sets `AUTH_EXTERNAL`); `signup` names the schemes that create an acco
 (`webauthn`, and `token` for an admin's `/invite-code`
 sign-up token, whose `auth` result carries the new user's own token to save).
 A user who signed up with a token can add a passkey by registering one while
-signed in. `web.apron.chat` runs the passkey ceremony itself; every other
+signed in, or an Ethereum or Bluesky sign-in where `AUTH_EXTERNAL` and
+`AUTH_SIWE` or `AUTH_BLUESKY` are on. `web.apron.chat` runs the passkey
+ceremony itself; every other
 frontend gets only `external` in its `webauthn` begin result: the passkey
 page on `https://server.apron.chat/passkey`, which it opens with an OAuth
 authorization request (PKCE, `state`, `resource=https://server.apron.chat`)

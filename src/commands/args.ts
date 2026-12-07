@@ -58,7 +58,7 @@ export function requiredUserId(word: string | undefined, usage: string): UserIdA
 	return requiredArg(word, usage) as UserIdArg;
 }
 
-/** A `user_id` an admin may issue: `admin` is taken (it is no passkey user's to take), and the rest must be of issuableShape. */
+/** A `user_id` an admin may issue: `admin` is taken (it is no registered user's to take), and the rest must be of issuableShape. */
 export function issuableUserId(userId: string): IssuableUserId {
 	if (userId === ADMIN_USER_ID) throw usageError(`user_id ${userId} is taken`);
 	if (!issuableShape(userId)) {

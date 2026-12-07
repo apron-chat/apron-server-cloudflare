@@ -90,7 +90,7 @@ export const ROOM_COLUMNS = "room_id, parent_room_id, created_log_id, record_log
 /**
  * An account's last activity, as SQL over `identities` row `alias`: its
  * creation, profile changes and sign-ins (`updated_ms`, noteActive), its
- * last departure (`seen_ms`), a passkey's last use, and its bot's last
+ * last departure (`seen_ms`), a sign-in's last use (passkey or external), and its bot's last
  * activity (`updated_ms` of `bot_<user_id>`; a signed-out bot's is 0).
  */
 export function lastActiveSql(alias: string): string {

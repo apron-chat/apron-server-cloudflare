@@ -60,7 +60,7 @@ export class UploadsModule {
   startUpload(sql: Sql, purpose: UploadPurpose, userId: string, now: number, link: { messageId?: string; embedId: string }, owner = userId): PendingUpload {
     const policy = this.core.config.uploads;
     if (!policy) throw new StoreError("unsupported", "Uploads are not available here");
-    if (!sql.identityRow(userId)) throw new StoreError("denied", "Sign in with a passkey to upload");
+    if (!sql.identityRow(userId)) throw new StoreError("denied", "Sign in or register to upload");
     if (sql.metaValue(META_TOGGLE_PREFIX + "uploads") === "off") throw new StoreError("denied", "Uploads are turned off here");
     this.core.assertNotDegraded("Uploading", now);
     // The server's avatar is an avatar in size.

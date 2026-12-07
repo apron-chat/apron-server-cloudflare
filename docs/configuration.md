@@ -1368,7 +1368,7 @@ implementation and recalibrating its resource model.
 | `ACTIVITY` | `true` advertises and relays typing (cap `activity`, section 4.2 of the spec); `false` turns it off. Unset, the plan decides: on for Workers Paid, off for Free. An admin's `/toggle activity` overrides it until toggled back. With it, registered users' read cursors are kept too (`ext.settings.read_cursors`) |
 | `PRESENCE` | `true` or `false`: whether others see each user's `status` (protocol §4.5); needs push. The status users choose with `me` and their mutes are taken whatever it says. Unset, the plan decides: on for both. An admin's `/toggle presence` overrides it until toggled back. See [User status](#user-status-presence) |
 | `LIVE_TEXT` | `true` or `false`: whether live text (`embed:terminal`, `embed:append`) is on where it is configured (`PUBLIC_ORIGIN` and `UPLOAD_SIGNING_KEY`). Unset, the plan decides: on for Workers Paid, off for Free. An admin's `/toggle livetext` overrides it until toggled back. `LIVE_TEXT_<KEY>` variables set its limits within their ceilings (see [Live text](#live-text)) |
-| `GUEST_POSTING` | `true` lets guests post, react, join and leave rooms, and create threads under the guest quotas; default off in both plans, so guests only list rooms and read history until they sign in with a passkey. Announced in each guest's own `you`: `ext.permissions` is `{"write": false}` while guests only read (extension `ext:permissions`) |
+| `GUEST_POSTING` | `true` lets guests post, react, join and leave rooms, and create threads under the guest quotas; default off in both plans, so guests only list rooms and read history until they sign in (with a passkey or an external sign-in). Announced in each guest's own `you`: `ext.permissions` is `{"write": false}` while guests only read (extension `ext:permissions`) |
 | `SERVER_TITLE` | The `server` frame's `title` (protocol §3.1), a one-line plain name within the display-name policy (80 code points); unset or empty, left out, and clients show the server's address. The public demo sets it in `wrangler.production.toml`. An admin's `/server title` overrides it (see [Server title, description and avatar](#server-title-description-and-avatar)) |
 | `SERVER_DESCRIPTION` | The `server` frame's `description`, a few words of CommonMark (at most 500 bytes) saying what the server is about; unset or empty, `general`'s description where it fits, else left out. The public demo sets it in `wrangler.production.toml`. An admin's `/server description` overrides it |
 | `SERVER_AVATAR` | The `server` frame's `avatar`, the server's square icon: an `https:` URL, or a small `data:image/{png,jpeg,gif,webp};base64,` URL (at most 8 KiB); unset or empty, left out. The public demo sets it in `wrangler.production.toml`, to apron-web's icon. An admin's `/server avatar` overrides it |
@@ -1499,9 +1499,9 @@ over days. It removes none until activity has been recorded for that long
 (`idle_activity_since` in `_meta`, set by its first run): sign-ins were not
 recorded before it, so an account active only by session resume or while
 invisible is never taken for idle. Activity is an account's creation, profile changes and sign-ins
-(a passkey, a session resume or a token, recorded at most once a day, and
-hourly for those connected), its last departure (`seen`), a passkey's last
-use, and its bot's activity, so it holds whether or not user status is on.
+(a passkey, an external sign-in, a session resume or a token, recorded at most once a day, and
+hourly for those connected), its last departure (`seen`), a passkey's or
+external sign-in's last use, and its bot's activity, so it holds whether or not user status is on.
 Receiving pushes alone is not activity. It never removes one of the
 `keptActiveAccounts` (100) most recently active, one with a role, the admin
 user, a remote user (an `@` in its id, extension `ext:remote`), one

@@ -938,7 +938,7 @@ function historyArgs(words: readonly string[], usage: string): HistoryArgs {
 	throw usageError(`Usage: ${usage}`);
 }
 /** Why a guest's post, reaction, join, leave, or room change is denied while guests only read. */
-const GUEST_READ_ONLY = "Guests can only read here; sign in with a passkey to post or join rooms";
+const GUEST_READ_ONLY = "Guests can only read. Sign in or register to post or join rooms";
 /**
  * A registered user's bot is `bot_` plus the owner's `user_id`. Guests are
  * `guest_<n>` and registered users `<name>_<digits>` or `u_…`, never starting
@@ -950,7 +950,7 @@ type ToggleFeature = "activity" | "uploads" | "presence" | "addmember" | "livete
 /**
  * The registered user `APRON_ADMIN_TOKEN` signs in as (ADMIN_USER_ID, `admin`)
  * is always an admin. Registered users are `<name>_<digits>` or `u_…`, so no
- * passkey user can take its id, and it never holds a passkey.
+ * registered user can take its id, and it never holds a passkey.
  */
 const ADMIN_USER_NAME = "Admin";
 /** `Retry-After` on a 503 that names no delay of its own: a minute. */
@@ -3676,7 +3676,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Appendix B): to this connection only, with no room_id, since the
 		// client knows no rooms yet. A deploy closes every socket, so each
 		// reconnect after one shows the new version.
-		this.send(server, this.welcome(origin, endpoint));
+		this.send(server, this.welcome());
 		await this.rescheduleAlarm();
 		return new Response(null, { status: 101, webSocket: pair[0] });
 	}
@@ -4276,7 +4276,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				// External sign-in's one way, where its page has only one (ext:auth_external): its name, as a label (§3.2).
 				...(externalWays.length === 1 ? { labels: { external: externalWays[0].label } } : {}),
 				// For the sign-in screen (§3.2); the `~private` welcome below goes in a room.
-				welcome: general ?? this.signInWelcome(origin, endpoint),
+				welcome: general ?? this.signInWelcome(),
 				// What the server is, for lists of servers (§3.1): what admins set
 				// with `/server`, else SERVER_TITLE, SERVER_DESCRIPTION and
 				// SERVER_AVATAR (config.ts), else for the description `general`'s.
@@ -4403,26 +4403,20 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * `server.welcome` (§3.2) while `general` has no description: how this
-	 * demo's sign-in schemes fit together, for the sign-in screen, worded for
-	 * what this origin can sign in with.
+	 * demo's guests, sign-ins, invites and bot tokens fit together, for the
+	 * sign-in screen. The same for every connection: the ways it can sign in
+	 * with are the client's to show, from `auth` and `signup`.
 	 */
-	private signInWelcome(origin: string | null, endpoint: string | undefined): string {
+	private signInWelcome(): string {
 		const guests = this.config.guestPosting ? "Guests can post under a new name each visit." : "Guests can read along.";
-		const signIn = this.passkeysOfferedTo(origin, endpoint)
-			? "**Create a passkey** to post, react, and start threads; it signs you in on your next visit too."
-			: "Passkeys work on the server's own site; here, sign in with a bot token from `/invite-bot` there, or an invite token from an admin.";
-		const invites = "An admin's invite token also creates an account; add a passkey once you're in, so you can sign in again without it.";
-		return `**Apron public demo.** ${guests} ${signIn} ${invites} Bots sign in with a token their owner gets from \`/invite-bot\`.`;
+		const invites = "An admin's invite token also creates an account; add another way to sign in once you're in, so you can sign in again without it.";
+		return `**Apron public demo.** ${guests} **Sign in or register** to post, react, and start threads. ${invites} Bots sign in with a token their owner gets from \`/invite-bot\`.`;
 	}
 
 	/** The `~private` welcome, after the `server` frame; where guests only read, it says so (Appendix B). */
-	private welcome(origin: string | null, endpoint: string | undefined): Record<string, unknown> {
+	private welcome(): Record<string, unknown> {
 		const lines = [`Welcome to Apron Chat. Server version: \`${this.serverVersion()}\``];
-		if (!this.config.guestPosting) {
-			lines.push(this.passkeysOfferedTo(origin, endpoint)
-				? "Guests can read. *Sign in with passkey* to participate."
-				: "Guests can read. *Sign in with passkey* on the demo's own site, or use a bot token from `/invite-bot` there, to participate.");
-		}
+		if (!this.config.guestPosting) lines.push("Guests can read. *Sign in or register* to participate.");
 		return { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text: lines.join("\n\n"), format: "markdown" } } };
 	}
 
@@ -6065,7 +6059,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const key = await sessionKey(token);
 		const session = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredSession>(key));
 		const now = nowMs();
-		const expired = { name: "denied", message: "Session expired; sign in with your passkey" } satisfies ProtocolError;
+		const expired = { name: "denied", message: "Session expired; sign in again" } satisfies ProtocolError;
 		if (!session || session.v !== 1 || (bearer ? session.origin !== undefined : session.origin !== origin) || session.expiresMs <= now) {
 			if (session && session.expiresMs <= now) {
 				await this.store.meter.foreground({ writes: 1 }, () => this.ctx.storage.delete(key));
@@ -6449,7 +6443,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			await this.ctx.storage.put<StoredBot>(JOIN_INVITE_KEY, { v: 1, tokenKey: key });
 		}));
 		this.sendNotice(socket, roomId, uses === 0 ? "The sign-up invite is revoked." : [
-			`This invite signs up ${uses} new user${uses === 1 ? "" : "s"} until ${new Date(expiresMs).toISOString().slice(0, 16).replace("T", " ")} UTC, and replaces any earlier one. Each gets their own token to sign in again with, and can add a passkey after.`,
+			`This invite signs up ${uses} new user${uses === 1 ? "" : "s"} until ${new Date(expiresMs).toISOString().slice(0, 16).replace("T", " ")} UTC, and replaces any earlier one. Each gets their own token to sign in again with, and can add another way to sign in after.`,
 			"```\n" + token + "\n```",
 			...this.tokenLink(socket, token, "Or send this link, which signs each of them up with any Apron app", undefined, true),
 			`To sign up, authenticate with the token scheme and a name: \`{"method": "auth", "params": {"scheme": "token", "token": "${token}", "name": "Ada"}}\``,
@@ -10869,7 +10863,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}),
 		adminCommand({
 			name: "invite-reset", usageErrors: "reply",
-			forms: [{ hint: "@user", description: "Sign a user out everywhere, remove their passkeys and tokens, and get a new token for them" }],
+			forms: [{ hint: "@user", description: "Sign a user out everywhere, remove every way they sign in, and get a new token for them" }],
 			// A second leading `@` is taken off too, as this command always has.
 			parse: ({ words, usage }) => {
 				arity(words, 1, usage);
@@ -10880,7 +10874,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}),
 		adminCommand({
 			name: "invite-token", usageErrors: "reply",
-			forms: [{ hint: "<user_id>", description: "Create a user who signs in with a token instead of a passkey, and get the token" }],
+			forms: [{ hint: "<user_id>", description: "Create a user who signs in with a token, and get the token" }],
 			// A second leading `@` is taken off too, as this command always has.
 			parse: ({ words, usage }) => {
 				arity(words, 1, usage);
@@ -11228,7 +11222,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (args.remove === undefined) {
 			const lines = signIns.length
 				? ["Your sign-ins:", ...signIns.map((entry, index) => `${index + 1}. ${signInName(entry.credentialId)}, added ${day(entry.createdMs)}, last used ${day(entry.usedMs)}`)]
-				: [`Your account has no way to sign in but this session. Add ${this.config.passkeys ? "a passkey" : "a sign-in"} while signed in.`];
+				: [`Your account has no way to sign in but this session. Add another way to sign in while signed in.`];
 			this.sendNotice(socket, roomId, [...note, ...lines].join("\n"));
 			this.reply(socket, request, {});
 			return;
@@ -12088,7 +12082,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			await this.ctx.storage.put<StoredBot>(INVITE_KEY_PREFIX + userId, { v: 1, tokenKey: key });
 		}));
 		this.sendNotice(socket, roomId, [
-			`Created \`${userId}\`, who signs in with this token instead of a passkey. It does not expire, and anyone who has it signs in as \`${userId}\`, so hand it over privately. \`/purge ${userId}\` removes them and the token.`,
+			`Created \`${userId}\`, who signs in with this token. It does not expire, and anyone who has it signs in as \`${userId}\`, so hand it over privately. \`/purge ${userId}\` removes them and the token.`,
 			"```\n" + token + "\n```",
 			...this.tokenLink(socket, token, "Or send them this link, which signs them in with any Apron app", attachment.endpoint, true),
 			`To sign in, authenticate with the token scheme: \`{"method": "auth", "params": {"scheme": "token", "token": "${token}"}}\``,
@@ -12098,8 +12092,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * `/invite-reset <user_id>` (a leading `@` is allowed): takes away every
-	 * way a registered user signs in (their passkeys, passkey sessions,
-	 * device tokens and invite token), closes their connections, deletes
+	 * way a registered user signs in (their passkeys and external sign-ins,
+	 * the sessions those made, device tokens and invite token), closes
+	 * their connections, deletes
 	 * their push registrations, and mints them a new invite token, which the
 	 * sender gets in a `~private` notice before the result (§1): first in a
 	 * link that any Apron app opens (Appendix A.4), in code so it is copied
@@ -12117,14 +12112,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const token = INVITE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 		const expiresMs = nowMs() + RESET_TOKEN_TTL_MS;
-		let passkeys = 0;
+		let signIns = 0;
 		try {
 			await this.withSessionLock(async () => {
 				// A `/rename` or `/purge` may have run since the command began.
 				if (!this.store.accounts.exists(userId)) throw { name: "denied", message: "That account changed; try again" } satisfies ProtocolError;
 				const now = nowMs();
 				// The tokens first: a failure after them leaves no way in but the
-				// passkeys, which the admin's next try removes.
+				// sign-ins, which the admin's next try removes.
 				await this.store.meter.foreground({ reads: 2, writes: MAX_DEVICE_TOKENS + 5 }, async () => {
 					const invite = await this.ctx.storage.get<StoredBot>(INVITE_KEY_PREFIX + userId);
 					const devices = storedDevices(await this.ctx.storage.get<StoredDevices>(DEVICES_KEY_PREFIX + userId));
@@ -12136,8 +12131,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 					await this.ctx.storage.put<StoredInviteToken>(key, { v: 1, userId, expiresMs });
 					await this.ctx.storage.put<StoredInvitePointer>(INVITE_KEY_PREFIX + userId, { v: 1, tokenKey: key, expiresMs });
 				});
-				// Clearing the user handle ends the passkey sessions issued under it.
-				passkeys = this.store.credentials.resetAuth({ userId, now });
+				// Clearing the user handle ends the sessions issued under it.
+				signIns = this.store.credentials.resetAuth({ userId, now });
 			});
 		} finally {
 			// Whatever got done, nothing signed in before stays connected.
@@ -12150,8 +12145,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// The link in code, not a live link: it is for sending on, and opening it
 		// here would sign the admin's own app in as them.
 		const endpoint = connectionAttachment(socket)?.endpoint ?? attachment.endpoint;
-		const removed = `Signed \`${userId}\` out everywhere and removed ${passkeys} passkey${passkeys === 1 ? "" : "s"} and every token they had.`;
-		const once = `It works once, until ${new Date(expiresMs).toISOString().slice(0, 16).replace("T", " ")} UTC, and whoever uses it first signs in as \`${userId}\`, so hand it over privately. Signing in with it gives them their own token to sign in again with, and they can add a passkey once they're in.`;
+		const removed = `Signed \`${userId}\` out everywhere and removed ${signIns} sign-in${signIns === 1 ? "" : "s"} and every token they had.`;
+		const once = `It works once, until ${new Date(expiresMs).toISOString().slice(0, 16).replace("T", " ")} UTC, and whoever uses it first signs in as \`${userId}\`, so hand it over privately. Signing in with it gives them their own token to sign in again with, and they can add another way to sign in once they're in.`;
 		this.sendNotice(socket, roomId, [
 			endpoint
 				? `${removed} Send them this link, which signs them in with any Apron app, or the token after it if they'd rather paste it in. ${once}`

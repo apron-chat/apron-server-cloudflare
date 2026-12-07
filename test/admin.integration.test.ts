@@ -208,7 +208,7 @@ it('ext:command_list follows who may run each command: bots, guests, mods, and b
 		// Such a guest is told it only reads, with room_id or without.
 		for (const params of [{ room_id: 'general' }, {}]) {
 			const { frame } = await exchange(guest, `guest-terminal-${Object.keys(params).length}`, 'command', { ...params, body: { text: '/embed-terminal build' } });
-			expect(frame.error).toMatchObject({ code: -32001, message: expect.stringMatching(/^Guests can only read here/) });
+			expect(frame.error).toMatchObject({ code: -32001, message: expect.stringMatching(/^Guests can only read\. Sign in or register/) });
 		}
 	} finally {
 		await setGuestPosting(true);
@@ -754,7 +754,7 @@ it('/invite-reset removes every way a user signs in and gives the admin a new to
 
 		const purged = await command(admin, 'invite-reset', `/invite-reset @${userId}`);
 		expect(purged.frame.result).toEqual({});
-		expect(purged.notice!.params.body.text).toContain(`Signed \`${userId}\` out everywhere and removed 1 passkey`);
+		expect(purged.notice!.params.body.text).toContain(`Signed \`${userId}\` out everywhere and removed 1 sign-in`);
 		const fresh = purged.notice!.params.body.text.match(/```\n(apron_invite_[A-Za-z0-9_-]{43})\n```/)![1] as string;
 		// The link comes first, in code so it is copied and sent on rather than opened, then the token on its own.
 		expect(purged.notice!.params.body.text).toContain(`\n\n\`https://link.apron.chat/#server=wss://demo.test/ws&token=${fresh}\`\n\n\`\`\`\n${fresh}\n\`\`\`\n\n`);
@@ -764,7 +764,7 @@ it('/invite-reset removes every way a user signs in and gives the admin a new to
 		expect(admin.closed()).toBeUndefined();
 
 		// Nothing they signed in with works any more, but the new token does.
-		for (const old of [legacyToken, session]) expect((await signIn(old)).reply.error.message).toBe('Session expired; sign in with your passkey');
+		for (const old of [legacyToken, session]) expect((await signIn(old)).reply.error.message).toBe('Session expired; sign in again');
 		expect((await signIn(device)).reply.error.code).toBe(-32001);
 		expect(await runInDurableObject(stub(), (instance) => (instance as unknown as { store: Store }).store.credentials.passkeys(userId))).toEqual([]);
 		const onFresh = await signIn(fresh);
@@ -783,7 +783,7 @@ it('/invite-reset removes every way a user signs in and gives the admin a new to
 
 		// Again, the token they got from the last one stops working too.
 		const again = await command(admin, 'invite-reset-2', `/invite-reset ${userId}`);
-		expect(again.notice!.params.body.text).toContain('removed 0 passkeys');
+		expect(again.notice!.params.body.text).toContain('removed 0 sign-ins');
 		await vi.waitFor(() => expect(onOwn.peer.closed()?.code).toBe(1008));
 		expect((await signIn(own)).reply.error.message).toBe('This invite token is not valid; ask an admin for a new one');
 

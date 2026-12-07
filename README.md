@@ -15,8 +15,9 @@ for a zero-overage deployment.
 - **One Durable Object, hibernating WebSockets.** A permanent `general` room,
   rooms admins and mods create, and thread rooms, with complete-snapshot
   history, edits, moves, and emoji reactions.
-- **Guests and passkeys.** Anyone can read as a guest; sign in with a passkey
-  to post, and run `/invite-bot` to get a token for your own bot. Clients on
+- **Guests and sign-ins.** Anyone can read as a guest; sign in with a
+  passkey, or with Ethereum or Bluesky where those are on, to post, and
+  run `/invite-bot` to get a token for your own bot. Clients on
   other domains and native apps use the passkey page on the server's own
   origin, and finish with an OAuth code.
 - **Private rooms for DMs.** Signed-in users start private rooms

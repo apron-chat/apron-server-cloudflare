@@ -167,7 +167,7 @@ it('offers the passkey page in webauthn begin results, to every client on a host
 		const { server, welcome } = await greeting(app);
 		expect(server.params.auth).toEqual(['webauthn', 'token', 'guest']);
 		expect(server.params.signup).toEqual(['webauthn', 'token']);
-		expect(server.params.welcome).toMatch(/Create a passkey/);
+		expect(server.params.welcome).toMatch(/\*\*Sign in or register\*\*/);
 		expect(welcome.params.body.text).toMatch(/^Welcome to Apron Chat/);
 		const remote = await begin(app, 'register');
 		expect(remote.result).toEqual({ external: { url: `${ORIGIN}/passkey?action=register` } });

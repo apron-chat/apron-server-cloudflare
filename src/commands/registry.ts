@@ -413,9 +413,9 @@ export interface DispatchHost {
  */
 function authorize<C extends ScopeBase>(command: Command<C>, identity: CommandIdentity, host: DispatchHost): Grants {
 	const name = command.name;
-	if (command.audience === "registered" && identity.tier !== "registered") throw { name: "denied", message: `Sign in with a passkey to use /${name}` } satisfies ProtocolError;
+	if (command.audience === "registered" && identity.tier !== "registered") throw { name: "denied", message: `Sign in or register to use /${name}` } satisfies ProtocolError;
 	if (command.audience === "owners" && !isOwner(identity)) {
-		throw { name: "denied", message: holdsRole(identity, "bot") ? `Bots can't use /${name}` : `Sign in with a passkey to use /${name}` } satisfies ProtocolError;
+		throw { name: "denied", message: holdsRole(identity, "bot") ? `Bots can't use /${name}` : `Sign in or register to use /${name}` } satisfies ProtocolError;
 	}
 	const admin = command.audience === "admins" ? authorizeAdmin(identity, name, host.audit, host.now) : undefined;
 	const roles = command.roles ? authorizeRoles(identity, name, command.roles) : undefined;

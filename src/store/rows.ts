@@ -150,7 +150,7 @@ export interface RawCredentialRow {
   updated_ms: number;
 }
 
-/** A passkey a schema reset carries over, with its identity (see readCarriedPasskeys). */
+/** A sign-in (a passkey or an external one) a schema reset carries over, with its identity (see readCarriedPasskeys). */
 export interface CarriedPasskey extends RawCredentialRow {
   user_handle: string;
   name: string;

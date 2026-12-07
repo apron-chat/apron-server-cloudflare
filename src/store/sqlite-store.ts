@@ -860,16 +860,17 @@ export class SqliteStore {
    * Used whenever the stored schema version differs from this code's, in
    * either direction; there is no data migration.
    *
-   * Registered passkeys survive: up to MAX_CARRIED_PASSKEYS of the most
-   * recently used are read before the wipe and written back, with their
-   * identities (same `user_id`, name, and WebAuthn user handle) and their
-   * `general` membership, so users sign in again with the passkey they have
-   * rather than deleting it and registering anew. The rows the carry reads
+   * Registered sign-ins survive, passkeys and external ones alike: up to
+   * MAX_CARRIED_PASSKEYS of the most recently used are read before the wipe
+   * and written back, with their identities (same `user_id`, name, and
+   * WebAuthn user handle) and their `general` membership, so users sign in
+   * again with the passkey, wallet or Bluesky account they have rather than
+   * deleting it and signing up anew. The rows the carry reads
    * and writes are charged to the day's maintenance reservation below, with their roles
-   * (but `bot`, which no passkey holder has). Not their avatar, `ext` or
+   * (but `bot`, which no sign-in holder has). Not their avatar, `ext` or
    * `seen` (`seen_ms` starts at 0, none recorded, so a carried user is
    * listed `offline` without `seen` until they next go offline). Older
-   * passkeys past the cap, bots, and every session are dropped.
+   * sign-ins past the cap, bots, and every session are dropped.
    *
    * The guest-number high-water mark is carried over, so a guest ID is never
    * reissued across a reset (a wipe does not restart guests at `guest_1`).
@@ -951,7 +952,7 @@ export class SqliteStore {
   }
 
   /**
-   * The registered passkeys a reset keeps, with their identities and whether
+   * The registered sign-ins (passkeys and external ones) a reset keeps, with their identities and whether
    * each had joined `general`: at most MAX_CARRIED_PASSKEYS, most recently
    * used (signed in or registered) first. Read from the old schema by column
    * name, so a schema change that alters these tables must keep them readable
@@ -967,7 +968,7 @@ export class SqliteStore {
          FROM credentials c JOIN identities i ON i.user_id = c.user_id
          WHERE i.tier = 'registered' AND i.user_id <> ?
          ORDER BY c.updated_ms DESC, c.credential_id LIMIT ?`,
-        // `admin` holds no passkey; should one exist, a reset does not carry it.
+        // `admin` holds no sign-in; should one exist, a reset does not carry it.
         ROOM_ID, ADMIN_USER_ID, MAX_CARRIED_PASSKEYS,
       );
     } catch {
@@ -977,15 +978,15 @@ export class SqliteStore {
   }
 
   /**
-   * Restore carried passkeys into a fresh schema: the identity, its
-   * credential, and its `general` membership. The membership row is restored
+   * Restore carried sign-ins into a fresh schema: the identity, its
+   * credential (a passkey's key or an external sign-in's kind), and its `general` membership. The membership row is restored
    * without a log record, like the rest of the old log it is not replayed;
    * member listings read the table. Other rooms did not survive the wipe.
    */
   private writeCarriedPasskeys(passkeys: readonly CarriedPasskey[]): void {
     this.transaction(() => {
       for (const row of passkeys) {
-        // A passkey holder is never a bot, so a stray `bot` role is not carried.
+        // A sign-in holder is never a bot, so a stray `bot` role is not carried.
         const roles = parseRoles(row.roles_json).filter((role) => role !== "bot");
         this.rawExec(
           "INSERT OR IGNORE INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES (?, ?, ?, 'registered', ?, ?, ?)",
@@ -3400,8 +3401,9 @@ export class SqliteStore {
   }
 
   /**
-   * Adds a passkey to a registered identity that is signed in (§4.10): a
-   * registration on a connection already signed in adds to that account.
+   * Adds a sign-in, a passkey or an external one, to a registered identity
+   * that is signed in (§4.10, §4.12): a registration on a connection already
+   * signed in adds to that account.
    * Bots sign in with their token and take none. At most
    * MAX_PASSKEYS_PER_USER per identity; a credential already registered
    * anywhere is `invalid_params`. Charged as a registration against the
@@ -3515,10 +3517,10 @@ export class SqliteStore {
   }
 
   /**
-   * Removes every passkey of an identity and clears its WebAuthn user
-   * handle, for `/invite-reset`: the passkey sessions issued under the old
-   * handle no longer resume, and a passkey registered later takes a new one.
-   * Returns how many passkeys were removed.
+   * Removes every sign-in of an identity (passkeys and external ones) and
+   * clears its WebAuthn user handle, for `/invite-reset`: the sessions issued
+   * under the old handle no longer resume, and a sign-in added later takes a
+   * new one. Returns how many sign-ins were removed.
    */
   resetAuth(input: { userId: string; now?: number }): number {
     this.ensureReady();
@@ -3776,7 +3778,7 @@ export class SqliteStore {
       if (input.role === "bot") {
         if (held.includes("admin")) throw new StoreError("denied", "Admins can't be bots, take away admin first");
         if (this.rawRows("SELECT 1 FROM credentials WHERE user_id = ? LIMIT 1", input.userId).length) {
-          throw new StoreError("denied", "Bots sign in with a token and do not hold passkeys. This user has a passkey");
+          throw new StoreError("denied", "Bots sign in with a token only. This user has a passkey or another sign-in");
         }
       }
       if (held.length >= MAX_ROLES_PER_USER) throw new StoreError("denied", `Users have at most ${MAX_ROLES_PER_USER} roles`);
