@@ -2596,7 +2596,7 @@ export class SqliteStore {
       over("Users mute rooms", MAX_ROOM_MUTES_PER_USER,
         count("SELECT COUNT(DISTINCT room_id) AS count FROM room_mutes WHERE user_id IN (?, ?)", from, to));
       over("Accounts hold webhooks", WEBHOOK_LIMITS.perUser,
-        count("SELECT COUNT(DISTINCT url) AS count FROM webhooks WHERE user_id IN (?, ?)", from, to));
+        this.webhooks.urlsOf(this.sqlHandle, [from, to]));
       over("Accounts keep uploads", this.uploads.uploadsPerOwner(to),
         count("SELECT COUNT(*) AS count FROM uploads INDEXED BY uploads_owner_idx WHERE owner_id IN (?, ?) AND NOT (owner_id = ? AND purpose = 'avatar' AND state <> 'done')", from, to, from));
     }
