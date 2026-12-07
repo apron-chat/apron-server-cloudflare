@@ -418,6 +418,98 @@ if (document.querySelector('[data-passkey=""]')) prepare(primary);
  * ID, a wallet on another device, Bluesky by handle (the page goes on to the
  * account's own sign-in server), and a new account's name for either.
  */
+/** Where `authorizeScript` puts `WALLETCONNECT_SCRIPT`, or nothing. */
+const WALLETCONNECT_SLOT = "/* walletconnect */";
+
+/**
+ * The WalletConnect part of `/oauth/authorize`'s script, inside it
+ * (`authorizeScript`): only on a page with a project ID, which alone loads
+ * `/oauth/wallet-connect.js`.
+ */
+const WALLETCONNECT_SCRIPT = `
+// WalletConnect (AUTH_SIWE_WALLETCONNECT_PROJECT_ID): a wallet on another device, or in an app on this one.
+// Its script (browser/wallet-connect.ts) is the server's own, loaded with this page's nonce when first needed.
+const nonce = document.currentScript ? document.currentScript.nonce : "";
+let walletConnectScript = null;
+function loadWalletConnect() {
+	if (window.apronWalletConnect) return Promise.resolve(window.apronWalletConnect);
+	if (!walletConnectScript) walletConnectScript = new Promise((resolve, reject) => {
+		const script = document.createElement("script");
+		script.src = "/oauth/wallet-connect.js";
+		script.nonce = nonce;
+		script.onload = () => window.apronWalletConnect ? resolve(window.apronWalletConnect) : reject(new Error("WalletConnect didn't start"));
+		script.onerror = () => { walletConnectScript = null; reject(new Error("WalletConnect couldn't load")); };
+		document.head.append(script);
+	});
+	return walletConnectScript;
+}
+// The attempt the screen shows; Back drops it, and a wallet that answers later is let go.
+let attempt = null;
+let pairing = "";
+async function walletConnect() {
+	const mine = {};
+	attempt = mine;
+	pairing = "";
+	$("wc-title").textContent = "Connect your wallet";
+	$("wc-qr").replaceChildren();
+	$("wc-qr").hidden = false;
+	$("wc-open").hidden = true;
+	$("wc-open").textContent = "Open wallet app";
+	document.querySelector("[data-wc-copy]").hidden = true;
+	screen("walletconnect");
+	hint("Loading…");
+	// The relay retries a refused connection (a wrong project ID, say) for ever: say so after a while.
+	const slow = setTimeout(() => { if (attempt === mine && !pairing) { $("wc-qr").hidden = true; status("WalletConnect couldn't start."); } }, 20_000);
+	let connected;
+	try {
+		const library = await loadWalletConnect();
+		connected = await library.connect({
+			projectId: config.walletConnect.projectId,
+			metadata: { name: config.walletConnect.name, description: "Sign in to " + config.walletConnect.name, url: location.origin, icons: [] },
+			onUri: (uri) => {
+				if (attempt !== mine) return;
+				clearTimeout(slow);
+				pairing = uri;
+				$("wc-qr").innerHTML = library.qrSvg(uri);
+				$("wc-open").href = uri;
+				$("wc-open").hidden = false;
+				document.querySelector("[data-wc-copy]").hidden = false;
+				hint("");
+			},
+		});
+	} catch (error) {
+		clearTimeout(slow);
+		if (attempt !== mine) return;
+		$("wc-qr").hidden = true;
+		status(rejected(error) ? "The wallet didn't connect." : "WalletConnect couldn't connect" + (error && error.message ? ": " + error.message : "."));
+		return;
+	}
+	if (attempt !== mine) { connected.close(); return; }
+	// Connected: the wallet now asks to sign, which may need it opened again on this device.
+	const name = connected.peer.name || "your wallet";
+	$("wc-qr").hidden = true;
+	document.querySelector("[data-wc-copy]").hidden = true;
+	if (connected.peer.link) {
+		$("wc-open").href = connected.peer.link;
+		$("wc-open").textContent = "Open " + name;
+	} else $("wc-open").hidden = true;
+	$("wc-title").textContent = "Continue in " + name;
+	await signIn(connected, "");
+	connected.close();
+	if (attempt === mine) attempt = null;
+	// A link stays usable while the page waits on the wallet; busy() only reaches buttons.
+	$("wc-open").hidden = true;
+}
+if ($("walletconnect")) {
+	document.querySelector("[data-wc-back]").addEventListener("click", () => { attempt = null; busy(false); screen("first"); });
+	document.querySelector("[data-wc-copy]").addEventListener("click", () => {
+		if (!pairing || !navigator.clipboard) return;
+		navigator.clipboard.writeText(pairing).then(() => hint("Link copied."), () => status("Couldn't copy the link."));
+	});
+}
+for (const button of document.querySelectorAll("[data-walletconnect]")) button.addEventListener("click", walletConnect);
+`;
+
 const AUTHORIZE_SCRIPT = `
 "use strict";
 (() => {
@@ -528,87 +620,7 @@ function ethereum() {
 	screen("wallets");
 }
 
-// WalletConnect (AUTH_SIWE_WALLETCONNECT_PROJECT_ID): a wallet on another device, or in an app on this one.
-// Its script (browser/wallet-connect.ts) is the server's own, loaded with this page's nonce when first needed.
-const nonce = document.currentScript ? document.currentScript.nonce : "";
-let walletConnectScript = null;
-function loadWalletConnect() {
-	if (window.apronWalletConnect) return Promise.resolve(window.apronWalletConnect);
-	if (!walletConnectScript) walletConnectScript = new Promise((resolve, reject) => {
-		const script = document.createElement("script");
-		script.src = "/oauth/wallet-connect.js";
-		script.nonce = nonce;
-		script.onload = () => window.apronWalletConnect ? resolve(window.apronWalletConnect) : reject(new Error("WalletConnect didn't start"));
-		script.onerror = () => { walletConnectScript = null; reject(new Error("WalletConnect couldn't load")); };
-		document.head.append(script);
-	});
-	return walletConnectScript;
-}
-// The attempt the screen shows; Back drops it, and a wallet that answers later is let go.
-let attempt = null;
-let pairing = "";
-async function walletConnect() {
-	const mine = {};
-	attempt = mine;
-	pairing = "";
-	$("wc-title").textContent = "Connect your wallet";
-	$("wc-qr").replaceChildren();
-	$("wc-qr").hidden = false;
-	$("wc-open").hidden = true;
-	$("wc-open").textContent = "Open wallet app";
-	document.querySelector("[data-wc-copy]").hidden = true;
-	screen("walletconnect");
-	hint("Loading…");
-	// The relay retries a refused connection (a wrong project ID, say) for ever: say so after a while.
-	const slow = setTimeout(() => { if (attempt === mine && !pairing) { $("wc-qr").hidden = true; status("WalletConnect couldn't start."); } }, 20_000);
-	let connected;
-	try {
-		const library = await loadWalletConnect();
-		connected = await library.connect({
-			projectId: config.walletConnect.projectId,
-			metadata: { name: config.walletConnect.name, description: "Sign in to " + config.walletConnect.name, url: location.origin, icons: [] },
-			onUri: (uri) => {
-				if (attempt !== mine) return;
-				clearTimeout(slow);
-				pairing = uri;
-				$("wc-qr").innerHTML = library.qrSvg(uri);
-				$("wc-open").href = uri;
-				$("wc-open").hidden = false;
-				document.querySelector("[data-wc-copy]").hidden = false;
-				hint("");
-			},
-		});
-	} catch (error) {
-		clearTimeout(slow);
-		if (attempt !== mine) return;
-		$("wc-qr").hidden = true;
-		status(rejected(error) ? "The wallet didn't connect." : "WalletConnect couldn't connect" + (error && error.message ? ": " + error.message : "."));
-		return;
-	}
-	if (attempt !== mine) { connected.close(); return; }
-	// Connected: the wallet now asks to sign, which may need it opened again on this device.
-	const name = connected.peer.name || "your wallet";
-	$("wc-qr").hidden = true;
-	document.querySelector("[data-wc-copy]").hidden = true;
-	if (connected.peer.link) {
-		$("wc-open").href = connected.peer.link;
-		$("wc-open").textContent = "Open " + name;
-	} else $("wc-open").hidden = true;
-	$("wc-title").textContent = "Continue in " + name;
-	await signIn(connected, "");
-	connected.close();
-	if (attempt === mine) attempt = null;
-	// A link stays usable while the page waits on the wallet; busy() only reaches buttons.
-	$("wc-open").hidden = true;
-}
-if ($("walletconnect")) {
-	document.querySelector("[data-wc-back]").addEventListener("click", () => { attempt = null; busy(false); screen("first"); });
-	document.querySelector("[data-wc-copy]").addEventListener("click", () => {
-		if (!pairing || !navigator.clipboard) return;
-		navigator.clipboard.writeText(pairing).then(() => hint("Link copied."), () => status("Couldn't copy the link."));
-	});
-}
-for (const button of document.querySelectorAll("[data-walletconnect]")) button.addEventListener("click", walletConnect);
+${WALLETCONNECT_SLOT}
 async function bluesky() {
 	const handle = $("bluesky-handle").value.trim();
 	if (!handle) { status("Enter your handle, such as alice.bsky.social."); $("bluesky-handle").focus(); return; }
@@ -645,6 +657,11 @@ if (config.create) create(config.create);
 if (config.notice) status(config.notice);
 })();
 `;
+
+/** `/oauth/authorize`'s script, with WalletConnect's part where the page offers it. */
+function authorizeScript(walletConnect: boolean): string {
+	return AUTHORIZE_SCRIPT.replace(WALLETCONNECT_SLOT, () => walletConnect ? WALLETCONNECT_SCRIPT : "");
+}
 
 /** A sign-in page, ready for `navigator.credentials` on the server's origin. */
 export function renderSignInPage(view: SignInPageView, nonce: string): string {
@@ -765,7 +782,7 @@ ${legacy && (view.start === "login" || view.start === "create") ? "" : statusLin
 		...(offered.ethereum && view.walletConnect ? { walletConnect: { projectId: view.walletConnect.projectId, name: view.title } } : {}),
 	})}</script>
 <script nonce="${nonce}">${SCRIPT}</script>
-${authorize ? `<script nonce="${nonce}">${AUTHORIZE_SCRIPT}</script>` : ""}
+${authorize ? `<script nonce="${nonce}">${authorizeScript(offered.ethereum && view.walletConnect !== undefined)}</script>` : ""}
 ${legacy?.script ?? ""}
 </body>
 </html>`;

@@ -181,6 +181,9 @@ it('offers the browser\'s wallets, and with a WalletConnect project ID a wallet 
 	expect(html).not.toContain('id="walletconnect"');
 	expect(html).not.toContain('<button type="button" data-walletconnect>');
 	expect(pageConfig(html).walletConnect).toBeUndefined();
+	// Nor its part of the script, which alone would load /oauth/wallet-connect.js.
+	expect(html).not.toContain('wallet-connect.js');
+	expect(html).not.toContain('function walletConnect');
 	for (const script of inline(html)) expect(() => new Function(script)).not.toThrow();
 
 	await configure({ siweSignIn: true, walletConnectProjectId: project });
