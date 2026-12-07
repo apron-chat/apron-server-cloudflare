@@ -451,7 +451,7 @@ it('/rename moves a registered user, their passkey, rooms and admin status to a 
 		// Either user_id may be written `@user_id`, as a mention is sent.
 		const renamed = await command(admin, 'rename', `/rename @${fromId} @${toId}`);
 		expect(renamed.frame.result).toEqual({});
-		expect(renamed.notice!.params.body.text).toBe(`Renamed \`${fromId}\` to \`${toId}\`.`);
+		expect(renamed.notice!.params.body.text).toBe(`Renamed \`${fromId}\` to \`${toId}\`.\n\nRepublished 1 message as \`${toId}\`'s, so clients update their copies.`);
 		// The user's connection becomes the new identity; a room-mate learns of the change (§3.3).
 		const you = await until(dave, (frame) => frame.method === 'user' && frame.params.you !== undefined);
 		expect(you.frame.params).toEqual({ you: { user_id: toId, name: `Name of ${fromId}`, roles: ['admin'], ext: { permissions: { move_any: true, add_members: true } }, status: 'online' } });
