@@ -88,6 +88,9 @@ it('/merge-accounts merges a user and their bot into another, who keeps their ow
 		const joined = await until(bo, (frame) => frame.method === 'room_update' && frame.params.joined?.[0]?.room_id === threadId);
 		expect(joined.frame.params.joined[0].members).toContainEqual({ user_id: toId });
 		expect(joined.frame.params.memberships).toBeUndefined();
+		// Bo's own connection hears it too, so its client shows ann's posts as bo's.
+		const own = await until(bo, (frame) => frame.method === 'user' && frame.params.old?.user_id === fromId);
+		expect(own.frame.params).toMatchObject({ new: { user_id: toId }, old: { user_id: fromId } });
 		// Everyone sharing a room hears that ann is bo now, with bo's own profile (§3.3.3).
 		const change = await until(erin, (frame) => frame.method === 'user' && frame.params.old?.user_id === fromId);
 		expect(change.frame.params).toMatchObject({ new: { user_id: toId, name: `Name of ${toId}`, roles: [] }, old: { user_id: fromId, name: `Name of ${fromId}` } });
@@ -170,6 +173,8 @@ it('/rename moves the owner\'s bot with them', async () => {
 		expect(renamed.notice!.params.body.text).toBe(`Renamed \`${fromId}\` to \`${toId}\` and \`bot_${fromId}\` to \`bot_${toId}\`.`);
 		const you = await until(bot.peer, (frame) => frame.method === 'user' && frame.params.you !== undefined);
 		expect(you.frame.params.you.user_id).toBe(`bot_${toId}`);
+		// After `you`, the change itself, so the client shows what was logged under the old id as its own.
+		expect((await until(bot.peer, (frame) => frame.method === 'user' && frame.params.old !== undefined)).frame.params).toMatchObject({ new: { user_id: `bot_${toId}` }, old: { user_id: `bot_${fromId}` } });
 		// A bot is renamed only with its owner.
 		expect((await command(admin, 'rename-bot', `/rename bot_${toId} other_1`)).frame.error).toMatchObject({ code: -32001, message: 'Bots are renamed with their owner' });
 		// Its token, and its owner's /invite-bot, are the new owner's.
@@ -178,6 +183,69 @@ it('/rename moves the owner\'s bot with them', async () => {
 		expect((await request(again, 'auth', 'auth', { scheme: 'token', token: bot.token })).result.you.user_id).toBe(`bot_${toId}`);
 		again.close();
 	} finally { admin.close(); cat.close(); bot.peer.close(); }
+});
+
+/** The newest `latest_log_id` of a connection's joined rooms: where a client that drops now resumes from. */
+async function position(peer: Peer, id: string): Promise<string> {
+	const listed = (await request(peer, id, 'room_list', { filter: 'joined' })).result.joined as Array<{ latest_log_id: string }>;
+	return listed.map((room) => room.latest_log_id).sort((a, b) => Number(a) - Number(b)).at(-1)!;
+}
+
+/** The `user` notifications with `old` that follow a connection's resuming listing from `from`. */
+async function resumed(peer: Peer, id: string, from: string): Promise<Array<Record<string, unknown>>> {
+	await exchange(peer, id, 'room_list', { filter: 'joined', latest_log_id: from });
+	// A listing after it is answered after them, and resends nothing (only a connection's first resumes).
+	const { skipped } = await exchange(peer, `${id}-after`, 'room_list', { filter: 'joined' });
+	return skipped.filter((frame) => frame.method === 'user' && frame.params?.old !== undefined).map((frame) => frame.params);
+}
+
+it('tells a client resuming from before a merge or rename of the change, where it shares a room with the account', async () => {
+	const admin = await signedInAdmin();
+	const annId = unique('ann');
+	const boId = unique('bo');
+	const boNew = unique('bonew');
+	const ann = await signedIn(annId);
+	const bo = await signedIn(boId);
+	const lonerId = unique('loner');
+	const loner = await signedIn(lonerId);
+	try {
+		// The loner shares no room with bo.
+		expect((await request(loner, 'leave', 'room_leave', { room_id: 'general' })).result).toEqual({});
+		const before = await position(bo, 'before');
+		expect((await command(admin, 'merge', `/merge-accounts ${annId} ${boId}`)).frame.result).toEqual({});
+		expect((await command(admin, 'rename', `/rename ${boId} ${boNew}`)).frame.result).toEqual({});
+		// Each change since, newest first, as the account it stands for now.
+		const eve = await signedIn(unique('eve'));
+		try {
+			const told = await resumed(eve, 'resume', before);
+			expect(told).toEqual([
+				{ new: expect.objectContaining({ user_id: boNew, name: `Name of ${boId}` }), old: { user_id: boId } },
+				{ new: expect.objectContaining({ user_id: boNew }), old: { user_id: annId } },
+			]);
+			// Resuming from after them, nothing.
+			const later = await signedIn(unique('later'));
+			try { expect(await resumed(later, 'resume', await position(later, 'now'))).toEqual([]); } finally { later.close(); }
+		} finally { eve.close(); }
+		// Nor to the loner: they needn't learn that ann and bo are one.
+		const lonerAgain = await connect();
+		try {
+			await lonerAgain.next();
+			const token = await runInDurableObject(stub(), (instance) => (instance as unknown as { issueSession(userId: string, origin: string, now: number): Promise<string> })
+				.issueSession(lonerId, 'http://localhost:5173', Date.now()));
+			expect((await request(lonerAgain, 'auth', 'auth', { scheme: 'token', token })).error).toBeUndefined();
+			expect(await resumed(lonerAgain, 'resume', before)).toEqual([]);
+		} finally { lonerAgain.close(); }
+		// Once the account is removed, each old id is told removed: its records went with it.
+		expect((await command(admin, 'purge', `/purge ${boNew}`)).frame.result).toEqual({});
+		const fay = await signedIn(unique('fay'));
+		try {
+			expect(await resumed(fay, 'resume', before)).toEqual([
+				{ new: {}, old: { user_id: boNew } },
+				{ new: {}, old: { user_id: boId } },
+				{ new: {}, old: { user_id: annId } },
+			]);
+		} finally { fay.close(); }
+	} finally { admin.close(); ann.close(); bo.close(); loner.close(); }
 });
 
 it('finishes a token move a merge still owes before a token signs in', async () => {

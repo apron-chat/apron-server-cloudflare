@@ -1,6 +1,6 @@
 {
-	"version": "19b813b-dirty",
-	"commit": "19b813b239fb71f3058ca144e95132015ebdcb2e",
+	"version": "a668145-dirty",
+	"commit": "a6681454941a7cc85055079cb2311800babcd6d7",
 	"heldAlarms": 0,
 	"steps": [
 		{
@@ -189,9 +189,9 @@
 		},
 		{
 			"step": "room_list (joined, resuming)",
-			"reads": 10,
+			"reads": 11,
 			"writes": 4,
-			"reservedReads": 4331,
+			"reservedReads": 5739,
 			"reservedWrites": 32
 		},
 		{
@@ -301,10 +301,10 @@
 		},
 		{
 			"step": "alarm (full: maintenance due)",
-			"reads": 65,
+			"reads": 66,
 			"writes": 29,
-			"reservedReads": 321870,
-			"reservedWrites": 6606
+			"reservedReads": 322870,
+			"reservedWrites": 7606
 		},
 		{
 			"step": "alarm (again: nothing due)",

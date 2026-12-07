@@ -46,6 +46,15 @@ export interface Accounts {
   /** The `user_id`s `/purge` removed at or after log position `after`, not yet freed, at most `limit`. */
   removedSince(after: number, limit: number): string[];
   /**
+   * The `user_id` changes (`/rename`, `/merge-accounts`) at or after log
+   * position `after`, not yet freed, newest first, at most `limit`: each old
+   * `user_id` with the one it stands for now (later changes followed), or
+   * null where that account is gone since.
+   */
+  renamedSince(after: number, limit: number): Array<{ from: string; to: string | null }>;
+  /** What a client resuming from log position `after` is told again: removedSince and renamedSince, read together. */
+  changesSince(after: number, removals: number, renames: number): { removed: string[]; renamed: Array<{ from: string; to: string | null }> };
+  /**
    * Whether a `user_id` may not be issued: an identity has it, `/rename`
    * retired it, or `/purge` or the idle prune retired it and it is not yet
    * freed (dueRetiredUserIds). Registration picks ids with it.

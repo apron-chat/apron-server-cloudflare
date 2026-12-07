@@ -118,6 +118,10 @@ it('frees a retired user id once history has expired past its marker, in two ste
 		post('first');
 		const retiredAt = sqliteOf(store).logBounds().latest_log_id;
 		sql.exec("INSERT INTO _meta (key, value) VALUES ('purged:fresh', ?), ('purged:stale', '1000'), ('purged:legacy', '1'), ('renamed:kept', '1')", retiredAt);
+		// Changes of user_id by position, for resuming clients: freed as the floor passes them.
+		const changes = () => sql.exec<{ key: string }>("SELECT key FROM _meta WHERE key LIKE 'renamed_at:%' ORDER BY key").toArray().map((row) => row.key);
+		const at = (position: string | number, userId: string) => `renamed_at:${String(position).padStart(16, '0')}:${userId}`;
+		sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new1'), (?, 'new2')", at(1000, 'old1'), at(retiredAt, 'old2'));
 		// History has not moved: nothing is due. The marker without a position
 		// starts at the log head.
 		expect(store.accounts.dueRetiredIds(clock.now)).toEqual([]);
@@ -129,6 +133,7 @@ it('frees a retired user id once history has expired past its marker, in two ste
 		store.lifecycle.runCleanup(clock.now);
 		// The due ids, still retired until the caller has revoked their tokens and frees them.
 		expect(store.accounts.dueRetiredIds(clock.now)).toEqual(['stale']);
+		expect(changes()).toEqual([at(retiredAt, 'old2')]);
 		expect(store.accounts.idTaken('stale')).toBe(true);
 		expect(markers()).toEqual({ 'purged:fresh': retiredAt, 'purged:stale': '1000', 'purged:legacy': retiredAt, 'renamed:kept': '1' });
 		store.accounts.freeRetiredIds(['stale'], clock.now);
@@ -141,6 +146,7 @@ it('frees a retired user id once history has expired past its marker, in two ste
 		expect(new Set(due)).toEqual(new Set(['fresh', 'legacy']));
 		store.accounts.freeRetiredIds(due, clock.now);
 		expect(markers()).toEqual({ 'renamed:kept': '1' });
+		expect(changes()).toEqual([]);
 	});
 });
 

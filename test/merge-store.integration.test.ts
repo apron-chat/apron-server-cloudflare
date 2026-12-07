@@ -3,6 +3,7 @@ import { type ChatRecord, replayRecords } from '@apron/archive';
 import { CALIBRATED_THREAD_LIMIT } from '../src/budget';
 import type { Store, StoreMutationInput } from '../src/store';
 import type { StoreConfig } from '../src/store/config';
+import { sqliteOf } from '../src/store/open';
 import { errorCode, type TestClock, withStore } from './helpers/store';
 
 const ROOMY: Partial<StoreConfig> = {
@@ -210,5 +211,25 @@ it('keeps the later reaction set when the record of it is no longer in the hot l
 		sql.exec("DELETE FROM records WHERE kind = 'reactions'");
 		store.accounts.move({ moves: [{ from: 'hal_1', to: 'ivy_1', into: 'existing' }], now: clock.value });
 		expect(stateOf(sql).reactions[messageId]).toEqual({ ivy_1: ['👀'] });
+	});
+});
+
+it('lists each user_id change since a position with the account it stands for now, past at most a few later changes', async () => {
+	await withStore('renamed-since', ROOMY, (store, clock, state) => {
+		register(store, clock, 'gus_1');
+		register(store, clock, 'hal_1');
+		const head = () => Number(sqliteOf(store).logBounds().latest_log_id);
+		act(store, clock, 'gus_1', 'r1', 'message', { room_id: 'general', body: { format: 'plain', text: 'hi' } });
+		const before = head();
+		store.accounts.move({ moves: [{ from: 'gus_1', to: 'hal_1', into: 'existing' }], now: clock.value });
+		store.accounts.move({ moves: [{ from: 'hal_1', to: 'ian_1', into: 'new' }], now: clock.value });
+		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: 'ian_1' }, { from: 'gus_1', to: 'ian_1' }]);
+		expect(store.accounts.renamedSince(before + 1, 10)).toEqual([]);
+		expect(store.accounts.renamedSince(before, 1)).toEqual([{ from: 'hal_1', to: 'ian_1' }]);
+		// A chain longer than it follows is left out rather than told as a removal.
+		const sql = state.storage.sql;
+		for (let n = 0; n < 10; n++) sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', `renamed:long_${n}`, `long_${n + 1}`);
+		sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', `renamed_at:${String(before).padStart(16, '0')}:start_1`, 'long_0');
+		expect(store.accounts.renamedSince(before, 10).map((change) => change.from)).not.toContain('start_1');
 	});
 });

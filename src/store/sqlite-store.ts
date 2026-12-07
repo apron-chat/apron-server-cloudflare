@@ -47,7 +47,7 @@ import {
   META_ACCOUNT_USAGE, META_ACCOUNTING_GUARD, META_ACCOUNTING_UNSAFE, META_ANNOUNCED_TIER, META_BOT_SWEEP, META_EFFECTIVE_NOW, META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN,
   META_GUEST_NUMBER_MARK, META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_PUBLISHED,
   META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_IDLE_ACTIVITY_SINCE, META_IDLE_PRUNE_DAY, META_IDLE_PRUNED, META_PURGE_ROOMS,
-  META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
+  META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_AT_PREFIX, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
 } from "./meta";
 import {
   ACCOUNTING_UNCERTAIN, BREAKER_ALERT_ONLY, BREAKER_EXEMPT, BREAKER_MS, BREAKER_OVERRUNS, BREAKER_WINDOW_MS, DEGRADED, emptyGuard,
@@ -76,7 +76,7 @@ import {
   MAX_PUSH_SUBSCRIPTIONS_PER_USER, MAX_PUSH_WAKES_PER_USER, MAX_SAFE_ID, MEMBERSHIP_COUNT_READS, MEMBERSHIP_LIMIT_MESSAGE, MINUTE_MS,
   MOVE_REACTION_SETS_PER_POST, PRESSURE_CLEANUP_RETRY_MS, PRIVATE_ROOM_COUNT_READS, PRIVATE_ROOM_ROWS, publicRoomRows,
   RESTORE_ENTRIES_BATCH, RESTORE_ENTRIES_SINGLE, RESTORE_FUTURE_MS, RESTORE_RECORDS_BATCH, RESTORE_REPLAY_CAP, RESTORE_USERS_BATCH,
-  RETAINED_SCAN_CAP, RETIRED_MARKER_MARGIN, RETIRED_SWEEP_BATCH, roomCountReads, ROOM_NOTES_NAMED, ROOM_TITLE, UPLOAD_WRITES,
+  MAX_RENAME_CHAIN, RETAINED_SCAN_CAP, RETIRED_MARKER_MARGIN, RETIRED_SWEEP_BATCH, roomCountReads, ROOM_NOTES_NAMED, ROOM_TITLE, UPLOAD_WRITES,
 } from "./limits";
 import type { AccountUsageSnapshot } from "../account-usage";
 import type { ChatRecord } from "../history/records";
@@ -1950,13 +1950,62 @@ export class SqliteStore {
    */
   removedSince(after: number, limit: number, now = this.clock.now()): string[] {
     this.ensureReady();
+    return this.reserved("removedSince", { reads: 16 + 3 * limit }, false, now, () => this.removedRows(after, limit));
+  }
+
+  /** removedSince within a reservation the caller holds. */
+  private removedRows(after: number, limit: number): string[] {
     const start = META_REMOVED_AT_PREFIX.length;
-    return this.reserved("removedSince", { reads: 16 + 3 * limit }, false, now, () => this.rawRows<{ key: string }>(
+    return this.rawRows<{ key: string }>(
       "SELECT key FROM _meta WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?", removedAtKey(after, ""), META_REMOVED_AT_PREFIX.slice(0, -1) + ";", limit,
     ).flatMap((row) => {
       const userId = row.key.slice(row.key.indexOf(":", start) + 1);
       return this.stillRemoved(userId, Number(row.key.slice(start, start + 16))) ? [userId] : [];
-    }));
+    });
+  }
+
+  /**
+   * What a client resuming from log position `after` is told again: the
+   * removals (removedSince, at most `removals`) and the `user_id` changes
+   * (renamedSince, at most `renames`) since, under one reservation.
+   */
+  changesSince(after: number, removals: number, renames: number, now = this.clock.now()): { removed: string[]; renamed: Array<{ from: string; to: string | null }> } {
+    this.ensureReady();
+    return this.reserved("changesSince", { reads: 16 + 3 * removals + renames * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => (
+      { removed: this.removedRows(after, removals), renamed: this.renamedRows(after, renames) }
+    ));
+  }
+
+  /**
+   * The `user_id` changes (`/rename`, `/merge-accounts`) at or after log
+   * position `after`, not yet freed, newest first, at most `limit`: a range
+   * read of the `renamed_at:` keys, and for each the later changes of its new
+   * id (`renamed:`, at most MAX_RENAME_CHAIN; past them it is left out) and
+   * an identity lookup. Each comes with the id it stands for now, or null
+   * where that account was removed since. At: a change logs nothing, so its
+   * position is the head a client saw everything up to; told again, a change
+   * changes nothing. A client's request, so charged as one.
+   */
+  renamedSince(after: number, limit: number, now = this.clock.now()): Array<{ from: string; to: string | null }> {
+    this.ensureReady();
+    return this.reserved("renamedSince", { reads: 16 + limit * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => this.renamedRows(after, limit));
+  }
+
+  /** renamedSince within a reservation the caller holds. */
+  private renamedRows(after: number, limit: number): Array<{ from: string; to: string | null }> {
+    const start = META_RENAMED_AT_PREFIX.length;
+    return this.rawRows<{ key: string; value: string }>(
+      "SELECT key, value FROM _meta WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?", renamedAtKey(after, ""), META_RENAMED_AT_PREFIX.slice(0, -1) + ";", limit,
+    ).flatMap((row) => {
+      let current = row.value;
+      for (let step = 0; ; step++) {
+        const next = this.metaValue(META_RENAMED_PREFIX + current);
+        if (next === "") break;
+        if (step === MAX_RENAME_CHAIN) return [];
+        current = next;
+      }
+      return [{ from: row.key.slice(row.key.indexOf(":", start) + 1), to: this.identityRow(current) ? current : null }];
+    });
   }
 
   private retiredUserId(userId: string): boolean {
@@ -2727,6 +2776,8 @@ export class SqliteStore {
     const kept = merging ? target : { ...identity, user_id: to };
     this.live.moveOwner(this.sqlHandle, from, to, kept.name, this.effectiveNow(now));
     this.writeMeta(META_RENAMED_PREFIX + from, to);
+    // By position, for a client resuming from before it (renamedSince).
+    this.writeMeta(renamedAtKey(this.logState().last_log_id, from), to);
     // The key-value tokens move after the commit (TokenStore.moveLocked); until they have, the move is owed.
     this.writeMeta(META_TOKEN_MOVES, JSON.stringify([...this.owedTokenMoves(), { from, to }]));
     const avatar = liveAvatar(kept, now);
@@ -3059,7 +3110,7 @@ export class SqliteStore {
   dueRetiredUserIds(now = this.clock.now()): string[] {
     this.ensureReady();
     const end = META_PURGED_PREFIX.slice(0, -1) + ";";
-    return this.reserved("dueRetiredUserIds", { reads: 16 + 4 * this.config.registeredAccounts, writes: 8 + 4 * RETIRED_SWEEP_BATCH }, true, now, () => this.transaction(() => {
+    return this.reserved("dueRetiredUserIds", { reads: 16 + 4 * this.config.registeredAccounts + 2 * RETIRED_SWEEP_BATCH, writes: 8 + 6 * RETIRED_SWEEP_BATCH }, true, now, () => this.transaction(() => {
       const state = this.logState();
       const legacy = this.rawRows<{ key: string }>(
         "SELECT key FROM _meta WHERE key >= ? AND key < ? AND CAST(value AS INTEGER) <= 1 LIMIT ?", META_PURGED_PREFIX, end, RETIRED_SWEEP_BATCH,
@@ -3068,6 +3119,10 @@ export class SqliteStore {
       // The published floor: records in the tiers below may still name them.
       const floor = this.publishedFloor();
       const below = floor > state.last_log_id ? Number.MAX_SAFE_INTEGER : floor - RETIRED_MARKER_MARGIN;
+      // `user_id` changes the floor has passed: a client resuming from before one rebuilds (renamedSince).
+      const passed = this.rawRows<{ key: string }>("SELECT key FROM _meta WHERE key >= ? AND key < ? LIMIT ?",
+        renamedAtKey(0, ""), renamedAtKey(Math.max(0, below), ""), RETIRED_SWEEP_BATCH).map((row) => row.key);
+      if (passed.length) this.rawExec("DELETE FROM _meta WHERE key IN (SELECT value FROM json_each(?))", JSON.stringify(passed));
       return this.rawRows<{ key: string }>(
         "SELECT key FROM _meta WHERE key >= ? AND key < ? AND CAST(value AS INTEGER) > 1 AND CAST(value AS INTEGER) < ? ORDER BY CAST(value AS INTEGER) LIMIT ?",
         META_PURGED_PREFIX, end, below, RETIRED_SWEEP_BATCH,
@@ -5933,6 +5988,11 @@ export class SqliteStore {
       this.settleReservation(reserved, this.observed.reads - actualReads, this.observed.writes - actualWrites);
     }
   }
+}
+
+/** The `renamed_at:` key of a `user_id` change at log position `position`, which sorts by position. */
+function renamedAtKey(position: number, userId: string): string {
+  return `${META_RENAMED_AT_PREFIX}${String(position).padStart(16, "0")}:${userId}`;
 }
 
 /** The `removed_at:` key of a removal at log position `position`, which sorts by position. */
