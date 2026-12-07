@@ -109,8 +109,8 @@ function scriptJson(value: unknown): string {
 }
 
 export const STYLE = `
-:root { color-scheme: light dark; --bg: #faf8f4; --chip: #ffffff; --text: #161a23; --muted: #5b6170; --line: #dfd9cf; --accent: #a63d17; --on-accent: #ffffff; --ok: #2d6a45; --err: #a3261b; --warn: #8a4b00; --focus: #161a23; }
-@media (prefers-color-scheme: dark) { :root { --bg: #121316; --chip: #1c1e23; --text: #eceae6; --muted: #a5a6ac; --line: #34363d; --accent: #ec8a5f; --on-accent: #1a0c05; --ok: #86cf9e; --err: #f4907f; --warn: #f0b35a; --focus: #eceae6; } }
+:root { color-scheme: light dark; --bg: #faf8f4; --chip: #ffffff; --text: #161a23; --muted: #5b6170; --line: #dfd9cf; --accent: #a63d17; --on-accent: #ffffff; --ok: #2d6a45; --err: #a3261b; --warn: #8a4b00; --focus: #161a23; --data: rgb(166 61 23 / 0.1); }
+@media (prefers-color-scheme: dark) { :root { --bg: #121316; --chip: #1c1e23; --text: #eceae6; --muted: #a5a6ac; --line: #34363d; --accent: #ec8a5f; --on-accent: #1a0c05; --ok: #86cf9e; --err: #f4907f; --warn: #f0b35a; --focus: #eceae6; --data: rgb(236 138 95 / 0.16); } }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; min-height: 100vh; padding: clamp(24px, 10vh, 72px) 16px 32px; background: var(--bg); color: var(--text); font: 17px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
@@ -161,9 +161,19 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button.link { border: 0; padding: 0; min-height: 0; border-radius: 0; font-size: inherit; font-weight: 500; background: none; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 button:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
 button:disabled { opacity: 0.6; cursor: default; }
-.status { margin: 0; font-size: 0.9375rem; color: var(--err); font-weight: 600; }
-.status.hint { color: var(--muted); font-weight: 400; }
-.status:empty { display: none; }
+/* The page's one message, errors and progress alike: a toast at the top, out of the flow, so it never moves the screen.
+   An error has the error colour and a dismiss button; progress ("Finding your account…") neither. Empty, it's gone. */
+.toast { position: fixed; z-index: 1; top: 12px; left: 50%; translate: -50% 0; width: min(26rem, calc(100% - 32px)); display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 16px; min-height: 48px; border: 1px solid var(--line); border-radius: 14px; background: var(--chip); box-shadow: 0 8px 24px rgb(0 0 0 / 0.2); transition: opacity 0.15s, translate 0.15s; }
+.toast:has(> .status:empty) { opacity: 0; translate: -50% -8px; pointer-events: none; }
+.toast:has(> .status.error) { border-color: var(--err); }
+.toast:not(:has(> .status.error)) > button { display: none; }
+.status { flex: 1; margin: 0; font-size: 0.9375rem; }
+.status.error { color: var(--err); font-weight: 600; }
+.toast > button { flex: none; width: 32px; min-height: 32px; padding: 0; border: 0; border-radius: 8px; color: var(--muted); }
+.toast > button > .i { width: 18px; height: 18px; }
+@media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
+/* Data, as the server or the client gave it (a name, a host, an account): set apart from the page's own words. */
+.v { padding: 0 0.15em; margin: 0 -0.05em; border-radius: 0.25em; background: var(--data); -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .switch { margin-top: 8px; }
 code { font-size: 0.9em; }
@@ -201,6 +211,7 @@ const ICONS = {
 	eth: '<path d="M12 2 5 12.3 12 16l7-3.7z"/><path d="m5 13.8 7 8.2 7-8.2-7 3.7z"/>',
 	sky: '<path d="M12 11.2C10.6 8.5 6.9 3.4 3.6 2.9 2.4 2.7 2 3.6 2 5.2c0 1 .5 5.4.8 6.3 1 3.2 4.3 3.9 7.3 3.4-4.4.7-5.5 3.2-3.1 5.7 4.6 4.7 6.6-1.2 7-2.6l.1-.3.1.3c.4 1.4 2.4 7.3 7 2.6 2.4-2.5 1.3-5-3.1-5.7 3 .5 6.3-.2 7.3-3.4.3-.9.8-5.3.8-6.3 0-1.6-.4-2.5-1.6-2.3-3.3.5-7 5.6-8.4 8.3z"/>',
 	miss: '<circle cx="12" cy="12" r="9"/><path d="m9.2 9.2 5.6 5.6m0-5.6-5.6 5.6"/>',
+	x: '<path d="M6 6l12 12M18 6 6 18"/>',
 	qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v.01M14 20v.01M17 20h4v-3"/>',
 } as const;
 
@@ -234,9 +245,10 @@ export function chips(label: string, items: string[]): string {
  */
 export const PAGE_HELPERS = `
 const $ = (id) => document.getElementById(id);
-// A problem (in the error colour); \`hint\`, guidance while the device's prompt is open.
-const status = (text) => { $("status").className = "status"; $("status").textContent = text; };
-const hint = (text) => { $("status").className = "status hint"; $("status").textContent = text; };
+// The toast: a problem (\`status\`, dismissable) or guidance while something is under way (\`hint\`); empty, it's gone.
+const say = (text, kind) => { $("status").className = text ? "status " + kind : "status"; $("status").textContent = text; };
+const status = (text) => say(text, "error");
+const hint = (text) => say(text, "hint");
 const fromB64 = (text) => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
 // Binary data, whichever realm made it: a password manager's ArrayBuffer fails \`instanceof\` here.
 const isBinary = (value) => ArrayBuffer.isView(value) || Object.prototype.toString.call(value) === "[object ArrayBuffer]";
@@ -319,7 +331,7 @@ async function finish(body) {
 	}
 	return result;
 }
-function busy(on) { for (const button of document.querySelectorAll("button")) button.disabled = on; }
+function busy(on) { for (const button of document.querySelectorAll("button:not([data-dismiss])")) button.disabled = on; }
 `;
 
 /**
@@ -407,6 +419,7 @@ for (const button of document.querySelectorAll("[data-passkey]")) button.addEven
 for (const button of document.querySelectorAll("[data-cancel]")) button.addEventListener("click", () => { busy(true); location.assign(config.deny); });
 // With AUTH_PASSKEY_LEGACY_RP_ID, the page's sign-in button is the legacy script's, which prepares its own ceremony.
 if (document.querySelector('[data-passkey=""]')) prepare(primary);
+for (const button of document.querySelectorAll("[data-dismiss]")) button.addEventListener("click", () => status(""));
 `;
 
 /**
@@ -528,14 +541,12 @@ const AUTHORIZE_SCRIPT = `
 (() => {
 const config = JSON.parse(document.getElementById("config").textContent);
 ${PAGE_HELPERS}
-// Shows the screen \`id\` in place of the rest, keeping the brand line and the status, which moves under its buttons.
+// Shows the screen \`id\` in place of the rest, keeping the brand line.
 function screen(id) {
 	const target = $(id);
-	for (const element of target.parentElement.children) if (element !== target && element.id !== "status" && !element.classList.contains("brand") && element.tagName !== "SCRIPT") element.hidden = true;
+	for (const element of target.parentElement.children) if (element !== target && !element.classList.contains("brand") && element.tagName !== "SCRIPT") element.hidden = true;
 	target.hidden = false;
 	status("");
-	const actions = target.querySelector(".actions");
-	if (actions) actions.after($("status"));
 	const field = target.querySelector("input");
 	if (field) field.focus(); else target.querySelector("h1").focus();
 }
@@ -672,8 +683,6 @@ if (config.provider === "bluesky" && $("bluesky-handle") && !$("bluesky-field").
 for (const button of document.querySelectorAll("[data-create]")) button.addEventListener("click", finishCreate);
 if ($("create-name")) $("create-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); finishCreate(); } });
 if ($("register-name")) $("register-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); document.querySelector('#register [data-passkey="register"]').click(); } });
-// The status goes under the first screen's buttons, as screen() puts it, unless the legacy checklist holds it.
-if ($("status").parentElement.tagName === "MAIN" && $("first").querySelector(".actions")) $("first").querySelector(".actions").after($("status"));
 if (config.create) create(config.create);
 if (config.notice) status(config.notice);
 })();
@@ -687,14 +696,17 @@ function authorizeScript(walletConnect: boolean): string {
 /** A sign-in page, ready for `navigator.credentials` on the server's origin. */
 export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	const e = escapeHtml;
-	const who = `<strong>${e(view.who)}</strong>`;
+	// Data, as given (a name, a host, an account), set apart from the page's own words.
+	const v = (text: string) => `<span class="v">${e(text)}</span>`;
+	const who = v(view.who);
 	// One line: "Unverified app." where the client isn't recognised, then "Only continue if …", which the legacy checklist hides.
 	const onlyContinue = "Only continue if you started this sign-in.";
 	const caution = view.recognised ? `<p class="muted" data-only-continue>${onlyContinue}</p>`
 		: `<p class="muted"><span class="warn">Unverified app.</span> <span data-only-continue>${onlyContinue}</span></p>`;
 	const cancel = `<button type="button" data-cancel>Cancel</button>`;
-	// The page's status (a live region): with AUTH_PASSKEY_LEGACY_RP_ID, on the login screen, under the checklist it speaks for.
-	const statusLine = `<p id="status" class="status" role="status" aria-live="polite"></p>`;
+	// The page's toast: its status (a live region, always rendered so it is heard) and, for an error, Dismiss. Outside
+	// <main>, so no screen hides it.
+	const toast = `<div class="toast"><p id="status" class="status" role="status" aria-live="polite"></p><button type="button" data-dismiss aria-label="Dismiss">${icon("x")}</button></div>`;
 	// With AUTH_PASSKEY_LEGACY_RP_ID, a "Continue with passkey" that finds either kind, and the upgrade after an old one.
 	const legacy = view.legacyRpId ? legacyPageParts({ legacyRpId: view.legacyRpId, rpId: view.rpId ?? view.host, host: view.host, title: view.title }, e, { begin: PAGE_BEGIN_PATH, finish: PAGE_FINISH_PATH }, nonce) : undefined;
 	const signIn = legacy?.button ?? `<button type="button" class="primary" data-passkey>Continue with passkey</button>`;
@@ -739,7 +751,7 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 </div>` : ""}
 <div id="create" class="screen" hidden>
 <h1 tabindex="-1">Create your account</h1>
-<div class="field" id="create-username" hidden><span class="label">Username</span><span id="create-user-id"></span></div>
+<div class="field" id="create-username" hidden><span class="label">Username</span><span><span class="v" id="create-user-id"></span></span></div>
 <div class="field"><label for="create-name">Display name</label><input id="create-name" type="text" autocomplete="nickname"${maxName}><p class="muted">You can change it later.</p></div>
 <div class="actions"><button type="button" class="primary" data-create>Create account</button>${cancel}</div>
 </div>${offered.ethereum ? `
@@ -755,20 +767,20 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 </div>` : ""}` : "";
 	const screens = {
 		// `/oauth/authorize` is always this screen, with a new account's passkey besides.
-		login: `<h1>Sign in to ${e(view.title)} on ${e(view.client)}?</h1>
+		login: `<h1>Sign in to ${v(view.title)} on ${v(view.client)}?</h1>
 <p>It can read and send messages as you.</p>
 ${caution}
-${legacy ? `${legacy.tries}\n${statusLine}` : ""}
+${legacy ? legacy.tries : ""}
 ${authorize ? firstActions(signIn, `<p class="muted switch">New here? <button type="button" class="link" data-screen="register">Create an account</button></p>`) : `<div class="actions">${signIn}${cancel}</div>`}`,
-		register: `<h1>Join ${e(view.title)} on ${e(view.client)}?</h1>
+		register: `<h1>Join ${v(view.title)} on ${v(view.client)}?</h1>
 <p>It can read and send messages as you.</p>
 ${caution}
 <div class="actions"><button type="button" class="primary" data-passkey>Create passkey</button>${cancel}</div>`,
 		add: authorize ? `<h1>Add a sign-in</h1>
-<p>${who} wants to add a sign-in to <strong>${e(account)}</strong>.</p>
+<p>${who} wants to add a sign-in to ${v(account)}.</p>
 ${caution}
 ${firstActions(`<button type="button" class="primary" data-passkey>Create passkey</button>`, "")}` : `<h1>Add a passkey</h1>
-<p>${who} wants to add a passkey to <strong>${e(account)}</strong>.</p>
+<p>${who} wants to add a passkey to ${v(account)}.</p>
 ${caution}
 <div class="actions"><button type="button" class="primary" data-passkey>Create passkey</button>${cancel}</div>`,
 	};
@@ -789,8 +801,8 @@ ${authorize ? `<div id="first" class="screen"${view.start === "create" ? " hidde
 ${more}
 ${legacy?.screen ?? ""}
 <noscript><p>This page needs JavaScript to sign you in.</p></noscript>
-${legacy && (view.start === "login" || view.start === "create") ? "" : statusLine}
 </main>
+${toast}
 <script type="application/json" id="config">${scriptJson({
 		page: view.page, start: view.start, query: view.query, deny: view.deny, ...(view.first ? { first: view.first } : {}),
 		...(view.legacyRpId ? { names: { login: view.rpId ?? view.host, legacy: view.legacyRpId } } : {}),

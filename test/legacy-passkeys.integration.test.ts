@@ -307,7 +307,8 @@ it("runs the page's scripts: the legacy sign-in, then the new passkey, then back
 	const heading = element();
 	const brandLine = { ...element(), className: 'brand' };
 	brandLine.classList = { contains: (name) => name === 'brand' };
-	const main = { children: [brandLine, heading, screen, status] };
+	// The toast, with the status, is outside <main>: a screen shown leaves it be.
+	const main = { children: [brandLine, heading, screen] };
 	screen.parentElement = main;
 	const document = {
 		getElementById: (id: string) => id === 'config' ? { textContent: config } : id === 'upgrade' ? screen : id === 'tries' ? tries : status,
@@ -442,7 +443,7 @@ async function signInPage(has: Record<string, Passkey>, storage: Map<string, str
 	const html = await (await SELF.fetch(url.href, { headers: { 'CF-Connecting-IP': ip() } })).text();
 	const config = html.match(/<script type="application\/json" id="config">(.*?)<\/script>/s)![1];
 	const scripts = [...html.matchAll(/<script nonce="[^"]*">(.*?)<\/script>/gs)].map((match) => match[1]);
-	type Node = { id: string; hidden: boolean; disabled: boolean; textContent: string; className: string; dataset: Record<string, string>; listeners: (() => void)[]; classList: { contains(name: string): boolean }; parentElement?: { children: Node[] }; addEventListener(type: string, listener: () => void): void; querySelector(selector?: string): { focus(): void; before?(moved: unknown): void } };
+	type Node = { id: string; hidden: boolean; disabled: boolean; textContent: string; className: string; dataset: Record<string, string>; listeners: (() => void)[]; classList: { contains(name: string): boolean }; parentElement?: { children: Node[] }; addEventListener(type: string, listener: () => void): void; querySelector(selector?: string): { focus(): void } };
 	const node = (id = '', dataset: Record<string, string> = {}): Node => {
 		const made: Node = { id, hidden: false, disabled: false, textContent: '', className: '', dataset, listeners: [], classList: { contains: (name) => made.className.split(' ').includes(name) }, addEventListener: (_type, listener) => made.listeners.push(listener), querySelector: () => ({ focus: () => {} }) };
 		return made;
@@ -451,13 +452,7 @@ async function signInPage(has: Record<string, Passkey>, storage: Map<string, str
 	const auto = node('', { legacy: 'auto' });
 	const save = node('', { legacy: 'upgrade' });
 	const skip = node();
-	// Where the status is: rendered under the checklist; a screen shown moves it above its own buttons.
-	const where = { status: 'login' };
-	const screen = (id: string) => {
-		const made = { ...node(id), hidden: true };
-		made.querySelector = (selector?: string) => selector === '.actions' ? { before: (moved: unknown) => { if (moved === status) where.status = id; }, focus: () => {} } : { focus: () => {} };
-		return made;
-	};
+	const screen = (id: string) => ({ ...node(id), hidden: true });
 	const upgrade = screen('upgrade');
 	const unsaved = screen('unsaved');
 	const tries = triesList();
@@ -467,7 +462,7 @@ async function signInPage(has: Record<string, Passkey>, storage: Map<string, str
 	const said = node('tries-said');
 	const warning = node();
 	const onward = node();
-	upgrade.parentElement = { children: [upgrade, unsaved, status] };
+	upgrade.parentElement = { children: [upgrade, unsaved] };
 	unsaved.parentElement = upgrade.parentElement;
 	const byId: Record<string, unknown> = { config: { textContent: config }, upgrade, unsaved, tries, 'tries-why': why, 'tries-said': said, status };
 	const document = {
@@ -511,7 +506,7 @@ async function signInPage(has: Record<string, Passkey>, storage: Map<string, str
 	if (options.tapAtOnce) auto.listeners[0]();
 	// Its ceremonies are begun as the page shows; a tap waits for none.
 	await new Promise((resolve) => setTimeout(resolve, 200));
-	return { tap: () => auto.listeners[0](), save: () => save.listeners[0](), skip: () => skip.listeners[0](), proceed: () => onward.listeners[0](), status, said, where, why, warning, html, upgrade, unsaved, tries, auto, prompts, assigned, begins, timers };
+	return { tap: () => auto.listeners[0](), save: () => save.listeners[0](), skip: () => skip.listeners[0](), proceed: () => onward.listeners[0](), status, said, why, warning, html, upgrade, unsaved, tries, auto, prompts, assigned, begins, timers };
 }
 
 it('finds the passkey whichever RP ID it is for, from one button, without asking which', async () => {
@@ -528,11 +523,9 @@ it('finds the passkey whichever RP ID it is for, from one button, without asking
 	const device = new Map<string, string>();
 	const first = await signInPage({ 'chat.localhost': fresh }, device);
 	expect(first.tries.hidden).toBe(true);
-	// The status is rendered under the checklist, above the buttons, so it isn't moved as it speaks.
-	const markup = first.html.slice(first.html.indexOf('id="tries"'));
-	expect(markup.indexOf('id="status"')).toBeGreaterThan(0);
-	expect(markup.indexOf('id="status"')).toBeLessThan(markup.indexOf('class="actions"'));
+	// The status is the toast's, once, outside <main>, so no screen moves or hides it.
 	expect(first.html.match(/id="status"/g)).toHaveLength(1);
+	expect(first.html.indexOf('id="status"')).toBeGreaterThan(first.html.indexOf('</main>'));
 	first.tap();
 	await vi.waitFor(() => expect(first.assigned).toHaveLength(1));
 	expect(first.prompts).toEqual(['chat.localhost']);
@@ -557,8 +550,6 @@ it('finds the passkey whichever RP ID it is for, from one button, without asking
 	await vi.waitFor(() => expect(old.upgrade.hidden).toBe(false));
 	expect(old.prompts).toEqual(['chat.localhost', 'localhost']);
 	expect(old.assigned).toEqual([]);
-	// The status moved, empty, above the upgrade screen's buttons: what it says next is under that screen's heading.
-	expect(old.where.status).toBe('upgrade');
 	// Until it saves a new passkey, this device asks for the old kind first: "Not now" keeps it so.
 	expect(oldDevice.get('apron-passkey-kind')).toBe('old');
 	old.skip();
