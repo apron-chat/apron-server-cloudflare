@@ -133,7 +133,7 @@ describe('push over the socket', () => {
 		try {
 			const server = await peer.next();
 			// Before sign-in, without `joined`: only admins and mods push for it. Each kind
-			// carries its own triggers (v11; COMPAT_V10's fields are in test/compat-v10.integration.test.ts).
+			// carries its own triggers (v11; version 10's names are gone, test/push-v10-names.integration.test.ts).
 			expect(server.params.push).toMatchObject({ webpush: { vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private', 'unread'] } });
 			expect(server.params.push.webpush).not.toHaveProperty('wake');
 		} finally { peer.close(); }

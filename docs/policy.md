@@ -264,13 +264,8 @@ within it:
   it is ignored); `{kind}` without `url` removes all of the user's
   registrations of that kind (for a bot's `webhook`s, as removing each
   does); with neither it is refused (`invalid_params`), so a forgotten
-  `url` never removes everything. With `COMPAT_V10` (the default) the server also
-  speaks to version 10 clients: it takes `keys` and `wake` for
-  `subscription_keys` and `triggers`, a `wake` with none of these removes
-  that registration (version 10's "wake for nothing"), and `server.push`
-  also carries version 10's `webpush.key` and `wake`; a connection that
-  registers with version 10's names is told once to update its app
-  ([configuration](configuration.md#version-10-clients)). Registrations are each user's own, and lapse after 7
+  `url` never removes everything. Version 10's names (`keys`, `wake`) are
+  not read. Registrations are each user's own, and lapse after 7
   days without being registered again (clients register on every
   connection). Endpoints must be public `https` hosts on an allowed push
   service (the browsers' own, plus `push.stupidtech.net` on the demo), not

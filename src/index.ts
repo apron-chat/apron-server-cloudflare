@@ -675,9 +675,6 @@ const THROTTLE_WINDOW_MS = 60_000;
  * or digit, and `auth` never honors a requested `user_id`).
  */
 const PRIVATE_IDENTITY = { user_id: "~private", name: "System message to you" } as const;
-
-/** compat_v10: the notice to a connection that registered push with version 10's names (noteV10Client). */
-const V10_CLIENT_NOTICE = "This app uses an older version of the Apron protocol. Update it to keep getting notifications from this server: support for that version ends soon, and the app will stop connecting.";
 /**
  * The liveness ping clients send every `server.ping` seconds, byte for byte,
  * and its answer (§1). The runtime answers it without waking the object.
@@ -2446,29 +2443,23 @@ class WebhookSocket {
 const MAX_TRIGGER_ENTRIES = 16;
 
 /**
- * A `push_register`'s triggers (§4.9.2) as a WAKE_SCOPES bitmask, with the
- * name of the field they came in, undefined when absent: `triggers`, or,
- * with `compatV10` (COMPAT_V10), version 10's `wake` where `triggers` is
- * absent. Unknown triggers are ignored, as the protocol asks; an array that
- * is too long, or entries that are not short strings, are refused.
+ * A `push_register`'s `triggers` (§4.9.2) as a WAKE_SCOPES bitmask,
+ * undefined when absent. Unknown triggers are ignored, as the protocol
+ * asks; an array that is too long, or entries that are not short strings,
+ * are refused.
  */
-function triggersParam(params: Record<string, unknown>, compatV10: boolean): { mask: number; field: string } | undefined {
-	let field = params.triggers !== undefined ? "triggers" : undefined;
-	// compat_v10: version 10's name for `triggers`.
-	if (compatV10 && field === undefined && params.wake !== undefined) field = "wake";
-	if (field === undefined) return undefined;
-	const value = params[field];
+function triggersParam(params: Record<string, unknown>): number | undefined {
+	const value = params.triggers;
+	if (value === undefined) return undefined;
 	if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
-		throw { name: "invalid_params", message: `${field} must be an array of trigger names` } satisfies ProtocolError;
+		throw { name: "invalid_params", message: "triggers must be an array of trigger names" } satisfies ProtocolError;
 	}
 	// Past the server's count limit, denied; an entry past its size, too_large (§1.1).
-	if (value.length > MAX_TRIGGER_ENTRIES) throw { name: "denied", message: `${field} lists at most ${MAX_TRIGGER_ENTRIES} trigger names` } satisfies ProtocolError;
-	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: `Trigger names in ${field} are at most 64 characters` } satisfies ProtocolError;
+	if (value.length > MAX_TRIGGER_ENTRIES) throw { name: "denied", message: `triggers lists at most ${MAX_TRIGGER_ENTRIES} trigger names` } satisfies ProtocolError;
+	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: "Trigger names in triggers are at most 64 characters" } satisfies ProtocolError;
 	let mask = 0;
 	for (const entry of value as string[]) if (Object.hasOwn(WAKE_SCOPES, entry)) mask |= WAKE_SCOPES[entry as keyof typeof WAKE_SCOPES];
-	// compat_v10: version 10 had no `unread`, so its `wake` keeps version 10's meaning without it.
-	if (field === "wake") mask &= MESSAGE_WAKE;
-	return { mask, field };
+	return mask;
 }
 
 /** Longest `body.text` a push carries, in code points; longer text is cut, ending in `…`. */
@@ -3418,8 +3409,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/** The account-usage stop: the latest Cloudflare usage snapshot, and when to read the next. */
 	private readonly accountUsage: AccountUsageMonitor;
 	private readonly queues = new WeakMap<WebSocketConnection, Promise<void>>();
-	/** compat_v10: connections already told to update a version 10 client (noteV10Client); in memory only. */
-	private readonly v10ClientsNoted = new WeakSet<WebSocketConnection>();
 	/**
 	 * Frames held for a connection while a sign-in that commits records is in
 	 * flight (holdDeliveries), sent in order after its `auth` result. In
@@ -4187,11 +4176,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * configuration and the triggers it supports (§4.9.2). `webpush` carries
 	 * the VAPID key browsers subscribe with, and `joined` only for a
 	 * connection whose user may push for it (wakesJoined), since a server
-	 * advertises only the triggers it implements. As this server's own
-	 * compatibility choice (the protocol no longer names them; v11 clients
-	 * ignore them), with COMPAT_V10 it also carries the key as `key`, and
-	 * the top-level `wake` the web push triggers, version 10's names, for
-	 * clients that still read them. `webhook`, where WEBHOOK_SIGNING_KEY is set,
+	 * advertises only the triggers it implements. `webhook`, where WEBHOOK_SIGNING_KEY is set,
 	 * carries the `whpk_` keys that sign its calls, its triggers (`joined`
 	 * for every bot, which alone may register one) and its modes; and with
 	 * extension `ext:remote` on, `records`, which only a link registers here
@@ -4202,14 +4187,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const push: Record<string, unknown> = {};
 		if (this.config.push) {
 			const triggers = Object.keys(WAKE_SCOPES).filter((trigger) => wakeJoined || trigger !== "joined");
-			const webpush: Record<string, unknown> = { vapid_key: this.config.push.publicKey, triggers };
-			push.webpush = webpush;
-			// compat_v10: version 10's names, `webpush.key` and the top-level `wake`, for clients that still read them.
-			// Version 10 had no `unread`, so its `wake` lists the message triggers only.
-			if (this.config.compatV10) {
-				webpush.key = this.config.push.publicKey;
-				push.wake = triggers.filter((trigger) => trigger !== "unread");
-			}
+			push.webpush = { vapid_key: this.config.push.publicKey, triggers };
 		}
 		if (this.webhookSigning) {
 			push.webhook = { signature_keys: this.webhookSigning.map((key) => key.publicText), triggers: [...WEBHOOK_TRIGGERS, ...(this.remote ? ["records"] : [])], modes: [...WEBHOOK_MODES] };
@@ -8545,10 +8523,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * other kind is `invalid_params`. For `webpush`: `{kind: "webpush", url,
 	 * subscription_keys: {p256dh, auth}, push_id?, triggers?}`, the
 	 * browser's `PushSubscription.toJSON()` endpoint and `keys`, with `kind`
-	 * added (`expirationTime` is ignored); with COMPAT_V10, version 10's
-	 * `keys` and `wake` are taken in their place when the new names are
-	 * absent, a v10 `wake` that selects nothing removes the registration
-	 * (below), and the connection is told to update (noteV10Client). `push_id`, 1 to 64 letters, digits,
+	 * added (`expirationTime` is ignored); version 10's `keys` and `wake`
+	 * are not read. `push_id`, 1 to 64 letters, digits,
 	 * `_` or `-`, goes unchanged into every push to this registration.
 	 * `triggers` lists what it pushes for (§4.9.2): at most
 	 * MAX_TRIGGER_ENTRIES strings of at most 64 characters; triggers this
@@ -8583,14 +8559,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const params = request.params;
 		const sent = requiredString(params, "url");
-		const triggers = triggersParam(params, this.config.compatV10);
-		const wake = triggers?.mask;
-		// compat_v10: a request with version 10's names, from a client that still speaks it.
-		const v10 = this.config.compatV10 && (triggers?.field === "wake" || (params.subscription_keys === undefined && params.keys !== undefined));
+		const wake = triggersParam(params);
 		// `triggers` that select none this server supports for the kind are refused (§4.9.2):
 		// `joined` counts only for a user who may push for it, as the store checks again.
-		// Only `triggers` is refused here: a version 10 `wake` that selects nothing is taken below (compat_v10).
-		if (triggers?.field === "triggers" && (triggers.mask & ~(this.wakesJoined(attachment) ? 0 : WAKE_SCOPES.joined)) === 0) {
+		if (wake !== undefined && (wake & ~(this.wakesJoined(attachment) ? 0 : WAKE_SCOPES.joined)) === 0) {
 			throw { name: "invalid_params", message: "triggers does not select a trigger that this server supports for webpush" } satisfies ProtocolError;
 		}
 		const pushId = optionalString(params, "push_id");
@@ -8603,34 +8575,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const url = new URL(sent).href;
 		if (utf8Bytes(url) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
 		// `subscription_keys` (§4.9.3).
-		let keysField = "subscription_keys";
-		// compat_v10: version 10's name for `subscription_keys`, taken where that is absent.
-		if (this.config.compatV10 && params.subscription_keys === undefined && params.keys !== undefined) keysField = "keys";
-		const keys = objectParam(params, keysField);
+		const keys = objectParam(params, "subscription_keys");
 		if (!keys) throw { name: "invalid_params", message: "subscription_keys is required" } satisfies ProtocolError;
 		const key = (name: string): Uint8Array | null => typeof keys[name] === "string" && keys[name].length <= 256 ? base64UrlDecode(keys[name]) : null;
 		const p256dh = key("p256dh");
 		if (!p256dh || !await validP256PublicKey(p256dh)) {
-			throw { name: "invalid_params", message: `${keysField}.p256dh must be an uncompressed P-256 public key in base64url` } satisfies ProtocolError;
+			throw { name: "invalid_params", message: `subscription_keys.p256dh must be an uncompressed P-256 public key in base64url` } satisfies ProtocolError;
 		}
 		const auth = key("auth");
-		if (auth?.byteLength !== AUTH_SECRET_BYTES) throw { name: "invalid_params", message: `${keysField}.auth must be ${AUTH_SECRET_BYTES} bytes in base64url` } satisfies ProtocolError;
+		if (auth?.byteLength !== AUTH_SECRET_BYTES) throw { name: "invalid_params", message: `subscription_keys.auth must be ${AUTH_SECRET_BYTES} bytes in base64url` } satisfies ProtocolError;
 		// The key check awaited: register for the connection as it is now (a /rename may have moved it).
 		const current = connectionAttachment(socket);
 		if (!current || current.closing || current.tier !== "registered" || !current.userId) return;
-		// compat_v10: a v10 `wake` (taken only with COMPAT_V10) that selects no trigger this
-		// server supports for the user, `[]` included, meant "wake for nothing" in version 10
-		// (v10 §4.9.4), where v11 refuses it. So it removes the user's registration of `url`,
-		// of either kind, as push_unregister does, and answers as registering does with
-		// nothing that fails: `{"state": "on"}` (§4.9.1: every result carries a `state`). Read
-		// from the connection as it is now, which a role change updates with the identity row
-		// the store reads, so the store's own refusal is not reached.
-		if (triggers?.field === "wake" && (triggers.mask & ~(this.wakesJoined(current) ? 0 : WAKE_SCOPES.joined)) === 0) {
-			this.removePushRegistrations(current.userId, url);
-			this.reply(socket, request, { state: "on" });
-			this.noteV10Client(socket, current.userId); // compat_v10: tells the user to update
-			return;
-		}
 		const state = push.register({ userId: current.userId, url, p256dh: base64UrlEncode(p256dh), auth: base64UrlEncode(auth), ...(pushId !== undefined ? { pushId } : {}), ...(wake !== undefined ? { wake } : {}), now: nowMs() });
 		// They hold one with `unread` now: no longer marked as holding none (noteUnreadChange).
 		if (wake !== undefined && wake & WAKE_SCOPES.unread) {
@@ -8640,24 +8596,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// One registration a user and url (§4.9.1): a webhook of the same url gives way (no SQL when there is none).
 		if (this.store.webhooks?.remove({ userId: current.userId, url, now: nowMs() })) this.webhookRemoved(current.userId);
 		this.reply(socket, request, state);
-		if (v10) this.noteV10Client(socket, current.userId); // compat_v10: tells the user to update
-	}
-
-	/**
-	 * compat_v10: a connection whose `push_register` used version 10's names
-	 * (`keys` or `wake`): the one sign the server gets of a client that still
-	 * speaks version 10, which also reads version 10's `server.push` names and
-	 * so stops working, or cannot connect at all, once COMPAT_V10 is off.
-	 * Logs `compat_v10_client`, to see when none are left, and sends the
-	 * connection a `~private` notice to update the app, once a connection
-	 * (v10ClientsNoted), after the registration's result. A client that
-	 * registers no push gives no such sign.
-	 */
-	private noteV10Client(socket: WebSocketConnection, userId: string): void {
-		if (this.v10ClientsNoted.has(socket)) return;
-		this.v10ClientsNoted.add(socket);
-		console.log(JSON.stringify({ event: "compat_v10_client", user: userId }));
-		this.deliverTo(socket, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text: V10_CLIENT_NOTICE, format: "markdown" } } });
 	}
 
 	/**
@@ -8733,7 +8671,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `push_register` kind `webhook`: `{kind: "webhook", url, triggers?, mode?}`
 	 * from a bot (webhookAccount: an owner's bot, or a registered user with
 	 * the role `bot`); anyone else's is `denied`. The url is any public https
-	 * host (webhookEndpointError); `triggers` (or, with COMPAT_V10, version 10's `wake`)
+	 * host (webhookEndpointError); `triggers`
 	 * defaults to `mentions`, `replies` and `private`, and a list with none
 	 * of WEBHOOK_TRIGGERS is `invalid_params`; `mode` is `full` (the
 	 * default) or `thin`. The result is `{endpoint_id, state, reason?}`
@@ -8764,10 +8702,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private registerWebhook(webhooks: Webhooks, userId: string, params: Record<string, unknown>, server: string): { hook: WebhookRecord; verify: boolean } {
 		const sent = requiredString(params, "url");
-		const requested = triggersParam(params, this.config.compatV10);
+		const requested = triggersParam(params);
 		// `unread` is web push's (§4.9.2): ignored here, as triggers the kind does not offer are.
-		const triggers = requested ? requested.mask & MESSAGE_WAKE : DEFAULT_WEBHOOK_TRIGGERS;
-		if (triggers === 0) throw { name: "invalid_params", message: `${requested!.field} does not select a trigger that this server supports for webhooks` } satisfies ProtocolError;
+		const triggers = requested !== undefined ? requested & MESSAGE_WAKE : DEFAULT_WEBHOOK_TRIGGERS;
+		if (triggers === 0) throw { name: "invalid_params", message: "triggers does not select a trigger that this server supports for webhooks" } satisfies ProtocolError;
 		const mode = optionalString(params, "mode") ?? "full";
 		if (!WEBHOOK_MODES.includes(mode as WebhookMode)) throw { name: "invalid_params", message: `mode must be one of ${WEBHOOK_MODES.join(", ")}` } satisfies ProtocolError;
 		if (utf8Bytes(sent) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
