@@ -19,7 +19,7 @@ interface WebPushSubscription {
 
 /** The server's VAPID key pair (RFC 8292) and the contact the push service may use. */
 export interface VapidKeys {
-	/** Uncompressed P-256 public key, unpadded base64url (65 bytes); what `server.push.webpush.key` advertises. */
+	/** Uncompressed P-256 public key, unpadded base64url (65 bytes); what `server.push.webpush.vapid_key` advertises. */
 	publicKey: string;
 	/** The private scalar `d`, unpadded base64url (32 bytes). */
 	privateKey: string;

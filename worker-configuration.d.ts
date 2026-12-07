@@ -36,8 +36,6 @@ declare global {
 		WEBHOOK_SIGNING_KEY?: string;
 		/** Local development only: loopback URL prefixes a webhook `url` may start with (src/config.ts, RuntimeConfig.webhookDevUrls). */
 		WEBHOOK_DEV_URLS?: string;
-		/** compat_v10: the setting, on unless `false` (src/config.ts, RuntimeConfig.compatV10). */
-		COMPAT_V10?: string;
 		OG_MEDIA_HOSTS?: string;
 		OG_MEDIA_HOSTS_EXTRA?: string;
 		/** Backups (src/config.ts, RuntimeConfig.backups). */
@@ -102,7 +100,6 @@ declare global {
 			PUSH_DELAY_SECONDS?: string;
 			WEBHOOK_SIGNING_KEY?: string;
 			WEBHOOK_DEV_URLS?: string;
-			COMPAT_V10?: string; // compat_v10: the setting
 			OG_MEDIA_HOSTS?: string;
 			OG_MEDIA_HOSTS_EXTRA?: string;
 			BACKUP_EVERY?: string;

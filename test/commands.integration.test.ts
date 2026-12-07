@@ -222,7 +222,7 @@ describe('the command registry', () => {
 				const before = await durableState();
 				const { frame, skipped } = await command(admin, `usage-${spec.name}`, line);
 				expect(frame.error?.code, line).toBe(-32602);
-				// A `server` frame may follow the admin's sign-in (its wake scopes); nothing else comes.
+				// A `server` frame may follow the admin's sign-in (its triggers); nothing else comes.
 				expect(skipped.filter((frame) => frame.method !== 'server'), line).toEqual([]);
 				expect(await durableState(), line).toBe(before);
 				// An admin command's usage error is audited as a failure, with no target.

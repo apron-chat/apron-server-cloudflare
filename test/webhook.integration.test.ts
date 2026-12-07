@@ -172,7 +172,6 @@ describe('server frame (v11)', () => {
 			const server = await peer.next();
 			expect(server.params.apron).toBe(11);
 			const push = server.params.push;
-			// COMPAT_V10 adds version 10's fields (test/compat-v10.integration.test.ts).
 			expect(push.webpush).toMatchObject({ vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private', 'unread'] });
 			const key = await importWebhookSigningKey(env.WEBHOOK_SIGNING_KEY!);
 			// `records` with ext:remote (REMOTE_SELF, which vitest.config.ts sets): only a link registers it.
@@ -215,8 +214,8 @@ describe('webhook registration', () => {
 				['a port', { url: 'https://bot.example:8443/apron' }, -32602],
 				['empty triggers', { url: 'https://bot.example/apron', triggers: [] }, -32602],
 				['only unknown triggers', { url: 'https://bot.example/apron', triggers: ['records', 'ext:x'] }, -32602],
+				['only web push\'s unread', { url: 'https://bot.example/apron', triggers: ['unread'] }, -32602],
 				['an unknown mode', { url: 'https://bot.example/apron', mode: 'mail' }, -32602],
-				['the old mode name', { url: 'https://bot.example/apron', mode: 'knock' }, -32602],
 				['a long url', { url: `https://bot.example/${'x'.repeat(600)}` }, -32003],
 			];
 			// Two bad requests per connection, below the repeated-violation close.

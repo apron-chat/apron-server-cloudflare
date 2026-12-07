@@ -570,7 +570,7 @@ under any valid policy (64 registrations), and mostly credited back.
 
 **Wake claims.** Choosing whom a new message wakes reads connection
 attachments, plus one indexed read of the replied-to message's state for a
-reply (4/1); wake scopes are in the registration row. The claim then looks
+reply (4/1); triggers are in the registration row. The claim then looks
 up at most 32 candidates (`MAX_PUSH_CANDIDATES`) in turn: each costs one
 read of its `user_status` row (the unscoped mute and `dnd`), an unregistered
 one about one more for its key range, and a registered one also two

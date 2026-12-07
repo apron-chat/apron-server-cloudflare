@@ -264,18 +264,13 @@ within it:
   it is ignored); `{kind}` without `url` removes all of the user's
   registrations of that kind (for a bot's `webhook`s, as removing each
   does); with neither it is refused (`invalid_params`), so a forgotten
-  `url` never removes everything. With `COMPAT_V10` (the default) the server also
-  speaks to version 10 clients: it takes `keys` and `wake` for
-  `subscription_keys` and `triggers`, a `wake` with none of these removes
-  that registration (version 10's "wake for nothing"), and `server.push`
-  also carries version 10's `webpush.key` and `wake`
-  ([configuration](configuration.md#version-10-clients)). Registrations are each user's own, and lapse after 7
+  `url` never removes everything. Registrations are each user's own, and lapse after 7
   days without being registered again (clients register on every
   connection). Endpoints must be public `https` hosts on an allowed push
   service (the browsers' own, plus `push.stupidtech.net` on the demo), not
   IP literals or internal names.
 - Wakes: a registered user's new message wakes, on the registrations whose
-  `wake` includes the scope, the author of the message it replies to
+  `triggers` include it, the author of the message it replies to
   (`replies`), the users in its `body.mentions` (`mentions`), the members of
   its private room (`private`), and, for any message in a room (or a thread
   of one) they are a member of, an `admin` or `mod` who kept `joined` (at
@@ -632,7 +627,7 @@ names none), which tells clients what to hold back; they ignore a value
 they do not know. A `retry_after` message names the limit, never its amount
 or delay. Permanent identity/thread-room ceilings return `denied`, not a
 fabricated replenishment time. Every count limit the server sets (embeds per
-message, emoji per reaction set, reacting users per message, push `wake`
+message, emoji per reaction set, reacting users per message, push `triggers`
 entries, invite uses, passkeys, roles, room mutes, threads) is `denied`; a
 value past its size limit is `too_large`; other rejected values are
 `invalid_params`. A request method sent without an `id`, and an `id` on

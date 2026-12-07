@@ -179,7 +179,7 @@ export const MAX_PUSH_URL_BYTES = 512;
 export const PUSH_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 /**
- * The wake scopes this server implements (protocol §4.9), each a bit of a
+ * The push triggers this server implements (protocol §4.9.2), each a bit of a
  * registration's `wake` column: `mentions` (messages whose `mentions` list
  * the user), `replies` (replies to the user's messages), `private`
  * (messages in the private rooms the user is in; they have no threads) and
@@ -189,7 +189,7 @@ export const PUSH_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
  * carries no message; push kind `webpush` only).
  */
 export const WAKE_SCOPES = { mentions: 1, replies: 2, private: 4, joined: 8, unread: 16 } as const;
-/** The wake scopes that select messages: all but `unread`, and all push kind `webhook` offers. */
+/** The triggers that select messages: all but `unread`, and all push kind `webhook` offers. */
 export const MESSAGE_WAKE = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined;
 /**
  * The roles that may wake for `joined` (§4.9.2), every message in a room

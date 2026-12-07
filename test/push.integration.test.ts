@@ -133,13 +133,12 @@ describe('push over the socket', () => {
 		try {
 			const server = await peer.next();
 			// Before sign-in, without `joined`: only admins and mods push for it. Each kind
-			// carries its own triggers (v11; COMPAT_V10's fields are in test/compat-v10.integration.test.ts).
+			// carries its own triggers (§4.9.2).
 			expect(server.params.push).toMatchObject({ webpush: { vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private', 'unread'] } });
-			expect(server.params.push.webpush).not.toHaveProperty('wake');
 		} finally { peer.close(); }
 	});
 
-	it('lists wake scope joined only to connections whose user may wake for it, with a new server frame when that changes', async () => {
+	it('lists trigger joined only to connections whose user may push for it, with a new server frame when that changes', async () => {
 		const wakeOf = (frame: Frame) => frame.params.push.webpush.triggers;
 		// A role change is an admin's: the capability `/role` would carry, its audit event dropped.
 		const changeRole = (userId: string, on: boolean) => runInDurableObject(stub(), (instance) => {
@@ -162,7 +161,7 @@ describe('push over the socket', () => {
 			const signedInFrame = await until(moderator, (frame) => frame.method === 'server');
 			expect(signedInFrame.skipped.filter((frame) => frame.id !== undefined)).toEqual([]);
 			expect(wakeOf(signedInFrame.frame)).toEqual(['mentions', 'replies', 'private', 'joined', 'unread']);
-			// A role change sends `you`, then the server frame with the wake scopes it now has.
+			// A role change sends `you`, then the server frame with the triggers it now has.
 			await changeRole(regularId, true);
 			const granted = await until(regular, (frame) => frame.method === 'server');
 			expect(granted.skipped.some((frame) => frame.method === 'user' && frame.params.you?.user_id === regularId)).toBe(true);
@@ -262,6 +261,31 @@ describe('push over the socket', () => {
 			expect((await request(peer, 'unregister-none', 'push_unregister', {})).error.code).toBe(-32602);
 			expect(await subscriptionsOf(userId)).toEqual([]);
 		} finally { peer.close(); }
+	}, 20_000);
+
+	it('registers with subscription_keys and triggers, pushes, and refuses triggers that select nothing', async () => {
+		const browser = await testBrowser();
+		const keys = { p256dh: browser.p256dh, auth: browser.auth };
+		const userId = unique('eleven');
+		const peer = await signedIn(userId);
+		const poster = await signedIn(unique('poster'));
+		try {
+			const url = `https://push.example.net/v11/${crypto.randomUUID()}`;
+			expect((await request(peer, 'register', 'push_register', { kind: 'webpush', url, subscription_keys: keys, triggers: ['mentions', 'ext:x'] })).result).toEqual({ state: 'on' });
+			expect((await subscriptionsOf(userId)).map((row) => [row.url, row.wake])).toEqual([[url, ['mentions']]]);
+			// None that this server supports for the user, `[]` included, is invalid_params (§4.9.2): `joined` is for admins and mods.
+			for (const triggers of [[], ['joined']]) {
+				const refused = await request(peer, 'register-none', 'push_register', { kind: 'webpush', url, subscription_keys: keys, triggers });
+				expect(refused.error, JSON.stringify(triggers)).toMatchObject({ code: -32602, message: 'triggers does not select a trigger that this server supports for webpush' });
+			}
+			expect((await subscriptionsOf(userId)).map((row) => row.url)).toEqual([url]);
+			const pushes = capturePushes();
+			await setIdle(peer, true);
+			await post(poster, 'mention', { room_id: 'general', body: { text: 'hi', mentions: [userId] } });
+			await vi.waitFor(() => expect(pushes.filter((push) => push.url === url)).toHaveLength(1), { timeout: 5_000 });
+			expect((await request(peer, 'unregister', 'push_unregister', { url })).result).toEqual({});
+			expect(await subscriptionsOf(userId)).toEqual([]);
+		} finally { peer.close(); poster.close(); }
 	}, 20_000);
 
 	it('tracks status idle per connection: only idle false ends it', async () => {
@@ -669,7 +693,7 @@ describe('push over the socket', () => {
 	});
 });
 
-describe('wake scopes', () => {
+describe('triggers', () => {
 	/** A message by `userId` in general, straight into the store; its message_id. */
 	async function authored(userId: string, text: string): Promise<string> {
 		return runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.messages.mutate({
