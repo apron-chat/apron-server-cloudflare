@@ -23,6 +23,7 @@ export function sqliteAccounts(sqlite: SqliteStore): Accounts {
     removedSince: (after, limit) => sqlite.removedSince(after, limit),
     renamedSince: (after, limit) => sqlite.renamedSince(after, limit),
     changesSince: (after, removals, renames) => sqlite.changesSince(after, removals, renames),
+    retiredInto: (userIds) => sqlite.retiredInto(userIds),
     tokenMoves: () => sqlite.tokenMoves(),
     tokenMoveDone: (move) => sqlite.tokenMoveDone(move),
     idTaken: (userId) => sqlite.userIdTaken(userId),

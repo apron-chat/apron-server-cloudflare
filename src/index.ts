@@ -5823,7 +5823,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * After a guest connection signs in (§3.3): a `newAccount` (passkey
 	 * registration, sign-up invite) is the same person under a new
 	 * `user_id`, so those who shared a room with the guest or share one with
-	 * the account get `user` `new` with `old`. Signing in to an existing
+	 * the account get `user` `new` with `old`, and so does the connection
+	 * itself, after its `auth` result: `you` carries no `old` (§3.3.3), so
+	 * this is how its client learns that what the guest posted is the
+	 * account's. Signing in to an existing
 	 * account is not that: the guest departs as a guest that disconnects does
 	 * (its connected memberships go with it, and its status turns `offline`
 	 * after the offline grace, if others were told one), with no `old` link,
@@ -5832,8 +5835,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private guestLeaves(socket: WebSocketConnection, attachment: ConnectionAttachment, previous: ConnectionAttachment | null, newAccount: boolean): void {
 		if (!previous?.userId) return;
-		if (newAccount) this.announceUser(socket, this.current(attachment), [...(previous.rooms ?? []), ...(attachment.rooms ?? [])], publicIdentity(previous));
-		else this.connectionGone(previous);
+		if (!newAccount) {
+			this.connectionGone(previous);
+			return;
+		}
+		const user = this.current(attachment);
+		const old = publicIdentity(previous);
+		this.announceUser(socket, user, [...(previous.rooms ?? []), ...(attachment.rooms ?? [])], old);
+		if (user && old && old.user_id !== user.user_id) this.deliverTo(socket, { method: "user", params: { new: user, old } });
 	}
 
 	/**
@@ -10802,7 +10811,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}),
 		adminCommand({
 			name: "merge-accounts", usageErrors: "reply",
-			forms: [{ hint: "@from @to", description: "Merge a registered user's account, bot, sign-ins and everything they posted into another's, which keeps its own name and roles" }],
+			forms: [{ hint: "@from @to", description: "Merge a registered user's account, bot, sign-ins and everything they posted into another's, which keeps its own name and roles: merge an account made by mistake into the one people know" }],
 			parse: ({ words, usage }) => {
 				arity(words, 2, usage);
 				return { from: requiredUserId(words[1], usage), to: requiredUserId(words[2], usage) };
@@ -11759,6 +11768,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			withSessionLock: (fn) => this.withSessionLock(fn),
 			runMutation: (fn) => this.runMutation(fn),
 			broadcastRecord: (record) => this.broadcastRecord(record),
+			broadcastRecords: (records) => this.broadcastRecords(records),
 			reply: (socket, request, result) => this.reply(socket as WebSocketConnection, request, result),
 			notice: (socket, roomId, text) => this.sendNotice(socket as WebSocketConnection, roomId, text),
 			tokenLink: (socket, token, lead, fallback, code) => this.tokenLink(socket as WebSocketConnection, token, lead, fallback, code),

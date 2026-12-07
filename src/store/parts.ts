@@ -52,6 +52,12 @@ export interface Accounts {
    * null where that account is gone since.
    */
   renamedSince(after: number, limit: number): Array<{ from: string; to: string | null }>;
+  /**
+   * The `user_id`s `/rename` or `/merge-accounts` retired into any of `userIds`, through later changes too (at most
+   * MAX_RENAME_CHAIN of them), at most RETIRED_INTO_LIMIT: what `/purge` of them removed with them, as those moves
+   * rewrote it to them.
+   */
+  retiredInto(userIds: readonly string[]): string[];
   /** What a client resuming from log position `after` is told again: removedSince and renamedSince, read together. */
   changesSince(after: number, removals: number, renames: number): { removed: string[]; renamed: Array<{ from: string; to: string | null }> };
   /**

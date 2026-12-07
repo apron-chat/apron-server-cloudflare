@@ -25,6 +25,17 @@ import { MAX_LINKS, RemoteModule, REMOTE_USER_TABLES, storedRemote, type RemoteU
 import { isRemoteForm } from "../remote/address";
 /** The `user_id`s a new remote user tries, past its own, before it is refused (SqliteStore.ensureRemoteUser). */
 const MAX_REMOTE_ID_CANDIDATES = 16;
+
+/** What a move republishes, found before its rows move (SqliteStore.republishable). */
+interface Republishable {
+  /** The hot log's floor when found. */
+  floor: number;
+  /** `from`'s current messages, newest first, their snapshots rewritten to `to`. */
+  messages: RawMessageRow[];
+  /** The messages `from` has a reaction set on, newest set first, with the identity it was recorded under. */
+  reactions: Array<{ message_id: string; from_json: string }>;
+  left: { messages: number; reactions: number };
+}
 import type {
   AccountingGuard, Broadcast, MovedIdentity, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
   MessageSnapshot, MutationMethod, OlderReference, OlderReferenceQuery, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
@@ -76,7 +87,7 @@ import {
   MAX_PUSH_SUBSCRIPTIONS_PER_USER, MAX_PUSH_WAKES_PER_USER, MAX_SAFE_ID, MEMBERSHIP_COUNT_READS, MEMBERSHIP_LIMIT_MESSAGE, MINUTE_MS,
   MOVE_REACTION_SETS_PER_POST, PRESSURE_CLEANUP_RETRY_MS, PRIVATE_ROOM_COUNT_READS, PRIVATE_ROOM_ROWS, publicRoomRows,
   RESTORE_ENTRIES_BATCH, RESTORE_ENTRIES_SINGLE, RESTORE_FUTURE_MS, RESTORE_RECORDS_BATCH, RESTORE_REPLAY_CAP, RESTORE_USERS_BATCH,
-  MAX_RENAME_CHAIN, RETAINED_SCAN_CAP, RETIRED_MARKER_MARGIN, RETIRED_SWEEP_BATCH, roomCountReads, ROOM_NOTES_NAMED, ROOM_TITLE, UPLOAD_WRITES,
+  MAX_RENAME_CHAIN, REPUBLISH_LIMIT, RETAINED_SCAN_CAP, RETIRED_INTO_LIMIT, RETIRED_INTO_SCAN, RETIRED_MARKER_MARGIN, RETIRED_SWEEP_BATCH, roomCountReads, ROOM_NOTES_NAMED, ROOM_TITLE, UPLOAD_WRITES,
 } from "./limits";
 import type { AccountUsageSnapshot } from "../account-usage";
 import type { ChatRecord } from "../history/records";
@@ -1971,7 +1982,7 @@ export class SqliteStore {
    */
   changesSince(after: number, removals: number, renames: number, now = this.clock.now()): { removed: string[]; renamed: Array<{ from: string; to: string | null }> } {
     this.ensureReady();
-    return this.reserved("changesSince", { reads: 16 + 3 * removals + renames * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => (
+    return this.reserved("changesSince", { reads: 16 + 3 * removals + renames * (8 + 2 * MAX_RENAME_CHAIN) }, false, now, () => (
       { removed: this.removedRows(after, removals), renamed: this.renamedRows(after, renames) }
     ));
   }
@@ -1988,7 +1999,7 @@ export class SqliteStore {
    */
   renamedSince(after: number, limit: number, now = this.clock.now()): Array<{ from: string; to: string | null }> {
     this.ensureReady();
-    return this.reserved("renamedSince", { reads: 16 + limit * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => this.renamedRows(after, limit));
+    return this.reserved("renamedSince", { reads: 16 + limit * (8 + 2 * MAX_RENAME_CHAIN) }, false, now, () => this.renamedRows(after, limit));
   }
 
   /** renamedSince within a reservation the caller holds. */
@@ -2004,7 +2015,35 @@ export class SqliteStore {
         if (step === MAX_RENAME_CHAIN) return [];
         current = next;
       }
-      return [{ from: row.key.slice(row.key.indexOf(":", start) + 1), to: this.identityRow(current) ? current : null }];
+      // Purged since the change, its records went with it: an account made anew under that id (a bot) is not it.
+      const at = Number(row.key.slice(start, row.key.indexOf(":", start)));
+      const purged = this.metaValue(META_PURGED_PREFIX + current);
+      const gone = purged !== "" && Number(purged) > at;
+      return [{ from: row.key.slice(row.key.indexOf(":", start) + 1), to: !gone && this.identityRow(current) ? current : null }];
+    });
+  }
+
+  /**
+   * AccountStore.retiredInto: the `renamed:` markers name each retired id's next one, read in one scan of at most
+   * RETIRED_INTO_SCAN of them (renames are few: admins make them one by one) and followed back from `userIds`.
+   */
+  retiredInto(userIds: readonly string[], now = this.clock.now()): string[] {
+    this.ensureReady();
+    return this.reserved("retiredInto", { reads: 4 + RETIRED_INTO_SCAN }, true, now, () => {
+      const into = new Map<string, string[]>();
+      for (const row of this.rawRows<{ key: string; value: string }>(
+        "SELECT key, value FROM _meta WHERE key >= ? AND key < ? LIMIT ?", META_RENAMED_PREFIX, META_RENAMED_PREFIX.slice(0, -1) + ";", RETIRED_INTO_SCAN,
+      )) {
+        const from = row.key.slice(META_RENAMED_PREFIX.length);
+        into.set(row.value, [...(into.get(row.value) ?? []), from]);
+      }
+      const found: string[] = [];
+      let step = [...new Set(userIds)];
+      for (let depth = 0; depth < MAX_RENAME_CHAIN && step.length; depth++) {
+        step = step.flatMap((id) => into.get(id) ?? []).filter((id) => !found.includes(id) && !userIds.includes(id));
+        found.push(...step);
+      }
+      return found.slice(0, RETIRED_INTO_LIMIT);
     });
   }
 
@@ -2588,7 +2627,10 @@ export class SqliteStore {
    * A merge past a cap that reservations rely on (sign-ins, memberships,
    * private rooms, mutes, webhooks, uploads) is refused, as are accounts of
    * different kinds: a person, a bot by role, an owner's bot (`bot_…`).
-   * Nothing is announced. Returns each move's result.
+   * The records rewritten are not announced: clients ignore a copy at a
+   * `log_id` they hold. Instead each move republishes, at new log IDs, the
+   * newest of what clients hold under `from` (republishMoved), which the
+   * caller delivers. Returns each move's result.
    *
    * Finding each user's records scans the retained log, as `/purge` does,
    * and the rewrite is charged by what was found. A sizing pass reserves
@@ -2622,10 +2664,14 @@ export class SqliteStore {
     // limiter rows, and each user's rooms read for the result.
     const membershipRows = 2 * MAX_MEMBERSHIP_ROWS;
     const moved = 2 * membershipRows + rows + 2 * scopes.length + 2 * WEBHOOK_LIMITS.perUser;
+    // The republish (republishMoved): `from`'s message and reaction rows scanned four times to find and count them, each
+    // found message's record read; then up to REPUBLISH_LIMIT records, each appended with its index (a room's head
+    // with it) and its state row updated, a reaction's message read first.
+    const republish = Math.min(REPUBLISH_LIMIT, rows);
     const cost = {
       // Each move reads every room row for its creator (the creator_id rewrite).
-      reads: 64 + input.moves.length * (64 + 8 * records + 4 * moved + 2 * this.userRoomsReads() + 2 * (this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS)) + 4 * records,
-      writes: 32 + input.moves.length * (32 + 4 * moved) + 2 * records,
+      reads: 64 + input.moves.length * (64 + 12 * records + 4 * moved + 2 * this.userRoomsReads() + 2 * (this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS) + 12 * republish) + 4 * records,
+      writes: 32 + input.moves.length * (32 + 4 * moved + 8 * republish) + 2 * records,
     };
     return this.reserved("moveIdentities", cost, false, now, () => this.transaction(() => input.moves.map((move) => this.moveIdentity(move, now, scopes))));
   }
@@ -2702,6 +2748,8 @@ export class SqliteStore {
       if (json !== row.record_json) this.rewriteRecord(row, json);
     }
     this.historyLog.queueHistoryRewrites(this.sqlHandle, [{ user: from, into: to, ...(merging ? { drops } : {}) }]);
+    // What to republish once moved (republishMoved), found while it is still `from`'s.
+    const republish = this.republishable(from);
     const renamed = (user: Identity): Identity => user.user_id === from ? { ...user, user_id: to } : user;
     // Reaction sets: `from`'s where it reacted last, else `to`'s (or none, where the later set was empty).
     // Where `from`'s set is later, `to`'s goes first: `from`'s takes its place, or none does where it was empty.
@@ -2780,12 +2828,101 @@ export class SqliteStore {
     this.writeMeta(renamedAtKey(this.logState().last_log_id, from), to);
     // The key-value tokens move after the commit (TokenStore.moveLocked); until they have, the move is owed.
     this.writeMeta(META_TOKEN_MOVES, JSON.stringify([...this.owedTokenMoves(), { from, to }]));
+    const republished = this.republishMoved(to, republish, now);
     const avatar = liveAvatar(kept, now);
     const ext = this.userExt(to, kept.ext_json);
     return {
       name: kept.name, ...(avatar ? { avatar } : {}), ...(ext ? { ext } : {}),
       rooms: this.userRooms(to), roles: parseRoles(kept.roles_json),
       merged: merging, gained: merging ? gained : [], fromName: identity.name, fromRoles: parseRoles(identity.roles_json), deletedUploads,
+      ...republished,
+    };
+  }
+
+  /**
+   * What a move republishes (republishMoved), found in moveIdentity once
+   * `from`'s records are rewritten and before its rows move: `from`'s
+   * newest current messages that the hot log holds and that are not
+   * deleted, with their snapshots as rewritten; then the messages `from`
+   * has a reaction set on, newest set first; REPUBLISH_LIMIT in all. And
+   * how many it leaves: its other messages (past the limit, or whose
+   * latest record is below the hot log, some of which may be deleted), and
+   * its other reaction sets.
+   */
+  private republishable(from: string): Republishable {
+    const floor = this.logState().history_floor;
+    const count = (sql: string, ...params: unknown[]) => integerColumn(this.rawRows<{ count: number }>(sql, ...params)[0]?.count);
+    const live = "JOIN rooms r ON r.room_id = m.room_id JOIN records rec ON rec.room_id = m.room_id AND rec.log_id = m.latest_log_id " +
+      "WHERE m.author_id = ? AND m.latest_log_id >= ? AND coalesce(json_extract(rec.record_json, '$.deleted'), 0) = 0";
+    const messages = this.rawRows<RawMessageRow>(
+      `SELECT m.message_id, m.room_id, m.latest_log_id, rec.record_json AS snapshot_json, m.author_id FROM message_state m ${live}
+       ORDER BY m.latest_log_id DESC LIMIT ?`,
+      from, floor, REPUBLISH_LIMIT,
+    );
+    const leftMessages = count(`SELECT COUNT(*) AS count FROM message_state m ${live}`, from, floor) - messages.length +
+      count("SELECT COUNT(*) AS count FROM message_state WHERE author_id = ? AND latest_log_id < ?", from, floor);
+    const room = REPUBLISH_LIMIT - messages.length;
+    const reactions = room ? this.rawRows<{ message_id: string; from_json: string }>(
+      "SELECT message_id, from_json FROM reaction_state WHERE user_id = ? AND log_id >= ? ORDER BY log_id DESC LIMIT ?", from, floor, room,
+    ) : [];
+    const leftReactions = count("SELECT COUNT(*) AS count FROM reaction_state WHERE user_id = ?", from) - reactions.length;
+    return { floor, messages, reactions, left: { messages: leftMessages, reactions: leftReactions } };
+  }
+
+  /**
+   * After a move to `to` (moveIdentity), within its transaction: a new
+   * snapshot of each message found (republishable), now `to`'s, and a
+   * reactions record on each message `from` reacted to, clearing `from`'s
+   * set and giving `to`'s (protocol §4.7: each set replaces its user's).
+   * Each kind is logged oldest first, as clients would have seen it.
+   * Clients that hold copies logged under `from` take these, as a later
+   * `log_id` (§3.5.3), where they would not take the records rewritten in
+   * place; a client that loads them anew gets the same. A deleted message
+   * is not republished, nor reactions on one: clients hide those.
+   */
+  private republishMoved(to: string, found: Republishable, now: number): { republished: MovedIdentity["republished"]; broadcasts: Broadcast[] } {
+    const state = this.logState();
+    const startLogId = state.last_log_id;
+    const context: CommitContext = { state, commitMs: Math.max(now, state.last_commit_ms), touched: new Map() };
+    const broadcasts: Broadcast[] = [];
+    // Chosen newest first, logged oldest first, so log order keeps their order for clients that show records as they come.
+    for (const message of [...found.messages].reverse()) {
+      const snapshot = parseJson<MessageSnapshot>(message.snapshot_json);
+      const logId = this.allocateLogId(context);
+      const { prev_room_id: _moved, ...rest } = snapshot;
+      const next: MessageSnapshot = { ...rest, log_id: idString(logId), prev_log_id: idString(message.latest_log_id) };
+      this.appendRecord(context, [message.room_id], "message", logId, JSON.stringify(next));
+      this.rawExec("UPDATE message_state SET latest_log_id = ? WHERE message_id = ?", logId, message.message_id);
+      broadcasts.push({ method: "message", params: clone(next) as unknown as Record<string, unknown>, rooms: [message.room_id] });
+    }
+    let reactions = 0;
+    for (const set of [...found.reactions].reverse()) {
+      const message = this.currentMessage(set.message_id, found.floor);
+      if (!message || parseJson<MessageSnapshot>(message.snapshot_json).deleted === true) continue;
+      // `to`'s set now: `from`'s moved to it, or its own where it reacted later; none where that one was empty.
+      const kept = this.rawRows<RawReactionRow>(
+        "SELECT message_id, user_id, log_id, from_json, emojis_json FROM reaction_state WHERE message_id = ? AND user_id = ? LIMIT 1", set.message_id, to,
+      )[0];
+      const logId = this.allocateLogId(context);
+      const record: ReactionsRecord = {
+        log_id: idString(logId),
+        message_id: message.message_id,
+        room_id: message.room_id,
+        reactions: [
+          { from: parseJson<Identity>(set.from_json), emojis: [] },
+          ...kept ? [{ from: parseJson<Identity>(kept.from_json), emojis: parseJson<string[]>(kept.emojis_json) }] : [],
+        ],
+      };
+      this.appendRecord(context, [message.room_id], "reactions", logId, JSON.stringify(record));
+      // `to`'s set's latest record is now this one; retention follows it.
+      if (kept) this.rawExec("UPDATE reaction_state SET log_id = ? WHERE message_id = ? AND user_id = ?", logId, set.message_id, to);
+      broadcasts.push({ method: "reactions", params: clone(record) as unknown as Record<string, unknown>, rooms: [message.room_id] });
+      reactions++;
+    }
+    this.finishCommit(context, startLogId);
+    return {
+      republished: { messages: found.messages.length, reactions, left: { messages: found.left.messages, reactions: found.left.reactions } },
+      broadcasts,
     };
   }
 

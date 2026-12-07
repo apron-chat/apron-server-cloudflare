@@ -10,7 +10,7 @@ import { type AdminCapability, assertAdmin } from "../commands/capability";
 import type { IssuableUserId, UserIdArg } from "../commands/args";
 import type { HistoryLease } from "../history/schedule";
 import type { ProtocolError, RequestFrame } from "../protocol";
-import type { Broadcast, MovedIdentity, Store } from "../store";
+import { type Broadcast, type MovedIdentity, REPUBLISH_LIMIT, type Store } from "../store";
 import { MAX_DEVICE_TOKENS, newInviteToken, type TokenMoveReport, type TokenStore } from "../tokens";
 import { ADMIN_USER_ID, BOT_ID_PREFIX, isBotId } from "../user-ids";
 import { apronLink } from "../protocol";
@@ -58,6 +58,8 @@ export interface AccountAdminHost {
 	runMutation(fn: () => Promise<void>): Promise<void>;
 	/** Delivers a committed record to its rooms' members. */
 	broadcastRecord(record: Broadcast): void;
+	/** Delivers committed records in order, once the terminal outputs they refer to are read. */
+	broadcastRecords(records: readonly Broadcast[]): Promise<void>;
 	reply(socket: unknown, request: RequestFrame, result: Record<string, unknown>): void;
 	/** A `~private` notice to one connection (§1). */
 	notice(socket: unknown, roomId: string, text: string): void;
@@ -111,6 +113,23 @@ export interface AccountAdminHost {
 	fixedUserId(userId: string): boolean;
 }
 
+/**
+ * What a move republished (Store.move, `republished`), for the notice: the
+ * messages and reaction sets logged again as `to`'s, which clients that
+ * hold them as `from`'s take, and what it left as logged. Empty when the
+ * account had nothing to republish or leave.
+ */
+function republishedLine(from: string, to: string, moved: MovedIdentity): string {
+	const { messages, reactions, left } = moved.republished;
+	const counted = (n: number, one: string) => n ? [`${n.toLocaleString("en-US")} ${one}${n === 1 ? "" : "s"}`] : [];
+	const done = [...counted(messages, "message"), ...counted(reactions, "reaction set")];
+	const kept = [...counted(left.messages, "message"), ...counted(left.reactions, "reaction set")];
+	return [
+		...done.length ? [`Republished ${done.join(" and ")} as \`${to}\`'s, so clients update their copies.`] : [],
+		...kept.length ? [`Left ${kept.join(" and ")} as logged (older than recent history, or past ${REPUBLISH_LIMIT.toLocaleString("en-US")} a move): clients that hold copies show them as \`${to}\`'s if they follow user_id changes, or as \`${from}\`'s until they load them again.`] : [],
+	].join(" ");
+}
+
 /** Every `user_id` `/purge` takes: the user's, and their bot's when they are not one. */
 function withBot(userId: string): string[] {
 	return isBotId(userId) ? [userId] : [userId, BOT_ID_PREFIX + userId];
@@ -140,7 +159,7 @@ export class AccountAdmin {
 		// every connection again, as a client that missed it may need.
 		if (!present(userId) && accounts.removed(userId)) {
 			const removed = userIds.filter((id) => !present(id) && accounts.removed(id));
-			for (const id of removed) host.announceRemoved(id);
+			for (const id of [...removed, ...accounts.retiredInto(removed)]) host.announceRemoved(id);
 			host.notice(admin.socket, admin.roomId, `Purged \`${userId}\` already: told every connection again.`);
 			host.reply(admin.socket, admin.request, {});
 			return;
@@ -167,7 +186,9 @@ export class AccountAdmin {
 			}
 			purged = accounts.purge({ userIds, now: Date.now() });
 		});
-		for (const id of existing) host.announceRemoved(id);
+		// And each id a rename or merge retired into them: what those moves rewrote to them went too, and clients
+		// that still hold it under the old id forget it (§3.3.3).
+		for (const id of [...existing, ...accounts.retiredInto(existing)]) host.announceRemoved(id);
 		for (const roomId of rooms) host.removeIfEmpty(roomId);
 		host.deleteMedia(purged.deletedUploads);
 		// The tiers below purge what they hold on the next alarm, in a second.
@@ -191,8 +212,9 @@ export class AccountAdmin {
 	 * `bot_<old>` becomes `bot_<new>` with them. Their connections become the
 	 * new identity and get `user` `you`, and those who share a room with
 	 * them get `user` `new` with `old` (protocol §3.3). Their messages,
-	 * reactions and membership changes are rewritten to the new `user_id`
-	 * without notifications, for clients that load history again. Their
+	 * reactions and membership changes are rewritten to the new `user_id`,
+	 * and their newest messages and reaction sets republished as the new
+	 * one's (moveAndFollow), for clients that hold them already. Their
 	 * tokens move (TokenStore.moveLocked); a session for the old `user_id` is
 	 * `denied`, and their passkeys sign in as the new one. A bot is renamed
 	 * only with its owner.
@@ -206,16 +228,16 @@ export class AccountAdmin {
 		const { pairs, moved, settled } = await host.withSessionLock(async () => {
 			// Found where nothing interleaves before the move: a bot made meanwhile moves too.
 			const pairs = this.pairs(from, to, "new");
-			const moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
-			host.tokenMovesOwed();
-			// No await from the commit on: nothing on this object acts as a retired user_id.
-			for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], undefined);
+			const moved = await this.moveAndFollow(pairs, undefined);
 			return { pairs, moved, settled: await this.settleAfterMove() };
 		});
 		host.historySoon();
 		host.deleteMedia(moved.flatMap((result) => result.deletedUploads));
 		const bot = pairs.length > 1 ? ` and \`${pairs[0].from}\` to \`${pairs[0].to}\`` : "";
-		host.notice(admin.socket, admin.roomId, `Renamed \`${from}\` to \`${to}\`${bot}.${settled ? "" : TOKENS_OWED}`);
+		host.notice(admin.socket, admin.roomId, [
+			`Renamed \`${from}\` to \`${to}\`${bot}.`,
+			...pairs.map((pair, index) => republishedLine(pair.from, pair.to, moved[index])).filter((line) => line !== "").reverse(),
+		].join("\n\n") + (settled ? "" : TOKENS_OWED));
 		host.reply(admin.socket, admin.request, {});
 	}
 
@@ -261,11 +283,7 @@ export class AccountAdmin {
 				}
 				// Found where nothing interleaves before the move: a bot made meanwhile moves too.
 				const pairs = this.pairs(from, to, "existing");
-				const moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
-				committed = true;
-				host.tokenMovesOwed();
-				// No await from the commit on: nothing on this object acts as a retired user_id.
-				for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], self);
+				const moved = await this.moveAndFollow(pairs, self, () => { committed = true; });
 				return { pairs, moved, reports: await this.settleAfterMove() };
 			});
 			host.historySoon();
@@ -278,7 +296,8 @@ export class AccountAdmin {
 					...reports?.get(pair.from)?.oneTimeInvite ? [`its unused reset token (\`${pair.to}\` has an invite token)`] : [],
 					...reports?.get(pair.from)?.botToken ? [`its bot token (\`${pair.to}\` has one; its owner can replace it with /invite-bot)`] : [],
 				];
-				return `${what}${roles}${revoked.length ? ` Revoked ${revoked.join(" and ")}.` : ""}`;
+				const republished = republishedLine(pair.from, pair.to, result);
+				return `${what}${roles}${revoked.length ? ` Revoked ${revoked.join(" and ")}.` : ""}${republished ? ` ${republished}` : ""}`;
 			}).reverse();
 			host.notice(admin.socket, admin.roomId, lines.join("\n\n") + (reports ? "" : TOKENS_OWED));
 			host.reply(admin.socket, admin.request, {});
@@ -286,6 +305,33 @@ export class AccountAdmin {
 			// Once moved, the admin's own connection is for a retired user_id: it closes even when what follows fails.
 			if (self && committed) host.closeSockets([self], "Merged into another account by an admin");
 		}
+	}
+
+	/**
+	 * Commits the moves (Store.move) and follows each (follow) with no await
+	 * between, so nothing on this object acts as a retired user_id; then
+	 * delivers what they republished, after the `user` frames that tell
+	 * clients of the change. In the mutation queue, so those records go out
+	 * in log order with everyone else's. They go out even when following
+	 * failed, whose error is then the command's: they are committed.
+	 */
+	private async moveAndFollow(pairs: Array<{ from: string; to: string; into: "new" | "existing" | "either" }>, keep: unknown, committed?: () => void): Promise<MovedIdentity[]> {
+		const { host } = this;
+		let moved: MovedIdentity[] = [];
+		let failed: { error: unknown } | undefined;
+		await host.runMutation(async () => {
+			moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
+			committed?.();
+			host.tokenMovesOwed();
+			try {
+				for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], keep);
+			} catch (error) {
+				failed = { error };
+			}
+			await host.broadcastRecords(moved.flatMap((result) => result.broadcasts));
+		});
+		if (failed) throw failed.error;
+		return moved;
 	}
 
 	/**

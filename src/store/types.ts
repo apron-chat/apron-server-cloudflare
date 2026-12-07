@@ -215,6 +215,15 @@ export interface MovedIdentity {
   fromName: string;
   fromRoles: string[];
   deletedUploads: string[];
+  /**
+   * What the move republished as `to`'s (SqliteStore.republishMoved): new
+   * snapshots of `from`'s messages and reactions records for its sets, up
+   * to REPUBLISH_LIMIT, and how many of each it left as logged (older than
+   * the hot log, or past the limit; messages left may include deleted ones).
+   */
+  republished: { messages: number; reactions: number; left: { messages: number; reactions: number } };
+  /** The records republished, in log order, for the caller to deliver after it has announced the move. */
+  broadcasts: Broadcast[];
 }
 
 /**

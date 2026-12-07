@@ -1301,6 +1301,10 @@ describe('a guest connection signing in (§3.3)', () => {
 			expect(linked).toHaveLength(1);
 			expect(linked[0].params.old.user_id).toBe(registering.userId);
 			expect(linked[0].params.new.user_id).toBe(accountId);
+			// The registering connection is told too, after its result, so its client shows the guest's posts as the account's.
+			const own = links(await drain(registering.peer));
+			expect(own).toHaveLength(1);
+			expect(own[0].params).toMatchObject({ new: { user_id: accountId }, old: { user_id: registering.userId } });
 
 			// Sign-up invite: a new account too.
 			await forgetAnnouncements();
@@ -1315,6 +1319,9 @@ describe('a guest connection signing in (§3.3)', () => {
 			expect(joinedLinks).toHaveLength(1);
 			expect(joinedLinks[0].params.old.user_id).toBe(joining.userId);
 			expect(joinedLinks[0].params.new.user_id).toBe(joined.result.you.user_id);
+			const joinedOwn = links(await drain(joining.peer));
+			expect(joinedOwn).toHaveLength(1);
+			expect(joinedOwn[0].params).toMatchObject({ new: { user_id: joined.result.you.user_id }, old: { user_id: joining.userId } });
 		} finally { for (const peer of peers) peer.close(); }
 	}, 20_000);
 

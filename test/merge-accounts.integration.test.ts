@@ -79,7 +79,7 @@ it('/merge-accounts merges a user and their bot into another, who keeps their ow
 		const merged = await command(admin, 'merge', `/merge-accounts @${fromId} @${toId}`);
 		expect(merged.frame.result).toEqual({});
 		expect(merged.notice!.params.body.text).toBe([
-			`Merged \`${fromId}\` into \`${toId}\`. \`${fromId}\` had the roles \`friend\`; \`${toId}\` keeps its own.`,
+			`Merged \`${fromId}\` into \`${toId}\`. \`${fromId}\` had the roles \`friend\`; \`${toId}\` keeps its own. Republished 1 message as \`${toId}\`'s, so clients update their copies.`,
 			`Moved \`bot_${fromId}\` to \`bot_${toId}\`.`,
 		].join('\n\n'));
 		// Ann's connection closes: its session is for a retired user_id.
@@ -94,6 +94,10 @@ it('/merge-accounts merges a user and their bot into another, who keeps their ow
 		// Everyone sharing a room hears that ann is bo now, with bo's own profile (§3.3.3).
 		const change = await until(erin, (frame) => frame.method === 'user' && frame.params.old?.user_id === fromId);
 		expect(change.frame.params).toMatchObject({ new: { user_id: toId, name: `Name of ${toId}`, roles: [] }, old: { user_id: fromId, name: `Name of ${fromId}` } });
+		// Then ann's message again as bo's, at a later log_id, which replaces the copy erin holds (§3.5.3).
+		const republished = await until(erin, (frame) => frame.method === 'message' && frame.params.message_id === posted);
+		expect(republished.frame.params).toMatchObject({ from: { user_id: toId, name: `Name of ${fromId}` }, prev_log_id: posted, body: { text: 'from ann' } });
+		expect(BigInt(republished.frame.params.log_id)).toBeGreaterThan(BigInt(posted));
 		// The bot, which bo had none of, is bo's bot now, and stays connected.
 		const you = await until(bot.peer, (frame) => frame.method === 'user' && frame.params.you !== undefined);
 		expect(you.frame.params.you.user_id).toBe(`bot_${toId}`);
@@ -237,6 +241,13 @@ it('tells a client resuming from before a merge or rename of the change, where i
 		} finally { lonerAgain.close(); }
 		// Once the account is removed, each old id is told removed: its records went with it.
 		expect((await command(admin, 'purge', `/purge ${boNew}`)).frame.result).toEqual({});
+		// A client connected then is told the same: what the merge and the rename rewrote to boNew went with it.
+		const gone = new Set<string>();
+		while (gone.size < 3) {
+			const { frame } = await until(loner, (next) => next.method === 'user' && JSON.stringify(next.params.new) === '{}');
+			gone.add(frame.params.old.user_id);
+		}
+		expect([...gone].sort()).toEqual([annId, boId, boNew].sort());
 		const fay = await signedIn(unique('fay'));
 		try {
 			expect(await resumed(fay, 'resume', before)).toEqual([
