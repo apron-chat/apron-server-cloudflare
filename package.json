@@ -31,7 +31,7 @@
 	"devDependencies": {
 		"@cloudflare/vitest-pool-workers": "^0.22.0",
 		"@cloudflare/workers-types": "^5.20260920.1",
-		"@walletconnect/ethereum-provider": "^2.26.1",
+		"@walletconnect/universal-provider": "^2.26.1",
 		"esbuild": "^0.28.1",
 		"fast-check": "^4.10.3",
 		"smol-toml": "^1.9.1",
