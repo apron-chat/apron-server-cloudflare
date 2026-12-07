@@ -485,7 +485,7 @@ const rejected = (error) => !!error && (error.code === 4001 || error.code === 50
 // Signs in with \`wallet\`, an EIP-1193 provider: its account, its chain, and the server's message signed.
 async function signIn(wallet, waiting) {
 	busy(true);
-	hint(waiting || "Continue in your wallet.");
+	hint(waiting === undefined ? "Continue in your wallet." : waiting);
 	try {
 		const accounts = await wallet.request({ method: "eth_requestAccounts" });
 		const address = Array.isArray(accounts) ? accounts[0] : undefined;
@@ -551,6 +551,7 @@ async function walletConnect() {
 	const mine = {};
 	attempt = mine;
 	pairing = "";
+	$("wc-title").textContent = "Connect your wallet";
 	$("wc-qr").replaceChildren();
 	$("wc-qr").hidden = false;
 	$("wc-open").hidden = true;
@@ -593,7 +594,8 @@ async function walletConnect() {
 		$("wc-open").href = connected.peer.link;
 		$("wc-open").textContent = "Open " + name;
 	} else $("wc-open").hidden = true;
-	await signIn(connected, "Continue in " + name + ".");
+	$("wc-title").textContent = "Continue in " + name;
+	await signIn(connected, "");
 	connected.close();
 	if (attempt === mine) attempt = null;
 	// A link stays usable while the page waits on the wallet; busy() only reaches buttons.
@@ -710,7 +712,7 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 <div class="actions"><button type="button" data-screen="first">Back</button></div>
 </div>` : ""}${offered.ethereum && view.walletConnect ? `
 <div id="walletconnect" hidden>
-<h1 tabindex="-1">Connect your wallet</h1>
+<h1 tabindex="-1" id="wc-title">Connect your wallet</h1>
 <div class="qr" id="wc-qr" role="img" aria-label="WalletConnect QR code"></div>
 <div class="actions"><a class="button" id="wc-open" hidden>Open wallet app</a><button type="button" data-wc-copy hidden>Copy link</button><button type="button" data-wc-back>Back</button></div>
 </div>` : ""}` : "";
