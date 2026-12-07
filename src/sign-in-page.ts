@@ -412,7 +412,7 @@ async function passkey(action) {
 
 for (const button of document.querySelectorAll("[data-passkey]")) button.addEventListener("click", () => {
 	const action = button.dataset.passkey || primary;
-	if (action === "register" && config.page === "authorize" && $("register-name") && !$("register-name").value.trim()) { status("Enter the name others will see."); $("register-name").focus(); return; }
+	if (action === "register" && config.page === "authorize" && $("register-name") && !$("register-name").value.trim()) { status("Enter a display name."); $("register-name").focus(); return; }
 	passkey(action);
 });
 for (const button of document.querySelectorAll("[data-cancel]")) button.addEventListener("click", () => { busy(true); location.assign(config.deny); });
@@ -589,10 +589,12 @@ function browserWallets() {
 	if (announced.size) return [...announced.values()];
 	return window.ethereum && typeof window.ethereum.request === "function" ? [{ name: "Browser wallet", icon: "", provider: window.ethereum }] : [];
 }
-// Without a wallet here or WalletConnect, "Continue with Ethereum" says so before it is pressed.
+// Without a wallet here or WalletConnect, "Continue with Ethereum" says so before it is pressed; once pressed,
+// the toast says it at more length, so the note gives way while the toast holds that message.
+const NO_WALLET = "No Ethereum wallet was found in this browser. Unlock or install one, or open this page in your wallet's browser.";
 function availability() {
 	const none = !browserWallets().length && !config.walletConnect;
-	for (const note of document.querySelectorAll("[data-ethereum-none]")) note.hidden = !none;
+	for (const note of document.querySelectorAll("[data-ethereum-none]")) note.hidden = !none || $("status").textContent === NO_WALLET;
 }
 window.dispatchEvent(new Event("eip6963:requestProvider"));
 availability();
@@ -630,7 +632,7 @@ async function signIn(wallet, waiting, wanted = () => true) {
 function ethereum() {
 	status("");
 	const wallets = browserWallets();
-	if (!wallets.length && !config.walletConnect) { for (const note of document.querySelectorAll("[data-ethereum-none]")) note.hidden = true; status("No Ethereum wallet was found in this browser. Unlock or install one, or open this page in your wallet's browser."); return; }
+	if (!wallets.length && !config.walletConnect) { status(NO_WALLET); availability(); return; }
 	if (!wallets.length) { walletConnect(); return; }
 	if (wallets.length === 1 && !config.walletConnect) { signIn(wallets[0].provider); return; }
 	const list = $("wallet-list");
@@ -666,7 +668,7 @@ async function bluesky() {
 }
 async function finishCreate() {
 	const name = $("create-name").value.trim();
-	if (!name) { status("Enter the name others will see."); $("create-name").focus(); return; }
+	if (!name) { status("Enter a display name."); $("create-name").focus(); return; }
 	busy(true);
 	outcome(await post(${JSON.stringify(CREATE_ACCOUNT_PATH)}, { ticket, name }));
 }
@@ -687,6 +689,8 @@ if (config.provider === "bluesky" && $("bluesky-handle") && !$("bluesky-field").
 for (const button of document.querySelectorAll("[data-create]")) button.addEventListener("click", finishCreate);
 if ($("create-name")) $("create-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); finishCreate(); } });
 if ($("register-name")) $("register-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); document.querySelector('#register [data-passkey="register"]').click(); } });
+// Dismissed (SCRIPT's handler, which runs first, has emptied the toast): the wallet note comes back where it applies.
+for (const button of document.querySelectorAll("[data-dismiss]")) button.addEventListener("click", availability);
 if (config.create) create(config.create);
 if (config.notice) status(config.notice);
 })();

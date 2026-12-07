@@ -134,7 +134,7 @@ it('signs in with Ethereum: a new account named on the page, then the same accou
 	expect(first.body.create).toMatchObject({ kind: 'ethereum', name: '' });
 	expect(first.body.create.from).toBeUndefined();
 
-	expect((await pagePost('/oauth/create', { ticket: first.body.create.ticket, name: ' ' })).body.error).toBe('Enter the name others will see.');
+	expect((await pagePost('/oauth/create', { ticket: first.body.create.ticket, name: ' ' })).body.error).toBe('Enter a display name.');
 	const created = await pagePost('/oauth/create', { ticket: first.body.create.ticket, name: 'Satoshi' });
 	expect(created.status).toBe(200);
 	// The ticket is used up.

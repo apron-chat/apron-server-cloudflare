@@ -5265,7 +5265,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// `/oauth/authorize`'s new account, named on the page (its `register` screen).
 		if (page === "authorize" && chosen === "register" && !parsed.value.request && body.name !== undefined) {
 			const name = typeof body.name === "string" ? body.name.trim() : "";
-			if (!name || name.length > 256) return pageJson(400, { error: "Enter the name others will see." });
+			if (!name || name.length > 256) return pageJson(400, { error: "Enter a display name." });
 			(parsed.value as PasskeyPageRequest).name = name;
 		}
 		// A sign-in with a passkey for AUTH_PASSKEY_LEGACY_RP_ID (`legacy`), or after one, a new passkey (`upgrade`): src/legacy-passkeys.ts.
@@ -5626,7 +5626,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!ticket) return pageJson(400, { error: "The request was not understood." });
 		const name = typeof body.name === "string" ? body.name.trim() : "";
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
-		if (!name) return pageJson(400, { error: "Enter the name others will see." });
+		if (!name) return pageJson(400, { error: "Enter a display name." });
 		if ([...name].length > maxNameCodePoints || utf8Bytes(name) > maxNameBytes) return pageJson(400, { error: `Names are at most ${maxNameCodePoints} characters. Choose a shorter one.` });
 		this.store.admission.reserveAuthAttempt({ ipKey, now: nowMs() });
 		const record = await this.takeSignInRecord<StoredNewAccount>(NEW_ACCOUNT_KEY_PREFIX + await sha256Hex(ticket));
