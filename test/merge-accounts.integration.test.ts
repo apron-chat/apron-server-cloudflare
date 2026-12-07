@@ -1,0 +1,181 @@
+import { env, runInDurableObject } from 'cloudflare:test';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { type Store } from '../src/store';
+import { connect as open, exchange, request, until, type Frame, type Peer } from './helpers/socket';
+
+let nextIp = 1;
+const stub = () => env.DEMO.getByName('public-demo-v1');
+const ADMIN_TOKEN = 'admin-token-0123456789abcdef';
+const connect = (origin: string | null = 'http://localhost:5173') => open({ ip: `198.51.100.${nextIp++}`, origin });
+const unique = (prefix: string) => `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+
+async function setAdminToken(value: string | undefined): Promise<void> {
+	await runInDurableObject(stub(), (instance) => {
+		const server = instance as unknown as { config: { adminToken?: string } };
+		server.config = { ...server.config, adminToken: value };
+	});
+}
+
+beforeEach(() => setAdminToken(ADMIN_TOKEN));
+afterEach(() => setAdminToken(undefined));
+
+/** Registers a passkey user straight into the store and signs a connection in with a session token. */
+async function signedIn(userId: string): Promise<Peer> {
+	const token = await runInDurableObject(stub(), async (instance) => {
+		const runtime = instance as unknown as {
+			store: { accounts: { register(input: Record<string, unknown>): unknown } };
+			issueSession(userId: string, origin: string, now: number): Promise<string>;
+		};
+		runtime.store.accounts.register({
+			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
+		});
+		return runtime.issueSession(userId, 'http://localhost:5173', Date.now());
+	});
+	const peer = await connect();
+	await peer.next();
+	expect((await request(peer, 'auth', 'auth', { scheme: 'token', token })).result.you.user_id).toBe(userId);
+	return peer;
+}
+
+async function signedInAdmin(): Promise<Peer> {
+	const peer = await connect(null);
+	await peer.next();
+	expect((await request(peer, 'auth', 'auth', { scheme: 'token', token: ADMIN_TOKEN })).result.you.user_id).toBe('admin');
+	return peer;
+}
+
+/** Runs a command in a room; its reply and the `~private` notice before it, if any. */
+async function command(peer: Peer, id: string, text: string, roomId = 'general'): Promise<{ frame: Frame; notice?: Frame; skipped: Frame[] }> {
+	const { frame, skipped } = await exchange(peer, id, 'command', { room_id: roomId, body: { text } });
+	const notice = skipped.find((candidate) => candidate.method === 'message' && candidate.params.from.user_id === '~private');
+	return { frame, notice, skipped };
+}
+
+/** Signs a user's bot in with the token `/invite-bot` gives them. */
+async function botOf(owner: Peer): Promise<{ peer: Peer; token: string }> {
+	const minted = await command(owner, 'invite-bot', '/invite-bot');
+	const token = minted.notice!.params.body.text.match(/```\n(apron_bot_[A-Za-z0-9_-]+)\n```/)![1];
+	const peer = await connect(null);
+	await peer.next();
+	expect((await request(peer, 'auth', 'auth', { scheme: 'token', token })).result.you.roles).toEqual(['bot']);
+	return { peer, token };
+}
+
+it('/merge-accounts merges a user and their bot into another, who keeps their own profile', async () => {
+	const admin = await signedInAdmin();
+	const fromId = unique('ann');
+	const toId = unique('bo');
+	const ann = await signedIn(fromId);
+	const bo = await signedIn(toId);
+	const erin = await signedIn(unique('erin'));
+	const bot = await botOf(ann);
+	try {
+		expect((await command(admin, 'role', `/role ${fromId} friend`)).frame.result).toEqual({});
+		// A thread only ann is in, and a message of hers.
+		const threadId: string = (await request(ann, 'thread', 'room_set', { parent_room_id: 'general', title: 'Ann\'s' })).result.room_id;
+		const posted: string = (await exchange(ann, 'post', 'message', { room_id: 'general', body: { text: 'from ann' } })).frame.result.message_id;
+
+		const merged = await command(admin, 'merge', `/merge-accounts @${fromId} @${toId}`);
+		expect(merged.frame.result).toEqual({});
+		expect(merged.notice!.params.body.text).toBe([
+			`Merged \`${fromId}\` into \`${toId}\`. \`${fromId}\` had the roles \`friend\`; \`${toId}\` keeps its own.`,
+			`Moved \`bot_${fromId}\` to \`bot_${toId}\`.`,
+		].join('\n\n'));
+		// Ann's connection closes: its session is for a retired user_id.
+		await vi.waitFor(() => expect(ann.closed()?.code).toBe(1008));
+		// Bo joins ann's thread, with no membership record.
+		const joined = await until(bo, (frame) => frame.method === 'room_update' && frame.params.joined?.[0]?.room_id === threadId);
+		expect(joined.frame.params.joined[0].members).toContainEqual({ user_id: toId });
+		expect(joined.frame.params.memberships).toBeUndefined();
+		// Everyone sharing a room hears that ann is bo now, with bo's own profile (§3.3.3).
+		const change = await until(erin, (frame) => frame.method === 'user' && frame.params.old?.user_id === fromId);
+		expect(change.frame.params).toMatchObject({ new: { user_id: toId, name: `Name of ${toId}`, roles: [] }, old: { user_id: fromId, name: `Name of ${fromId}` } });
+		// The bot, which bo had none of, is bo's bot now, and stays connected.
+		const you = await until(bot.peer, (frame) => frame.method === 'user' && frame.params.you !== undefined);
+		expect(you.frame.params.you.user_id).toBe(`bot_${toId}`);
+		expect(bot.peer.closed()).toBeUndefined();
+		// Ann's message is bo's to edit.
+		expect((await exchange(bo, 'edit', 'message', { room_id: 'general', message_id: posted, body: { text: 'edited by bo' } })).frame.result.message_id).toBe(posted);
+
+		await runInDurableObject(stub(), (instance) => {
+			const { store } = instance as unknown as { store: Store };
+			expect(store.accounts.exists(fromId)).toBe(false);
+			expect(store.accounts.get(toId)?.rooms).toContain(threadId);
+			expect(store.accounts.get(toId)?.roles).toEqual([]);
+			expect(store.credentials.get(`cred-${fromId}`)?.userId).toBe(toId);
+			expect(store.accounts.exists(`bot_${toId}`)).toBe(true);
+		});
+		// The bot's token signs in as bo's bot.
+		const again = await connect(null);
+		await again.next();
+		expect((await request(again, 'auth', 'auth', { scheme: 'token', token: bot.token })).result.you.user_id).toBe(`bot_${toId}`);
+		again.close();
+		expect(admin.closed()).toBeUndefined();
+	} finally { admin.close(); ann.close(); bo.close(); erin.close(); bot.peer.close(); }
+});
+
+it('/merge-accounts refuses bots into people, the admin user, an account into itself, and unknown users', async () => {
+	const admin = await signedInAdmin();
+	const ownerId = unique('owner');
+	const otherId = unique('other');
+	const owner = await signedIn(ownerId);
+	const other = await signedIn(otherId);
+	const bot = await botOf(owner);
+	try {
+		const refused = async (id: string, text: string) => (await command(admin, id, text)).frame.error;
+		expect(await refused('bot-person', `/merge-accounts bot_${ownerId} ${otherId}`)).toMatchObject({ code: -32001, message: 'Bots merge only into bots of their kind, and people only into people' });
+		expect(await refused('person-bot', `/merge-accounts ${otherId} bot_${ownerId}`)).toMatchObject({ code: -32001 });
+		expect(await refused('admin', `/merge-accounts admin ${otherId}`)).toMatchObject({ code: -32001, message: 'Admin user can\'t be merged' });
+		expect(await refused('into-admin', `/merge-accounts ${otherId} admin`)).toMatchObject({ code: -32001 });
+		expect(await refused('self', `/merge-accounts ${otherId} @${otherId}`)).toMatchObject({ code: -32602, message: 'Accounts can\'t be merged into themselves' });
+		expect(await refused('unknown', `/merge-accounts nobody_123 ${otherId}`)).toMatchObject({ code: -32602 });
+		expect(await refused('into-unknown', `/merge-accounts ${otherId} nobody_123`)).toMatchObject({ code: -32602 });
+		expect((await command(admin, 'usage', `/merge-accounts ${otherId}`)).frame.error.message).toBe('Usage: /merge-accounts @from @to');
+		// Nothing moved.
+		expect(owner.closed()).toBeUndefined();
+		expect(other.closed()).toBeUndefined();
+		expect(bot.peer.closed()).toBeUndefined();
+	} finally { admin.close(); owner.close(); other.close(); bot.peer.close(); }
+});
+
+it('/merge-accounts lets an admin merge their own account away, answering before their connection closes', async () => {
+	const admin = await signedInAdmin();
+	const fromId = unique('mod');
+	const toId = unique('modnew');
+	const mod = await signedIn(fromId);
+	const target = await signedIn(toId);
+	try {
+		expect((await command(admin, 'grant', `/admin ${fromId}`)).frame.result).toEqual({});
+		await until(mod, (frame) => frame.method === 'user' && frame.params.you?.roles?.includes('admin'));
+		const merged = await command(mod, 'merge-self', `/merge-accounts ${fromId} ${toId}`);
+		expect(merged.frame.result).toEqual({});
+		expect(merged.notice!.params.body.text).toContain(`Merged \`${fromId}\` into \`${toId}\`. \`${fromId}\` had the roles \`admin\``);
+		await vi.waitFor(() => expect(mod.closed()?.code).toBe(1008));
+		expect(target.closed()).toBeUndefined();
+		// The admin role was not carried over.
+		expect((await request(target, 'me', 'me', {})).result.you).toMatchObject({ user_id: toId, roles: [] });
+	} finally { admin.close(); mod.close(); target.close(); }
+});
+
+it('/rename moves the owner\'s bot with them', async () => {
+	const admin = await signedInAdmin();
+	const fromId = unique('cat');
+	const toId = unique('kit');
+	const cat = await signedIn(fromId);
+	const bot = await botOf(cat);
+	try {
+		const renamed = await command(admin, 'rename', `/rename ${fromId} ${toId}`);
+		expect(renamed.frame.result).toEqual({});
+		expect(renamed.notice!.params.body.text).toBe(`Renamed \`${fromId}\` to \`${toId}\` and \`bot_${fromId}\` to \`bot_${toId}\`.`);
+		const you = await until(bot.peer, (frame) => frame.method === 'user' && frame.params.you !== undefined);
+		expect(you.frame.params.you.user_id).toBe(`bot_${toId}`);
+		// A bot is renamed only with its owner.
+		expect((await command(admin, 'rename-bot', `/rename bot_${toId} other_1`)).frame.error).toMatchObject({ code: -32001, message: 'Bots are renamed with their owner' });
+		// Its token, and its owner's /invite-bot, are the new owner's.
+		const again = await connect(null);
+		await again.next();
+		expect((await request(again, 'auth', 'auth', { scheme: 'token', token: bot.token })).result.you.user_id).toBe(`bot_${toId}`);
+		again.close();
+	} finally { admin.close(); cat.close(); bot.peer.close(); }
+});

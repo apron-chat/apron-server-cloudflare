@@ -214,7 +214,6 @@ export class D1HistoryTier implements HistoryTier {
 		await this.run(statements);
 	}
 
-	/** /rename (Store.renameIdentity) of what is here: every record naming `from` names `to`. */
 	/**
 	 * /rename and /merge-accounts of what is here (renamedRecord): every
 	 * record naming `from`, and the membership records naming `to` in the

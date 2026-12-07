@@ -19,7 +19,7 @@ function reference(records: readonly ChatRecord[], kept: readonly KeptRewrite[],
 			if (rewrite.into === null && purged) for (const id of authoredMessages(out.filter((record) => record.log_id <= group.through), [rewrite.user])) purged.add(id);
 			out = out.flatMap((record) => {
 				if (record.log_id > group.through) return [record];
-				const json = rewrite.into === null ? purgedRecord(record, [rewrite.user], rewrite.messages ?? []) : renamedRecord(record, rewrite.user, rewrite.into);
+				const json = rewrite.into === null ? purgedRecord(record, [rewrite.user], rewrite.messages ?? []) : renamedRecord(record, rewrite.user, rewrite.into, rewrite.drops);
 				return json === null ? [] : [{ ...record, record_json: json }];
 			});
 		}
@@ -30,6 +30,7 @@ function reference(records: readonly ChatRecord[], kept: readonly KeptRewrite[],
 const USERS = ["ada", "bob", "cy", "dee", "ada-2", "bob-2", "x\"y"];
 const user = fc.constantFrom(...USERS);
 const MESSAGES = ["m1", "m2", "m3", "m4", "m5"];
+const ROOMS = ["r", "s"];
 const record = fc.oneof(
 	fc.record({ log: fc.integer({ min: 1, max: 40 }), message: fc.constantFrom(...MESSAGES), from: user, mention: fc.option(user, { nil: undefined }) }).map(({ log, message, from, mention }): ChatRecord => ({
 		room_id: "r", log_id: log, commit_ms: log, kind: "message",
@@ -39,14 +40,18 @@ const record = fc.oneof(
 		room_id: "r", log_id: log, commit_ms: log, kind: "reactions",
 		record_json: JSON.stringify({ message_id: message, log_id: String(log), room_id: "r", reactions: [...new Set(sets)].map((from) => ({ from: { user_id: from }, emojis: ["👍"] })) }),
 	})),
-	fc.record({ log: fc.integer({ min: 1, max: 40 }), who: fc.array(user, { minLength: 1, maxLength: 3 }) }).map(({ log, who }): ChatRecord => ({
-		room_id: "r", log_id: log, commit_ms: log, kind: "membership",
-		record_json: JSON.stringify({ room_id: "r", log_id: String(log), members: [...new Set(who)].map((id) => ({ user: { user_id: id }, membership: "join" })) }),
+	fc.record({ log: fc.integer({ min: 1, max: 40 }), room: fc.constantFrom(...ROOMS), who: fc.array(fc.tuple(user, fc.boolean()), { minLength: 1, maxLength: 3 }) }).map(({ log, room, who }): ChatRecord => ({
+		room_id: room, log_id: log, commit_ms: log, kind: "membership",
+		record_json: JSON.stringify({ room_id: room, log_id: String(log), members: [...new Map(who)].map(([id, joined]) => ({ user: { user_id: id }, joined })) }),
 	})),
 );
 const rewrite = fc.oneof(
 	fc.record({ user, messages: fc.subarray(MESSAGES) }).map(({ user, messages }) => ({ user, into: null, ...(messages.length ? { messages } : {}) })),
 	fc.record({ user, into: user }).filter(({ user, into }) => user !== into),
+	// A merge: membership entries dropped by room, up to a log ID.
+	fc.record({ user, into: user, fromIn: fc.subarray(ROOMS), toIn: fc.subarray(ROOMS), through: fc.integer({ min: 0, max: 45 }) })
+		.filter(({ user, into }) => user !== into)
+		.map(({ user, into, fromIn, toIn, through }) => ({ user, into, drops: { fromIn, toIn: toIn.filter((room) => !fromIn.includes(room)), through } })),
 );
 const groups = fc.array(fc.record({ through: fc.integer({ min: 0, max: 45 }), rewrites: fc.array(rewrite, { minLength: 1, maxLength: 4 }) }), { maxLength: 5 })
 	.map((list) => list.map((group, index): KeptRewrite => ({ first: index * 10, seq: index * 10 + group.rewrites.length - 1, ...group })));
@@ -79,6 +84,57 @@ describe("rewrites", () => {
 			[2, { message_id: "m2", from: { user_id: "new" } }],
 			[4, { message_id: "m2", reactions: [{ from: { user_id: "new" }, emojis: ["🎉"] }] }],
 		]);
+	});
+});
+
+describe("merges", () => {
+	const at = (logId: number, room: string, members: Array<[string, boolean]>): ChatRecord => ({
+		room_id: room, log_id: logId, commit_ms: logId, kind: "membership",
+		record_json: JSON.stringify({ room_id: room, log_id: String(logId), members: members.map(([id, joined]) => ({ user: { user_id: id }, joined })) }),
+	});
+	const entries = (records: readonly ChatRecord[]) => records.map((record) => [record.room_id, record.log_id, JSON.parse(record.record_json).members.map((member: { user: { user_id: string }; joined: boolean }) => [member.user.user_id, member.joined])]);
+	// `to` is in `kept` (from's entries go); `from` alone is in `gained` (to's leaves go); neither is in `left`.
+	const merge = { user: "ada", into: "bea", drops: { fromIn: ["kept"], toIn: ["gained"], through: 10 } };
+	const log = [
+		at(1, "kept", [["ada", true], ["bea", true]]),
+		at(2, "gained", [["bea", true]]),
+		at(3, "gained", [["bea", false]]),
+		at(4, "gained", [["ada", true], ["cy", true]]),
+		at(5, "left", [["ada", false], ["bea", true]]),
+		at(6, "left", [["bea", false]]),
+		at(7, "gained", [["ada", false]]),
+		at(8, "gained", [["ada", true]]),
+		// After the merge: bea's own, kept whole.
+		at(11, "gained", [["bea", false]]),
+	];
+
+	it("drops entries by room so each room's history ends in what `to` is, and says no false leave", () => {
+		expect(entries(rewritten(log, [merge]))).toEqual([
+			["kept", 1, [["bea", true]]],
+			["gained", 2, [["bea", true]]],
+			["gained", 4, [["bea", true], ["cy", true]]],
+			// Two entries for one user in a record: the join over the leave.
+			["left", 5, [["bea", true]]],
+			["left", 6, [["bea", false]]],
+			["gained", 7, [["bea", false]]],
+			["gained", 8, [["bea", true]]],
+			["gained", 11, [["bea", false]]],
+		]);
+	});
+
+	it("ends every room in the same membership when applied again", () => {
+		const once = rewritten(log, [merge]);
+		const twice = rewritten(once, [merge]);
+		const last = (records: readonly ChatRecord[]) => {
+			const latest = new Map<string, boolean>();
+			for (const [room, , members] of entries(records)) for (const [id, joined] of members) latest.set(`${room}/${id}`, joined);
+			return latest;
+		};
+		// Only leaves in `gained` may go the second time (log 7, ada's leave, is bea's now).
+		expect(entries(twice).filter(([room]) => room !== "gained")).toEqual(entries(once).filter(([room]) => room !== "gained"));
+		const settled = last(rewritten(once.filter((record) => record.log_id <= 10), [merge]));
+		expect(settled).toEqual(last(once.filter((record) => record.log_id <= 10)));
+		expect(rewritten(twice, [merge])).toEqual(twice);
 	});
 });
 

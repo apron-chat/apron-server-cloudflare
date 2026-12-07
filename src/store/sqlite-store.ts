@@ -2631,18 +2631,16 @@ export class SqliteStore {
     this.historyLog.queueHistoryRewrites(this.sqlHandle, [{ user: from, into: to, ...(merging ? { drops } : {}) }]);
     const renamed = (user: Identity): Identity => user.user_id === from ? { ...user, user_id: to } : user;
     // Reaction sets: `from`'s where it reacted last, else `to`'s (or none, where the later set was empty).
+    // Where `from`'s set is later, `to`'s goes first: `from`'s takes its place, or none does where it was empty.
+    for (const [messageId, logId] of latest.from) {
+      if (logId > (latest.to.get(messageId) ?? -1)) this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", messageId, to);
+    }
     for (const row of this.rawRows<{ message_id: string; log_id: number; from_json: string }>("SELECT message_id, log_id, from_json FROM reaction_state WHERE user_id = ?", from)) {
       if ((latest.from.get(row.message_id) ?? row.log_id) > (latest.to.get(row.message_id) ?? -1)) {
         this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", row.message_id, to);
         this.rawExec("UPDATE reaction_state SET user_id = ?, from_json = ? WHERE message_id = ? AND user_id = ?", to, JSON.stringify(renamed(parseJson<Identity>(row.from_json))), row.message_id, from);
       } else {
         this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", row.message_id, from);
-      }
-    }
-    if (merging) {
-      // A later empty set of `from`'s clears `to`'s.
-      for (const [messageId, logId] of latest.from) {
-        if (logId > (latest.to.get(messageId) ?? -1)) this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", messageId, to);
       }
     }
     // Identity: a rename moves the row; a merge keeps `to`'s, with the later activity and `seen`.
