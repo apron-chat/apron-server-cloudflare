@@ -74,6 +74,13 @@ export const HISTORY_TARGET_SCAN = 200;
 export const PRESSURE_CLEANUP_RETRY_MS = 5 * 60_000;
 /** Rewrites the log holds at most: a /purge or /rename past it waits for the links to catch up (retry_after). */
 export const MAX_HISTORY_REWRITES = 200;
+/**
+ * Bytes of JSON the rewrite log holds at most, past which a /purge, /rename
+ * or /merge-accounts waits the same way: a merge's rewrite lists rooms
+ * (MembershipDrops), up to every room of both accounts, and the log is one
+ * `_meta` row, read whole.
+ */
+export const MAX_HISTORY_REWRITE_BYTES = 512 * 1024;
 /** Removals one resuming `room_list` announces at most, the newest. */
 export const MAX_REMOVALS_RESENT = 256;
 /**

@@ -155,6 +155,13 @@ export class WebhooksModule {
     this.tableReady = true;
   }
 
+  /** How many distinct URLs these users' registrations name between them, as one user would hold them (/merge-accounts). */
+  urlsOf(sql: Sql, userIds: readonly string[]): number {
+    this.ensureTable(sql);
+    const marks = userIds.map(() => "?").join(", ");
+    return Number(sql.rows<{ count: number }>(`SELECT COUNT(DISTINCT url) AS count FROM webhooks WHERE user_id IN (${marks})`, ...userIds)[0]?.count ?? 0);
+  }
+
   /** Forgets the copy in memory, after a write this module did not make (/purge, /rename). */
   invalidate(): void {
     this.cache = undefined;

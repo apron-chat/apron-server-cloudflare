@@ -20,7 +20,7 @@ import type { LiveKind } from "../live-text";
 import type { StatusChoice } from "../presence";
 import type { StoreConfig } from "./config";
 import type {
-  Broadcast, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, OlderReferenceQuery, OverrunNotice, PendingHistory, PendingUpload,
+  Broadcast, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, MovedIdentity, OlderReferenceQuery, OverrunNotice, PendingHistory, PendingUpload,
   PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
   StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored, UploadFinish, UploadWrite,
 } from "./types";
@@ -35,6 +35,14 @@ export interface Accounts {
   purged(userId: string): boolean;
   /** Whether `/purge` removed this `user_id` and what it left, not yet freed: one `_meta` read. */
   removed(userId: string): boolean;
+  /**
+   * The key-value token moves a `/rename` or `/merge-accounts` still owes,
+   * oldest first: each move writes one with its commit, and tokenMoveDone
+   * clears it once its tokens moved (TokenStore.moveLocked). One `_meta` read.
+   */
+  tokenMoves(): Array<{ from: string; to: string }>;
+  /** Clears an owed token move (tokenMoves) once its tokens moved. */
+  tokenMoveDone(move: { from: string; to: string }): void;
   /** The `user_id`s `/purge` removed at or after log position `after`, not yet freed, at most `limit`. */
   removedSince(after: number, limit: number): string[];
   /**
@@ -73,23 +81,23 @@ export interface Accounts {
    */
   ensureAdmin(input: { userId: string; name: string; now: number; ipKey: string }): { created: boolean; broadcasts: Broadcast[] };
   /**
-   * `/rename`: moves a registered user to a new `user_id`: the identity row,
-   * its credential (so its passkey signs in as the new id), its stored
-   * memberships, and its roles (a column of the row), and rewrites what they
-   * left under the old id to the new one: the `from` of their logged message
-   * snapshots and current messages (so they can still edit them), their
-   * reaction sets, logged and current, and their logged membership changes,
-   * keeping the recorded names; the rooms they created; their uploads; their push subscriptions, status and mutes;
-   * their limiter windows; and their dedup rows. Nothing is announced: clients see the new id when they
-   * load history again. Other users' `body.mentions`, sessions and the user's
-   * bot stay under the old id. The old `user_id` is retired, never reissued.
-   * Returns the user's name, joined rooms, and roles. A bot's is fixed.
-   *
-   * Finding the user's records scans the retained log, as `/purge` does; the
-   * rewrite is then charged by what was found. Both steps run without
-   * yielding, so nothing commits between them.
+   * `/rename`: moves a registered user to a new `user_id` no one holds or
+   * held: a move (`move`) with `into: "new"`. Other users' `body.mentions`
+   * and `edited_by` stay under the old id, as does a link's own record of
+   * it. A bot by role keeps its id; an owner's bot moves only with its owner.
    */
-  rename(input: { from: string; to: string; now?: number }): { name: string; avatar?: string; ext?: Record<string, unknown>; rooms: string[]; roles: string[] };
+  rename(input: { from: string; to: string; now?: number }): MovedIdentity;
+  /**
+   * `/rename` and `/merge-accounts`: moves each account `from` to `to`, in
+   * order, in one transaction (an owner's bot with its owner). `into` says
+   * whether `to` must be new (a rename), must exist (a merge), or may be
+   * either. Everything held under `from` becomes `to`'s, its records
+   * rewritten (renamedRecord) and the rewrite queued for the tiers below;
+   * where `to` holds something of its own, the result is what replaying the
+   * rewritten log gives (SqliteStore.moveIdentities). A merge past a cap is
+   * refused, as are accounts of different kinds. Nothing is announced.
+   */
+  move(input: { moves: ReadonlyArray<{ from: string; to: string; into: "new" | "existing" | "either" }>; now?: number }): MovedIdentity[];
   /**
    * `/purge`: removes users and everything they left, silently, with no new
    * records: their message snapshots and current messages, with every

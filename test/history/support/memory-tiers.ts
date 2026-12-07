@@ -6,7 +6,7 @@
  */
 
 import type { ArchivedRoom, ArchivedUser, RoomListing } from "@apron/archive";
-import { type ChatRecord, type Clock, type HistoryQuery, type KeptRewrite, type QueuedRewrite, type RecordRange, type Retention, type Rewrite, type TierStats, authoredMessages, thresholdCount, byLog, limitByLogId, logIds, purgedRecord, renamedRecord, toRange } from "../../../src/history/records";
+import { type ChatRecord, type Clock, type HistoryQuery, type KeptRewrite, type MembershipDrops, type QueuedRewrite, type RecordRange, type Retention, type Rewrite, type TierStats, authoredMessages, thresholdCount, byLog, limitByLogId, logIds, purgedRecord, renamedRecord, toRange } from "../../../src/history/records";
 import { NOT_STALLED } from "../../../src/history/stall";
 import type { Cell, ChainState, ChainStateStore, ExportPort, FloorContext, HistoryHead, HistoryTier, LinkState, RestorePort, RestoreResult, RewriteLog, TierFloor } from "../../../src/history/tier";
 
@@ -90,7 +90,7 @@ export class MemoryHistoryTier implements HistoryTier {
 		if (rewrite.into === null) {
 			await found(authoredMessages(this.all(), [rewrite.user]));
 			this.purgeHere([rewrite.user], rewrite.messages ?? []);
-		} else this.renameHere(rewrite.user, rewrite.into);
+		} else this.renameHere(rewrite.user, rewrite.into, rewrite.drops);
 	}
 
 	/** Purges the records here: returns the messages of the users found here. */
@@ -105,10 +105,11 @@ export class MemoryHistoryTier implements HistoryTier {
 		return authored;
 	}
 
-	protected renameHere(from: string, to: string): void {
+	protected renameHere(from: string, to: string, drops?: MembershipDrops): void {
 		for (const record of this.all()) {
-			const json = renamedRecord(record, from, to);
-			if (json !== record.record_json) this.records.set(key(record), { ...record, record_json: json });
+			const json = renamedRecord(record, from, to, drops);
+			if (json === null) this.records.delete(key(record));
+			else if (json !== record.record_json) this.records.set(key(record), { ...record, record_json: json });
 		}
 	}
 }

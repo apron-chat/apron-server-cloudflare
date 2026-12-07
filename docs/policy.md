@@ -541,8 +541,10 @@ first invite counts as a registration against the per-IP, daily, and identity
 caps. A bot posts under the registered quotas, keeps its rooms, renames itself
 with `me` only to a name with "bot" in it (any case), and cannot invite bots. An account whose only role is
 `bot` that neither signs in nor posts for 7 days is signed out: its tokens
-are revoked and it leaves its rooms, while its account and posts stay. See
-[SPEC section 5](../SPEC.md#bots).
+are revoked and it leaves its rooms, while its account and posts stay. An
+admin's `/rename` of the owner renames the bot with them, and
+`/merge-accounts` merges it into the other owner's bot (or renames it, when
+they have none). See [SPEC section 5](../SPEC.md#bots).
 
 A registered user's `/invite-device add [<id>]` (not a bot's or the `admin`
 user's) returns a bearer token that signs in as them on another device, in a
@@ -553,8 +555,9 @@ a letter or digit; `device_1`, `device_2`, … when none is given); the same id
 again replaces its token, closes the user's other connections that used the
 old one, and drops the user's push registrations. `/invite-device remove <id>`
 revokes a token the same way, and `/invite-device list` shows each id with
-when it was added and last used. `/rename` moves the tokens
-and `/purge` revokes them. See [SPEC section 5](../SPEC.md#devices).
+when it was added and last used. `/rename` moves the tokens,
+`/merge-accounts` adds them to the other account's (at most 5 between them,
+or the merge is refused), and `/purge` revokes them. See [SPEC section 5](../SPEC.md#devices).
 
 Guest identities last for a socket, including hibernation. Repeated guest
 authentication on that socket preserves the identity. Reconnecting creates a

@@ -13,10 +13,10 @@
  * Everything here is pure: no I/O, no clock.
  */
 
-import { type ChatRecord, authoredMessages, byLog, purgedRecord, renamedRecord } from "@apron/archive";
+import { type ChatRecord, type MembershipDrops, authoredMessages, byLog, purgedRecord, renamedRecord } from "@apron/archive";
 import { refsOf, withoutOutputRefs } from "../content/output-ref";
 
-export { type ChatRecord, type RecordKind, authoredMessages, byLog, logIds, purgedRecord, renamedRecord } from "@apron/archive";
+export { type ChatRecord, type MembershipDrops, type RecordKind, authoredMessages, byLog, logIds, purgedRecord, renamedRecord } from "@apron/archive";
 
 declare const PUBLIC: unique symbol;
 
@@ -80,15 +80,24 @@ export interface Clock {
 }
 
 /**
- * What `/purge` or `/rename` did at the head, for the tiers below to do
- * too: `user` renamed `into` another ID, or purged (`into` null). A purge
- * goes with the messages of its user found so far (`messages`): reaction
- * sets on them go too, wherever they are.
+ * What `/purge`, `/rename` or `/merge-accounts` did at the head, for the
+ * tiers below to do too: `user` renamed or merged `into` another ID, or
+ * purged (`into` null). A purge goes with the messages of its user found
+ * so far (`messages`): reaction sets on them go too, wherever they are. A
+ * merge goes with the rooms whose membership entries it drops (`drops`,
+ * renamedRecord), so every tier keeps the same history; a rename has none.
  */
 export interface Rewrite {
 	user: string;
 	into: string | null;
 	messages?: string[];
+	drops?: MembershipDrops;
+}
+
+/** The IDs a rewrite names in the records it changes: its user's, a purge's messages, and a merge's target where it drops entries of it. */
+export function rewriteNames(rewrite: Rewrite): string[] {
+	if (rewrite.into === null) return [rewrite.user, ...rewrite.messages ?? []];
+	return [rewrite.user, ...(rewrite.drops?.toIn?.length ? [rewrite.into] : [])];
 }
 
 /** A Rewrite in the head's log, numbered in order: links deliver them down the chain in that order. */
@@ -144,7 +153,7 @@ export function withKept(records: readonly ChatRecord[], kept: readonly KeptRewr
 	if (!entries.length) return [...records];
 	const naming = new Map<string, number[]>();
 	for (const [index, { rewrite }] of entries.entries()) {
-		for (const id of [rewrite.user, ...(rewrite.into === null ? rewrite.messages ?? [] : [])]) {
+		for (const id of rewriteNames(rewrite)) {
 			const key = JSON.stringify(id);
 			const list = naming.get(key);
 			if (list) list.push(index);
@@ -169,7 +178,8 @@ export function withKept(records: readonly ChatRecord[], kept: readonly KeptRewr
 				if (json === null) return [];
 				if (json !== record.record_json) record = { ...record, record_json: json };
 			} else {
-				const json = renamedRecord(record, rewrite.user, rewrite.into);
+				const json = renamedRecord(record, rewrite.user, rewrite.into, rewrite.drops);
+				if (json === null) return [];
 				if (json === record.record_json) continue;
 				record = { ...record, record_json: json };
 				// Renamed, it names the new ID: the rewrites after this one are found again.
@@ -222,7 +232,7 @@ export function toRange(records: readonly ChatRecord[]): RecordRange {
  */
 export function rewritten(records: readonly ChatRecord[], rewrites: readonly Rewrite[]): ChatRecord[] {
 	let out = [...records];
-	for (const { user, into, messages } of rewrites) {
+	for (const { user, into, messages, drops } of rewrites) {
 		if (into === null) {
 			const dropped = [...new Set([...(messages ?? []), ...authoredMessages(out, [user])])];
 			out = out.flatMap((record) => {
@@ -230,9 +240,9 @@ export function rewritten(records: readonly ChatRecord[], rewrites: readonly Rew
 				return json === null ? [] : [json === record.record_json ? record : { ...record, record_json: json }];
 			});
 		} else {
-			out = out.map((record) => {
-				const json = renamedRecord(record, user, into);
-				return json === record.record_json ? record : { ...record, record_json: json };
+			out = out.flatMap((record) => {
+				const json = renamedRecord(record, user, into, drops);
+				return json === null ? [] : [json === record.record_json ? record : { ...record, record_json: json }];
 			});
 		}
 	}

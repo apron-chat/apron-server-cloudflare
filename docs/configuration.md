@@ -901,10 +901,10 @@ What grows with the rooms kept, and its bounds:
   so the read stops there, plus their top-level rooms (at most 17) and a room
   just joined, however old (`MAX_LISTED_USER_ROOMS`, 370): a connection is
   delivered to the rooms its user's listing names, and carries them all in
-  its attachment. A `/purge` or `/rename` of them reserves for at most that
-  many memberships.
-- `/purge`, `/rename` and idle-account pruning read every room row for its
-  creator; their reservations count the rows the table holds.
+  its attachment. A `/purge`, `/rename` or `/merge-accounts` of them
+  reserves for at most that many memberships (a merge, both accounts').
+- `/purge`, `/rename`, `/merge-accounts` and idle-account pruning read every
+  room row for its creator; their reservations count the rows the table holds.
 
 `/status` shows the rooms started within the window against each cap, and
 the older ones kept besides.
@@ -942,7 +942,7 @@ published floor go then, not when their records leave the hot log. Messages
 in a tier below the hot log are history only: like expired ones, they
 cannot be edited, reacted to or replied to.
 
-`/purge` and `/rename` reach the D1 tier too: the links deliver them down
+`/purge`, `/rename` and `/merge-accounts` reach the D1 tier too: the links deliver them down
 the chain in order, on an alarm a second later, and D1 applies each in one
 step; until it has, history pages that read it apply them in memory. The
 cold tier does not take them: it keeps each one (`history:kept:` in
@@ -950,9 +950,10 @@ cold tier does not take them: it keeps each one (`history:kept:` in
 record, until its floor passes what it held then. Its chunks still hold the
 purged user's records until they are trimmed; exports and history leave them
 out (a history page may still show a reaction set on a purged message only
-the cold tier holds; exports drop those too). At most 200 of them wait for the links at
-once: past that, `/purge` and `/rename` answer `retry_after` until the links
-catch up.
+the cold tier holds; exports drop those too). At most 200 of them, and 512 KiB
+of them (a merge's lists rooms), wait for the links at once: past that,
+`/purge`, `/rename` and `/merge-accounts` answer `retry_after` until the
+links catch up.
 
 Finding the floor the D1 tier's retention allows reads the D1 index entries
 of the records it keeps (80,000 on Paid), so `historyD1Records` is at most
@@ -1051,8 +1052,8 @@ the newest `BACKUP_KEEP` are deleted, and nothing else under `backups/`.
   bucket, the command says so and writes nothing. Its notice names the
   object's key. A second backup of a kind in the same second is refused
   (keys are to the second); one export or import runs at a time, and none
-  while history upkeep runs (`src/history/schedule.ts`); `/purge` and
-  `/rename` are refused while an import runs, and an import while one of
+  while history upkeep runs (`src/history/schedule.ts`); `/purge`,
+  `/rename` and `/merge-accounts` are refused while an import runs, and an import while one of
   them does, and also while an unfinished import's journal remains (after
   a restart mid-import): finish it, or abandon it with `restart`, first.
 - **`/history import <key> [dry-run] [match|new] [renumber] [restart]`** (admins) reads

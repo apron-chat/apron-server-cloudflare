@@ -198,6 +198,26 @@ export interface RoomRecord {
 }
 
 /**
+ * What a move of an account to another `user_id` left (Store.moveIdentities):
+ * the profile `to` has now (`from`'s after a rename, `to`'s own after a
+ * merge), its rooms, and for a merge the rooms `to` joined by it and what
+ * `from` was; and the R2 objects of the uploads it released (`from`'s
+ * unfinished avatars), which the caller deletes.
+ */
+export interface MovedIdentity {
+  name: string;
+  avatar?: string;
+  ext?: Record<string, unknown>;
+  rooms: string[];
+  roles: string[];
+  merged: boolean;
+  gained: string[];
+  fromName: string;
+  fromRoles: string[];
+  deletedUploads: string[];
+}
+
+/**
  * A committed record, in log order, ready to deliver as a notification to the
  * members of `rooms`: its room, and for a move both rooms (§3.4, §4.3.1).
  */

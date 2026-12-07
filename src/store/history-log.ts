@@ -13,7 +13,7 @@ import type { ChunkIndex, ChunkRef } from "../history/cold/chunks";
 import type { ChatRecord, HistoryQuery, QueuedRewrite, Rewrite } from "../history/records";
 import { type ChainStatePort, MAX_KEPT_GROUPS } from "../history/state";
 import { StoreError } from "../store-error";
-import { HISTORY_SCAN_BATCH, HISTORY_SCAN_PAGES, HISTORY_TARGET_SCAN, MAX_HISTORY_REWRITES, RETAINED_SCAN_CAP } from "./limits";
+import { HISTORY_SCAN_BATCH, HISTORY_SCAN_PAGES, HISTORY_TARGET_SCAN, MAX_HISTORY_REWRITE_BYTES, MAX_HISTORY_REWRITES, RETAINED_SCAN_CAP } from "./limits";
 import { META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_KEPT, META_HISTORY_LINK, META_HISTORY_OPS, META_HISTORY_OPS_SEQ, META_HISTORY_THROUGH, META_HISTORY_TIER } from "./meta";
 import { type MembershipRecord, type RawRecordRow, type RawRoomRow, type ReactionsRecord, clone, idString, integerColumn, numericBigInt, numericId, parseJson, positiveLimit, roomHistoryFloor, roomHistoryLogId, terminalOutputBytes, utf8Bytes } from "./rows";
 import type { MessageSnapshot, PendingHistory, RoomRecord, StoreHistoryQuery, StoreHistoryResult } from "./types";
@@ -417,11 +417,14 @@ export class HistoryModule {
   queueHistoryRewrites(sql: Sql, rewrites: readonly Rewrite[]): void {
     if (!this.core.config.tiered || !rewrites.length) return;
     const queued = this.queuedRewrites(sql);
-    if (queued.length + rewrites.length > MAX_HISTORY_REWRITES) throw new StoreError("retry_after", "Older history is still catching up with earlier changes");
+    const catchingUp = () => new StoreError("retry_after", "Older history is still catching up with earlier changes");
+    if (queued.length + rewrites.length > MAX_HISTORY_REWRITES) throw catchingUp();
     let seq = sql.metaNumber(META_HISTORY_OPS_SEQ);
     const added = rewrites.map((rewrite) => ({ seq: (seq += 1), rewrite }));
+    const json = JSON.stringify([...queued, ...added]);
+    if (utf8Bytes(json) > MAX_HISTORY_REWRITE_BYTES) throw catchingUp();
     sql.writeMeta(META_HISTORY_OPS_SEQ, String(seq));
-    sql.writeMeta(META_HISTORY_OPS, JSON.stringify([...queued, ...added]));
+    sql.writeMeta(META_HISTORY_OPS, json);
     this.loggedCache = seq;
     this.queueCache = clone([...queued, ...added]);
   }

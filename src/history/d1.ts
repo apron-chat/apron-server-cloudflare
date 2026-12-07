@@ -8,7 +8,7 @@
  * later cycle.
  */
 
-import { type ChatRecord, type HistoryQuery, type RecordRange, type Retention, type Rewrite, type TierStats, purgedRecord, renamedRecord, thresholdCount, toRange } from "./records";
+import { type ChatRecord, type HistoryQuery, type RecordRange, type MembershipDrops, type Retention, type Rewrite, type TierStats, purgedRecord, renamedRecord, thresholdCount, toRange } from "./records";
 import type { FloorContext, HistoryTier } from "./tier";
 
 /** Statements one D1 batch carries at most. */
@@ -178,7 +178,7 @@ export class D1HistoryTier implements HistoryTier {
 	/** /purge and /rename, each in one step: a few statements over the whole table. */
 	async rewrite(rewrite: Rewrite, found: (messageIds: readonly string[]) => Promise<void>): Promise<void> {
 		if (rewrite.into === null) await this.purge([rewrite.user], rewrite.messages ?? [], found);
-		else await this.rename(rewrite.user, rewrite.into);
+		else await this.rename(rewrite.user, rewrite.into, rewrite.drops ?? {});
 	}
 
 	/**
@@ -214,16 +214,24 @@ export class D1HistoryTier implements HistoryTier {
 		await this.run(statements);
 	}
 
-	/** /rename (Store.renameIdentity) of what is here: every record naming `from` names `to`. */
-	private async rename(from: string, to: string): Promise<void> {
+	/**
+	 * /rename and /merge-accounts of what is here (renamedRecord): every
+	 * record naming `from`, and the membership records naming `to` in the
+	 * rooms where a merge drops `to`'s entries (`drops.toIn`).
+	 */
+	private async rename(from: string, to: string, drops: MembershipDrops): Promise<void> {
 		await this.schema();
 		const listing = await this.db.prepare(
 			`SELECT room_id, log_id, kind, record_json FROM ${this.table} WHERE
 			   (kind = 'message' AND json_extract(record_json, '$.from.user_id') = ?1)
 			   OR (kind = 'reactions' AND EXISTS (SELECT 1 FROM json_each(record_json, '$.reactions') WHERE json_extract(value, '$.from.user_id') = ?1))
-			   OR (kind = 'membership' AND EXISTS (SELECT 1 FROM json_each(record_json, '$.members') WHERE json_extract(value, '$.user.user_id') = ?1))`,
-		).bind(from).all<Row>();
-		await this.run(listing.results.map((row) => this.rewriteRow(row, renamedRecord(row, from, to))));
+			   OR (kind = 'membership' AND EXISTS (SELECT 1 FROM json_each(record_json, '$.members') WHERE json_extract(value, '$.user.user_id') = ?1))
+			   OR (kind = 'membership' AND room_id IN (SELECT value FROM json_each(?3)) AND EXISTS (SELECT 1 FROM json_each(record_json, '$.members') WHERE json_extract(value, '$.user.user_id') = ?2))`,
+		).bind(from, to, JSON.stringify(drops.toIn ?? [])).all<Row>();
+		await this.run(listing.results.flatMap((row) => {
+			const json = renamedRecord(row, from, to, drops);
+			return json === row.record_json ? [] : [this.rewriteRow(row, json)];
+		}));
 	}
 
 	/** A record's new JSON in place, or its deletion. */

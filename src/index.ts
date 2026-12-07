@@ -31,7 +31,7 @@ import { isEmojiKey, MAX_EMOJI_NAME_CHARS } from "./content/emoji";
 import { liveInputLimit, liveResultEmbed, uploadResultEmbed } from "./content/embeds";
 import { MAX_USER_EXT_BYTES, clientUserExt, mergeExt, userExtFits, withoutRemoteExt } from "./content/user";
 import { EMPTY_MESSAGE, limitData } from "./store-error";
-import { ADMIN_USER_ID, externalUserId } from "./user-ids";
+import { ADMIN_USER_ID, BOT_ID_PREFIX, externalUserId, isBotId } from "./user-ids";
 import { looksLikeUploadToken, signUploadToken, verifyUploadToken } from "./upload-token";
 import { AUTH_SECRET_BYTES, base64UrlDecode, base64UrlEncode, sendWebPush, validP256PublicKey, type VapidKeys } from "./webpush";
 import {
@@ -184,6 +184,8 @@ import {
 } from "./oauth";
 import { pageHeaders, renderErrorPage, renderSignInPage, type NewAccountView, type SignInPageView } from "./sign-in-page";
 import { Deadline } from "./deadline";
+import { AccountAdmin, type AccountAdminHost, type AdminRequest } from "./admin/accounts";
+import { AUTH_RESET_KEY_PREFIX, BOT_KEY_PREFIX, BOT_TOKEN_KEY_PREFIX, BOT_TOKEN_PREFIX, CREDENTIAL_KEY_PATTERN, DEVICES_KEY_PREFIX, DEVICE_ID_PATTERN, DEVICE_TOKEN_KEY_PREFIX, DEVICE_TOKEN_PREFIX, INVITE_KEY_PREFIX, INVITE_TOKEN_KEY_PREFIX, INVITE_TOKEN_PREFIX, MAX_DEVICE_TOKENS, type TokenMoveReport, TokenStore, storedDevices, type StoredAuthReset, type StoredBot, type StoredBotToken, type StoredDeviceToken, type StoredDevices, type StoredInvitePointer, type StoredInviteToken, bytesToBase64Url, sha256Hex } from "./tokens";
 
 const OBJECT_NAME = "public-demo-v1";
 /** Characters of finished terminals' outputs the object keeps in memory (Store.finishLiveText, withOutputs): about 8 MB. */
@@ -717,10 +719,6 @@ const MAX_JOIN_USES = 50;
 /** The name of a user who signs up with an invite and asks for none: not "Guest", which names guests. */
 const JOIN_DEFAULT_NAME = MEMBER_NAME;
 const JOIN_INVITE_TTL_MS = 7 * 86_400_000;
-/** How long the one-time token `/invite-reset` mints may be used. */
-const RESET_TOKEN_TTL_MS = 7 * 86_400_000;
-/** Device tokens one user may hold at once, each under its own id. */
-const MAX_DEVICE_TOKENS = 5;
 /**
  * The default room's `description` as the server's (§3.1), where neither
  * `/server description` nor `SERVER_DESCRIPTION` sets one: trimmed, and left
@@ -921,9 +919,6 @@ function importNotice(report: ImportReport): string {
 	].filter(Boolean).join("\n");
 }
 
-/** The lease `/purge` and `/rename` hold (HistorySchedule): no import runs beside them. */
-type RewriteLease = HistoryLease<{ kind: "rewrite" }>;
-
 function historyArgs(words: readonly string[], usage: string): HistoryArgs {
 	const action = words[1];
 	if (action === "export" || action === "import") {
@@ -939,12 +934,6 @@ function historyArgs(words: readonly string[], usage: string): HistoryArgs {
 }
 /** Why a guest's post, reaction, join, leave, or room change is denied while guests only read. */
 const GUEST_READ_ONLY = "Guests can only read. Sign in or register to post or join rooms";
-/**
- * A registered user's bot is `bot_` plus the owner's `user_id`. Guests are
- * `guest_<n>` and registered users `<name>_<digits>` or `u_…`, never starting
- * `guest_` or `bot_`, so the prefix names bots alone.
- */
-const BOT_ID_PREFIX = "bot_";
 /** Features an admin can turn off and on with `/toggle`. */
 type ToggleFeature = "activity" | "uploads" | "presence" | "addmember" | "livetext";
 /**
@@ -1013,29 +1002,6 @@ interface ActAs {
 	replay?: boolean;
 }
 
-/** Bot tokens start with this, so `auth` tells them from passkey session tokens without a storage read. */
-const BOT_TOKEN_PREFIX = "apron_bot_";
-/** Key prefix for bot tokens in key-value storage, by the token's SHA-256 like sessions. */
-const BOT_TOKEN_KEY_PREFIX = "bot-token:";
-/** Key prefix for each bot's current token key, so a new `/invite-bot` revokes the last token. */
-const BOT_KEY_PREFIX = "bot:";
-/** Invite tokens (`/invite-token`): what they look like, their hashed keys, and each user's pointer to theirs. */
-const INVITE_TOKEN_PREFIX = "apron_invite_";
-const INVITE_TOKEN_KEY_PREFIX = "invite-token:";
-const INVITE_KEY_PREFIX = "invite:";
-/** Device tokens (`/invite-device`): what they look like, their hashed keys, and each user's pointer to theirs. */
-const DEVICE_TOKEN_PREFIX = "apron_device_";
-const DEVICE_TOKEN_KEY_PREFIX = "device-token:";
-const DEVICES_KEY_PREFIX = "devices:";
-/** A device id: 1 to 32 letters, digits, `_`, `.` or `-`, starting with a letter or digit. */
-const DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
-/** A credential's storage key, as a connection keeps it (ConnectionAttachment.credential): its prefix and a SHA-256. */
-const CREDENTIAL_KEY_PATTERN = /^(session|bot-token|invite-token|device-token):[0-9a-f]{64}$/;
-/**
- * Key prefix for the time of a user's last `/invite-reset`, which ends the
- * passkey sessions issued before sessions carried their user handle.
- */
-const AUTH_RESET_KEY_PREFIX = "auth-reset:";
 /** The protocol a bot's instructions point it at (`/invite-bot`). */
 const PROTOCOL_URL = "https://apron.chat/protocol";
 
@@ -1060,83 +1026,11 @@ interface StoredSession {
 }
 
 /**
- * A bot's bearer token (`/invite-bot`), stored under its SHA-256. Unlike a
- * passkey session it is bound to no origin, since bots are not browsers, and
- * does not expire: the owner's next `/invite-bot` replaces it.
- */
-interface StoredBotToken {
-	v: 1;
-	botId: string;
-	ownerId: string;
-}
-
-/** A bot's current token, by key, so the next invite can revoke it. */
-interface StoredBot {
-	v: 1;
-	tokenKey: string;
-}
-
-/**
- * An invite token (`/invite-token`), stored only as its SHA-256 under
- * INVITE_TOKEN_KEY_PREFIX: the registered user it signs in as. The user's
- * INVITE_KEY_PREFIX entry is a StoredInvitePointer back to it. One
- * `/invite-reset` mints has an `expiresMs`: it signs in once before then,
- * and the sign-in replaces it with the user's own token that does not
- * expire (handleInviteToken).
- */
-interface StoredInviteToken {
-	v: 1;
-	userId: string;
-	expiresMs?: number;
-}
-
-/**
- * A user's pointer to their invite token, so the next one revokes it. It
- * repeats a one-time token's `expiresMs`, so `/rename` moves the token
- * without reading it.
- */
-interface StoredInvitePointer extends StoredBot {
-	expiresMs?: number;
-}
-
-/**
- * A device token (`/invite-device`), stored only as its SHA-256 under
- * DEVICE_TOKEN_KEY_PREFIX: the registered user it signs in as, and the
- * device id it was minted under.
- */
-interface StoredDeviceToken {
-	v: 1;
-	userId: string;
-	device: string;
-	/** When it was minted; tokens minted before this was stored have none. */
-	createdMs?: number;
-	/** When it last signed in, updated at most once a UTC day; none if never. */
-	usedMs?: number;
-}
-
-/**
  * Since when every session carries its account's user handle (#60, deployed
  * 2026-10-30): a session without one is from before, so only an account from
  * before then may resume it, never one created later under a freed user_id.
  */
 const SESSION_HANDLES_SINCE = Date.parse("2026-10-31T00:00:00Z");
-
-/** A user's last `/invite-reset`, under AUTH_RESET_KEY_PREFIX. */
-interface StoredAuthReset {
-	v: 1;
-	resetMs: number;
-}
-
-/**
- * A user's device tokens, under DEVICES_KEY_PREFIX: each device id (as
- * `name`, its stored field) with its token's key, oldest first, so an id
- * again can revoke its token. A list, not an object keyed by id, so no id
- * can be `__proto__`.
- */
-interface StoredDevices {
-	v: 1;
-	devices: Array<{ name: string; tokenKey: string }>;
-}
 
 /**
  * The live sign-up invite (`/invite-code`), stored only under its token's SHA-256:
@@ -1305,12 +1199,6 @@ function randomId(prefix: string): string {
 	return `${prefix}_${crypto.randomUUID().replaceAll("-", "")}`;
 }
 
-function bytesToBase64Url(bytes: Uint8Array): string {
-	let binary = "";
-	for (const byte of bytes) binary += String.fromCharCode(byte);
-	return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-}
-
 /**
  * A page finish's answer, sealed under a key only its credential gives
  * (`StoredPageFinished`): the server never keeps the credential, so its
@@ -1343,11 +1231,6 @@ async function finishAnswerKey(credential: string, use: "encrypt" | "decrypt"): 
 
 function base64UrlBytes(text: string): Uint8Array<ArrayBuffer> {
 	return Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (character) => character.charCodeAt(0));
-}
-
-async function sha256Hex(token: string): Promise<string> {
-	const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
-	return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 /** Compares a presented token with a configured one through their digests, so the time taken says nothing of the secret. */
@@ -1427,12 +1310,6 @@ function parseAttackPause(raw: string): AttackPause | null {
 	}
 }
 
-/** A user's device tokens as stored (StoredDevices), dropping anything malformed. */
-function storedDevices(stored: StoredDevices | undefined): StoredDevices["devices"] {
-	if (stored?.v !== 1 || !Array.isArray(stored.devices)) return [];
-	return stored.devices.filter((device) => typeof device?.name === "string" && typeof device.tokenKey === "string");
-}
-
 /** Longest connection endpoint an attachment keeps. */
 const MAX_ENDPOINT_CHARS = 256;
 
@@ -1441,11 +1318,6 @@ function endpointOf(request: Request): string | undefined {
 	const url = new URL(request.url);
 	const endpoint = `${url.protocol === "http:" ? "ws:" : "wss:"}//${url.host}${url.pathname}`;
 	return endpoint.length <= MAX_ENDPOINT_CHARS ? endpoint : undefined;
-}
-
-/** Whether a `user_id` is an owner's bot's (`bot_<owner>`); a user may also be a bot by role (`isBot`). */
-function isBotId(userId: string | undefined): boolean {
-	return userId?.startsWith(BOT_ID_PREFIX) === true;
 }
 
 /** "Bot of <owner>", cut to the name limits by whole code points. */
@@ -3360,6 +3232,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private readonly deadlines = { maintenance: new Deadline(), uploads: new Deadline(), live: new Deadline(), presence: new Deadline(), remote: new Deadline() };
 	/** Extension `ext:remote` (src/remote/): shared rooms and their mirrors, on with REMOTE_SELF; undefined while off. */
 	private readonly remote: Federation | undefined;
+	/** Bot, invite and device tokens in key-value storage (src/tokens.ts). */
+	private readonly tokens: TokenStore;
+	/** The admin commands on whole accounts (src/admin/accounts.ts). */
+	private readonly accounts: AccountAdmin;
 	private alarmTail: Promise<void> = Promise.resolve();
 	private alarmFailures = 0;
 	private alarmKnown = false;
@@ -3486,6 +3362,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private readonly pendingWakes = new Set<PendingWake>();
 	/** Pushes claimed with an `unread` by this instance, so a sign-in can tell whether one came while it read (afterSignIn). */
 	private unreadClaims = 0;
+	/** Whether a key-value token move may be owed (settleTokenMovesLocked): unknown until read once after a wake. */
+	private tokenMovesOwed: boolean | undefined;
 	/**
 	 * Each user's pushes for changes of their unread count that are not a
 	 * message's (trigger `unread`, §4.9.2), waiting out
@@ -3541,6 +3419,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// The layout first: the Store is tiered exactly when the chain has tiers below it.
 		const layout = historyLayout(env, this.config.limits);
 		this.store = openStore(ctx, { ...asStoreConfig(this.config), tiered: layoutTiered(layout) });
+		this.tokens = new TokenStore({ storage: ctx.storage, meter: this.store.meter, lock: (fn) => this.withSessionLock(fn) });
+		this.accounts = new AccountAdmin(this.accountAdminHost());
 		// ext:remote hook: the feature exists only with REMOTE_SELF.
 		this.remote = this.config.remoteSelf ? new Federation(this.federationHost(this.config.remoteSelf)) : undefined;
 		this.history = buildHistoryChain({
@@ -6105,6 +5985,27 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
+	 * Finishes the key-value token moves a `/rename` or `/merge-accounts`
+	 * still owes (Store accounts.tokenMoves), in order, so every token
+	 * signs in as, and is revoked with, the account it belongs to now. The
+	 * caller holds the session lock: every token sign-in and every command
+	 * that revokes tokens runs this first, and a move finishes its own at
+	 * once. Owed moves are known on this object (tokenMovesOwed), so none
+	 * costs a read until one is made; `force` reads them anyway. Returns
+	 * what each move revoked, by `from`.
+	 */
+	private async settleTokenMovesLocked(force = false): Promise<Map<string, TokenMoveReport>> {
+		const reports = new Map<string, TokenMoveReport>();
+		if (!force && this.tokenMovesOwed === false) return reports;
+		for (const move of this.store.accounts.tokenMoves()) {
+			reports.set(move.from, await this.tokens.moveLocked(move.from, move.to, nowMs()));
+			this.store.accounts.tokenMoveDone(move);
+		}
+		this.tokenMovesOwed = false;
+		return reports;
+	}
+
+	/**
 	 * Signs a bot in with the token its owner got from `/invite-bot`, through
 	 * the `token` scheme (§3.2). Bots are not browsers, so unlike a passkey
 	 * session the token is taken from any origin, or none.
@@ -6113,6 +6014,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return this.withSessionLock(async () => {
 			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
+			await this.settleTokenMovesLocked();
 			const key = BOT_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredBotToken>(key));
 			const invalid = { name: "denied", message: "Bot token is not valid; its owner can get a new one with /invite-bot" } satisfies ProtocolError;
@@ -6132,6 +6034,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return this.withSessionLock(async () => {
 			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
+			await this.settleTokenMovesLocked();
 			const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredInviteToken>(key));
 			const invalid = { name: "denied", message: "This invite token is not valid; ask an admin for a new one" } satisfies ProtocolError;
@@ -6201,6 +6104,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return this.withSessionLock(async () => {
 			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
+			await this.settleTokenMovesLocked();
 			const key = DEVICE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredDeviceToken>(key));
 			const invalid = { name: "denied", message: "This device token is not valid; get a new one with /invite-device add on a signed-in device" } satisfies ProtocolError;
@@ -6211,7 +6115,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const now = nowMs();
 			const last = stored.usedMs ?? stored.createdMs;
 			if (last !== undefined && now - last > this.config.limits.idleAccountSeconds * 1_000) {
-				await this.forgetDeviceToken(stored.userId, key);
+				await this.tokens.forgetDevice(stored.userId, key);
 				throw { name: "denied", message: "This device token expired after going unused; get a new one with /invite-device add on a signed-in device" } satisfies ProtocolError;
 			}
 			const identity = this.store.accounts.get(stored.userId);
@@ -10835,7 +10739,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				return userIdArg(requiredArg(words[1], usage));
 			},
 			audit: (userId) => ({ target: userId }),
-			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.inviteReset(cap, socket, attachment, request, roomId, userId),
+			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.accounts.inviteReset(cap, runtime.adminRequest(socket, attachment, request, roomId), userId),
 		}),
 		adminCommand({
 			name: "invite-token", usageErrors: "reply",
@@ -10846,7 +10750,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				return issuableUserId(stripMention(requiredArg(words[1], usage)));
 			},
 			audit: (userId) => ({ target: userId }),
-			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.inviteToken(cap, socket, attachment, request, roomId, userId),
+			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.accounts.inviteToken(cap, runtime.adminRequest(socket, attachment, request, roomId), userId),
 		}),
 		adminCommand({
 			name: "kick", usageErrors: "reply",
@@ -10868,6 +10772,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 			parse: ({ words, usage }) => loginsArgs(words, usage, true),
 			run: ({ runtime, socket, attachment, request, roomId }, args) => runtime.loginsCommand(socket, attachment, request, roomId, args),
 		}),
+		adminCommand({
+			name: "merge-accounts", usageErrors: "reply",
+			forms: [{ hint: "@from @to", description: "Merge a registered user's account, bot, sign-ins and everything they posted into another's, which keeps its own name and roles" }],
+			parse: ({ words, usage }) => {
+				arity(words, 2, usage);
+				return { from: requiredUserId(words[1], usage), to: requiredUserId(words[2], usage) };
+			},
+			audit: ({ from, to }) => ({ target: `${from} -> ${to}` }),
+			run: ({ cap, runtime, socket, attachment, request, roomId }, { from, to }) => runtime.underHistoryLease({ kind: "rewrite" }, (lease) => runtime.accounts.merge(cap, lease, runtime.adminRequest(socket, attachment, request, roomId), from, to)),
+		}),
 		ownerCommand({
 			// Deprecated for /logins, which it runs, saying so; offered to no one, so /help and the command list leave it out.
 			name: "passkeys", usageErrors: "reply",
@@ -10887,7 +10801,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				return userIdArg(requiredArg(words[1], usage));
 			},
 			audit: (userId) => ({ target: userId }),
-			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.underHistoryLease({ kind: "rewrite" }, (lease) => runtime.purge(cap, lease, socket, attachment, request, roomId, userId)),
+			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.underHistoryLease({ kind: "rewrite" }, (lease) => runtime.accounts.purge(cap, lease, runtime.adminRequest(socket, attachment, request, roomId), userId)),
 		}),
 		adminCommand({
 			name: "remote", usageErrors: "reply",
@@ -10913,7 +10827,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				return { from, to: issuableUserId(stripMention(words[2])) };
 			},
 			audit: ({ from, to }) => ({ target: `${from} -> ${to}` }),
-			run: ({ cap, runtime, socket, request, roomId }, { from, to }) => runtime.underHistoryLease({ kind: "rewrite" }, (lease) => runtime.rename(cap, lease, socket, request, roomId, from, to)),
+			run: ({ cap, runtime, socket, attachment, request, roomId }, { from, to }) => runtime.underHistoryLease({ kind: "rewrite" }, (lease) => runtime.accounts.rename(cap, lease, runtime.adminRequest(socket, attachment, request, roomId), from, to)),
 		}),
 		adminCommand({
 			name: "role", usageErrors: "reply",
@@ -11804,78 +11718,81 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.sendServer(socket, state, this.serverAnnouncement(state.origin ?? null, state.endpoint, joined), joined);
 	}
 
+	/** An admin command's sender, for AccountAdmin. */
+	private adminRequest(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string): AdminRequest {
+		return { socket, request, roomId, userId: attachment.userId!, ipKey: attachment.ipKey, ...(attachment.endpoint !== undefined ? { endpoint: attachment.endpoint } : {}) };
+	}
+
+	/** What AccountAdmin reaches of this object. */
+	private accountAdminHost(): AccountAdminHost {
+		return {
+			store: this.store,
+			tokens: this.tokens,
+			withSessionLock: (fn) => this.withSessionLock(fn),
+			runMutation: (fn) => this.runMutation(fn),
+			broadcastRecord: (record) => this.broadcastRecord(record),
+			reply: (socket, request, result) => this.reply(socket as WebSocketConnection, request, result),
+			notice: (socket, roomId, text) => this.sendNotice(socket as WebSocketConnection, roomId, text),
+			tokenLink: (socket, token, lead, fallback, code) => this.tokenLink(socket as WebSocketConnection, token, lead, fallback, code),
+			endpointOf: (socket) => connectionAttachment(socket as WebSocketConnection)?.endpoint,
+			connected: (userId) => this.connectionsOf(userId).length > 0,
+			closeConnectionsOf: (userId, reason) => {
+				for (const peer of this.connectionsOf(userId)) {
+					const state = connectionAttachment(peer);
+					if (state) this.closePolicy(peer, state, 1008, reason);
+				}
+			},
+			liveRoomsOf: (userId) => this.liveRoomsOf(userId),
+			removeIfEmpty: (roomId) => this.removeIfEmpty(roomId),
+			deleteMedia: (keys) => this.deleteMedia(keys),
+			historySoon: () => { if (this.history) this.historySoon(); },
+			endLiveOf: (userIds) => this.endLiveOf(userIds),
+			announceRemoved: (userId) => this.announceRemoved(userId),
+			announceUser: (user, rooms, old) => this.announceUser(null, user, rooms, old),
+			moveUserState: (from, to) => this.moveUserState(from, to),
+			socketsOf: (userId) => this.connectionsOf(userId),
+			closeSockets: (sockets, reason) => {
+				for (const peer of sockets as WebSocketConnection[]) {
+					const state = connectionAttachment(peer);
+					if (state) this.closePolicy(peer, state, 1008, reason);
+				}
+			},
+			gainRooms: (userId, gained, rooms) => this.gainRooms(userId, gained, rooms),
+			settleTokenMovesLocked: (force) => this.settleTokenMovesLocked(force),
+			fixedUserId: (userId) => isRemoteForm(userId) || this.remote?.linkServer(userId) !== undefined,
+		};
+	}
+
 	/**
-	 * `/purge <user_id>`: disconnects a user and their bot, then deletes them
-	 * and everything they posted, reacted, or uploaded (Store.purgeUsers),
-	 * with no new records: a `user` notification with `new: {}` tells every
-	 * other connection to forget them and their records (§3.3.3).
-	 * They may register a new passkey. The sender gets a `~private` notice
-	 * before the result (§1).
+	 * Rooms `/merge-accounts` made `userId` a member of, taking over the
+	 * merged account's memberships: no membership record is logged (the
+	 * merged account's join, rewritten, is theirs), and those in the room are
+	 * told by the merge's `user` `old`. Their connections now list `rooms`,
+	 * and get each room as a join gives it (§4.2.3); a bot with none, at its
+	 * webhooks.
 	 */
-	/** `lease`: an import must not run meanwhile (its later writes would put back what this removes). */
-	private async purge(cap: AdminCapability, _lease: RewriteLease, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, userId: UserIdArg): Promise<void> {
-		assertAdmin(cap);
-		if (userId === attachment.userId) throw { name: "denied", message: "You can't purge yourself" } satisfies ProtocolError;
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user can't be purged" } satisfies ProtocolError;
-		const userIds = isBotId(userId) ? [userId] : [userId, BOT_ID_PREFIX + userId];
-		const present = (id: string) => this.store.accounts.exists(id) || this.connectionsOf(id).length > 0;
-		// Purged before: nothing is logged under it since, so this only tells
-		// every connection again, as a client that missed it may need.
-		if (!present(userId) && this.store.accounts.removed(userId)) {
-			const removed = userIds.filter((id) => !present(id) && this.store.accounts.removed(id));
-			for (const id of removed) this.announceRemoved(id);
-			this.sendNotice(socket, roomId, `Purged \`${userId}\` already: told every connection again.`);
-			this.reply(socket, request, {});
-			return;
+	private gainRooms(userId: string, gained: readonly string[], rooms: readonly string[]): void {
+		this.setRooms(userId, rooms);
+		if (!gained.length) return;
+		const now = nowMs();
+		const totals = new Map<string, number>();
+		const before = this.membersOf(gained, totals);
+		const peer = this.connectionsOf(userId)[0];
+		const state = peer ? connectionAttachment(peer) : null;
+		let joiner = state ? this.complete(state) : null;
+		const hooked = !joiner && !!this.store.webhooks?.of(userId).length;
+		if (hooked) {
+			const stored = this.store.accounts.get(userId);
+			if (stored) joiner = { user_id: userId, name: stored.name, roles: stored.roles, ...(stored.ext ? { ext: stored.ext } : {}) };
 		}
-		// The idle prune retired it, keeping what it left: that goes now, and the
-		// removal is announced as for any purge.
-		const known = (id: string) => present(id) || this.store.accounts.purged(id);
-		const retiredOnly = !present(userId);
-		if (!known(userId)) {
-			throw { name: "invalid_params", message: `${userId} is not a user here`.slice(0, 200) } satisfies ProtocolError;
+		if (!joiner) return;
+		for (const roomId of gained) {
+			const room = this.store.rooms.get(roomId, now);
+			if (!room) continue;
+			const update = this.joinedUpdate(room, before.get(roomId), joiner, totals.get(roomId));
+			if (hooked) this.webhookRoomChange(userId, update);
+			else this.sendToUser(userId, update);
 		}
-		// The rooms each is in, stored or on their connections, read before
-		// those close: a thread the purge leaves nobody in is removed after it.
-		const roomsOf = new Map<string, Set<string>>();
-		for (const id of userIds) roomsOf.set(id, new Set([...(this.liveRoomsOf(id) ?? []), ...(this.store.accounts.get(id)?.rooms ?? [])]));
-		const rooms = new Set([...roomsOf.values()].flatMap((ids) => [...ids]));
-		// Those of them that exist or were retired (a user may have no bot): only they are announced gone.
-		const existing = userIds.filter(known);
-		for (const id of userIds) {
-			for (const peer of this.connectionsOf(id)) {
-				const state = connectionAttachment(peer);
-				if (state) this.closePolicy(peer, state, 1008, "Removed by an admin");
-			}
-		}
-		let purged = { messages: 0, reactions: 0, deletedUploads: [] as string[] };
-		await this.runMutation(async () => {
-			// A retired id is checked again where nothing interleaves: the daily
-			// sweep may have freed it meanwhile, and a new account taken it.
-			if (retiredOnly && (this.store.accounts.exists(userId) || !this.store.accounts.purged(userId))) {
-				throw { name: "invalid_params", message: `${userId} is not a user here`.slice(0, 200) } satisfies ProtocolError;
-			}
-			purged = this.store.accounts.purge({ userIds, now: nowMs() });
-		});
-		for (const id of existing) this.announceRemoved(id);
-		for (const roomId of rooms) this.removeIfEmpty(roomId);
-		this.deleteMedia(purged.deletedUploads);
-		// The tiers below purge what they hold on the next alarm, in a second.
-		if (this.history) this.historySoon();
-		// A text left open by a failure here ends at its time limit, publishing nothing.
-		await this.endLiveOf(userIds).catch(() => undefined);
-		await this.forgetTokens(userIds);
-		// A sign-in that read the identity before the purge and finished after
-		// the closes above would stay connected as a deleted user: close again.
-		for (const id of userIds) {
-			for (const peer of this.connectionsOf(id)) {
-				const state = connectionAttachment(peer);
-				if (state) this.closePolicy(peer, state, 1008, "Removed by an admin");
-			}
-		}
-		const uploads = purged.deletedUploads.length;
-		this.sendNotice(socket, roomId, `Purged \`${userId}\`: ${purged.messages} message${purged.messages === 1 ? "" : "s"}, ${purged.reactions} reaction set${purged.reactions === 1 ? "" : "s"}, ${uploads} upload${uploads === 1 ? "" : "s"}.`);
-		this.reply(socket, request, {});
 	}
 
 	/**
@@ -11921,7 +11838,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				this.idlePruneAt = now;
 				this.maintenanceSoon(now);
 			}
-			if (result.pruned.length) await this.forgetTokens(result.pruned, "maintenance");
+			if (result.pruned.length) await this.tokens.forget(result.pruned, "maintenance");
 		} catch { /* retried in an hour; tokens are revoked again before an id is freed */ }
 		const day = utcDay(now);
 		if (this.upkeepDay === day) return;
@@ -11930,7 +11847,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const due = this.store.accounts.dueRetiredIds(now);
 			if (due.length) {
 				// Revoke first: a failure leaves the ids retired, retried next time.
-				await this.forgetTokens([...due, ...due.filter((userId) => !isBotId(userId)).map((userId) => BOT_ID_PREFIX + userId)], "maintenance");
+				await this.tokens.forget([...due, ...due.filter((userId) => !isBotId(userId)).map((userId) => BOT_ID_PREFIX + userId)], "maintenance");
 				this.store.accounts.freeRetiredIds(due, now);
 			}
 			if (due.length >= RETIRED_SWEEP_BATCH) {
@@ -11992,137 +11909,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 	}
 
-	/** Deletes one device token and its entry in its user's list (an expired one); never throws. */
-	private async forgetDeviceToken(userId: string, tokenKey: string): Promise<void> {
-		try {
-			await this.store.meter.foreground({ reads: 1, writes: 2 }, async () => {
-				await this.ctx.storage.delete(tokenKey);
-				const devices = storedDevices(await this.ctx.storage.get<StoredDevices>(DEVICES_KEY_PREFIX + userId));
-				const kept = devices.filter((device) => device.tokenKey !== tokenKey);
-				if (kept.length === devices.length) return;
-				if (kept.length) await this.ctx.storage.put<StoredDevices>(DEVICES_KEY_PREFIX + userId, { v: 1, devices: kept });
-				else await this.ctx.storage.delete(DEVICES_KEY_PREFIX + userId);
-			});
-		} catch { /* the token is refused all the same */ }
-	}
-
-	/** Revokes bot, invite and device tokens, so purged users cannot sign in again; upkeep charges it as maintenance. */
-	private async forgetTokens(userIds: readonly string[], kind: "foreground" | "maintenance" = "foreground"): Promise<void> {
-		if (!userIds.length) return;
-		await this.withSessionLock(() => this.store.meter[kind]({ reads: 3 * userIds.length, writes: (5 + MAX_DEVICE_TOKENS) * userIds.length }, async () => {
-			for (const userId of userIds) {
-				for (const pointer of [BOT_KEY_PREFIX + userId, INVITE_KEY_PREFIX + userId]) {
-					const stored = await this.ctx.storage.get<StoredBot>(pointer);
-					if (stored?.v !== 1 || typeof stored.tokenKey !== "string") continue;
-					await this.ctx.storage.delete(stored.tokenKey);
-					await this.ctx.storage.delete(pointer);
-				}
-				const devices = storedDevices(await this.ctx.storage.get<StoredDevices>(DEVICES_KEY_PREFIX + userId));
-				if (!devices.length) continue;
-				await this.ctx.storage.delete(devices.map((device) => device.tokenKey));
-				await this.ctx.storage.delete(DEVICES_KEY_PREFIX + userId);
-			}
-		}));
-	}
-
-	/**
-	 * `/invite-token <user_id>` (a leading `@` is allowed): creates a
-	 * registered user with no passkey (Store.createInvitedIdentity), who signs
-	 * in with the bearer token the sender gets in a `~private` notice before
-	 * the result (§1), as is and in a link that any Apron app opens (Appendix
-	 * A.4). A taken `user_id` is `invalid_params`. The token does not expire;
-	 * `/purge` revokes it, and `/rename` moves it.
-	 */
-	private async inviteToken(cap: AdminCapability, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, userId: IssuableUserId): Promise<void> {
-		assertAdmin(cap);
-		await this.runMutation(async () => {
-			const created = this.store.accounts.createInvited({ userId, name: userId, now: nowMs(), ipKey: attachment.ipKey });
-			// The new user's logged join of `general` goes to its members (§4.2.2).
-			for (const record of created.broadcasts) this.broadcastRecord(record);
-		});
-		const token = INVITE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-		const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
-		await this.withSessionLock(() => this.store.meter.foreground({ writes: 2 }, async () => {
-			await this.ctx.storage.put<StoredInviteToken>(key, { v: 1, userId });
-			await this.ctx.storage.put<StoredBot>(INVITE_KEY_PREFIX + userId, { v: 1, tokenKey: key });
-		}));
-		this.sendNotice(socket, roomId, [
-			`Created \`${userId}\`, who signs in with this token. It does not expire, and anyone who has it signs in as \`${userId}\`, so hand it over privately. \`/purge ${userId}\` removes them and the token.`,
-			"```\n" + token + "\n```",
-			...this.tokenLink(socket, token, "Or send them this link, which signs them in with any Apron app", attachment.endpoint, true),
-			`To sign in, authenticate with the token scheme: \`{"method": "auth", "params": {"scheme": "token", "token": "${token}"}}\``,
-		].join("\n\n"));
-		this.reply(socket, request, {});
-	}
-
-	/**
-	 * `/invite-reset <user_id>` (a leading `@` is allowed): takes away every
-	 * way a registered user signs in (their passkeys and external sign-ins,
-	 * the sessions those made, device tokens and invite token), closes
-	 * their connections, deletes
-	 * their push registrations, and mints them a new invite token, which the
-	 * sender gets in a `~private` notice before the result (§1): first in a
-	 * link that any Apron app opens (Appendix A.4), in code so it is copied
-	 * rather than opened, then on its own. The token signs in once within
-	 * RESET_TOKEN_TTL_MS, and gives the user their own token that does not
-	 * expire (handleInviteToken). Their account, posts and bot stay. Not the
-	 * sender, `admin`, or a bot; an unknown user is `invalid_params`.
-	 */
-	private async inviteReset(cap: AdminCapability, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, userId: UserIdArg): Promise<void> {
-		assertAdmin(cap);
-		if (userId === attachment.userId) throw { name: "denied", message: "You can't /invite-reset yourself" } satisfies ProtocolError;
-		if (userId === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only" } satisfies ProtocolError;
-		if (isBotId(userId)) throw { name: "denied", message: "Bots must sign in with their token (their owner replaces it by running /invite-bot again)" } satisfies ProtocolError;
-		if (!this.store.accounts.exists(userId)) throw { name: "invalid_params", message: `${userId} is not a user here`.slice(0, 200) } satisfies ProtocolError;
-		const token = INVITE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-		const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
-		const expiresMs = nowMs() + RESET_TOKEN_TTL_MS;
-		let signIns = 0;
-		try {
-			await this.withSessionLock(async () => {
-				// A `/rename` or `/purge` may have run since the command began.
-				if (!this.store.accounts.exists(userId)) throw { name: "denied", message: "That account changed; try again" } satisfies ProtocolError;
-				const now = nowMs();
-				// The tokens first: a failure after them leaves no way in but the
-				// sign-ins, which the admin's next try removes.
-				await this.store.meter.foreground({ reads: 2, writes: MAX_DEVICE_TOKENS + 5 }, async () => {
-					const invite = await this.ctx.storage.get<StoredBot>(INVITE_KEY_PREFIX + userId);
-					const devices = storedDevices(await this.ctx.storage.get<StoredDevices>(DEVICES_KEY_PREFIX + userId));
-					const revoked = [...(invite?.v === 1 && typeof invite.tokenKey === "string" ? [invite.tokenKey] : []), ...devices.map((device) => device.tokenKey)];
-					if (revoked.length) await this.ctx.storage.delete(revoked);
-					if (devices.length) await this.ctx.storage.delete(DEVICES_KEY_PREFIX + userId);
-					// Ends the sessions from before sessions carried their user handle (handleTokenResume).
-					await this.ctx.storage.put<StoredAuthReset>(AUTH_RESET_KEY_PREFIX + userId, { v: 1, resetMs: now });
-					await this.ctx.storage.put<StoredInviteToken>(key, { v: 1, userId, expiresMs });
-					await this.ctx.storage.put<StoredInvitePointer>(INVITE_KEY_PREFIX + userId, { v: 1, tokenKey: key, expiresMs });
-				});
-				// Clearing the user handle ends the sessions issued under it.
-				signIns = this.store.credentials.resetAuth({ userId, now });
-			});
-		} finally {
-			// Whatever got done, nothing signed in before stays connected.
-			for (const peer of this.connectionsOf(userId)) {
-				const state = connectionAttachment(peer);
-				if (state) this.closePolicy(peer, state, 1008, "Signed out by an admin");
-			}
-		}
-		this.store.push?.clearSubscriptions(userId, nowMs());
-		// The link in code, not a live link: it is for sending on, and opening it
-		// here would sign the admin's own app in as them.
-		const endpoint = connectionAttachment(socket)?.endpoint ?? attachment.endpoint;
-		const removed = `Signed \`${userId}\` out everywhere and removed ${signIns} sign-in${signIns === 1 ? "" : "s"} and every token they had.`;
-		const once = `It works once, until ${new Date(expiresMs).toISOString().slice(0, 16).replace("T", " ")} UTC, and whoever uses it first signs in as \`${userId}\`, so hand it over privately. Signing in with it gives them their own token to sign in again with, and they can add another way to sign in once they're in.`;
-		this.sendNotice(socket, roomId, [
-			endpoint
-				? `${removed} Send them this link, which signs them in with any Apron app, or the token after it if they'd rather paste it in. ${once}`
-				: `${removed} Send them this token, which signs in as them. ${once}`,
-			...endpoint ? ["`" + apronLink(endpoint, { token }) + "`"] : [],
-			"```\n" + token + "\n```",
-			`To sign in, authenticate with the token scheme: \`{"method": "auth", "params": {"scheme": "token", "token": "${token}"}}\``,
-		].join("\n\n"));
-		this.reply(socket, request, {});
-	}
-
 	/**
 	 * `lead` and a link that brings `token` to any Apron app (Appendix A.4),
 	 * for the WebSocket URL this connection reached, as one line of a notice;
@@ -12135,38 +11921,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!endpoint) return [];
 		const link = apronLink(endpoint, { token });
 		return [code ? `${lead}: \`${link}\`` : `${lead}: <${link}>`];
-	}
-
-	/** After `/rename`, points the user's invite token, if any, at the new `user_id`. */
-	private async moveInviteToken(from: string, to: string): Promise<void> {
-		await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: 3 }, async () => {
-			const pointer = await this.ctx.storage.get<StoredInvitePointer>(INVITE_KEY_PREFIX + from);
-			if (pointer?.v !== 1 || typeof pointer.tokenKey !== "string") return;
-			// An expired one-time token is dropped, not moved, since its sign-in
-			// may have dropped it already.
-			if (typeof pointer.expiresMs === "number" && !(pointer.expiresMs > nowMs())) {
-				await this.ctx.storage.delete([pointer.tokenKey, INVITE_KEY_PREFIX + from]);
-				return;
-			}
-			// A one-time token keeps its expiry, which the pointer repeats.
-			await this.ctx.storage.put<StoredInviteToken>(pointer.tokenKey, { v: 1, userId: to, ...(typeof pointer.expiresMs === "number" ? { expiresMs: pointer.expiresMs } : {}) });
-			await this.ctx.storage.put<StoredBot>(INVITE_KEY_PREFIX + to, pointer);
-			await this.ctx.storage.delete(INVITE_KEY_PREFIX + from);
-		}));
-	}
-
-	/** After `/rename`, points the user's device tokens, if any, at the new `user_id`. */
-	private async moveDeviceTokens(from: string, to: string): Promise<void> {
-		await this.withSessionLock(() => this.store.meter.foreground({ reads: 1 + MAX_DEVICE_TOKENS, writes: MAX_DEVICE_TOKENS + 2 }, async () => {
-			const pointer = await this.ctx.storage.get<StoredDevices>(DEVICES_KEY_PREFIX + from);
-			const devices = storedDevices(pointer);
-			if (!devices.length) return;
-			// Each token keeps when it was minted and last used.
-			const tokens = await this.ctx.storage.get<StoredDeviceToken>(devices.map((device) => device.tokenKey));
-			await this.ctx.storage.put(Object.fromEntries(devices.map((device) => [device.tokenKey, { ...tokens.get(device.tokenKey), v: 1, userId: to, device: device.name } satisfies StoredDeviceToken])));
-			await this.ctx.storage.put<StoredDevices>(DEVICES_KEY_PREFIX + to, { v: 1, devices });
-			await this.ctx.storage.delete(DEVICES_KEY_PREFIX + from);
-		}));
 	}
 
 	/**
@@ -12910,7 +12664,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (Array.isArray(listed) && listed.length) await this.ctx.storage.delete(listed);
 			await this.ctx.storage.delete(LINK_TOKENS_KEY_PREFIX + linkId);
 		}));
-		await this.forgetTokens([linkId]);
+		await this.tokens.forget([linkId]);
 	}
 
 	/** `/remote` (admins; extension `ext:remote`): its forms, Federation's. */
@@ -12948,48 +12702,24 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (state) this.closePolicy(peer, state, 1008, "Signed out after a week without signing in or posting");
 		}
 		for (const roomId of this.store.accounts.get(userId)?.rooms ?? []) await this.removeMember({ ipKey: BOT_SWEEP_KEY }, roomId, userId);
-		await this.forgetTokens([userId]);
+		// A token a move still owes this bot is revoked with its own.
+		await this.withSessionLock(() => this.settleTokenMovesLocked());
+		await this.tokens.forget([userId]);
 		this.store.accounts.markBotSignedOut(userId);
 		console.log(JSON.stringify({ event: "idle_bot_signed_out", user_id: userId }));
 	}
 
 	/**
-	 * `/rename <old_user_id> <new_user_id>`: gives a registered user a new
-	 * `user_id` (Store.renameIdentity), retiring the old one. The user's
-	 * connections become the new identity and get `user` `you`, and those who
-	 * share a room with the user get `user` `new` with `old` (protocol §3.3).
-	 * Their messages, reactions and membership changes are rewritten to the
-	 * new `user_id` without notifications, for clients that load history
-	 * again. Sessions and the user's bot keep the old `user_id`: a session for
-	 * it is `denied`, and the passkey signs in as the new one.
-	 */
-	private async rename(cap: AdminCapability, _lease: RewriteLease, socket: WebSocketConnection, request: RequestFrame, roomId: string, from: UserIdArg, to: IssuableUserId): Promise<void> {
-		assertAdmin(cap);
-		// A remote user's user_id is its server's user's, and a link's its binding's key (ext:remote).
-		if (isRemoteForm(from) || this.remote?.linkServer(from) !== undefined) throw { name: "denied", message: "Links and remote users have a fixed user_id" } satisfies ProtocolError;
-		const renamed = this.store.accounts.rename({ from, to, now: nowMs() });
-		// Before any await: from the commit on, nothing on this object acts as the retired user_id.
-		this.moveUserState(from, to);
-		if (this.history) this.historySoon();
-		await this.moveInviteToken(from, to);
-		await this.moveDeviceTokens(from, to);
-		// Clients keep nothing yet for the new `user_id`, so the object carries
-		// every profile field (§3.3), not only the one that changed.
-		const identity = { user_id: to, ...(renamed.name ? { name: renamed.name } : {}), ...(renamed.avatar ? { avatar: renamed.avatar } : {}), roles: renamed.roles, ...(renamed.ext ? { ext: renamed.ext } : {}) };
-		const old = { user_id: from, ...(renamed.name ? { name: renamed.name } : {}) };
-		this.announceUser(null, identity, this.liveRoomsOf(to) ?? renamed.rooms, old);
-		this.sendNotice(socket, roomId, `Renamed \`${from}\` to \`${to}\`.`);
-		this.reply(socket, request, {});
-	}
-
-	/**
 	 * Moves everything this object keeps for a user under their `user_id`
-	 * to their new one (`/rename`): the one place a user's state on this
-	 * object is re-keyed, so a rename leaves none of it behind under the
-	 * retired id. That is their connections' identity; their status (when it
-	 * was announced, a departure being waited out, and changes others are
-	 * owed of it); the wakes waiting to push to them; and the per-user rate
-	 * limits and bot activity, so a rename resets neither.
+	 * to another (`/rename`, `/merge-accounts`): the one place a user's state
+	 * on this object is re-keyed, so neither leaves any of it behind under
+	 * the retired id. That is their connections' identity; their status (when
+	 * it was announced, a departure being waited out, and changes others are
+	 * owed of it); typing; the wakes waiting to push to them; and the per-user
+	 * rate limits and bot activity, so neither resets them. Where `to` has
+	 * state of its own (a merge) the two combine: the later time, the union of
+	 * events, and `to`'s status, which its own connections decide. For a
+	 * rename, `to` has none, and everything simply moves.
 	 */
 	private moveUserState(from: string, to: string): void {
 		for (const peer of this.connectionsOf(from)) {
@@ -12998,19 +12728,25 @@ export class ApronDemoServer extends DurableObject<Env> {
 			state.userId = to;
 			writeAttachment(peer, state);
 		}
+		const toConnected = this.connectionsOf(to).length > 0;
 		const announced = this.announcedAt.get(from);
 		this.announcedAt.delete(from);
-		if (announced !== undefined) this.noteAnnounced(to, announced);
-		if (this.departed.delete(from)) this.departed.add(to);
+		if (announced !== undefined && !((this.announcedAt.get(to) ?? -Infinity) >= announced)) this.noteAnnounced(to, announced);
+		// A departure is `to`'s only while it has no connection of its own.
+		if (this.departed.delete(from) && !toConnected) this.departed.add(to);
 		for (const [key, until] of [...this.typingUntil]) {
 			if (!key.startsWith(typingKey(from, ""))) continue;
 			this.typingUntil.delete(key);
-			this.typingUntil.set(typingKey(to, key.slice(typingKey(from, "").length)), until);
+			const moved = typingKey(to, key.slice(typingKey(from, "").length));
+			this.typingUntil.set(moved, Math.max(until, this.typingUntil.get(moved) ?? 0));
 		}
 		for (const ws of this.ctx.getWebSockets()) {
 			const state = connectionAttachment(ws as WebSocketConnection);
 			if (!state?.owed?.some(([id]) => id === from)) continue;
-			state.owed = state.owed.map((entry) => entry[0] === from ? [to, ...entry.slice(1)] as OwedStatus : entry);
+			// A change owed of `from` becomes `to`'s, unless one of `to`'s is owed already or `to` is
+			// connected, whose current status the announcement of the change carries (announceUser).
+			const keep = !toConnected && !state.owed.some(([id]) => id === to);
+			state.owed = state.owed.flatMap((entry) => entry[0] !== from ? [entry] : keep ? [[to, ...entry.slice(1)] as OwedStatus] : []);
 			writeAttachment(ws as WebSocketConnection, state);
 		}
 		for (const wake of this.pendingWakes) {
@@ -13019,12 +12755,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 			wake.reasons.delete(from);
 			wake.reasons.set(to, (wake.reasons.get(to) ?? 0) | reasons);
 		}
+		// An `unread` push waiting for `from` is skipped (servers MAY skip them): its registrations moved or went.
+		const unread = this.unreadPushes.get(from);
+		if (unread) {
+			clearTimeout(unread.timer);
+			this.unreadPushes.delete(from);
+		}
 		this.statusChanges.move(from, to);
 		this.pushRegisters.move(from, to);
 		const active = this.botActiveAt.get(from);
 		if (active !== undefined) {
 			this.botActiveAt.delete(from);
-			this.botActiveAt.set(to, active);
+			this.botActiveAt.set(to, Math.max(active, this.botActiveAt.get(to) ?? 0));
 		}
 	}
 
@@ -13227,7 +12969,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const key = DEVICE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 		const pointerKey = DEVICES_KEY_PREFIX + userId;
 		const now = nowMs();
-		const { id, previous } = await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: 3 }, async () => {
+		const { id, previous } = await this.withSessionLock(async () => { await this.settleTokenMovesLocked(); return this.store.meter.foreground({ reads: 1, writes: 3 }, async () => {
 			// A `/rename` or `/purge` of the user may have run since this command
 			// began; a token for the old `user_id` would never sign in, and the
 			// connections it replaces would not be found under it.
@@ -13247,7 +12989,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			await this.ctx.storage.put<StoredDeviceToken>(key, { v: 1, userId, device: id, createdMs: now });
 			await this.ctx.storage.put<StoredDevices>(pointerKey, { v: 1, devices: [...devices.filter((device) => device !== previous), { name: id, tokenKey: key }] });
 			return { id, previous: previous?.tokenKey };
-		}));
+		}); });
 		const replaced = previous !== undefined;
 		// The asking connection stays open even if it signed in with the old
 		// token: it is where the new one goes, so it now counts as signed in
