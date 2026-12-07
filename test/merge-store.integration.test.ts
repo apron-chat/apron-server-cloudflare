@@ -149,6 +149,21 @@ it('refuses a merge of different kinds of account, past a cap, into itself, or i
 	});
 });
 
+it('refuses to move a link or a remote user, with ext:remote off', async () => {
+	await withStore('merge-link', ROOMY, (store, clock, state) => {
+		register(store, clock, 'link_1');
+		register(store, clock, 'fay_1');
+		// A link made while federation was on: the server alone writes `_meta` `remote_links`.
+		state.storage.sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', 'remote_links', JSON.stringify({ link_1: { server: 'peer.example' } }));
+		const move = (from: string, to: string, into: 'new' | 'existing') => () => store.accounts.move({ moves: [{ from, to, into }], now: clock.value });
+		expect(errorCode(move('fay_1', 'link_1', 'existing'))).toBe('denied');
+		expect(errorCode(move('link_1', 'fay_1', 'existing'))).toBe('denied');
+		expect(errorCode(move('link_1', 'link_2', 'new'))).toBe('denied');
+		expect(errorCode(move('fay_1', 'fay@peer.example', 'new'))).toBe('denied');
+		expect(store.accounts.exists('fay_1') && store.accounts.exists('link_1')).toBe(true);
+	});
+});
+
 it('renames an owner\'s bot with its owner, and merges it into the other owner\'s bot', async () => {
 	await withStore('merge-bots', ROOMY, (store, clock) => {
 		for (const id of ['eve_1', 'fay_1', 'gus_1']) register(store, clock, id);

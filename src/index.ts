@@ -5997,6 +5997,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async settleTokenMovesLocked(force = false): Promise<Map<string, TokenMoveReport>> {
 		const reports = new Map<string, TokenMoveReport>();
 		if (!force && this.tokenMovesOwed === false) return reports;
+		// Unknown again until every owed move is done: one that fails is read and tried at the next settle.
+		this.tokenMovesOwed = undefined;
 		for (const move of this.store.accounts.tokenMoves()) {
 			reports.set(move.from, await this.tokens.moveLocked(move.from, move.to, nowMs()));
 			this.store.accounts.tokenMoveDone(move);
@@ -11749,7 +11751,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			endLiveOf: (userIds) => this.endLiveOf(userIds),
 			announceRemoved: (userId) => this.announceRemoved(userId),
 			announceUser: (user, rooms, old) => this.announceUser(null, user, rooms, old),
-			moveUserState: (from, to) => this.moveUserState(from, to),
+			moveUserState: (from, to, profile) => this.moveUserState(from, to, profile),
 			socketsOf: (userId) => this.connectionsOf(userId),
 			closeSockets: (sockets, reason) => {
 				for (const peer of sockets as WebSocketConnection[]) {
@@ -11759,6 +11761,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			gainRooms: (userId, gained, rooms) => this.gainRooms(userId, gained, rooms),
 			settleTokenMovesLocked: (force) => this.settleTokenMovesLocked(force),
+			tokenMovesOwed: () => { this.tokenMovesOwed = undefined; },
 			fixedUserId: (userId) => isRemoteForm(userId) || this.remote?.linkServer(userId) !== undefined,
 		};
 	}
@@ -11838,7 +11841,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 				this.idlePruneAt = now;
 				this.maintenanceSoon(now);
 			}
-			if (result.pruned.length) await this.tokens.forget(result.pruned, "maintenance");
+			if (result.pruned.length) {
+				// A token move owed into a pruned account finishes first, so the revoke reaches it.
+				await this.withSessionLock(() => this.settleTokenMovesLocked());
+				await this.tokens.forget(result.pruned, "maintenance");
+			}
 		} catch { /* retried in an hour; tokens are revoked again before an id is freed */ }
 		const day = utcDay(now);
 		if (this.upkeepDay === day) return;
@@ -11846,7 +11853,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		try {
 			const due = this.store.accounts.dueRetiredIds(now);
 			if (due.length) {
-				// Revoke first: a failure leaves the ids retired, retried next time.
+				// Revoke first: a failure leaves the ids retired, retried next time. A token move
+				// owed into one finishes before, so none lands on whoever is given the id next.
+				await this.withSessionLock(() => this.settleTokenMovesLocked());
 				await this.tokens.forget([...due, ...due.filter((userId) => !isBotId(userId)).map((userId) => BOT_ID_PREFIX + userId)], "maintenance");
 				this.store.accounts.freeRetiredIds(due, now);
 			}
@@ -12713,7 +12722,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Moves everything this object keeps for a user under their `user_id`
 	 * to another (`/rename`, `/merge-accounts`): the one place a user's state
 	 * on this object is re-keyed, so neither leaves any of it behind under
-	 * the retired id. That is their connections' identity; their status (when
+	 * the retired id. That is their connections' identity (for a merge,
+	 * with `to`'s profile and roles); their status (when
 	 * it was announced, a departure being waited out, and changes others are
 	 * owed of it); typing; the wakes waiting to push to them; and the per-user
 	 * rate limits and bot activity, so neither resets them. Where `to` has
@@ -12721,11 +12731,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * events, and `to`'s status, which its own connections decide. For a
 	 * rename, `to` has none, and everything simply moves.
 	 */
-	private moveUserState(from: string, to: string): void {
+	private moveUserState(from: string, to: string, profile?: { name?: string; avatar?: string; roles: string[]; ext?: Record<string, unknown> }): void {
 		for (const peer of this.connectionsOf(from)) {
 			const state = connectionAttachment(peer);
 			if (!state) continue;
 			state.userId = to;
+			if (profile) {
+				state.name = profile.name;
+				setAvatar(state, profile.avatar);
+				state.roles = profile.roles;
+				setExt(state, profile.ext);
+			}
 			writeAttachment(peer, state);
 		}
 		const toConnected = this.connectionsOf(to).length > 0;

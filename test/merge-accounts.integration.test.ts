@@ -201,3 +201,111 @@ it('finishes a token move a merge still owes before a token signs in', async () 
 		expect((instance as unknown as { store: Store }).store.accounts.tokenMoves()).toEqual([]);
 	});
 });
+
+/** Checks that a token no longer signs in, after a restart too (when the object reads anew whether a move is owed). */
+async function signInRefused(token: string): Promise<void> {
+	await runInDurableObject(stub(), (instance) => { (instance as unknown as { tokenMovesOwed?: boolean }).tokenMovesOwed = undefined; });
+	const peer = await connect(null);
+	await peer.next();
+	expect((await request(peer, 'auth', 'auth', { scheme: 'token', token })).error).toBeDefined();
+	peer.close();
+}
+
+/**
+ * Makes the object's next `count` key-value token moves fail, as a failed
+ * write would, each once `gate` resolves; returns what undoes it.
+ */
+async function failTokenMoves(count: number, gate?: Promise<void>): Promise<() => Promise<void>> {
+	await runInDurableObject(stub(), (instance) => {
+		const runtime = instance as unknown as { tokenMovesOwed?: boolean; tokens: { moveLocked: (...args: unknown[]) => Promise<unknown>; realMoveLocked?: unknown } };
+		// Some earlier token work settled, so the object knows of no owed move.
+		runtime.tokenMovesOwed = false;
+		const original = runtime.tokens.moveLocked.bind(runtime.tokens);
+		let left = count;
+		runtime.tokens.moveLocked = async (...args: unknown[]) => {
+			if (left-- > 0) {
+				await gate;
+				throw new Error('Key-value write failed');
+			}
+			return original(...args);
+		};
+	});
+	return () => runInDurableObject(stub(), (instance) => {
+		delete (instance as unknown as { tokens: Record<string, unknown> }).tokens.moveLocked;
+	});
+}
+
+it('/merge-accounts succeeds when its token moves fail, and a revoke finishes them first', async () => {
+	const admin = await signedInAdmin();
+	const danId = unique('dan');
+	const eliId = unique('eli');
+	const eli = await signedIn(eliId);
+	const made = await command(admin, 'invite', `/invite-token ${danId}`);
+	const danToken = made.notice!.params.body.text.match(/```\n(apron_invite_[A-Za-z0-9_-]+)\n```/)![1];
+	const restore = await failTokenMoves(1);
+	try {
+		const merged = await command(admin, 'merge', `/merge-accounts ${danId} ${eliId}`);
+		expect(merged.frame.result).toEqual({});
+		expect(merged.notice!.params.body.text).toBe(`Merged \`${danId}\` into \`${eliId}\`.\n\nSome tokens could not be moved yet: they move before any token signs in or is revoked`);
+		// Revoking eli's tokens finishes the owed move first, so it revokes dan's token, which is eli's now.
+		expect((await command(admin, 'reset', `/invite-reset ${eliId}`)).frame.result).toEqual({});
+		await signInRefused(danToken);
+	} finally { await restore(); admin.close(); eli.close(); }
+});
+
+it('/merge-accounts leaves its token moves owed when what follows the commit fails', async () => {
+	const admin = await signedInAdmin();
+	const danId = unique('dan');
+	const eliId = unique('eli');
+	const eli = await signedIn(eliId);
+	const made = await command(admin, 'invite', `/invite-token ${danId}`);
+	const danToken = made.notice!.params.body.text.match(/```\n(apron_invite_[A-Za-z0-9_-]+)\n```/)![1];
+	// The merge's own settle runs before the move and finds nothing owed; then the work after the commit fails.
+	await runInDurableObject(stub(), (instance) => {
+		const runtime = instance as unknown as { tokenMovesOwed?: boolean; gainRooms: unknown };
+		runtime.tokenMovesOwed = false;
+		runtime.gainRooms = () => { throw new Error('Storage read failed'); };
+	});
+	try {
+		expect((await command(admin, 'merge', `/merge-accounts ${danId} ${eliId}`)).frame.error).toBeDefined();
+		await runInDurableObject(stub(), (instance) => {
+			delete (instance as unknown as Record<string, unknown>).gainRooms;
+			expect((instance as unknown as { store: Store }).store.accounts.exists(danId)).toBe(false);
+		});
+		expect((await command(admin, 'reset', `/invite-reset ${eliId}`)).frame.result).toEqual({});
+		await signInRefused(danToken);
+	} finally {
+		await runInDurableObject(stub(), (instance) => { delete (instance as unknown as Record<string, unknown>).gainRooms; });
+		admin.close(); eli.close();
+	}
+});
+
+it('/merge-accounts closes the admin\'s own connection merged away, with the roles of `to` until then, even when its tokens fail to move', async () => {
+	const admin = await signedInAdmin();
+	const fromId = unique('mod');
+	const toId = unique('plain');
+	const mod = await signedIn(fromId);
+	const target = await signedIn(toId);
+	try {
+		expect((await command(admin, 'grant', `/admin ${fromId}`)).frame.result).toEqual({});
+		await until(mod, (frame) => frame.method === 'user' && frame.params.you?.roles?.includes('admin'));
+		let release!: () => void;
+		const restore = await failTokenMoves(Infinity, new Promise((resolve) => { release = resolve; }));
+		try {
+			const merging = command(mod, 'merge-self', `/merge-accounts ${fromId} ${toId}`);
+			// While the tokens move, the connection is `to`'s, with `to`'s roles: not an admin's.
+			await vi.waitFor(() => runInDurableObject(stub(), (instance) => {
+				const runtime = instance as unknown as { connectionsOf(userId: string): Array<{ deserializeAttachment(): { roles?: string[]; name?: string } }> };
+				const states = runtime.connectionsOf(toId).map((socket) => socket.deserializeAttachment());
+				expect(states).toHaveLength(2);
+				for (const state of states) expect(state).toMatchObject({ name: `Name of ${toId}`, roles: [] });
+			}));
+			release();
+			const merged = await merging;
+			expect(merged.frame.result).toEqual({});
+			await vi.waitFor(() => expect(mod.closed()?.code).toBe(1008));
+		} finally { await restore(); }
+		expect((await request(target, 'me', 'me', {})).result.you).toMatchObject({ user_id: toId, roles: [] });
+	} finally { admin.close(); mod.close(); target.close(); }
+});
+

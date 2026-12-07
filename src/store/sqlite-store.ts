@@ -2585,6 +2585,8 @@ export class SqliteStore {
   private moveIdentity(move: { from: string; to: string; into: "new" | "existing" | "either" }, now: number, scopes: readonly string[]): MovedIdentity {
     const { from, to } = move;
     const count = (sql: string, ...params: unknown[]) => integerColumn(this.rawRows<{ count: number }>(sql, ...params)[0]?.count);
+    // Whether or not ext:remote is on: a link's sign-ins act for its peer's users, and a remote user's id names its server.
+    if (this.remoteHolder(from) || this.remoteHolder(to)) throw new StoreError("denied", "Links and remote users have a fixed user_id");
     const identity = this.identityRow(from);
     if (!identity || (identity.tier !== "registered" && identity.tier !== "bot")) throw new StoreError("invalid_params", `${from} is not a registered user`.slice(0, 200));
     const kind = (row: RawIdentityRow) => row.tier === "bot" ? "owner bot" : parseRoles(row.roles_json).includes("bot") ? "bot" : "person";

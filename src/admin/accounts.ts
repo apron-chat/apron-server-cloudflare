@@ -21,6 +21,9 @@ export type RewriteLease = HistoryLease<{ kind: "rewrite" }>;
 /** How long the one-time token `/invite-reset` mints may be used. */
 export const RESET_TOKEN_TTL_MS = 7 * 86_400_000;
 
+/** Said after a rename or merge whose token moves are still owed (AccountAdmin.settleAfterMove). */
+const TOKENS_OWED = "\n\nSome tokens could not be moved yet: they move before any token signs in or is revoked";
+
 /** A user object as `user` notifications carry it (§3.3). */
 export interface AnnouncedUser {
 	user_id: string;
@@ -80,8 +83,12 @@ export interface AccountAdminHost {
 	announceRemoved(userId: string): void;
 	/** Sends an identity change (§3.3) to the user's connections and those sharing one of `rooms`; `old` for a new `user_id`. */
 	announceUser(user: AnnouncedUser, rooms: readonly string[], old?: { user_id: string; name?: string }): void;
-	/** Moves what the object keeps in memory under `from` to `to` (index.ts moveUserState), its connections included. */
-	moveUserState(from: string, to: string): void;
+	/**
+	 * Moves what the object keeps in memory under `from` to `to` (index.ts
+	 * moveUserState), its connections included. With `profile` (a merge),
+	 * those connections take `to`'s name, avatar, roles and `ext`.
+	 */
+	moveUserState(from: string, to: string, profile?: { name?: string; avatar?: string; roles: string[]; ext?: Record<string, unknown> }): void;
 	/** `userId`'s open connections (opaque here), to close after moveUserState has made them another's. */
 	socketsOf(userId: string): unknown[];
 	/** Closes these connections (1008, `reason`), as the user they are now. */
@@ -98,6 +105,8 @@ export interface AccountAdminHost {
 	 * none is known to be owed; what each revoked, by `from`.
 	 */
 	settleTokenMovesLocked(force?: boolean): Promise<Map<string, TokenMoveReport>>;
+	/** Notes that a committed move owes token moves, so the next settle reads them whatever happens before it. */
+	tokenMovesOwed(): void;
 	/** Whether `userId` is a link's or a remote user's, whose `user_id` is fixed (ext:remote). */
 	fixedUserId(userId: string): boolean;
 }
@@ -194,20 +203,19 @@ export class AccountAdmin {
 		// A remote user's user_id is its server's user's, and a link's its binding's key (ext:remote).
 		if (host.fixedUserId(from)) throw { name: "denied", message: "Links and remote users have a fixed user_id" } satisfies ProtocolError;
 		if (isBotId(from)) throw { name: "denied", message: "Bots are renamed with their owner" } satisfies ProtocolError;
-		const { pairs, moved } = await host.withSessionLock(async () => {
+		const { pairs, moved, settled } = await host.withSessionLock(async () => {
 			// Found where nothing interleaves before the move: a bot made meanwhile moves too.
 			const pairs = this.pairs(from, to, "new");
 			const moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
+			host.tokenMovesOwed();
 			// No await from the commit on: nothing on this object acts as a retired user_id.
 			for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], undefined);
-			// The store owes the token moves from its commit on: they finish here, or at the next sign-in or revoke.
-			await host.settleTokenMovesLocked(true);
-			return { pairs, moved };
+			return { pairs, moved, settled: await this.settleAfterMove() };
 		});
 		host.historySoon();
 		host.deleteMedia(moved.flatMap((result) => result.deletedUploads));
 		const bot = pairs.length > 1 ? ` and \`${pairs[0].from}\` to \`${pairs[0].to}\`` : "";
-		host.notice(admin.socket, admin.roomId, `Renamed \`${from}\` to \`${to}\`${bot}.`);
+		host.notice(admin.socket, admin.roomId, `Renamed \`${from}\` to \`${to}\`${bot}.${settled ? "" : TOKENS_OWED}`);
 		host.reply(admin.socket, admin.request, {});
 	}
 
@@ -241,38 +249,58 @@ export class AccountAdmin {
 		if (host.fixedUserId(from) || host.fixedUserId(to)) throw { name: "denied", message: "Links and remote users can't be merged" } satisfies ProtocolError;
 		if (isBotId(from) !== isBotId(to)) throw { name: "denied", message: "Bots merge only into bots of their kind, and people only into people" } satisfies ProtocolError;
 		const self = admin.userId === from ? admin.socket : undefined;
-		const { pairs, moved, reports } = await host.withSessionLock(async () => {
-			await host.settleTokenMovesLocked();
-			// Under the lock, so no token is minted between the count and the move. An owner's
-			// bot holds no device tokens (/invite-device), so only the accounts named are counted.
-			const devices = await host.tokens.devicesAfterMoveLocked(from, to, Date.now());
-			if (devices > MAX_DEVICE_TOKENS) {
-				throw { name: "denied", message: `Users can hold at most ${MAX_DEVICE_TOKENS} device tokens: merging ${from} into ${to} would make ${devices}`.slice(0, 200) } satisfies ProtocolError;
-			}
-			// Found where nothing interleaves before the move: a bot made meanwhile moves too.
-			const pairs = this.pairs(from, to, "existing");
-			const moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
-			// No await from the commit on: nothing on this object acts as a retired user_id.
-			for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], self);
-			// The store owes the token moves from its commit on: they finish here, or at the next sign-in or revoke.
-			const reports = await host.settleTokenMovesLocked(true);
-			return { pairs, moved, reports };
-		});
-		host.historySoon();
-		host.deleteMedia(moved.flatMap((result) => result.deletedUploads));
-		const lines = pairs.map((pair, index) => {
-			const result = moved[index];
-			const what = result.merged ? `Merged \`${pair.from}\` into \`${pair.to}\`.` : `Moved \`${pair.from}\` to \`${pair.to}\`.`;
-			const roles = result.merged && result.fromRoles.length ? ` \`${pair.from}\` had the roles ${result.fromRoles.map((role) => `\`${role}\``).join(", ")}; \`${pair.to}\` keeps its own.` : "";
-			const revoked = [
-				...reports.get(pair.from)?.oneTimeInvite ? [`its unused reset token (\`${pair.to}\` has an invite token)`] : [],
-				...reports.get(pair.from)?.botToken ? [`its bot token (\`${pair.to}\` has one; its owner can replace it with /invite-bot)`] : [],
-			];
-			return `${what}${roles}${revoked.length ? ` Revoked ${revoked.join(" and ")}.` : ""}`;
-		}).reverse();
-		host.notice(admin.socket, admin.roomId, lines.join("\n\n"));
-		host.reply(admin.socket, admin.request, {});
-		if (self) host.closeSockets([self], "Merged into another account by an admin");
+		let committed = false;
+		try {
+			const { pairs, moved, reports } = await host.withSessionLock(async () => {
+				await host.settleTokenMovesLocked();
+				// Under the lock, so no token is minted between the count and the move. An owner's
+				// bot holds no device tokens (/invite-device), so only the accounts named are counted.
+				const devices = await host.tokens.devicesAfterMoveLocked(from, to, Date.now());
+				if (devices > MAX_DEVICE_TOKENS) {
+					throw { name: "denied", message: `Users can hold at most ${MAX_DEVICE_TOKENS} device tokens: merging ${from} into ${to} would make ${devices}`.slice(0, 200) } satisfies ProtocolError;
+				}
+				// Found where nothing interleaves before the move: a bot made meanwhile moves too.
+				const pairs = this.pairs(from, to, "existing");
+				const moved = host.store.accounts.move({ moves: pairs, now: Date.now() });
+				committed = true;
+				host.tokenMovesOwed();
+				// No await from the commit on: nothing on this object acts as a retired user_id.
+				for (const [index, pair] of pairs.entries()) this.follow(pair.from, pair.to, moved[index], self);
+				return { pairs, moved, reports: await this.settleAfterMove() };
+			});
+			host.historySoon();
+			host.deleteMedia(moved.flatMap((result) => result.deletedUploads));
+			const lines = pairs.map((pair, index) => {
+				const result = moved[index];
+				const what = result.merged ? `Merged \`${pair.from}\` into \`${pair.to}\`.` : `Moved \`${pair.from}\` to \`${pair.to}\`.`;
+				const roles = result.merged && result.fromRoles.length ? ` \`${pair.from}\` had the roles ${result.fromRoles.map((role) => `\`${role}\``).join(", ")}; \`${pair.to}\` keeps its own.` : "";
+				const revoked = [
+					...reports?.get(pair.from)?.oneTimeInvite ? [`its unused reset token (\`${pair.to}\` has an invite token)`] : [],
+					...reports?.get(pair.from)?.botToken ? [`its bot token (\`${pair.to}\` has one; its owner can replace it with /invite-bot)`] : [],
+				];
+				return `${what}${roles}${revoked.length ? ` Revoked ${revoked.join(" and ")}.` : ""}`;
+			}).reverse();
+			host.notice(admin.socket, admin.roomId, lines.join("\n\n") + (reports ? "" : TOKENS_OWED));
+			host.reply(admin.socket, admin.request, {});
+		} finally {
+			// Once moved, the admin's own connection is for a retired user_id: it closes even when what follows fails.
+			if (self && committed) host.closeSockets([self], "Merged into another account by an admin");
+		}
+	}
+
+	/**
+	 * Finishes the token moves a committed move owes (the store owes them from
+	 * its commit on). The move stands whatever happens here: a failure leaves
+	 * them owed, finished at the next token sign-in or revoke, and returns
+	 * undefined rather than failing a command that took effect.
+	 */
+	private async settleAfterMove(): Promise<Map<string, TokenMoveReport> | undefined> {
+		try {
+			return await this.host.settleTokenMovesLocked(true);
+		} catch (error) {
+			console.warn(JSON.stringify({ event: "token_moves_owed", error: error instanceof Error ? error.message : String(error) }));
+			return undefined;
+		}
 	}
 
 	/**
@@ -300,7 +328,8 @@ export class AccountAdmin {
 	private follow(from: string, to: string, moved: MovedIdentity, keep: unknown): void {
 		const { host } = this;
 		const sockets = moved.merged ? host.socketsOf(from).filter((socket) => socket !== keep) : [];
-		host.moveUserState(from, to);
+		// Merged, they are `to`'s: none keeps `from`'s roles while it waits to close (the admin's own, after the reply).
+		host.moveUserState(from, to, moved.merged ? { name: moved.name, avatar: moved.avatar, roles: moved.roles, ext: moved.ext } : undefined);
 		if (moved.merged) {
 			host.closeSockets(sockets, "Merged into another account by an admin");
 			host.gainRooms(to, moved.gained, moved.rooms);
