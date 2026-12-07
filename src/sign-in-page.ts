@@ -183,6 +183,7 @@ input[type="text"] { font: inherit; font-size: 1rem; padding: 11px 14px; min-hei
 input[type="text"]:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
 /* Ethereum's wallets: each one's own icon (EIP-6963), and WalletConnect's QR code and links. */
 img.i { border-radius: 6px; }
+.actions + [data-ethereum-none] { margin: 8px 0 0; }
 .qr { width: min(100%, 16rem); margin: 16px 0 0; padding: 8px; border-radius: 14px; background: #ffffff; line-height: 0; }
 .qr svg { width: 100%; height: auto; }
 .qr:empty { aspect-ratio: 1; background: var(--chip); border: 1px dashed var(--line); }
@@ -503,7 +504,7 @@ async function signIn(wallet, waiting) {
 function ethereum() {
 	status("");
 	const wallets = browserWallets();
-	if (!wallets.length && !config.walletConnect) { availability(); status("No Ethereum wallet was found in this browser. Unlock or install one, or open this page in your wallet's browser."); return; }
+	if (!wallets.length && !config.walletConnect) { for (const note of document.querySelectorAll("[data-ethereum-none]")) note.hidden = true; status("No Ethereum wallet was found in this browser. Unlock or install one, or open this page in your wallet's browser."); return; }
 	if (!wallets.length) { walletConnect(); return; }
 	if (wallets.length === 1 && !config.walletConnect) { signIn(wallets[0].provider); return; }
 	const list = $("wallet-list");
@@ -552,14 +553,13 @@ async function walletConnect() {
 	pairing = "";
 	$("wc-qr").replaceChildren();
 	$("wc-qr").hidden = false;
-	$("wc-how").hidden = false;
 	$("wc-open").hidden = true;
-	$("wc-open").textContent = "Open in a wallet app";
+	$("wc-open").textContent = "Open wallet app";
 	document.querySelector("[data-wc-copy]").hidden = true;
 	screen("walletconnect");
-	hint("Starting WalletConnect…");
+	hint("Loading…");
 	// The relay retries a refused connection (a wrong project ID, say) for ever: say so after a while.
-	const slow = setTimeout(() => { if (attempt === mine && !pairing) { $("wc-qr").hidden = true; status("WalletConnect couldn't start. Try again later, or use another way to sign in."); } }, 20_000);
+	const slow = setTimeout(() => { if (attempt === mine && !pairing) { $("wc-qr").hidden = true; status("WalletConnect couldn't start."); } }, 20_000);
 	let connected;
 	try {
 		const library = await loadWalletConnect();
@@ -574,27 +574,26 @@ async function walletConnect() {
 				$("wc-open").href = uri;
 				$("wc-open").hidden = false;
 				document.querySelector("[data-wc-copy]").hidden = false;
-				hint("Waiting for your wallet…");
+				hint("");
 			},
 		});
 	} catch (error) {
 		clearTimeout(slow);
 		if (attempt !== mine) return;
 		$("wc-qr").hidden = true;
-		status(rejected(error) ? "The wallet didn't connect. Try again when you're ready." : "WalletConnect couldn't connect" + (error && error.message ? ": " + error.message : "."));
+		status(rejected(error) ? "The wallet didn't connect." : "WalletConnect couldn't connect" + (error && error.message ? ": " + error.message : "."));
 		return;
 	}
 	if (attempt !== mine) { connected.close(); return; }
 	// Connected: the wallet now asks to sign, which may need it opened again on this device.
 	const name = connected.peer.name || "your wallet";
 	$("wc-qr").hidden = true;
-	$("wc-how").hidden = true;
 	document.querySelector("[data-wc-copy]").hidden = true;
 	if (connected.peer.link) {
 		$("wc-open").href = connected.peer.link;
 		$("wc-open").textContent = "Open " + name;
 	} else $("wc-open").hidden = true;
-	await signIn(connected, "Approve the sign-in in " + name + ".");
+	await signIn(connected, "Continue in " + name + ".");
 	connected.close();
 	if (attempt === mine) attempt = null;
 	// A link stays usable while the page waits on the wallet; busy() only reaches buttons.
@@ -604,7 +603,7 @@ if ($("walletconnect")) {
 	document.querySelector("[data-wc-back]").addEventListener("click", () => { attempt = null; busy(false); screen("first"); });
 	document.querySelector("[data-wc-copy]").addEventListener("click", () => {
 		if (!pairing || !navigator.clipboard) return;
-		navigator.clipboard.writeText(pairing).then(() => hint("Link copied. Open it in your wallet app."), () => status("The link couldn't be copied."));
+		navigator.clipboard.writeText(pairing).then(() => hint("Link copied."), () => status("Couldn't copy the link."));
 	});
 }
 for (const button of document.querySelectorAll("[data-walletconnect]")) button.addEventListener("click", walletConnect);
@@ -667,7 +666,7 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 	const offered = { passkey: !authorize || view.ways?.passkey !== false, ethereum: authorize && !!view.ways?.ethereum, bluesky: authorize && !!view.ways?.bluesky };
 	const chosen = authorize && view.provider && offered[view.provider] ? view.provider : undefined;
 	// Ethereum without a wallet in this browser and without WalletConnect: said before the click, under the button (the script shows it).
-	const noWallet = `<p class="muted" data-ethereum-none hidden>Continuing with Ethereum needs a wallet in this browser. Install one, or open this page in your wallet app's browser.</p>`;
+	const noWallet = `<p class="muted" data-ethereum-none hidden>No wallet found in this browser.</p>`;
 	const blueskyField = (shown: boolean) => `<div id="bluesky-field" class="field"${shown ? "" : " hidden"}><label for="bluesky-handle">Your Bluesky handle</label><div class="row"><input id="bluesky-handle" type="text" inputmode="url" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="alice.bsky.social" maxlength="256"><button type="button" class="primary" data-bluesky-go>Continue</button></div></div>`;
 	const wayButtons = (passkey: string) => [
 		offered.passkey && chosen && chosen !== "passkey" ? passkey.replace(' class="primary"', "") : "",
@@ -706,16 +705,14 @@ export function renderSignInPage(view: SignInPageView, nonce: string): string {
 <div class="actions"><button type="button" class="primary" data-create>Create account</button>${cancel}</div>
 </div>${offered.ethereum ? `
 <div id="wallets" hidden>
-<h1 tabindex="-1">Choose your wallet</h1>
-<p>Sign in to ${e(view.title)} with the Ethereum account in one of these wallets.</p>
-<div class="ways" id="wallet-list">${view.walletConnect ? `<button type="button" data-walletconnect>${icon("qr")}A wallet on another device</button>` : ""}</div>
+<h1 tabindex="-1">Choose a wallet</h1>
+<div class="ways" id="wallet-list">${view.walletConnect ? `<button type="button" data-walletconnect>${icon("qr")}WalletConnect</button>` : ""}</div>
 <div class="actions"><button type="button" data-screen="first">Back</button></div>
 </div>` : ""}${offered.ethereum && view.walletConnect ? `
 <div id="walletconnect" hidden>
 <h1 tabindex="-1">Connect your wallet</h1>
-<p id="wc-how">Scan this code with your wallet app, or open the link in a wallet app on this device. It connects through WalletConnect.</p>
-<div class="qr" id="wc-qr" role="img" aria-label="QR code that connects your wallet"></div>
-<div class="actions"><a class="button" id="wc-open" hidden>Open in a wallet app</a><button type="button" data-wc-copy hidden>Copy link</button><button type="button" data-wc-back>Back</button></div>
+<div class="qr" id="wc-qr" role="img" aria-label="WalletConnect QR code"></div>
+<div class="actions"><a class="button" id="wc-open" hidden>Open wallet app</a><button type="button" data-wc-copy hidden>Copy link</button><button type="button" data-wc-back>Back</button></div>
 </div>` : ""}` : "";
 	const screens = {
 		// `/oauth/authorize` is always this screen, with a new account's passkey besides.

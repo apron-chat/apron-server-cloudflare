@@ -8,7 +8,7 @@
  *   - one wallet, `window.ethereum` only: signs in with it;
  *   - two wallets that announce themselves: a choice of them, then the one chosen;
  *   - no wallet: a note under the button before it is pressed, and an error after;
- *   - with AUTH_SIWE_WALLETCONNECT_PROJECT_ID: "A wallet on another device" in the
+ *   - with AUTH_SIWE_WALLETCONNECT_PROJECT_ID: "WalletConnect" in the
  *     choice, and without a wallet, WalletConnect's screen, its script loaded and
  *     the relay reached under the page's CSP (a placeholder project ID is
  *     refused there, which this doesn't count against it).
