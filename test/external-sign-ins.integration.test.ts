@@ -19,7 +19,7 @@ const stub = () => env.DEMO.getByName('public-demo-v1');
 const ip = () => `198.51.100.${nextIp++}`;
 const connect = () => open({ ip: ip(), origin: null, host: 'localhost' });
 
-type Switches = { siweSignIn?: boolean; blueskySignIn?: boolean; ethRpcUrl?: string; passkeys?: boolean; passkeyPage?: boolean; guestPosting?: boolean };
+type Switches = { siweSignIn?: boolean; blueskySignIn?: boolean; ethRpcUrl?: string; passkeys?: boolean; passkeyPage?: boolean };
 type Outbound = (url: string, init?: RequestInit) => Promise<Response>;
 
 /** Turns `/oauth/authorize`'s sign-ins on in the object, with `outbound` for its requests to other hosts. */
@@ -35,7 +35,7 @@ async function configure(switches: Switches, outbound?: Outbound): Promise<void>
 afterEach(() => runInDurableObject(stub(), (instance) => {
 	const server = instance as unknown as { config: Record<string, unknown>; outboundFetch: Outbound };
 	const { ethRpcUrl: _, ...rest } = server.config;
-	server.config = { ...rest, externalSignIn: false, siweSignIn: false, blueskySignIn: false, passkeys: true, passkeyPage: true, guestPosting: true };
+	server.config = { ...rest, externalSignIn: false, siweSignIn: false, blueskySignIn: false, passkeys: true, passkeyPage: true };
 	server.outboundFetch = (url, init) => fetch(url, init);
 }));
 
@@ -491,8 +491,6 @@ it('lists its ways (ext:auth_external), and opens the page on the one a begin pr
 		const { server } = await greeting(peer);
 		expect(server.params.capabilities).toContain('ext:auth_external');
 		expect(server.params.ext.auth_external).toEqual({ options: [{ id: 'passkey', label: 'Passkey' }, { id: 'ethereum', label: 'Ethereum' }, { id: 'bluesky', label: 'Bluesky' }] });
-		// The welcome names every way, not passkeys alone.
-		expect(server.params.welcome).toContain('**Sign in with a passkey, Ethereum or Bluesky** to post');
 		const begin = async (ext?: unknown) => new URL((await request(peer, 'begin', 'auth', { scheme: 'external', ...(ext ? { ext } : {}) })).result.external.url);
 		expect((await begin({ auth_external: { prefer: 'ethereum' } })).search).toBe('?provider=ethereum');
 		expect((await begin({ auth_external: { prefer: 'bluesky' } })).searchParams.get('provider')).toBe('bluesky');
@@ -527,18 +525,15 @@ it('lists its ways (ext:auth_external), and opens the page on the one a begin pr
 });
 
 it('without passkeys (AUTH_PASSKEY off), signs in only with the page\'s other ways, named by the one there is', async () => {
-	await configure({ passkeys: false, passkeyPage: false, blueskySignIn: true, guestPosting: false });
+	await configure({ passkeys: false, passkeyPage: false, blueskySignIn: true });
 	const peer = await connect();
 	try {
-		const { server, welcome } = await greeting(peer);
+		const { server } = await greeting(peer);
 		expect(server.params.auth).toEqual(['token', 'external', 'guest']);
 		expect(server.params.signup).toEqual(['token', 'external']);
 		// One way: no list of ways, but its name as external sign-in's label (§3.2).
 		expect(server.params.capabilities).not.toContain('ext:auth_external');
 		expect(server.params.labels).toEqual({ external: 'Bluesky' });
-		expect(server.params.welcome).toContain('**Sign in with Bluesky** to post');
-		// Without a passkey, a Bluesky sign-in is the way in, not a guest's: the guest welcome says so.
-		expect(welcome.params.body.text).toMatch(/\n\nGuests can read\. \*Sign in\* with Bluesky to participate\.$/);
 		expect((await request(peer, 'pk', 'auth', { scheme: 'webauthn', action: 'login', step: 'begin' })).error).toMatchObject({ code: -32601 });
 	} finally { peer.close(); }
 

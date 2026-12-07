@@ -62,7 +62,7 @@ it('tells a guest it only reads, then denies its writes, joins and leaves includ
 		// Where guests only read, it says so after the server version.
 		expect(welcome.params.room_id).toBeUndefined();
 		expect(welcome.params.message_id).toBeUndefined();
-		expect(welcome.params.body.text).toMatch(/\n\nGuests can read\. \*Sign in\* with a passkey to participate\.$/);
+		expect(welcome.params.body.text).toMatch(/\n\nGuests can read\. \*Sign in or register\* to participate\.$/);
 		guest.send({ id: 'auth', method: 'auth', params: { scheme: 'guest' } });
 		const auth = await guest.next();
 		expect(auth.id).toBe('auth');
@@ -196,9 +196,9 @@ it('lets a bot send auth and a post together before the server frame, and retry 
 		const hook = await connect(null);
 		hook.send({ id: 'auth', method: 'auth', params: { scheme: 'token', token, client: 'deploy-hook/1.0' } });
 		hook.send({ id: 'deploy-7f3a', method: 'message', params: post });
-		// Guests only read, and a bot has no Origin: its welcome points at the demo's site.
+		// Guests only read: the welcome says so, the same as to a browser, though a bot has no Origin.
 		const { welcome } = await greeting(hook);
-		expect(welcome.params.body.text).toMatch(/bot token/);
+		expect(welcome.params.body.text).toMatch(/Guests can read\. \*Sign in or register\* to participate\.$/);
 		expect((await hook.next()).result.you.user_id).toBe('bot_u_deployer');
 		// The bot joined general when it was made, so its broadcast comes first (§1).
 		const posted = (await until(hook, (frame) => frame.id === 'deploy-7f3a')).frame;

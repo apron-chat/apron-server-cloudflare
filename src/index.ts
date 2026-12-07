@@ -3676,7 +3676,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Appendix B): to this connection only, with no room_id, since the
 		// client knows no rooms yet. A deploy closes every socket, so each
 		// reconnect after one shows the new version.
-		this.send(server, this.welcome(origin, endpoint));
+		this.send(server, this.welcome());
 		await this.rescheduleAlarm();
 		return new Response(null, { status: 101, webSocket: pair[0] });
 	}
@@ -4276,7 +4276,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				// External sign-in's one way, where its page has only one (ext:auth_external): its name, as a label (§3.2).
 				...(externalWays.length === 1 ? { labels: { external: externalWays[0].label } } : {}),
 				// For the sign-in screen (§3.2); the `~private` welcome below goes in a room.
-				welcome: general ?? this.signInWelcome(origin, endpoint),
+				welcome: general ?? this.signInWelcome(),
 				// What the server is, for lists of servers (§3.1): what admins set
 				// with `/server`, else SERVER_TITLE, SERVER_DESCRIPTION and
 				// SERVER_AVATAR (config.ts), else for the description `general`'s.
@@ -4403,41 +4403,21 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * `server.welcome` (§3.2) while `general` has no description: how this
-	 * demo's sign-in schemes fit together, for the sign-in screen, worded for
-	 * what this origin can sign in with.
+	 * demo's guests, sign-ins, invites and bot tokens fit together, for the
+	 * sign-in screen. The same for every connection: the ways it can sign in
+	 * with are the client's to show, from `auth` and `signup`.
 	 */
-	private signInWelcome(origin: string | null, endpoint: string | undefined): string {
+	private signInWelcome(): string {
 		const guests = this.config.guestPosting ? "Guests can post under a new name each visit." : "Guests can read along.";
-		const ways = this.signInWays(origin, endpoint);
-		const signIn = ways
-			? `**Sign in with ${ways}** to post, react, and start threads; your first sign-in makes your account.`
-			: "Sign-ins work on the server's own site; here, sign in with a bot token from `/invite-bot` there, or an invite token from an admin.";
 		const invites = "An admin's invite token also creates an account; add another way to sign in once you're in, so you can sign in again without it.";
-		return `**Apron public demo.** ${guests} ${signIn} ${invites} Bots sign in with a token their owner gets from \`/invite-bot\`.`;
+		return `**Apron public demo.** ${guests} **Sign in or register** to post, react, and start threads. ${invites} Bots sign in with a token their owner gets from \`/invite-bot\`.`;
 	}
 
 	/** The `~private` welcome, after the `server` frame; where guests only read, it says so (Appendix B). */
-	private welcome(origin: string | null, endpoint: string | undefined): Record<string, unknown> {
+	private welcome(): Record<string, unknown> {
 		const lines = [`Welcome to Apron Chat. Server version: \`${this.serverVersion()}\``];
-		if (!this.config.guestPosting) {
-			const ways = this.signInWays(origin, endpoint);
-			lines.push(ways
-				? `Guests can read. *Sign in* with ${ways} to participate.`
-				: "Guests can read. *Sign in* on the demo's own site, or use a bot token from `/invite-bot` there, to participate.");
-		}
+		if (!this.config.guestPosting) lines.push("Guests can read. *Sign in or register* to participate.");
 		return { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text: lines.join("\n\n"), format: "markdown" } } };
-	}
-
-	/**
-	 * The ways but a token that this connection signs in or up with, for the
-	 * welcomes: "a passkey, Ethereum or Bluesky", as many as are offered
-	 * (`webauthn`, then `external`'s other ways), else undefined.
-	 */
-	private signInWays(origin: string | null, endpoint: string | undefined): string | undefined {
-		const server = originOfEndpoint(endpoint);
-		const external = this.config.externalSignIn && server !== undefined && this.pageServes(server) ? this.externalWays(server) : [];
-		const ways = [...(this.passkeysOfferedTo(origin, endpoint) ? ["a passkey"] : []), ...external.filter((way) => way.id !== "passkey").map((way) => way.label)];
-		return ways.length < 2 ? ways[0] : `${ways.slice(0, -1).join(", ")} or ${ways.at(-1)}`;
 	}
 
 	/** The deploy's tag (`wrangler deploy --tag`), else the start of its version ID. */
