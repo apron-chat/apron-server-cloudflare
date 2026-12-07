@@ -9,3 +9,6 @@ node_modules/
 .direnv/
 devenv.local.nix
 devenv.local.yaml
+
+# The sign-in page's WalletConnect script, built by scripts/wallet-connect.mjs
+dist/

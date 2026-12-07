@@ -138,7 +138,7 @@ import {
 	type ExternalKind,
 } from "./domain";
 import {
-	checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, SIWE_TTL_MS, siweMessage, siweSigner, toHex,
+	checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, SIWE_TTL_MS, siweMessage, siweSigner, siweStatement, toHex,
 	wellFormedSignature,
 } from "./ethereum";
 import {
@@ -5349,6 +5349,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			deny: redirectWith(value.redirectUri, { error: "access_denied", state: value.state, iss: origin }),
 			...(page === "authorize" ? {
 				ways: { passkey: this.config.passkeyPage, ethereum: this.config.siweSignIn, bluesky: this.config.blueskySignIn && blueskyClient(origin) !== undefined },
+				...(this.config.siweSignIn && this.config.walletConnectProjectId ? { walletConnect: { projectId: this.config.walletConnectProjectId } } : {}),
 				// The way the client's user chose (ext:auth_external), if this page offers it.
 				...wayChosen(this.externalWays(origin), new URLSearchParams(query).get("provider")),
 				maxName: this.config.limits.maxNameCodePoints,
@@ -5356,7 +5357,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			...(extra.create ? { create: extra.create } : {}),
 			...(extra.notice ? { notice: extra.notice } : {}),
 		};
-		return new Response(renderSignInPage(view, nonce), { headers: pageHeaders(nonce) });
+		const wallets = page === "authorize" && this.config.siweSignIn;
+		return new Response(renderSignInPage(view, nonce), { headers: pageHeaders(nonce, { wallets, walletConnect: wallets && view.walletConnect !== undefined }) });
 	}
 
 	/**
@@ -5795,7 +5797,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const nonce = toHex(crypto.getRandomValues(new Uint8Array(12)));
 		const message = siweMessage({
 			domain: new URL(origin).host, address,
-			statement: `Sign in to ${this.serverMetadata().title ?? this.config.rpName}.`,
+			statement: siweStatement(this.serverMetadata().title ?? this.config.rpName),
 			uri: origin, chainId, nonce, issuedAt: new Date(now), expirationTime: new Date(now + SIWE_TTL_MS),
 		});
 		await this.putSignInRecord(ETHEREUM_KEY_PREFIX + await sha256Hex(challengeId), {

@@ -110,6 +110,14 @@ export interface RuntimeConfig {
 	 */
 	ethRpcUrl?: string;
 	/**
+	 * A WalletConnect (Reown) project ID (`AUTH_SIWE_WALLETCONNECT_PROJECT_ID`,
+	 * 32 hex digits), with which "Continue with Ethereum" also reaches a
+	 * wallet on another device or in an app, through WalletConnect's relay:
+	 * where the browser has no wallet, and as a choice beside the ones it has.
+	 * Unset, browser wallets only. Public: the page sends it to the relay.
+	 */
+	walletConnectProjectId?: string;
+	/**
 	 * Sign in with Bluesky, or any AT Protocol account, on `/oauth/authorize`
 	 * (AT Protocol OAuth, scope `atproto`): its DID is the account's sign-in.
 	 * `AUTH_BLUESKY`, default off; needs AUTH_EXTERNAL, and an `https`
@@ -364,6 +372,7 @@ type EnvLike = {
 	AUTH_EXTERNAL?: string;
 	AUTH_SIWE?: string;
 	AUTH_SIWE_ETH_RPC_URL?: string;
+	AUTH_SIWE_WALLETCONNECT_PROJECT_ID?: string;
 	AUTH_BLUESKY?: string;
 	LIVE_TEXT?: string;
 	TERMINAL_VIEWER_URL?: string;
@@ -784,6 +793,8 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	if (externalSignIn && !passkeyPage && !siweSignIn && !blueskySignIn) throw new ConfigError("AUTH_EXTERNAL needs a way to sign in on its page: AUTH_PASSKEY_PAGE, AUTH_SIWE or AUTH_BLUESKY");
 	const ethRpcUrl = env.AUTH_SIWE_ETH_RPC_URL === undefined || env.AUTH_SIWE_ETH_RPC_URL === "" ? undefined : String(env.AUTH_SIWE_ETH_RPC_URL);
 	if (ethRpcUrl !== undefined && !/^https:\/\/[^\s/]+(\/\S*)?$/.test(ethRpcUrl)) throw new ConfigError("AUTH_SIWE_ETH_RPC_URL must be an https URL");
+	const walletConnectProjectId = env.AUTH_SIWE_WALLETCONNECT_PROJECT_ID === undefined || env.AUTH_SIWE_WALLETCONNECT_PROJECT_ID === "" ? undefined : String(env.AUTH_SIWE_WALLETCONNECT_PROJECT_ID);
+	if (walletConnectProjectId !== undefined && !/^[0-9a-f]{32}$/.test(walletConnectProjectId)) throw new ConfigError("AUTH_SIWE_WALLETCONNECT_PROJECT_ID must be a WalletConnect project ID: 32 lowercase hex digits");
 	const { legacyRpId, error: legacyRpIdError } = loadLegacyRpId(env.AUTH_PASSKEY_LEGACY_RP_ID, rpId, passkeyPage);
 	if (legacyRpIdError) throw new ConfigError(legacyRpIdError);
 	const serverHost = loadServerHost(env.PUBLIC_ORIGIN, rpId);
@@ -841,6 +852,7 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 		externalSignIn,
 		siweSignIn,
 		...(ethRpcUrl !== undefined ? { ethRpcUrl } : {}),
+		...(walletConnectProjectId !== undefined ? { walletConnectProjectId } : {}),
 		blueskySignIn,
 		...(adminToken !== undefined ? { adminToken } : {}),
 		...(remoteSelf !== undefined ? { remoteSelf } : {}),

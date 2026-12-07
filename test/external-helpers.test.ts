@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, siweMessage, wellFormedSignature } from '../src/ethereum';
+import { checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, siweMessage, siweStatement, wellFormedSignature } from '../src/ethereum';
 import { blueskyClient, blueskyClientMetadata, BlueskyError, parseAccountInput, resolveHandle } from '../src/atproto';
 import { externalCredentialId, externalSubject, isExternalCredentialId } from '../src/domain';
 import { externalUserId, issuableShape } from '../src/user-ids';
@@ -137,8 +137,11 @@ describe('ENS lookups', () => {
 });
 
 describe('the SIWE statement', () => {
-	it('is one line whatever the server title holds', () => {
-		const message = siweMessage({ domain: 'chat.example.com', address: '0x' + '33'.repeat(20), statement: 'Sign in to A\u2028B\u2029C\nD.', uri: 'https://chat.example.com', chainId: 1, nonce: 'abcdefgh1234', issuedAt: new Date(0), expirationTime: new Date(600_000) });
-		expect(message).toContain('\n\nSign in to A B C D.\n\n');
+	it('names the server where EIP-4361 allows it, else says only "Sign in."', () => {
+		expect(siweStatement('Apron Demo')).toBe('Sign in to Apron Demo.');
+		expect(siweStatement("Bob's chat (beta) #1")).toBe("Sign in to Bob's chat (beta) #1.");
+		expect(siweStatement('A\u2028B\u2029C\nD')).toBe('Sign in to A B C D.');
+		for (const title of ['Café', 'チャット', 'Chat 🎉', 'Say "hi"', '100% chat', '<b>'])
+			expect(siweStatement(title)).toBe('Sign in.');
 	});
 });

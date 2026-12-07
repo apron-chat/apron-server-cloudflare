@@ -3,6 +3,17 @@ main = "src/index.ts"
 compatibility_date = "2026-08-15"
 compatibility_flags = ["nodejs_compat"]
 
+# The sign-in page's WalletConnect script (AUTH_SIWE_WALLETCONNECT_PROJECT_ID),
+# built from browser/ before each `wrangler dev` and `wrangler deploy`, and
+# served from dist/assets ahead of the Worker: `/oauth/wallet-connect.js`.
+# A static asset is not a Worker request. See scripts/wallet-connect.mjs.
+[build]
+command = "node scripts/wallet-connect.mjs"
+watch_dir = ["src", "browser", "packages/archive/src"]
+
+[assets]
+directory = "./dist/assets"
+
 [observability]
 enabled = true
 

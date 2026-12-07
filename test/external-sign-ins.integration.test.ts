@@ -19,14 +19,14 @@ const stub = () => env.DEMO.getByName('public-demo-v1');
 const ip = () => `198.51.100.${nextIp++}`;
 const connect = () => open({ ip: ip(), origin: null, host: 'localhost' });
 
-type Switches = { siweSignIn?: boolean; blueskySignIn?: boolean; ethRpcUrl?: string; passkeys?: boolean; passkeyPage?: boolean };
+type Switches = { siweSignIn?: boolean; blueskySignIn?: boolean; ethRpcUrl?: string; walletConnectProjectId?: string; passkeys?: boolean; passkeyPage?: boolean };
 type Outbound = (url: string, init?: RequestInit) => Promise<Response>;
 
 /** Turns `/oauth/authorize`'s sign-ins on in the object, with `outbound` for its requests to other hosts. */
 async function configure(switches: Switches, outbound?: Outbound): Promise<void> {
 	await runInDurableObject(stub(), (instance) => {
 		const server = instance as unknown as { config: Record<string, unknown>; outboundFetch: Outbound };
-		const { ethRpcUrl: _, ...rest } = server.config;
+		const { ethRpcUrl: _, walletConnectProjectId: __, ...rest } = server.config;
 		server.config = { ...rest, externalSignIn: true, siweSignIn: false, blueskySignIn: false, ...switches };
 		if (outbound) server.outboundFetch = outbound;
 	});
@@ -34,7 +34,7 @@ async function configure(switches: Switches, outbound?: Outbound): Promise<void>
 
 afterEach(() => runInDurableObject(stub(), (instance) => {
 	const server = instance as unknown as { config: Record<string, unknown>; outboundFetch: Outbound };
-	const { ethRpcUrl: _, ...rest } = server.config;
+	const { ethRpcUrl: _, walletConnectProjectId: __, ...rest } = server.config;
 	server.config = { ...rest, externalSignIn: false, siweSignIn: false, blueskySignIn: false, passkeys: true, passkeyPage: true };
 	server.outboundFetch = (url, init) => fetch(url, init);
 }));
@@ -160,6 +160,55 @@ it('signs in with Ethereum: a new account named on the page, then the same accou
 	try {
 		expect(signedIn.result.you).toMatchObject({ user_id: signedUp.result.you.user_id, name: 'Satoshi' });
 	} finally { signedIn.peer.close(); }
+});
+
+it('offers the browser\'s wallets, and with a WalletConnect project ID a wallet on another device, with the CSP each needs', async () => {
+	const project = '0123456789abcdef0123456789abcdef';
+	const inline = (html: string) => [...html.matchAll(/<script nonce="[^"]+">(.*?)<\/script>/gs)].map((match) => match[1]!);
+	const app = await client();
+
+	await configure({ siweSignIn: true });
+	let response = await page(`/oauth/authorize?${app.query()}`);
+	let html = await response.text();
+	let csp = response.headers.get('Content-Security-Policy')!;
+	// The icons wallets announce themselves with (EIP-6963), and no host but the page's own.
+	expect(csp).toContain('img-src data:;');
+	expect(csp).toContain("connect-src 'self';");
+	expect(csp).not.toContain('walletconnect');
+	expect(html).toContain('<div id="wallets" hidden>');
+	// Said under the button, where the script finds no wallet.
+	expect(html).toContain('<p class="muted" data-ethereum-none hidden>');
+	expect(html).not.toContain('id="walletconnect"');
+	expect(html).not.toContain('<button type="button" data-walletconnect>');
+	expect(pageConfig(html).walletConnect).toBeUndefined();
+	// Nor its part of the script, which alone would load /oauth/wallet-connect.js.
+	expect(html).not.toContain('wallet-connect.js');
+	expect(html).not.toContain('function walletConnect');
+	for (const script of inline(html)) expect(() => new Function(script)).not.toThrow();
+
+	await configure({ siweSignIn: true, walletConnectProjectId: project });
+	response = await page(`/oauth/authorize?${app.query()}`);
+	html = await response.text();
+	csp = response.headers.get('Content-Security-Policy')!;
+	// The relay and Verify's frame; the WalletConnect script is the page's own, loaded with its nonce.
+	expect(csp).toContain("connect-src 'self' wss://relay.walletconnect.org https://verify.walletconnect.org;");
+	expect(csp).toContain('frame-src https://verify.walletconnect.org;');
+	expect(csp).toMatch(/script-src 'nonce-[^' ]+';/);
+	expect(html).toContain('<div id="walletconnect" hidden>');
+	expect(html).toContain('<button type="button" data-walletconnect>');
+	expect(html).toContain('"/oauth/wallet-connect.js"');
+	expect(pageConfig(html).walletConnect).toEqual({ projectId: project, name: 'Apron Demo' });
+	for (const script of inline(html)) expect(() => new Function(script)).not.toThrow();
+
+	// Without Ethereum, none of it.
+	await configure({ blueskySignIn: true, walletConnectProjectId: project });
+	response = await page(`/oauth/authorize?${app.query()}`);
+	html = await response.text();
+	csp = response.headers.get('Content-Security-Policy')!;
+	expect(csp).not.toContain('img-src');
+	expect(csp).not.toContain('walletconnect');
+	expect(html).not.toContain('id="wallets"');
+	expect(pageConfig(html).walletConnect).toBeUndefined();
 });
 
 it('refuses a signature from another key, and a message signed twice', async () => {

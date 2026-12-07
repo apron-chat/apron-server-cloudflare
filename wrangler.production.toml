@@ -12,6 +12,17 @@ routes = [
   { pattern = "previews.apron.chat", custom_domain = true, previews_enabled = true, enabled = false }
 ]
 
+# The sign-in page's WalletConnect script (AUTH_SIWE_WALLETCONNECT_PROJECT_ID),
+# built from browser/ before each `wrangler dev` and `wrangler deploy`, and
+# served from dist/assets ahead of the Worker: `/oauth/wallet-connect.js`.
+# A static asset is not a Worker request. See scripts/wallet-connect.mjs.
+[build]
+command = "node scripts/wallet-connect.mjs"
+watch_dir = ["src", "browser", "packages/archive/src"]
+
+[assets]
+directory = "./dist/assets"
+
 [observability]
 enabled = true
 # Every request writes a log event, billed by the GB from 2026-12-01 (by the
@@ -63,6 +74,10 @@ AUTH_BLUESKY = "true"
 # For Ethereum sign-in: ENS names and smart accounts, through a public
 # mainnet JSON-RPC endpoint without a key.
 AUTH_SIWE_ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
+# WalletConnect is off. To turn it on, set its project ID
+# (AUTH_SIWE_WALLETCONNECT_PROJECT_ID) as a Worker secret, not a var here, so
+# other deployments of this repository don't use our Reown project
+# (docs/configuration.md).
 
 # ---- Server identity ----
 # The server frame's title, description and avatar (the Apron icon, square at

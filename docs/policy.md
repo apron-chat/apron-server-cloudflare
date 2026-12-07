@@ -509,8 +509,11 @@ account (`external` never signs in to another account).
 
 `AUTH_SIWE=true` and `AUTH_BLUESKY=true` add "Continue with Ethereum"
 and "Continue with Bluesky" to that page. Ethereum signs a Sign-In with
-Ethereum message (EIP-4361) with the browser's wallet; the account is its
-address. Bluesky sends the person to their own account's sign-in server
+Ethereum message (EIP-4361) with the browser's wallet, or a choice of them
+where the browser has several; with `AUTH_SIWE_WALLETCONNECT_PROJECT_ID`, also
+with a wallet on another device, or in an app, through WalletConnect (a QR
+code, or a link). Without a wallet or WalletConnect, the page says so under
+the button. The account is its address. Bluesky sends the person to their own account's sign-in server
 (AT Protocol OAuth); the account is its DID. Someone new is asked the name
 others will see, filled in with the address's ENS name (where `AUTH_SIWE_ETH_RPC_URL`
 can find one) or the Bluesky handle, before the account is made. Someone
