@@ -201,3 +201,84 @@ it('finishes a token move a merge still owes before a token signs in', async () 
 		expect((instance as unknown as { store: Store }).store.accounts.tokenMoves()).toEqual([]);
 	});
 });
+
+/**
+ * Makes the object's next `count` key-value token moves fail, as a failed
+ * write would, each once `gate` resolves; returns what undoes it.
+ */
+async function failTokenMoves(count: number, gate?: Promise<void>): Promise<() => Promise<void>> {
+	await runInDurableObject(stub(), (instance) => {
+		const runtime = instance as unknown as { tokenMovesOwed?: boolean; tokens: { moveLocked: (...args: unknown[]) => Promise<unknown>; realMoveLocked?: unknown } };
+		// Some earlier token work settled, so the object knows of no owed move.
+		runtime.tokenMovesOwed = false;
+		const original = runtime.tokens.moveLocked.bind(runtime.tokens);
+		let left = count;
+		runtime.tokens.moveLocked = async (...args: unknown[]) => {
+			if (left-- > 0) {
+				await gate;
+				throw new Error('Key-value write failed');
+			}
+			return original(...args);
+		};
+	});
+	return () => runInDurableObject(stub(), (instance) => {
+		delete (instance as unknown as { tokens: Record<string, unknown> }).tokens.moveLocked;
+	});
+}
+
+it('/merge-accounts succeeds when its token moves fail, and they finish before a token signs in or is revoked', async () => {
+	const admin = await signedInAdmin();
+	const danId = unique('dan');
+	const eliId = unique('eli');
+	const eli = await signedIn(eliId);
+	const made = await command(admin, 'invite', `/invite-token ${danId}`);
+	const danToken = made.notice!.params.body.text.match(/```\n(apron_invite_[A-Za-z0-9_-]+)\n```/)![1];
+	const restore = await failTokenMoves(1);
+	try {
+		const merged = await command(admin, 'merge', `/merge-accounts ${danId} ${eliId}`);
+		expect(merged.frame.result).toEqual({});
+		expect(merged.notice!.params.body.text).toBe(`Merged \`${danId}\` into \`${eliId}\`. Its tokens could not be moved yet: they move before any token signs in or is revoked`);
+		// The next token sign-in finishes the move: dan's token signs in as eli.
+		const again = await connect(null);
+		await again.next();
+		expect((await request(again, 'auth', 'auth', { scheme: 'token', token: danToken })).result.you.user_id).toBe(eliId);
+		again.close();
+		// And what revokes eli's tokens revokes it.
+		expect((await command(admin, 'reset', `/invite-reset ${eliId}`)).frame.result).toEqual({});
+		const after = await connect(null);
+		await after.next();
+		expect((await request(after, 'auth', 'auth', { scheme: 'token', token: danToken })).error).toBeDefined();
+		after.close();
+	} finally { await restore(); admin.close(); eli.close(); }
+});
+
+it('/merge-accounts closes the admin\'s own connection merged away, with the roles of `to` until then, even when its tokens fail to move', async () => {
+	const admin = await signedInAdmin();
+	const fromId = unique('mod');
+	const toId = unique('plain');
+	const mod = await signedIn(fromId);
+	const target = await signedIn(toId);
+	try {
+		expect((await command(admin, 'grant', `/admin ${fromId}`)).frame.result).toEqual({});
+		await until(mod, (frame) => frame.method === 'user' && frame.params.you?.roles?.includes('admin'));
+		let release!: () => void;
+		const restore = await failTokenMoves(Infinity, new Promise((resolve) => { release = resolve; }));
+		try {
+			const merging = command(mod, 'merge-self', `/merge-accounts ${fromId} ${toId}`);
+			// While the tokens move, the connection is `to`'s, with `to`'s roles: not an admin's.
+			await vi.waitFor(() => runInDurableObject(stub(), (instance) => {
+				const runtime = instance as unknown as { connectionsOf(userId: string): Array<{ deserializeAttachment(): { roles?: string[]; name?: string } }> };
+				const [state] = runtime.connectionsOf(toId).map((socket) => socket.deserializeAttachment()).filter((attachment) => attachment.name === `Name of ${toId}` && !attachment.roles?.length);
+				expect(runtime.connectionsOf(toId)).toHaveLength(2);
+				expect(runtime.connectionsOf(toId).every((socket) => !socket.deserializeAttachment().roles?.includes('admin'))).toBe(true);
+				expect(state).toBeDefined();
+			}));
+			release();
+			const merged = await merging;
+			expect(merged.frame.result).toEqual({});
+			await vi.waitFor(() => expect(mod.closed()?.code).toBe(1008));
+		} finally { await restore(); }
+		expect((await request(target, 'me', 'me', {})).result.you).toMatchObject({ user_id: toId, roles: [] });
+	} finally { admin.close(); mod.close(); target.close(); }
+});
+
