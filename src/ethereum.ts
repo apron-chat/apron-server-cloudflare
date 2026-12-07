@@ -57,12 +57,20 @@ export interface SiweFields {
 }
 
 /**
- * The EIP-4361 message for `fields`, exactly as the wallet shows and signs it.
- * The statement is one line: a line break in it (a server title's U+2028,
- * say), which EIP-4361 doesn't allow, is a space.
+ * The statement for signing in to the server titled `title`: "Sign in to
+ * <title>." where EIP-4361's grammar allows it (ASCII letters, digits, spaces
+ * and RFC 3986's punctuation), with a line break (a title's U+2028, say) as a
+ * space; otherwise "Sign in.", since wallets that parse the message strictly,
+ * Brave's among them, refuse anything else.
  */
+export function siweStatement(title: string): string {
+	const statement = `Sign in to ${title.replace(/[\r\n\u2028\u2029]+/g, " ")}.`;
+	return /^[A-Za-z0-9 \-._~:/?#[\]@!$&'()*+,;=]*$/.test(statement) ? statement : "Sign in.";
+}
+
+/** The EIP-4361 message for `fields`, exactly as the wallet shows and signs it. */
 export function siweMessage(fields: SiweFields): string {
-	return createSiweMessage({ ...fields, statement: fields.statement.replace(/[\r\n\u2028\u2029]+/g, " "), address: getAddress(fields.address), version: "1" });
+	return createSiweMessage({ ...fields, address: getAddress(fields.address), version: "1" });
 }
 
 /** `value` as a lowercase address, or undefined. */

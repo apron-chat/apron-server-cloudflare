@@ -138,7 +138,7 @@ import {
 	type ExternalKind,
 } from "./domain";
 import {
-	checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, SIWE_TTL_MS, siweMessage, siweSigner, toHex,
+	checksumAddress, ensName, ethereumClient, parseAddress, parseChainId, shortAddress, SIWE_TTL_MS, siweMessage, siweSigner, siweStatement, toHex,
 	wellFormedSignature,
 } from "./ethereum";
 import {
@@ -5803,7 +5803,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const nonce = toHex(crypto.getRandomValues(new Uint8Array(12)));
 		const message = siweMessage({
 			domain: new URL(origin).host, address,
-			statement: `Sign in to ${this.serverMetadata().title ?? this.config.rpName}.`,
+			statement: siweStatement(this.serverMetadata().title ?? this.config.rpName),
 			uri: origin, chainId, nonce, issuedAt: new Date(now), expirationTime: new Date(now + SIWE_TTL_MS),
 		});
 		await this.putSignInRecord(ETHEREUM_KEY_PREFIX + await sha256Hex(challengeId), {
