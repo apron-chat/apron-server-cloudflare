@@ -675,6 +675,9 @@ const THROTTLE_WINDOW_MS = 60_000;
  * or digit, and `auth` never honors a requested `user_id`).
  */
 const PRIVATE_IDENTITY = { user_id: "~private", name: "System message to you" } as const;
+
+/** compat_v10: the notice to a connection that registered push with version 10's names (noteV10Client). */
+const V10_CLIENT_NOTICE = "This app uses an older version of the Apron protocol. Update it to keep getting notifications from this server: support for that version ends soon, and the app will stop connecting.";
 /**
  * The liveness ping clients send every `server.ping` seconds, byte for byte,
  * and its answer (§1). The runtime answers it without waking the object.
@@ -2451,7 +2454,7 @@ const MAX_TRIGGER_ENTRIES = 16;
  */
 function triggersParam(params: Record<string, unknown>, compatV10: boolean): { mask: number; field: string } | undefined {
 	let field = params.triggers !== undefined ? "triggers" : undefined;
-	// compat_v10: version 10's name for `triggers`, which apron-web and StupidSocial still send.
+	// compat_v10: version 10's name for `triggers`.
 	if (compatV10 && field === undefined && params.wake !== undefined) field = "wake";
 	if (field === undefined) return undefined;
 	const value = params[field];
@@ -3415,6 +3418,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/** The account-usage stop: the latest Cloudflare usage snapshot, and when to read the next. */
 	private readonly accountUsage: AccountUsageMonitor;
 	private readonly queues = new WeakMap<WebSocketConnection, Promise<void>>();
+	/** compat_v10: connections already told to update a version 10 client (noteV10Client); in memory only. */
+	private readonly v10ClientsNoted = new WeakSet<WebSocketConnection>();
 	/**
 	 * Frames held for a connection while a sign-in that commits records is in
 	 * flight (holdDeliveries), sent in order after its `auth` result. In
@@ -4185,8 +4190,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * advertises only the triggers it implements. As this server's own
 	 * compatibility choice (the protocol no longer names them; v11 clients
 	 * ignore them), with COMPAT_V10 it also carries the key as `key`, and
-	 * the top-level `wake` the web push triggers, version 10's names, which
-	 * apron-web and StupidSocial still read. `webhook`, where WEBHOOK_SIGNING_KEY is set,
+	 * the top-level `wake` the web push triggers, version 10's names, for
+	 * clients that still read them. `webhook`, where WEBHOOK_SIGNING_KEY is set,
 	 * carries the `whpk_` keys that sign its calls, its triggers (`joined`
 	 * for every bot, which alone may register one) and its modes; and with
 	 * extension `ext:remote` on, `records`, which only a link registers here
@@ -4283,7 +4288,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				...this.serverMetadata(general),
 				// Answered by the runtime without waking the object (see PING_REQUEST).
 				ping: limits.pingSeconds,
-				// Push (§4.9): each kind's configuration with the wake scopes it
+				// Push (§4.9): each kind's configuration with the triggers it
 				// supports (pushConfiguration).
 				...(this.config.push || this.webhookSigning ? { push: this.pushConfiguration(wakeJoined) } : {}),
 				// The optional `status` values `me` accepts (§3.1, §4.5), only while
@@ -7780,7 +7785,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * moving others' messages between rooms, for a registered user with a
 	 * moderator role (MODERATOR_ROLES, which the store checks), and for an
 	 * owner's bot, whose identity tier is `bot`, only with `threader`
-	 * (BOT_MODERATOR_ROLES). Who may wake for scope `joined` is
+	 * (BOT_MODERATOR_ROLES). Who may push for trigger `joined` is
 	 * in the connection's `server` frame instead (wakesJoined). Adding one's
 	 * own bot, and adding others to a private room one is in, needs no
 	 * permission. Every `you` carries it,
@@ -8542,8 +8547,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * browser's `PushSubscription.toJSON()` endpoint and `keys`, with `kind`
 	 * added (`expirationTime` is ignored); with COMPAT_V10, version 10's
 	 * `keys` and `wake` are taken in their place when the new names are
-	 * absent, as apron-web and StupidSocial still send them, and a v10
-	 * `wake` that selects nothing removes the registration (below). `push_id`, 1 to 64 letters, digits,
+	 * absent, a v10 `wake` that selects nothing removes the registration
+	 * (below), and the connection is told to update (noteV10Client). `push_id`, 1 to 64 letters, digits,
 	 * `_` or `-`, goes unchanged into every push to this registration.
 	 * `triggers` lists what it pushes for (§4.9.2): at most
 	 * MAX_TRIGGER_ENTRIES strings of at most 64 characters; triggers this
@@ -8580,6 +8585,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const sent = requiredString(params, "url");
 		const triggers = triggersParam(params, this.config.compatV10);
 		const wake = triggers?.mask;
+		// compat_v10: a request with version 10's names, from a client that still speaks it.
+		const v10 = this.config.compatV10 && (triggers?.field === "wake" || (params.subscription_keys === undefined && params.keys !== undefined));
 		// `triggers` that select none this server supports for the kind are refused (§4.9.2):
 		// `joined` counts only for a user who may push for it, as the store checks again.
 		// Only `triggers` is refused here: a version 10 `wake` that selects nothing is taken below (compat_v10).
@@ -8621,6 +8628,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (triggers?.field === "wake" && (triggers.mask & ~(this.wakesJoined(current) ? 0 : WAKE_SCOPES.joined)) === 0) {
 			this.removePushRegistrations(current.userId, url);
 			this.reply(socket, request, { state: "on" });
+			this.noteV10Client(socket, current.userId); // compat_v10: tells the user to update
 			return;
 		}
 		const state = push.register({ userId: current.userId, url, p256dh: base64UrlEncode(p256dh), auth: base64UrlEncode(auth), ...(pushId !== undefined ? { pushId } : {}), ...(wake !== undefined ? { wake } : {}), now: nowMs() });
@@ -8632,6 +8640,24 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// One registration a user and url (§4.9.1): a webhook of the same url gives way (no SQL when there is none).
 		if (this.store.webhooks?.remove({ userId: current.userId, url, now: nowMs() })) this.webhookRemoved(current.userId);
 		this.reply(socket, request, state);
+		if (v10) this.noteV10Client(socket, current.userId); // compat_v10: tells the user to update
+	}
+
+	/**
+	 * compat_v10: a connection whose `push_register` used version 10's names
+	 * (`keys` or `wake`): the one sign the server gets of a client that still
+	 * speaks version 10, which also reads version 10's `server.push` names and
+	 * so stops working, or cannot connect at all, once COMPAT_V10 is off.
+	 * Logs `compat_v10_client`, to see when none are left, and sends the
+	 * connection a `~private` notice to update the app, once a connection
+	 * (v10ClientsNoted), after the registration's result. A client that
+	 * registers no push gives no such sign.
+	 */
+	private noteV10Client(socket: WebSocketConnection, userId: string): void {
+		if (this.v10ClientsNoted.has(socket)) return;
+		this.v10ClientsNoted.add(socket);
+		console.log(JSON.stringify({ event: "compat_v10_client", user: userId }));
+		this.deliverTo(socket, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text: V10_CLIENT_NOTICE, format: "markdown" } } });
 	}
 
 	/**
@@ -11789,7 +11815,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Sends every open connection a new `server` frame (§3.1), which fully
 	 * replaces the one it had: after the custom emoji catalog, or the
 	 * server's title, description or avatar (`/server`), changed. One
-	 * frame is built for each origin and wake scope list, since the frame
+	 * frame is built for each origin and trigger list, since the frame
 	 * depends on them.
 	 */
 	private announceServer(): void {
@@ -11811,7 +11837,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * Whether a connection's user may be woken by push for wake scope
+	 * Whether a connection's user may be woken by push for trigger
 	 * `joined` (§4.9.2), so its `server` frame lists it: where push is on,
 	 * a registered user holding one of JOINED_WAKE_ROLES but an owner's bot
 	 * (the store checks the same at registration and when it wakes).
@@ -11830,7 +11856,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * After a sign-in or a role change: a new `server` frame for a connection
-	 * whose wake scopes changed (wakesJoined), so its clients offer `joined`
+	 * whose triggers changed (wakesJoined), so its clients offer `joined`
 	 * exactly while it works. Other connections get nothing.
 	 */
 	private syncServer(socket: WebSocketConnection): void {
@@ -13637,7 +13663,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// status they chose (§4.5).
 			if (state.userId === identity.user_id) {
 				this.deliverTo(socket, { method: "user", params: { you: { ...this.withPermissions(identity, state), ...this.ownStatus(state) } } });
-				// A role change may change the wake scopes it is offered.
+				// A role change may change the triggers it is offered.
 				this.syncServer(socket);
 			} else if (state.rooms?.some((id) => shared.has(id))) this.deliverTo(socket, { method: "user", params: { new: others, ...(old ? { old } : {}) } });
 		}

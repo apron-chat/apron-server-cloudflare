@@ -13,7 +13,7 @@ replacement/deletion/restoration/moves, emoji reactions, and a rolling
 retention floor. Guests only read (set `GUEST_POSTING=true` to let them
 post); signing in with a passkey lets a user post and invite a bot.
 
-It speaks protocol 9 and advertises:
+It speaks protocol 11 and advertises:
 
 - always: `history`, `edit`, `rooms`, `reactions`, `command` (`/help`,
   `/invite-bot`, and admin commands), `ext`, and the extensions

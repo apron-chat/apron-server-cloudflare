@@ -14,6 +14,8 @@ import type { Store } from '../src/store';
 //   and `triggers` are absent.
 // - A v10 `wake` that selects no trigger the user may push for meant "wake for
 //   nothing": it removes the user's registration of that url.
+// - A `push_register` with v10's names logs `compat_v10_client` and sends that
+//   connection, once, a `~private` notice to update the app.
 
 let nextIp = 1;
 const stub = () => env.DEMO.getByName('public-demo-v1');
@@ -184,6 +186,39 @@ describe('COMPAT_V10 on (the default)', () => {
 			expect((await subscriptionsOf(moderatorId)).map((row) => [row.url, row.wake])).toEqual([[url, ['joined']]]);
 			expect((await request(peer, 'unregister', 'push_unregister', { url })).result).toEqual({});
 		} finally { peer.close(); }
+	});
+
+	it('tells a connection that registers with v10\'s names to update, once, after the result, and logs it', async () => {
+		const browser = await testBrowser();
+		const keys = { p256dh: browser.p256dh, auth: browser.auth };
+		const isNotice = (frame: Frame) => frame.method === 'message' && frame.params.from.user_id === '~private' && !frame.params.message_id;
+		const userId = unique('oldapp');
+		const { peer } = await signedIn(userId);
+		const { peer: again } = await signedIn(unique('oldapp2'));
+		const logged = vi.spyOn(console, 'log');
+		const events = () => logged.mock.calls.map(([line]) => { try { return JSON.parse(String(line)); } catch { return undefined; } }).filter((entry) => entry?.event === 'compat_v10_client');
+		try {
+			const url = `https://push.example.net/notice/${crypto.randomUUID()}`;
+			// Version 11's names: no notice, and nothing logged.
+			expect((await request(peer, 'v11', 'push_register', { kind: 'webpush', url, subscription_keys: keys, triggers: ['mentions'] })).result).toEqual({ state: 'on' });
+			// Version 10's `keys` alone: the result, then the notice.
+			const v10 = await exchange(peer, 'v10-keys', 'push_register', { kind: 'webpush', url, keys, triggers: ['mentions'] });
+			expect(v10.frame.result).toEqual({ state: 'on' });
+			expect(v10.skipped.filter(isNotice)).toEqual([]);
+			const notice = (await until(peer, isNotice)).frame;
+			expect(notice.params.body.text).toMatch(/older version of the Apron protocol/);
+			expect(notice.params.room_id).toBeUndefined();
+			expect(events()).toEqual([{ event: 'compat_v10_client', user: userId }]);
+			// Once a connection: `wake` again sends none.
+			expect((await request(peer, 'v10-wake', 'push_register', { kind: 'webpush', url, keys, wake: ['mentions'] })).result).toEqual({ state: 'on' });
+			const after = await exchange(peer, 'unregister', 'push_unregister', { url });
+			expect(after.skipped.filter(isNotice)).toEqual([]);
+			expect(events()).toHaveLength(1);
+			// A v10 `wake` that selects nothing, which removes the registration, tells another connection too.
+			expect((await request(again, 'v10-none', 'push_register', { kind: 'webpush', url, keys, wake: [] })).result).toEqual({ state: 'on' });
+			expect((await until(again, isNotice)).frame.params.body.text).toBe(notice.params.body.text);
+			expect(events()).toHaveLength(2);
+		} finally { peer.close(); again.close(); }
 	});
 
 	it('takes v10\'s wake for a webhook\'s triggers', async () => {

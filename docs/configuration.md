@@ -747,10 +747,13 @@ with `WEBHOOK_SIGNING_KEY` in `.dev.vars`.
 
 ## Version 10 clients
 
-The server speaks protocol version 11. Clients of version 10, which
-apron-web and StupidSocial still are, read and send other names for push
-(§4.9), so while `COMPAT_V10` is `true` (the default, and when unset) the
-server also speaks to them:
+The server speaks protocol version 11. Clients of version 10 read and send
+other names for push (§4.9), so while `COMPAT_V10` is `true` (the default,
+and when unset) the server also speaks to them. apron-web and StupidSocial
+(build 247) speak version 11, and read version 10's names only from a
+version 10 server; StupidSocial builds before 247 speak version 10, and
+their `server` frame fails to decode without `webpush.key`, so they cannot
+connect at all with `COMPAT_V10 = "false"`.
 
 - **`server` frame.** `server.push.webpush` also carries the VAPID public key
   as `key`, and `server.push` the web push triggers as `wake`, beside version
@@ -768,13 +771,22 @@ server also speaks to them:
   `{"state": "on"}`: every `push_register` result carries a `state`, nothing
   is failing, and version 10 clients read none of it. Kind `webhook` is
   version 11's, so a `wake` with nothing for it stays `invalid_params`.
+- **Telling them to update.** A kind `webpush` registration with `keys` or
+  `wake` (where the version 11 name is absent) is the one sign the server
+  gets of a version 10 client: after its result, the connection gets a
+  `~private` notice, once, to update the app, and the server logs
+  `{"event": "compat_v10_client", "user": …}`. A version 10 client that
+  registers no push gives no sign.
 
 With `COMPAT_V10 = "false"` the frame carries only version 11's fields, and
 `push_register` reads only `subscription_keys` and `triggers`: a request
 with `keys` alone is refused as one without `subscription_keys`
 (`invalid_params` "subscription_keys must be an object"), and `wake` is an
-unknown field, ignored. Turn it off once those clients send and read the
-version 11 names; turning it on again needs nothing else.
+unknown field, ignored. Turn it off once `compat_v10_client` has stopped
+appearing in the logs for a while: Workers Logs keeps about one invocation
+in ten (`head_sampling_rate`), so give it days, or watch `npx wrangler tail
+--config wrangler.production.toml --search compat_v10_client`. Turning it
+on again needs nothing else.
 
 ### Removing v10 compatibility
 
@@ -787,7 +799,8 @@ complaint:
 1. Delete each marked line, and each marked comment with the statement or
    block below it, in `src/`: the setting in `src/config.ts` (its field,
    variable, parsing and value), and the shims in `src/index.ts`
-   (`triggersParam`, `pushConfiguration`, and `handlePushRegister` twice).
+   (`triggersParam`, `pushConfiguration`, `handlePushRegister`,
+   `noteV10Client` with its `v10ClientsNoted` and `V10_CLIENT_NOTICE`).
 2. Run `npm run typecheck`. It names what still refers to the setting: drop
    the `compatV10` parameter of `triggersParam` and the
    `this.config.compatV10` argument of its two callers. Then
@@ -1381,7 +1394,7 @@ implementation and recalibrating its resource model.
 | `MEDIA_NOSNIFF` | `true` once the media host sends `X-Content-Type-Options: nosniff` (the `apron_media_nosniff` edge rule): attachments may then be Markdown text, listed as `text/markdown` in `ext.media.upload`. Unset or `false`, text is refused, as nothing would stop a page loading an uploaded text as a script. Not needed where `MEDIA_ORIGIN` is `PUBLIC_ORIGIN`: the Worker serves its uploads with `nosniff` itself |
 | `PUBLIC_ORIGIN` | This Worker's exact public origin, which `write_url`s and live text `url`s point at; with `UPLOAD_SIGNING_KEY`, configures live text |
 | `WEBHOOK_SIGNING_KEY` | Secret: up to three `whsk_` Ed25519 keys, the current one first, that sign webhook calls and their tokens; turns push kind `webhook` on (see [Webhooks](#webhooks)). Set with `npx wrangler secret put WEBHOOK_SIGNING_KEY --config wrangler.production.toml` |
-| `COMPAT_V10` | `true` or `false`, default `true`: also speak to clients of protocol version 10, which apron-web and StupidSocial still are (see [Version 10 clients](#version-10-clients)). `false` sends and takes only version 11's names. Anything else fails the configuration check |
+| `COMPAT_V10` | `true` or `false`, default `true`: also speak to clients of protocol version 10, such as StupidSocial builds before 247, and tell them to update (see [Version 10 clients](#version-10-clients)). `false` sends and takes only version 11's names. Anything else fails the configuration check |
 | `WEBHOOK_DEV_URLS` | Local development only, unset by default: loopback URL prefixes (`http` or `https` on `localhost`, `127.0.0.1` or `[::1]`, any port, path ending in `/`) that a webhook `url` may start with in place of a public `https` URL (see [Webhooks](#webhooks)). Any other prefix fails the configuration check |
 | `UPLOAD_SIGNING_KEY` | Secret of at least 32 characters that signs `write_url`s, of uploads and of live text; set with `npx wrangler secret put UPLOAD_SIGNING_KEY --config wrangler.production.toml` |
 | `VAPID_PUBLIC_KEY` | Uncompressed P-256 public key, unpadded base64url (`node scripts/vapid-keys.mjs`); with `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT`, turns push on and is advertised as `server.push.webpush.vapid_key` (and `key` with `COMPAT_V10`) |

@@ -114,9 +114,9 @@ MEDIA_NOSNIFF = "true"
 VAPID_PUBLIC_KEY = "BF-ztm22-yk6-AvyxkBGWzxaiA_CnO1c9vDAe1-RMg0WJ_EuNgmPhxxTyUq6J0nhaFxNxmcFsAc6KVfWLkdDl0M"
 VAPID_SUBJECT = "https://server.apron.chat"
 PUSH_HOSTS_EXTRA = "push.stupidtech.net"
-# COMPAT_V10 stays unset (on) while apron-web and StupidSocial speak protocol
-# version 10; set it to "false" once they have moved (docs/configuration.md,
-# Version 10 clients).
+# COMPAT_V10 stays unset (on) while clients of protocol version 10, such as
+# StupidSocial builds before 247, still connect; set it to "false" once the
+# `compat_v10_client` log is quiet (docs/configuration.md, Version 10 clients).
 
 # ---- History and backups ----
 # How much history each tier keeps (History retention, History tiers): the
