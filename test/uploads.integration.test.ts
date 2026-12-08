@@ -795,6 +795,8 @@ describe('uploads end to end', () => {
 			expect((await put(embed.write_url, png())).status).toBe(204);
 			const you = (await until(peer, (frame) => frame.method === 'user')).frame.params.you;
 			expect(you).toEqual({ user_id: userId, name: `Name of ${userId}`, avatar: expect.stringMatching(/^https:\/\/media\.test\/a\//), roles: [], ext: { permissions: { add_members: true } }, status: 'online' });
+			// Kept by browsers a week: its key is new whenever it changes.
+			expect((await media().head(you.avatar.slice('https://media.test/'.length)))?.httpMetadata?.cacheControl).toBe('public, max-age=604800, immutable');
 			expect((await request(peer, 'me', 'me', {})).result.you.avatar).toBe(you.avatar);
 			// A message's author is a recorded object, without the avatar.
 			const posted = await exchange(peer, 'post', 'message', { body: { text: 'hi' } });

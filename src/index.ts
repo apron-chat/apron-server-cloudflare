@@ -2597,8 +2597,9 @@ async function handleUploadWrite(request: Request, env: Env, token: string): Pro
 				contentType: sniffed.type === "text/markdown" ? TEXT_CONTENT_TYPE : sniffed.type,
 				// Attachments, custom emoji and the server's avatar never change;
 				// an avatar key is rewritten when refreshed. Custom emoji and the
-				// server's avatar live until removed or replaced.
-				cacheControl: attachment ? "public, max-age=604800, immutable" : emoji ? "public, max-age=31536000, immutable" : "public, max-age=86400",
+				// server's avatar live until removed or replaced. A user's avatar is
+				// kept a week, so clients still show it offline.
+				cacheControl: attachment || !emoji ? "public, max-age=604800, immutable" : "public, max-age=31536000, immutable",
 			},
 		});
 	} catch {
