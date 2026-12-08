@@ -198,6 +198,8 @@ const HISTORY_CYCLE_STEPS = 24;
 const HISTORY_STALL_ALERT_MS = 6 * 3_600_000;
 /** When the scheduled backup last ran (Store.historyMetaNumber). */
 const META_SCHEDULED_BACKUP = "history:export:scheduled";
+/** How long browsers keep a user's avatar (`a/<id>`), whose image never changes under its key: a week, so clients show it offline. */
+const AVATAR_CACHE_CONTROL = "public, max-age=604800, immutable";
 const INTERNAL_IP_HEADER = "X-Apron-Trusted-IP-Key";
 /**
  * The paths the entry Worker forwards live text to the object on (§4.8.3):
@@ -2595,11 +2597,12 @@ async function handleUploadWrite(request: Request, env: Env, token: string): Pro
 		await media.put(grant.key, body, {
 			httpMetadata: {
 				contentType: sniffed.type === "text/markdown" ? TEXT_CONTENT_TYPE : sniffed.type,
-				// Attachments, custom emoji and the server's avatar never change;
-				// an avatar key is rewritten when refreshed. Custom emoji and the
-				// server's avatar live until removed or replaced. A user's avatar is
-				// kept a week, so clients still show it offline.
-				cacheControl: attachment || !emoji ? "public, max-age=604800, immutable" : "public, max-age=31536000, immutable",
+				// Attachments, avatars, custom emoji and the server's avatar never
+				// change; an avatar key is rewritten, the same bytes, when
+				// refreshed. Custom emoji and the server's avatar live until removed
+				// or replaced. A user's avatar is kept a week, so clients still show
+				// it offline.
+				cacheControl: attachment ? "public, max-age=604800, immutable" : emoji ? "public, max-age=31536000, immutable" : AVATAR_CACHE_CONTROL,
 			},
 		});
 	} catch {
@@ -13645,7 +13648,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (cleared.changed) this.announceAvatar(userId, "", !hidden);
 				return;
 			}
-			await this.stalls.track("r2", "put", (async () => media.put(key, await object.arrayBuffer(), { httpMetadata: object.httpMetadata }))());
+			// With today's cache header: one stored before it changed takes it now.
+			await this.stalls.track("r2", "put", (async () => media.put(key, await object.arrayBuffer(), { httpMetadata: { ...object.httpMetadata, cacheControl: AVATAR_CACHE_CONTROL } }))());
 			uploads.renewAvatar({ userId, key, now: nowMs() });
 		})().catch(() => undefined));
 	}
