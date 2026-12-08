@@ -3,7 +3,7 @@ import { type ChatRecord, replayRecords } from '@apron/archive';
 import { CALIBRATED_THREAD_LIMIT } from '../src/budget';
 import type { Store, StoreMutationInput } from '../src/store';
 import type { StoreConfig } from '../src/store/config';
-import { sqliteOf } from '../src/store/open';
+import { openStore, sqliteOf } from '../src/store/open';
 import { errorCode, type TestClock, withStore } from './helpers/store';
 
 const ROOMY: Partial<StoreConfig> = {
@@ -226,6 +226,10 @@ it('lists each user_id change since a position with the account it stands for no
 		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: 'ian_1' }, { from: 'gus_1', to: 'ian_1' }]);
 		expect(store.accounts.renamedSince(before + 1, 10)).toEqual([]);
 		expect(store.accounts.renamedSince(before, 1)).toEqual([{ from: 'hal_1', to: 'ian_1' }]);
+		// A wake reads the newest kept change with the accounting markers, and tells them as before.
+		const woken = openStore(state, ROOMY, clock.clock);
+		woken.lifecycle.initialize();
+		expect(woken.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: 'ian_1' }, { from: 'gus_1', to: 'ian_1' }]);
 		// A chain longer than it follows is left out rather than told as a removal.
 		const sql = state.storage.sql;
 		for (let n = 0; n < 10; n++) sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', `renamed:long_${n}`, `long_${n + 1}`);

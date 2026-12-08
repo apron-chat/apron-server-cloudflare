@@ -10,13 +10,18 @@ const day = 86_400_000;
  * A store with `config`, over its own object, on a fixed clock. Activity
  * has been recorded long enough for the idle prune to act, unless `fresh`.
  */
-async function withStore<T>(name: string, config: Record<string, number>, fn: (store: Store, sql: SqlStorage, clock: { now: number }) => T, fresh = false): Promise<T> {
+async function withStore<T>(name: string, config: Record<string, number>, fn: (store: Store, sql: SqlStorage, clock: { now: number }, wake: () => Store) => T, fresh = false): Promise<T> {
 	return runInDurableObject(env.DEMO.getByName(name), (_instance, state) => {
 		const clock = { now: Date.now() };
-		const store = openStore(state, config, { now: () => clock.now });
-		store.lifecycle.initialize();
+		// The store as a wake opens it again, reading what it keeps in memory anew.
+		const wake = () => {
+			const woken = openStore(state, config, { now: () => clock.now });
+			woken.lifecycle.initialize();
+			return woken;
+		};
+		const store = wake();
 		if (!fresh) state.storage.sql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('idle_activity_since', ?)", String(clock.now - 365 * day));
-		return fn(store, state.storage.sql, clock);
+		return fn(store, state.storage.sql, clock, wake);
 	});
 }
 
@@ -109,7 +114,8 @@ it('always keeps the keptActiveAccounts most recently active, however idle', asy
 });
 
 it('frees a retired user id once history has expired past its marker, in two steps, a marker without one starting at the log head', async () => {
-	await withStore('retired-ids', { historyHotRecords: 0, retentionMs: 7 * day, cleanupIntervalMs: 3_600_000 }, (store, sql, clock) => {
+	await withStore('retired-ids', { historyHotRecords: 0, retentionMs: 7 * day, cleanupIntervalMs: 3_600_000 }, (first, sql, clock, wake) => {
+		let store = first;
 		const post = (text: string) => store.messages.mutate({
 			userId: 'poster', ipKey: 'poster-ip', requestId: text, method: 'message', now: clock.now,
 			params: { room_id: 'general', body: { format: 'plain', text } }, identity: { user_id: 'poster', name: 'Poster' },
@@ -122,6 +128,9 @@ it('frees a retired user id once history has expired past its marker, in two ste
 		const changes = () => sql.exec<{ key: string }>("SELECT key FROM _meta WHERE key LIKE 'renamed_at:%' ORDER BY key").toArray().map((row) => row.key);
 		const at = (position: string | number, userId: string) => `renamed_at:${String(position).padStart(16, '0')}:${userId}`;
 		sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new1'), (?, 'new2')", at(1000, 'old1'), at(retiredAt, 'old2'));
+		// As a move records the newest, which a wake reads.
+		sql.exec("INSERT INTO _meta (key, value) VALUES ('renamed_newest', ?)", retiredAt);
+		store = wake();
 		// History has not moved: nothing is due. The marker without a position
 		// starts at the log head.
 		expect(store.accounts.dueRetiredIds(clock.now)).toEqual([]);
@@ -147,11 +156,14 @@ it('frees a retired user id once history has expired past its marker, in two ste
 		store.accounts.freeRetiredIds(due, clock.now);
 		expect(markers()).toEqual({ 'renamed:kept': '1' });
 		expect(changes()).toEqual([]);
+		// None kept: the newest is cleared, and the next run reads none.
+		expect(sql.exec("SELECT count(*) AS n FROM _meta WHERE key = 'renamed_newest'").one().n).toBe(0);
 	});
 });
 
 it('frees a retired user id only once the user_id changes before its marker are freed, over runs', async () => {
-	await withStore('retired-ids-batch', { historyHotRecords: 0, retentionMs: 7 * day, cleanupIntervalMs: 3_600_000 }, (store, sql, clock) => {
+	await withStore('retired-ids-batch', { historyHotRecords: 0, retentionMs: 7 * day, cleanupIntervalMs: 3_600_000 }, (first, sql, clock, wake) => {
+		let store = first;
 		const post = (text: string) => store.messages.mutate({
 			userId: 'poster', ipKey: 'poster-ip', requestId: text, method: 'message', now: clock.now,
 			params: { room_id: 'general', body: { format: 'plain', text } }, identity: { user_id: 'poster', name: 'Poster' },
@@ -161,7 +173,8 @@ it('frees a retired user id only once the user_id changes before its marker are 
 		// More changes than one run frees, the last after the retired id's marker: it waits until they are freed.
 		sql.exec("INSERT INTO _meta (key, value) VALUES ('purged:stale', '1000')");
 		for (let n = 0; n < RETIRED_SWEEP_BATCH; n++) sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new')", at(10 + n, `old${n}`));
-		sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new')", at(2000, 'later'));
+		sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new'), ('renamed_newest', '2000')", at(2000, 'later'));
+		store = wake();
 		clock.now += 8 * day;
 		post('second');
 		store.lifecycle.runCleanup(clock.now);
