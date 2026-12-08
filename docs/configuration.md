@@ -452,7 +452,7 @@ binding.
 | --- | --- | --- |
 | Storage | 5 GB (the byte cap, including a day of lifecycle lag) | 10 GB-month |
 | Class A (writes, avatar refreshes) | about 16,000 uploads and a few thousand refreshes a month | 1 million a month |
-| Class B (views that miss the cache) | about once per object per data center a week (attachments are cached 7 days and kept 30) | 10 million a month |
+| Class B (views that miss the cache) | about once per object per data center a week (attachments are cached 7 days and kept 120; avatars a day at the edge, a week in browsers) | 10 million a month |
 
 Upload writes and their claims use the Worker and Durable Object allowances
 above: two Durable Object requests and one Worker request each, at most

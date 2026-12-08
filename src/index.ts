@@ -198,8 +198,11 @@ const HISTORY_CYCLE_STEPS = 24;
 const HISTORY_STALL_ALERT_MS = 6 * 3_600_000;
 /** When the scheduled backup last ran (Store.historyMetaNumber). */
 const META_SCHEDULED_BACKUP = "history:export:scheduled";
-/** How long browsers keep a user's avatar (`a/<id>`), whose image never changes under its key: a week, so clients show it offline. */
-const AVATAR_CACHE_CONTROL = "public, max-age=604800, immutable";
+/**
+ * How long a user's avatar (`a/<id>`), whose image never changes under its key, is kept: by browsers a week, so
+ * clients show it offline; by the edge (`s-maxage`) a day, so one removed stops being served within a day.
+ */
+const AVATAR_CACHE_CONTROL = "public, max-age=604800, s-maxage=86400, immutable";
 const INTERNAL_IP_HEADER = "X-Apron-Trusted-IP-Key";
 /**
  * The paths the entry Worker forwards live text to the object on (§4.8.3):
@@ -13648,8 +13651,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (cleared.changed) this.announceAvatar(userId, "", !hidden);
 				return;
 			}
-			// With today's cache header: one stored before it changed takes it now.
-			await this.stalls.track("r2", "put", (async () => media.put(key, await object.arrayBuffer(), { httpMetadata: { ...object.httpMetadata, cacheControl: AVATAR_CACHE_CONTROL } }))());
+			// With today's cache header: one stored before it changed takes it now. Only over what was read, so one
+			// replaced or removed meanwhile isn't brought back.
+			await this.stalls.track("r2", "put", (async () => media.put(key, await object.arrayBuffer(), { httpMetadata: { ...object.httpMetadata, cacheControl: AVATAR_CACHE_CONTROL }, onlyIf: { etagMatches: object.etag } }))());
 			uploads.renewAvatar({ userId, key, now: nowMs() });
 		})().catch(() => undefined));
 	}
