@@ -11768,7 +11768,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 			withSessionLock: (fn) => this.withSessionLock(fn),
 			runMutation: (fn) => this.runMutation(fn),
 			broadcastRecord: (record) => this.broadcastRecord(record),
-			broadcastRecords: (records) => this.broadcastRecords(records),
 			reply: (socket, request, result) => this.reply(socket as WebSocketConnection, request, result),
 			notice: (socket, roomId, text) => this.sendNotice(socket as WebSocketConnection, roomId, text),
 			tokenLink: (socket, token, lead, fallback, code) => this.tokenLink(socket as WebSocketConnection, token, lead, fallback, code),

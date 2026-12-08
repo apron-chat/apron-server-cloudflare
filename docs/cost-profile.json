@@ -1,6 +1,6 @@
 {
-	"version": "f3192e2-dirty",
-	"commit": "f3192e2a9e021ba470cc360a986f46d0038d8a3b",
+	"version": "7445578-dirty",
+	"commit": "7445578e6d758cf54b6e81c0dba4c60fe63ed19b",
 	"heldAlarms": 0,
 	"steps": [
 		{
@@ -191,7 +191,7 @@
 			"step": "room_list (joined, resuming)",
 			"reads": 11,
 			"writes": 4,
-			"reservedReads": 5867,
+			"reservedReads": 5739,
 			"reservedWrites": 32
 		},
 		{

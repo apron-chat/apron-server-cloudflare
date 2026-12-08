@@ -91,13 +91,6 @@ export const MAX_RENAME_CHAIN = 8;
 export const RETIRED_INTO_SCAN = 4096;
 export const RETIRED_INTO_LIMIT = 256;
 /**
- * The records one move of `/rename` or `/merge-accounts` logs at most to
- * republish what it moved (SqliteStore.republishMoved): the newest current
- * messages, then the newest reaction sets. A record is one row and its
- * index, so a move logs about as much as a busy minute of posts.
- */
-export const REPUBLISH_LIMIT = 1000;
-/**
  * The records one restoreRoom call takes at most (an import's batch): a
  * room with more is restored over several calls, oldest records first.
  */

@@ -1,7 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { expect, it } from 'vitest';
 import { MUTE_FOREVER } from '../src/domain';
-import { type Store, openStore } from '../src/store';
+import { RETIRED_SWEEP_BATCH, type Store, openStore } from '../src/store';
 import { sqliteOf } from "../src/store/open";
 
 const day = 86_400_000;
@@ -147,6 +147,27 @@ it('frees a retired user id once history has expired past its marker, in two ste
 		store.accounts.freeRetiredIds(due, clock.now);
 		expect(markers()).toEqual({ 'renamed:kept': '1' });
 		expect(changes()).toEqual([]);
+	});
+});
+
+it('frees a retired user id only once the user_id changes before its marker are freed, over runs', async () => {
+	await withStore('retired-ids-batch', { historyHotRecords: 0, retentionMs: 7 * day, cleanupIntervalMs: 3_600_000 }, (store, sql, clock) => {
+		const post = (text: string) => store.messages.mutate({
+			userId: 'poster', ipKey: 'poster-ip', requestId: text, method: 'message', now: clock.now,
+			params: { room_id: 'general', body: { format: 'plain', text } }, identity: { user_id: 'poster', name: 'Poster' },
+		});
+		const at = (position: number, userId: string) => `renamed_at:${String(position).padStart(16, '0')}:${userId}`;
+		post('first');
+		// More changes than one run frees, the last after the retired id's marker: it waits until they are freed.
+		sql.exec("INSERT INTO _meta (key, value) VALUES ('purged:stale', '1000')");
+		for (let n = 0; n < RETIRED_SWEEP_BATCH; n++) sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new')", at(10 + n, `old${n}`));
+		sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new')", at(2000, 'later'));
+		clock.now += 8 * day;
+		post('second');
+		store.lifecycle.runCleanup(clock.now);
+		expect(store.accounts.dueRetiredIds(clock.now)).toEqual([]);
+		expect(store.accounts.dueRetiredIds(clock.now)).toEqual(['stale']);
+		expect(sql.exec("SELECT count(*) AS n FROM _meta WHERE key LIKE 'renamed_at:%'").one().n).toBe(0);
 	});
 });
 

@@ -543,18 +543,9 @@ describe('store uploads', () => {
 				expect(dump(table)).not.toMatch(/"oscar"|user:oscar/);
 			}
 			const records = sql.exec<{ kind: string; record_json: string }>('SELECT kind, record_json FROM records').toArray().map((row) => ({ kind: row.kind, record: JSON.parse(row.record_json) }));
-			// Both snapshots rewritten, and the current one republished after them, its upload embed kept.
 			const messages = records.filter((row) => row.kind === 'message' && row.record.message_id === messageId);
-			expect(messages).toHaveLength(3);
+			expect(messages).toHaveLength(2);
 			for (const { record } of messages) expect(record.from).toEqual({ user_id: 'oskar', name: 'Name of oscar' });
-			expect(messages[2].record).toMatchObject({ prev_log_id: messages[1].record.log_id, body: { text: 'mine, edited', embeds: [{ embed_id: embedId }] } });
-			// Oscar's set republished as oskar's, clearing the one clients hold under the old id.
-			const latestSets = records.filter((row) => row.kind === 'reactions' && row.record.message_id === kept.result.message_id)
-				.sort((a, b) => Number(a.record.log_id) - Number(b.record.log_id)).at(-1)!;
-			expect(latestSets.record.room_id).toBe(thread.room!.room_id);
-			expect(latestSets.record.reactions).toEqual([
-				{ from: { user_id: 'oscar', name: 'Name of oscar' }, emojis: [] }, { from: { user_id: 'oskar', name: 'Name of oscar' }, emojis: ['👍'] },
-			]);
 			const moved = records.find((row) => row.kind === 'reactions' && row.record.room_id === thread.room!.room_id && row.record.reactions.length > 1);
 			expect(moved!.record.reactions.map((set: { from: { user_id: string } }) => set.from.user_id).sort()).toEqual(['oskar', 'peggy']);
 			expect(records.some((row) => row.kind === 'membership' && row.record.members.some((member: { user: { user_id: string } }) => member.user.user_id === 'oskar'))).toBe(true);

@@ -1,9 +1,9 @@
 import { expect, it } from 'vitest';
 import { type ChatRecord, replayRecords } from '@apron/archive';
 import { CALIBRATED_THREAD_LIMIT } from '../src/budget';
-import { REPUBLISH_LIMIT, type Store, type StoreMutationInput } from '../src/store';
+import type { Store, StoreMutationInput } from '../src/store';
 import type { StoreConfig } from '../src/store/config';
-import { openStore, sqliteOf } from '../src/store/open';
+import { sqliteOf } from '../src/store/open';
 import { errorCode, type TestClock, withStore } from './helpers/store';
 
 const ROOMY: Partial<StoreConfig> = {
@@ -224,127 +224,16 @@ it('lists each user_id change since a position with the account it stands for no
 		store.accounts.move({ moves: [{ from: 'gus_1', to: 'hal_1', into: 'existing' }], now: clock.value });
 		store.accounts.move({ moves: [{ from: 'hal_1', to: 'ian_1', into: 'new' }], now: clock.value });
 		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: 'ian_1' }, { from: 'gus_1', to: 'ian_1' }]);
-		expect(store.accounts.renamedSince(head() + 1, 10)).toEqual([]);
+		expect(store.accounts.renamedSince(before + 1, 10)).toEqual([]);
 		expect(store.accounts.renamedSince(before, 1)).toEqual([{ from: 'hal_1', to: 'ian_1' }]);
 		// A chain longer than it follows is left out rather than told as a removal.
 		const sql = state.storage.sql;
 		for (let n = 0; n < 10; n++) sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', `renamed:long_${n}`, `long_${n + 1}`);
 		sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', `renamed_at:${String(before).padStart(16, '0')}:start_1`, 'long_0');
 		expect(store.accounts.renamedSince(before, 10).map((change) => change.from)).not.toContain('start_1');
-		// Removed by /purge after the change and made anew (a bot can be), the account is not the one the records went to.
-		sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', 'removed:ian_1', String(head() + 1));
+		// An account removed since is told as a removal. One made anew under its id (only a bot can be) is told as the
+		// new account, though the records went with the removal: rare enough to leave (SPEC.md).
+		sql.exec("DELETE FROM identities WHERE user_id = 'ian_1'");
 		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: null }, { from: 'gus_1', to: null }]);
-		// Removed at the position of the first change (nothing logged between) is after it; the second came later.
-		sql.exec("UPDATE _meta SET value = ? WHERE key = 'removed:ian_1'", String(before));
-		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: 'ian_1' }, { from: 'gus_1', to: null }]);
-		// Removed before the change, it was made anew first, and the change went to that account.
-		sql.exec("UPDATE _meta SET value = ? WHERE key = 'removed:ian_1'", String(before - 1));
-		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: 'ian_1' }, { from: 'gus_1', to: 'ian_1' }]);
-		// A `purged:` marker raised past the change, as logging what a retired id left again raises it, is no removal.
-		sql.exec('INSERT INTO _meta (key, value) VALUES (?, ?)', 'purged:ian_1', String(head() + 1));
-		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: 'ian_1' }, { from: 'gus_1', to: 'ian_1' }]);
-	});
-});
-
-it('republishes the current messages and reaction sets a move took, as the account they went to, at later log IDs', async () => {
-	await withStore('republish', ROOMY, (store, clock, state) => {
-		const sql = state.storage.sql;
-		register(store, clock, 'ada_1');
-		register(store, clock, 'bea_1');
-		const post = (userId: string, text: string) => String(act(store, clock, userId, `post-${text}`, 'message', { room_id: 'general', body: { text } }).result.message_id);
-		const old = post('ada_1', 'old');
-		const kept = post('ada_1', 'kept');
-		const gone = post('ada_1', 'gone');
-		const beas = post('bea_1', 'beas');
-		act(store, clock, 'ada_1', 'react-1', 'reactions', { message_id: beas, emojis: ['👍'] });
-		act(store, clock, 'ada_1', 'react-2', 'reactions', { message_id: kept, emojis: ['🎉'] });
-		act(store, clock, 'bea_1', 'react-3', 'reactions', { message_id: kept, emojis: ['👀'] });
-		act(store, clock, 'ada_1', 'delete', 'message', { room_id: 'general', message_id: gone, deleted: true });
-		// `old` has gone below the hot log, to the tiers below.
-		sql.exec('DELETE FROM records WHERE log_id < ?', Number(kept));
-		sql.exec('UPDATE log_state SET history_floor = ? WHERE id = 1', Number(kept));
-		const reopened = openStore(state, ROOMY, clock.clock);
-		reopened.lifecycle.initialize();
-		const before = Number(sqliteOf(reopened).logBounds().latest_log_id);
-
-		const [moved] = reopened.accounts.move({ moves: [{ from: 'ada_1', to: 'bea_1', into: 'existing' }], now: clock.value });
-		// `kept`, not `gone` (deleted) nor `old` (below the hot log); ada's sets on `beas` and `kept`.
-		expect(moved.republished).toEqual({ messages: 1, reactions: 2, left: { messages: 1, reactions: 0 } });
-		const [message, ...reactions] = moved.broadcasts;
-		expect(message).toMatchObject({
-			method: 'message', rooms: ['general'],
-			params: { message_id: kept, prev_log_id: kept, from: { user_id: 'bea_1', name: 'Name of ada_1' }, body: { text: 'kept' } },
-		});
-		expect(Number(message.params.log_id)).toBeGreaterThan(before);
-		expect(Number(sql.exec<{ latest_log_id: number }>('SELECT latest_log_id FROM message_state WHERE message_id = ?', kept).one().latest_log_id)).toBe(Number(message.params.log_id));
-		// Each clears ada's set and gives bea's as it is now: ada's on `beas` (bea had none), bea's own on `kept` (hers was later).
-		expect(reactions.map((record) => record.params)).toEqual([
-			{
-				log_id: expect.any(String), message_id: beas, room_id: 'general',
-				reactions: [{ from: { user_id: 'ada_1', name: 'Name of ada_1' }, emojis: [] }, { from: { user_id: 'bea_1', name: 'Name of ada_1' }, emojis: ['👍'] }],
-			},
-			{
-				log_id: expect.any(String), message_id: kept, room_id: 'general',
-				reactions: [{ from: { user_id: 'ada_1', name: 'Name of ada_1' }, emojis: [] }, { from: { user_id: 'bea_1', name: 'Name of bea_1' }, emojis: ['👀'] }],
-			},
-		]);
-		const logIds = moved.broadcasts.map((record) => BigInt(record.params.log_id as string));
-		expect(logIds).toEqual([...logIds].sort((a, b) => (a < b ? -1 : 1)));
-		// The sets' latest records are the new ones, so retention follows them; and the log still replays to the sets
-		// (not to the members: their records went below with `old`).
-		expect(sql.exec<{ log_id: number }>("SELECT log_id FROM reaction_state WHERE user_id = 'bea_1' ORDER BY log_id").toArray().map((row) => String(row.log_id)))
-			.toEqual(reactions.map((record) => record.params.log_id).sort());
-		expect(replayOf(sql).reactions).toEqual(stateOf(sql).reactions);
-		// The head moved past them, so a client resuming from before gets them.
-		expect(Number(sqliteOf(reopened).logBounds().latest_log_id)).toBe(Number(logIds.at(-1)));
-		expect(reopened.ops.accountingGuard().overruns).toBe(0);
-	});
-});
-
-it('republishes a set of the account merged into that a later clear of the merged account removed, as cleared', async () => {
-	await withStore('republish-cleared', ROOMY, (store, clock, state) => {
-		const sql = state.storage.sql;
-		register(store, clock, 'eli_1');
-		register(store, clock, 'fin_1');
-		const message = String(act(store, clock, 'fin_1', 'post', 'message', { room_id: 'general', body: { text: 'hi' } }).result.message_id);
-		act(store, clock, 'fin_1', 'react-1', 'reactions', { message_id: message, emojis: ['👍'] });
-		act(store, clock, 'eli_1', 'react-2', 'reactions', { message_id: message, emojis: ['🎉'] });
-		act(store, clock, 'eli_1', 'react-3', 'reactions', { message_id: message, emojis: [] });
-		const [moved] = store.accounts.move({ moves: [{ from: 'eli_1', to: 'fin_1', into: 'existing' }], now: clock.value });
-		// Eli's clear came last, so fin's set goes (the log replays so), and clients that hold it are told.
-		expect(stateOf(sql).reactions[message]).toBeUndefined();
-		expect(replayOf(sql).reactions).toEqual(stateOf(sql).reactions);
-		expect(moved.republished).toEqual({ messages: 0, reactions: 1, left: { messages: 0, reactions: 0 } });
-		expect(moved.broadcasts.map((record) => record.params.reactions)).toEqual([
-			[{ from: { user_id: 'eli_1', name: 'Name of eli_1' }, emojis: [] }, { from: { user_id: 'fin_1', name: 'Name of fin_1' }, emojis: [] }],
-		]);
-		expect(store.ops.accountingGuard().overruns).toBe(0);
-	});
-});
-
-it('republishes at most REPUBLISH_LIMIT records a move, the newest messages first, and counts what it left', async () => {
-	await withStore('republish-limit', ROOMY, (store, clock, state) => {
-		const sql = state.storage.sql;
-		register(store, clock, 'cal_1');
-		register(store, clock, 'dee_1');
-		const target = String(act(store, clock, 'dee_1', 'post', 'message', { room_id: 'general', body: { text: 'dee' } }).result.message_id);
-		act(store, clock, 'cal_1', 'react', 'reactions', { message_id: target, emojis: ['👍'] });
-		// Ten times as many messages of cal's as a move republishes, written straight into the log, older than what is there.
-		const total = 10 * REPUBLISH_LIMIT;
-		const base = Number(target) - 10 * total;
-		for (let n = 0; n < total; n++) {
-			const id = base + n;
-			sql.exec("INSERT INTO records (room_id, log_id, commit_ms, kind, record_json) VALUES ('general', ?, ?, 'message', ?)", id, id,
-				JSON.stringify({ log_id: String(id), message_id: String(id), room_id: 'general', from: { user_id: 'cal_1', name: 'Cal' }, body: { format: 'plain', text: `n${n}` } }));
-			sql.exec("INSERT INTO message_state (message_id, room_id, latest_log_id, author_id) VALUES (?, 'general', ?, 'cal_1')", String(id), id);
-		}
-		const [moved] = store.accounts.move({ moves: [{ from: 'cal_1', to: 'dee_1', into: 'existing' }], now: clock.value });
-		// The newest REPUBLISH_LIMIT messages, logged oldest first, and no room for the reaction set.
-		expect(moved.republished).toEqual({ messages: REPUBLISH_LIMIT, reactions: 0, left: { messages: total - REPUBLISH_LIMIT, reactions: 1 } });
-		expect(moved.broadcasts).toHaveLength(REPUBLISH_LIMIT);
-		expect(moved.broadcasts[0].params.message_id).toBe(String(base + total - REPUBLISH_LIMIT));
-		expect(moved.broadcasts.at(-1)!.params.message_id).toBe(String(base + total - 1));
-		// Within its reservation: nothing overran.
-		expect(store.ops.accountingGuard().overruns).toBe(0);
 	});
 });
