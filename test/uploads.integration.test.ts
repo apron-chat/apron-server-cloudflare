@@ -795,6 +795,8 @@ describe('uploads end to end', () => {
 			expect((await put(embed.write_url, png())).status).toBe(204);
 			const you = (await until(peer, (frame) => frame.method === 'user')).frame.params.you;
 			expect(you).toEqual({ user_id: userId, name: `Name of ${userId}`, avatar: expect.stringMatching(/^https:\/\/media\.test\/a\//), roles: [], ext: { permissions: { add_members: true } }, status: 'online' });
+			// Kept by browsers a week: its key is new whenever it changes.
+			expect((await media().head(you.avatar.slice('https://media.test/'.length)))?.httpMetadata?.cacheControl).toBe('public, max-age=604800, s-maxage=86400, immutable');
 			expect((await request(peer, 'me', 'me', {})).result.you.avatar).toBe(you.avatar);
 			// A message's author is a recorded object, without the avatar.
 			const posted = await exchange(peer, 'post', 'message', { body: { text: 'hi' } });
@@ -833,10 +835,14 @@ describe('uploads end to end', () => {
 		first.close();
 		const url = await nearExpiry(userId);
 		const key = url.slice('https://media.test/'.length);
+		// Stored with the day browsers kept avatars before: written again, it takes the week.
+		const stored = (await media().get(key))!;
+		await media().put(key, await stored.arrayBuffer(), { httpMetadata: { ...stored.httpMetadata, cacheControl: 'public, max-age=86400' } });
 		const uploaded = (await media().head(key))!.uploaded.getTime();
 		const second = await resume(userId);
 		await expect.poll(async () => (await avatarExpiry(userId)).avatar_expires_ms).toBeGreaterThan(Date.now() + (UPLOADS.avatarRetentionSeconds - 86_400) * 1_000);
 		expect((await media().head(key))!.uploaded.getTime()).toBeGreaterThanOrEqual(uploaded);
+		expect((await media().head(key))!.httpMetadata).toMatchObject({ contentType: 'image/png', cacheControl: 'public, max-age=604800, s-maxage=86400, immutable' });
 		second.close();
 		// The bucket already deleted it: signing in removes the avatar.
 		await nearExpiry(userId);
