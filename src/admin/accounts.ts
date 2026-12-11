@@ -10,7 +10,7 @@ import { type AdminCapability, assertAdmin } from "../commands/capability";
 import type { IssuableUserId, UserIdArg } from "../commands/args";
 import type { HistoryLease } from "../history/schedule";
 import type { ProtocolError, RequestFrame } from "../protocol";
-import type { Broadcast, MovedIdentity, Store } from "../store";
+import { type Broadcast, type MovedIdentity, type Store, StoreError } from "../store";
 import { MAX_DEVICE_TOKENS, newInviteToken, type TokenMoveReport, type TokenStore } from "../tokens";
 import { ADMIN_USER_ID, BOT_ID_PREFIX, isBotId } from "../user-ids";
 import { apronLink } from "../protocol";
@@ -140,7 +140,7 @@ export class AccountAdmin {
 		// every connection again, as a client that missed it may need.
 		if (!present(userId) && accounts.removed(userId)) {
 			const removed = userIds.filter((id) => !present(id) && accounts.removed(id));
-			for (const id of removed) host.announceRemoved(id);
+			for (const id of [...removed, ...accounts.retiredInto(removed)]) host.announceRemoved(id);
 			host.notice(admin.socket, admin.roomId, `Purged \`${userId}\` already: told every connection again.`);
 			host.reply(admin.socket, admin.request, {});
 			return;
@@ -157,6 +157,10 @@ export class AccountAdmin {
 		const rooms = new Set(userIds.flatMap((id) => [...(host.liveRoomsOf(id) ?? []), ...(accounts.get(id)?.rooms ?? [])]));
 		// Those of them that exist or were retired (a user may have no bot): only they are announced gone.
 		const existing = userIds.filter(known);
+		// And each id a rename or merge retired into them: what those moves rewrote to them goes too, and clients
+		// that still hold it under the old id forget it (§3.3.3). Read here, so that a refused read fails the
+		// command before anything is purged, and again where nothing interleaves, for a merge made meanwhile.
+		let retiredInto = accounts.retiredInto(existing);
 		for (const id of userIds) host.closeConnectionsOf(id, "Removed by an admin");
 		let purged = { messages: 0, reactions: 0, deletedUploads: [] as string[] };
 		await host.runMutation(async () => {
@@ -165,9 +169,15 @@ export class AccountAdmin {
 			if (retiredOnly && (accounts.exists(userId) || !accounts.purged(userId))) {
 				throw { name: "invalid_params", message: `${userId} is not a user here`.slice(0, 200) } satisfies ProtocolError;
 			}
+			try {
+				retiredInto = accounts.retiredInto(existing);
+			} catch (error) {
+				// Refused this time: the read above stands, short of a merge made meanwhile.
+				if (!(error instanceof StoreError)) throw error;
+			}
 			purged = accounts.purge({ userIds, now: Date.now() });
 		});
-		for (const id of existing) host.announceRemoved(id);
+		for (const id of [...existing, ...retiredInto]) host.announceRemoved(id);
 		for (const roomId of rooms) host.removeIfEmpty(roomId);
 		host.deleteMedia(purged.deletedUploads);
 		// The tiers below purge what they hold on the next alarm, in a second.

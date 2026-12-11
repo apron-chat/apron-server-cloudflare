@@ -63,6 +63,7 @@ import {
 } from "./protocol";
 import {
 	MAX_REMOVALS_RESENT,
+	MAX_RENAMES_RESENT,
 	RETIRED_SWEEP_BATCH,
 	openStore,
 	type Accounts,
@@ -5833,7 +5834,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * After a guest connection signs in (§3.3): a `newAccount` (passkey
 	 * registration, sign-up invite) is the same person under a new
 	 * `user_id`, so those who shared a room with the guest or share one with
-	 * the account get `user` `new` with `old`. Signing in to an existing
+	 * the account get `user` `new` with `old`, and so does the connection
+	 * itself, after its `auth` result: `you` carries no `old` (§3.3.3), so
+	 * this is how its client learns that what the guest posted is the
+	 * account's. Signing in to an existing
 	 * account is not that: the guest departs as a guest that disconnects does
 	 * (its connected memberships go with it, and its status turns `offline`
 	 * after the offline grace, if others were told one), with no `old` link,
@@ -5842,8 +5846,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private guestLeaves(socket: WebSocketConnection, attachment: ConnectionAttachment, previous: ConnectionAttachment | null, newAccount: boolean): void {
 		if (!previous?.userId) return;
-		if (newAccount) this.announceUser(socket, this.current(attachment), [...(previous.rooms ?? []), ...(attachment.rooms ?? [])], publicIdentity(previous));
-		else this.connectionGone(previous);
+		if (!newAccount) {
+			this.connectionGone(previous);
+			return;
+		}
+		const user = this.current(attachment);
+		const old = publicIdentity(previous);
+		this.announceUser(socket, user, [...(previous.rooms ?? []), ...(attachment.rooms ?? [])], old);
+		if (user && old && old.user_id !== user.user_id) this.deliverTo(socket, { method: "user", params: { new: user, old } });
 	}
 
 	/**
@@ -10597,13 +10607,38 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// and needn't learn which ids were purged. Only on a connection's first
 		// joined listing (`exempt`), where a client resumes: listing again reads no more.
 		if (exempt && attachment.tier === "registered" && typeof params.latest_log_id === "string") {
-			let removed: string[] = [];
-			try { removed = this.store.accounts.removedSince(Number(params.latest_log_id), MAX_REMOVALS_RESENT); } catch { /* a refused read leaves it untold */ }
-			for (const id of removed) {
+			let changes: { removed: string[]; renamed: Array<{ from: string; to: string | null }> } = { removed: [], renamed: [] };
+			try { changes = this.store.accounts.changesSince(Number(params.latest_log_id), MAX_REMOVALS_RESENT, MAX_RENAMES_RESENT); } catch { /* a refused read leaves them untold */ }
+			for (const id of changes.removed) {
 				if (id !== attachment.userId) this.deliverTo(socket, { method: "user", params: { new: {}, old: { user_id: id } } });
 			}
+			this.resendRenames(socket, attachment, changes.renamed);
 		}
 		if (result.joined?.length) this.sendReadCursors(socket, attachment, result.joined.map((room) => room.room_id));
+	}
+
+	/**
+	 * Resuming from a position: each `user_id` change (`/rename`, `/merge-accounts`)
+	 * since (Accounts.changesSince), which the records a client kept do not show, is told again as at
+	 * the time (§3.3.3), as `new` (the account it stands for now) with `old`,
+	 * after the removals. Only where the user shares a room with that account
+	 * now, as the change was told at the time: anyone else needn't learn that
+	 * two accounts are one. A change whose account was removed since is told
+	 * as a removal of the old id, whose records went with it. Newest first, at
+	 * most MAX_RENAMES_RESENT.
+	 */
+	private resendRenames(socket: WebSocketConnection, attachment: ConnectionAttachment, renamed: ReadonlyArray<{ from: string; to: string | null }>): void {
+		const mine = new Set(this.liveRoomsOf(attachment.userId!) ?? attachment.rooms ?? []);
+		for (const { from, to } of renamed) {
+			if (to === null) {
+				this.deliverTo(socket, { method: "user", params: { new: {}, old: { user_id: from } } });
+				continue;
+			}
+			let current: { user: PublicUser; rooms: string[] } | null = null;
+			try { current = this.userOf(to, "complete"); } catch { continue; }
+			if (!current || !current.rooms.some((roomId) => mine.has(roomId))) continue;
+			this.deliverTo(socket, { method: "user", params: { new: this.remote ? this.withRemote(current.user) : current.user, old: { user_id: from } } });
+		}
 	}
 
 	/**
@@ -10787,7 +10822,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}),
 		adminCommand({
 			name: "merge-accounts", usageErrors: "reply",
-			forms: [{ hint: "@from @to", description: "Merge a registered user's account, bot, sign-ins and everything they posted into another's, which keeps its own name and roles" }],
+			forms: [{ hint: "@from @to", description: "Merge a registered user's account, bot, sign-ins and everything they posted into another's, which keeps its own name and roles: merge an account made by mistake into the one people know" }],
 			parse: ({ words, usage }) => {
 				arity(words, 2, usage);
 				return { from: requiredUserId(words[1], usage), to: requiredUserId(words[2], usage) };
@@ -11870,7 +11905,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 				await this.tokens.forget([...due, ...due.filter((userId) => !isBotId(userId)).map((userId) => BOT_ID_PREFIX + userId)], "maintenance");
 				this.store.accounts.freeRetiredIds(due, now);
 			}
-			if (due.length >= RETIRED_SWEEP_BATCH) {
+			// A full batch of either: more are due, freed in the next run rather than tomorrow's.
+			if (due.length >= RETIRED_SWEEP_BATCH || this.store.accounts.moreChangesDue()) {
 				done = false;
 				this.idlePruneAt = now;
 				this.maintenanceSoon(now);
@@ -13371,6 +13407,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 				this.deliverTo(socket, { method: "user", params: { you: { ...this.withPermissions(identity, state), ...this.ownStatus(state) } } });
 				// A role change may change the triggers it is offered.
 				this.syncServer(socket);
+				// `you` carries no `old` (§3.3.3): the change of `user_id` comes as everyone else gets it, so the
+				// user's own clients, too, show what was logged under the old id as theirs (a merge into them, a rename).
+				if (old && old.user_id !== identity.user_id) this.deliverTo(socket, { method: "user", params: { new: identity, old } });
 			} else if (state.rooms?.some((id) => shared.has(id))) this.deliverTo(socket, { method: "user", params: { new: others, ...(old ? { old } : {}) } });
 		}
 	}

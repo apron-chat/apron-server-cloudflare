@@ -83,6 +83,13 @@ export const MAX_HISTORY_REWRITES = 200;
 export const MAX_HISTORY_REWRITE_BYTES = 512 * 1024;
 /** Removals one resuming `room_list` announces at most, the newest. */
 export const MAX_REMOVALS_RESENT = 256;
+/** `user_id` changes one resuming `room_list` announces at most, the newest (renamedSince). */
+export const MAX_RENAMES_RESENT = 64;
+/** Later changes of a changed `user_id` followed at most to find the one it stands for now (renamedSince). */
+export const MAX_RENAME_CHAIN = 8;
+/** The `renamed:` markers `retiredInto` reads in its one scan, and the retired ids it returns at most (`/purge`). */
+export const RETIRED_INTO_SCAN = 4096;
+export const RETIRED_INTO_LIMIT = 256;
 /**
  * The records one restoreRoom call takes at most (an import's batch): a
  * room with more is restored over several calls, oldest records first.

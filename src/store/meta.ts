@@ -91,6 +91,22 @@ export const META_GUEST_NUMBER_MARK = "guest_number_mark";
  */
 export const META_RENAMED_PREFIX = "renamed:";
 /**
+ * `_meta` key prefix of each `user_id` change (`/rename`, `/merge-accounts`)
+ * by position, for a resuming `room_list`: `renamed_at:<log position, 16
+ * digits>:<old user_id>` holds the new one, the position being the log head
+ * at the change. Freed once the published history floor has passed it
+ * (dueRetiredUserIds): a client resuming from before the floor rebuilds,
+ * and reads the rewritten records.
+ */
+export const META_RENAMED_AT_PREFIX = "renamed_at:";
+/**
+ * `_meta` key of the newest `renamed_at:` entry's log position, absent when
+ * none is kept: read with the accounting markers when the store wakes, so
+ * that while no change is kept, a resuming `room_list` and the account
+ * upkeep read nothing for them (SqliteStore.renamedNewest).
+ */
+export const META_RENAMED_NEWEST = "renamed_newest";
+/**
  * `_meta` key of the key-value token moves a `/rename` or `/merge-accounts`
  * still owes: a JSON list of `{from, to}`, oldest first, written with the
  * move and cleared once the tokens moved (TokenStore.moveLocked); absent

@@ -47,7 +47,7 @@ import {
   META_ACCOUNT_USAGE, META_ACCOUNTING_GUARD, META_ACCOUNTING_UNSAFE, META_ANNOUNCED_TIER, META_BOT_SWEEP, META_EFFECTIVE_NOW, META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN,
   META_GUEST_NUMBER_MARK, META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_PUBLISHED,
   META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_IDLE_ACTIVITY_SINCE, META_IDLE_PRUNE_DAY, META_IDLE_PRUNED, META_PURGE_ROOMS,
-  META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
+  META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_AT_PREFIX, META_RENAMED_NEWEST, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
 } from "./meta";
 import {
   ACCOUNTING_UNCERTAIN, BREAKER_ALERT_ONLY, BREAKER_EXEMPT, BREAKER_MS, BREAKER_OVERRUNS, BREAKER_WINDOW_MS, DEGRADED, emptyGuard,
@@ -76,7 +76,7 @@ import {
   MAX_PUSH_SUBSCRIPTIONS_PER_USER, MAX_PUSH_WAKES_PER_USER, MAX_SAFE_ID, MEMBERSHIP_COUNT_READS, MEMBERSHIP_LIMIT_MESSAGE, MINUTE_MS,
   MOVE_REACTION_SETS_PER_POST, PRESSURE_CLEANUP_RETRY_MS, PRIVATE_ROOM_COUNT_READS, PRIVATE_ROOM_ROWS, publicRoomRows,
   RESTORE_ENTRIES_BATCH, RESTORE_ENTRIES_SINGLE, RESTORE_FUTURE_MS, RESTORE_RECORDS_BATCH, RESTORE_REPLAY_CAP, RESTORE_USERS_BATCH,
-  RETAINED_SCAN_CAP, RETIRED_MARKER_MARGIN, RETIRED_SWEEP_BATCH, roomCountReads, ROOM_NOTES_NAMED, ROOM_TITLE, UPLOAD_WRITES,
+  MAX_RENAME_CHAIN, RETAINED_SCAN_CAP, RETIRED_INTO_LIMIT, RETIRED_INTO_SCAN, RETIRED_MARKER_MARGIN, RETIRED_SWEEP_BATCH, roomCountReads, ROOM_NOTES_NAMED, ROOM_TITLE, UPLOAD_WRITES,
 } from "./limits";
 import type { AccountUsageSnapshot } from "../account-usage";
 import type { ChatRecord } from "../history/records";
@@ -98,6 +98,14 @@ export class SqliteStore {
   private readonly durableStorage?: DurableStateLike["storage"];
   private readonly transactionSync?: <T>(closure: () => T) => T;
   private initialized = false;
+  /**
+   * The newest kept `user_id` change's log position (META_RENAMED_NEWEST), -1
+   * when none is kept: never older than the newest kept, so where it is
+   * older than a client's position, nothing is read for the changes.
+   */
+  private renamedNewest = -1;
+  /** Whether the last dueRetiredUserIds freed a full batch of `user_id` changes, so more may be due. */
+  private renamedSweepFull = false;
   /** Threads a listing names, the most recently active (listRooms, budget.ts listedThreads): older ones are read by their room_id, and exported (allRooms). */
   private get listedThreadCount(): number {
     return listedThreads(this.config.maxThreads);
@@ -369,9 +377,16 @@ export class SqliteStore {
     if (version !== 0 && version !== SCHEMA_VERSION) throw new Error(`storage schema ${version} requires resetStorage()`);
     if (version === SCHEMA_VERSION) {
       this.lastEffectiveMs = Math.max(this.lastEffectiveMs, this.storedEffectiveMs());
-      const unsafeMarker = this.metaValue(META_ACCOUNTING_UNSAFE).trim().toLowerCase();
+      // The accounting markers and the newest kept `user_id` change, in one read.
+      const markers = new Map(this.rawRows<{ key: string; value: string }>(
+        "SELECT key, value FROM _meta WHERE key IN (?, ?, ?)", META_ACCOUNTING_UNSAFE, META_ACCOUNTING_GUARD, META_RENAMED_NEWEST,
+      ).map((row) => [row.key, row.value]));
+      const unsafeMarker = (markers.get(META_ACCOUNTING_UNSAFE) ?? "").trim().toLowerCase();
       this.accountingMarker.load(unsafeMarker || "0");
-      this.guardMarker.load(this.metaValue(META_ACCOUNTING_GUARD));
+      this.guardMarker.load(markers.get(META_ACCOUNTING_GUARD) ?? "");
+      // Absent, none is kept; unreadable, every one is read, as if one were newer than any position.
+      const newest = markers.get(META_RENAMED_NEWEST);
+      this.renamedNewest = newest === undefined ? -1 : Number.isSafeInteger(Number(newest)) ? Number(newest) : Number.MAX_SAFE_INTEGER;
       this.guard = parseGuard(this.guardMarker.persisted!);
       if (unsafeMarker === "1" || unsafeMarker === "true") {
         // The permanent overrun stop of earlier versions: overruns no longer
@@ -1950,13 +1965,98 @@ export class SqliteStore {
    */
   removedSince(after: number, limit: number, now = this.clock.now()): string[] {
     this.ensureReady();
+    return this.reserved("removedSince", { reads: 16 + 3 * limit }, false, now, () => this.removedRows(after, limit));
+  }
+
+  /** removedSince within a reservation the caller holds. */
+  private removedRows(after: number, limit: number): string[] {
     const start = META_REMOVED_AT_PREFIX.length;
-    return this.reserved("removedSince", { reads: 16 + 3 * limit }, false, now, () => this.rawRows<{ key: string }>(
+    return this.rawRows<{ key: string }>(
       "SELECT key FROM _meta WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?", removedAtKey(after, ""), META_REMOVED_AT_PREFIX.slice(0, -1) + ";", limit,
     ).flatMap((row) => {
       const userId = row.key.slice(row.key.indexOf(":", start) + 1);
       return this.stillRemoved(userId, Number(row.key.slice(start, start + 16))) ? [userId] : [];
-    }));
+    });
+  }
+
+  /**
+   * What a client resuming from log position `after` is told again: the
+   * removals (removedSince, at most `removals`) and the `user_id` changes
+   * (renamedSince, at most `renames`) since, under one reservation.
+   */
+  changesSince(after: number, removals: number, renames: number, now = this.clock.now()): { removed: string[]; renamed: Array<{ from: string; to: string | null }> } {
+    this.ensureReady();
+    const told = this.renamedKept(after) ? renames : 0;
+    return this.reserved("changesSince", { reads: 16 + 3 * removals + told * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => (
+      { removed: this.removedRows(after, removals), renamed: told ? this.renamedRows(after, told) : [] }
+    ));
+  }
+
+  /**
+   * The `user_id` changes (`/rename`, `/merge-accounts`) at or after log
+   * position `after`, not yet freed, newest first, at most `limit`: a range
+   * read of the `renamed_at:` keys, and for each the later changes of its new
+   * id (`renamed:`, at most MAX_RENAME_CHAIN; past them it is left out) and
+   * an identity lookup. Each comes with the id it stands for now, or null
+   * where that account was removed since. At: a change logs nothing, so its
+   * position is the head a client saw everything up to; told again, a change
+   * changes nothing. A client's request, so charged as one.
+   */
+  renamedSince(after: number, limit: number, now = this.clock.now()): Array<{ from: string; to: string | null }> {
+    this.ensureReady();
+    if (!this.renamedKept(after)) return [];
+    return this.reserved("renamedSince", { reads: 16 + limit * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => this.renamedRows(after, limit));
+  }
+
+  /** AccountStore.moreChangesDue: the last dueRetiredUserIds freed a full batch of `user_id` changes, and more may be due. */
+  moreChangesDue(): boolean {
+    return this.renamedSweepFull;
+  }
+
+  /** Whether a `user_id` change at or after log position `after` may be kept (renamedNewest): none read otherwise. */
+  private renamedKept(after: number): boolean {
+    return this.renamedNewest >= 0 && this.renamedNewest >= after;
+  }
+
+  /** renamedSince within a reservation the caller holds. */
+  private renamedRows(after: number, limit: number): Array<{ from: string; to: string | null }> {
+    const start = META_RENAMED_AT_PREFIX.length;
+    return this.rawRows<{ key: string; value: string }>(
+      "SELECT key, value FROM _meta WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?", renamedAtKey(after, ""), META_RENAMED_AT_PREFIX.slice(0, -1) + ";", limit,
+    ).flatMap((row) => {
+      let current = row.value;
+      for (let step = 0; ; step++) {
+        const next = this.metaValue(META_RENAMED_PREFIX + current);
+        if (next === "") break;
+        if (step === MAX_RENAME_CHAIN) return [];
+        current = next;
+      }
+      return [{ from: row.key.slice(row.key.indexOf(":", start) + 1), to: this.identityRow(current) ? current : null }];
+    });
+  }
+
+  /**
+   * AccountStore.retiredInto: the `renamed:` markers name each retired id's next one, read in one scan of at most
+   * RETIRED_INTO_SCAN of them (renames are few: admins make them one by one) and followed back from `userIds`.
+   */
+  retiredInto(userIds: readonly string[], now = this.clock.now()): string[] {
+    this.ensureReady();
+    return this.reserved("retiredInto", { reads: 4 + RETIRED_INTO_SCAN }, true, now, () => {
+      const into = new Map<string, string[]>();
+      for (const row of this.rawRows<{ key: string; value: string }>(
+        "SELECT key, value FROM _meta WHERE key >= ? AND key < ? LIMIT ?", META_RENAMED_PREFIX, META_RENAMED_PREFIX.slice(0, -1) + ";", RETIRED_INTO_SCAN,
+      )) {
+        const from = row.key.slice(META_RENAMED_PREFIX.length);
+        into.set(row.value, [...(into.get(row.value) ?? []), from]);
+      }
+      const found: string[] = [];
+      let step = [...new Set(userIds)];
+      for (let depth = 0; depth < MAX_RENAME_CHAIN && step.length; depth++) {
+        step = step.flatMap((id) => into.get(id) ?? []).filter((id) => !found.includes(id) && !userIds.includes(id));
+        found.push(...step);
+      }
+      return found.slice(0, RETIRED_INTO_LIMIT);
+    });
   }
 
   private retiredUserId(userId: string): boolean {
@@ -2727,6 +2827,12 @@ export class SqliteStore {
     const kept = merging ? target : { ...identity, user_id: to };
     this.live.moveOwner(this.sqlHandle, from, to, kept.name, this.effectiveNow(now));
     this.writeMeta(META_RENAMED_PREFIX + from, to);
+    // By position, for a client resuming from before it (renamedSince).
+    const position = this.logState().last_log_id;
+    this.writeMeta(renamedAtKey(position, from), to);
+    // Set before the commit: rolled back, it is newer than any kept, which reads for nothing.
+    this.renamedNewest = Math.max(this.renamedNewest, position);
+    this.writeMeta(META_RENAMED_NEWEST, String(this.renamedNewest));
     // The key-value tokens move after the commit (TokenStore.moveLocked); until they have, the move is owed.
     this.writeMeta(META_TOKEN_MOVES, JSON.stringify([...this.owedTokenMoves(), { from, to }]));
     const avatar = liveAvatar(kept, now);
@@ -3059,7 +3165,12 @@ export class SqliteStore {
   dueRetiredUserIds(now = this.clock.now()): string[] {
     this.ensureReady();
     const end = META_PURGED_PREFIX.slice(0, -1) + ";";
-    return this.reserved("dueRetiredUserIds", { reads: 16 + 4 * this.config.registeredAccounts, writes: 8 + 4 * RETIRED_SWEEP_BATCH }, true, now, () => this.transaction(() => {
+    // The `user_id` changes kept, freed with them: read only while any is (renamedNewest).
+    const kept = this.renamedNewest >= 0;
+    const changes = kept ? 2 * RETIRED_SWEEP_BATCH : 0;
+    let cleared = false;
+    let full = false;
+    const due = this.reserved("dueRetiredUserIds", { reads: 16 + 4 * this.config.registeredAccounts + changes, writes: 8 + 4 * RETIRED_SWEEP_BATCH + changes + (kept ? 1 : 0) }, true, now, () => this.transaction(() => {
       const state = this.logState();
       const legacy = this.rawRows<{ key: string }>(
         "SELECT key FROM _meta WHERE key >= ? AND key < ? AND CAST(value AS INTEGER) <= 1 LIMIT ?", META_PURGED_PREFIX, end, RETIRED_SWEEP_BATCH,
@@ -3068,11 +3179,29 @@ export class SqliteStore {
       // The published floor: records in the tiers below may still name them.
       const floor = this.publishedFloor();
       const below = floor > state.last_log_id ? Number.MAX_SAFE_INTEGER : floor - RETIRED_MARKER_MARGIN;
+      // `user_id` changes the floor has passed: a client resuming from before one rebuilds (renamedSince).
+      const passed = kept ? this.rawRows<{ key: string }>("SELECT key FROM _meta WHERE key >= ? AND key < ? ORDER BY key LIMIT ?",
+        renamedAtKey(0, ""), renamedAtKey(Math.max(0, below), ""), RETIRED_SWEEP_BATCH).map((row) => row.key) : [];
+      if (passed.length) this.rawExec("DELETE FROM _meta WHERE key IN (SELECT value FROM json_each(?))", JSON.stringify(passed));
+      // Every one freed (the newest among those passed, all in one batch): none is kept.
+      if (kept && passed.length < RETIRED_SWEEP_BATCH && this.renamedNewest < below) {
+        this.writeMeta(META_RENAMED_NEWEST, null);
+        cleared = true;
+      }
+      // More left than one batch: an id is freed only below the changes still kept, or one issued again would be
+      // told as the account a change before it went to. The rest go on later runs.
+      full = passed.length === RETIRED_SWEEP_BATCH;
+      const last = full ? passed[passed.length - 1] : undefined;
+      const free = last === undefined ? below : Number(last.slice(META_RENAMED_AT_PREFIX.length, META_RENAMED_AT_PREFIX.length + 16));
       return this.rawRows<{ key: string }>(
         "SELECT key FROM _meta WHERE key >= ? AND key < ? AND CAST(value AS INTEGER) > 1 AND CAST(value AS INTEGER) < ? ORDER BY CAST(value AS INTEGER) LIMIT ?",
-        META_PURGED_PREFIX, end, below, RETIRED_SWEEP_BATCH,
+        META_PURGED_PREFIX, end, free, RETIRED_SWEEP_BATCH,
       ).map((row) => row.key.slice(META_PURGED_PREFIX.length));
     }), false);
+    // Once committed: a change made meanwhile (none can be, in one synchronous call) would have raised it.
+    if (cleared) this.renamedNewest = -1;
+    this.renamedSweepFull = full;
+    return due;
   }
 
   /**
@@ -5933,6 +6062,11 @@ export class SqliteStore {
       this.settleReservation(reserved, this.observed.reads - actualReads, this.observed.writes - actualWrites);
     }
   }
+}
+
+/** The `renamed_at:` key of a `user_id` change at log position `position`, which sorts by position. */
+function renamedAtKey(position: number, userId: string): string {
+  return `${META_RENAMED_AT_PREFIX}${String(position).padStart(16, "0")}:${userId}`;
 }
 
 /** The `removed_at:` key of a removal at log position `position`, which sorts by position. */
