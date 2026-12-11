@@ -1,12 +1,12 @@
 {
-	"version": "19b813b-dirty",
-	"commit": "19b813b239fb71f3058ca144e95132015ebdcb2e",
+	"version": "482a96e-dirty",
+	"commit": "482a96e77003b3abe864d2688a99b084b70e7250",
 	"heldAlarms": 0,
 	"steps": [
 		{
 			"step": "object.wake (construct, schema ready)",
-			"reads": 57,
-			"writes": 78,
+			"reads": 60,
+			"writes": 81,
 			"reservedReads": 512,
 			"reservedWrites": 512
 		},
@@ -33,17 +33,17 @@
 		},
 		{
 			"step": "passkey.register (guest becomes an account)",
-			"reads": 48,
+			"reads": 50,
 			"writes": 30,
-			"reservedReads": 1966,
-			"reservedWrites": 206
+			"reservedReads": 1970,
+			"reservedWrites": 208
 		},
 		{
 			"step": "passkey.register (new connection)",
-			"reads": 68,
+			"reads": 70,
 			"writes": 47,
-			"reservedReads": 2138,
-			"reservedWrites": 278
+			"reservedReads": 2142,
+			"reservedWrites": 280
 		},
 		{
 			"step": "passkey.login (new connection)",

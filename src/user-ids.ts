@@ -36,6 +36,18 @@ export function issuableShape(userId: string): boolean {
 }
 
 /**
+ * The shape of a bot's `user_id` a mod may choose (`/invite-bot
+ * <bot_user_id>`): `bot_`, then what an admin may issue (issuableShape)
+ * without `.`, 64 characters in all, so its mention reads whole. No `.`, so
+ * none is `bot_` and an external sign-in's name (`alice.bsky.social`,
+ * externalUserId), which a later account could take as its `user_id`.
+ */
+export function customBotShape(userId: string): boolean {
+	const named = userId.slice(BOT_ID_PREFIX.length);
+	return userId.length <= 64 && userId.startsWith(BOT_ID_PREFIX) && !named.includes(".") && issuableShape(named);
+}
+
+/**
  * The `user_id` a new account takes from its external sign-in's own name,
  * a Bluesky handle or an ENS name (`alice.bsky.social`, `vitalik.eth`), as
  * it is: lowercase ASCII labels of letters, digits and inner `-`, two or

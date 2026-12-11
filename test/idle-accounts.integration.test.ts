@@ -329,3 +329,18 @@ it('keeps every removal by position for a resume, newest first, leaving out ids 
 		expect(store.accounts.removedSince(0, 256)).toEqual(ids.slice(1, 38).reverse());
 	});
 });
+
+it("leaves another bot a pruned owner made (/invite-bot <bot_user_id>) running, with no owner", async () => {
+	await withStore('idle-prune-owned-bot', { idleAccountMs: 30 * day, keptActiveAccounts: 1 }, (store, sql, clock) => {
+		const now = clock.now;
+		const user = seed(sql, now);
+		// A mod no longer, idle, and the named bot they made, active.
+		user('former_mod', { created: 90 * day, seen: 80 * day });
+		sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json, seen_ms) VALUES ('bot_helper', '', 'Helper bot', 'bot', ?, ?, '[\"bot\"]', 0)", now - 80 * day, now - day);
+		sql.exec("INSERT INTO bot_owners (bot_id, owner_id) VALUES ('bot_helper', 'former_mod')");
+		user('recent', { created: day });
+		expect(store.accounts.pruneIdle(now).pruned).toEqual(['former_mod']);
+		expect(store.accounts.botOwner('bot_helper')).toBe('');
+		expect(store.accounts.botOwner('bot_former_mod')).toBeUndefined();
+	});
+});

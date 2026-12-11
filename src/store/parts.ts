@@ -129,7 +129,7 @@ export interface Accounts {
    * keep it until they load history again. Returns what went, and the R2
    * objects the caller deletes.
    */
-  purge(input: { userIds: readonly string[]; now?: number }): { messages: number; reactions: number; deletedUploads: string[] };
+  purge(input: { userIds: readonly string[]; now?: number }): { messages: number; reactions: number; deletedUploads: string[]; orphanedBots: string[] };
   /**
    * Records that a user signed in (a passkey, a session resume, a token),
    * at most once per ACTIVITY_GRANULARITY_MS: the identity's `updated_ms`,
@@ -193,15 +193,26 @@ export interface Accounts {
    */
   withRole(role: string, limit: number, now?: number): string[];
   /**
-   * Creates or renames a registered owner's bot (`/invite-bot`): an identity
-   * with no credential, which signs in only with the bearer token the caller
-   * keeps. A new bot counts as a registration against the same daily and
-   * identity caps as a passkey, and starts in `general`, a logged membership
-   * (§4.2.2) returned in `broadcasts`. An existing bot only takes the new name.
+   * Creates a bot for `ownerId` (`/invite-bot`), or takes an existing one
+   * back: an identity with no credential, which signs in only with the
+   * bearer token the caller keeps, and whose owner may replace that token.
+   * `botId` is the owner's own bot (`bot_<ownerId>`), or another `bot_…` ID
+   * a mod chose (`custom`), which must be free and not `bot_<user_id>` of
+   * another account. A new bot counts as a registration against the same
+   * daily and identity caps as a passkey, and starts in `general`, a logged
+   * membership (§4.2.2) returned in `broadcasts`. An existing bot must be
+   * the owner's, or an orphan that `adopt` lets them take; the owner's own
+   * bot takes `name`, a custom one keeps its own.
    */
-  registerBot(input: { ownerId: string; botId: string; name: string; now: number; ipKey: string }): {
-    userId: string; name: string; created: boolean; renamed: boolean; broadcasts: Broadcast[];
+  registerBot(input: { ownerId: string; botId: string; name: string; now: number; ipKey: string; custom?: boolean; adopt?: boolean }): {
+    userId: string; name: string; created: boolean; renamed: boolean; adopted: boolean; broadcasts: Broadcast[];
   };
+  /**
+   * Who owns a bot: the registered user who may replace its token
+   * (`/invite-bot`), `""` for an orphan whose owner was removed, or
+   * undefined for an ID that is no bot of an owner (tier `bot`).
+   */
+  botOwner(botId: string): string | undefined;
   /**
    * Marks an account whose only role is `bot` active, when it signs in or
    * posts: its identity's `updated_ms`, which idleBots reads. Anyone else is

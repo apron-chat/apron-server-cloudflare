@@ -112,7 +112,7 @@ within it:
   push: attendance is the separate `status` request (below).
 - Commands: `/help` replies with a `~private` notice listing the commands the
   sender may run. Registered users other than bots have `/invite-bot` (a bot
-  token), `/invite-device add [<id>]`, `/invite-device list` and
+  token; `/invite-bot <bot_user_id>` for admins and mods), `/invite-device add [<id>]`, `/invite-device list` and
   `/invite-device remove <id>` (tokens for other devices), `/logins` (the
   ways they sign in; `/passkeys` before, which still works), and
   with webhooks `/webhook [pause|resume|remove]` and `/webhook add <url>
@@ -560,7 +560,11 @@ user_id>` named "Bot of <their name>", and returns its bearer token in a
 `scheme: "token"` from any origin, or none; it does not expire, and the next
 `/invite-bot` replaces it and closes connections that used the old one. The
 first invite counts as a registration against the per-IP, daily, and identity
-caps. A bot posts under the registered quotas, keeps its rooms, renames itself
+caps. An admin or mod may run `/invite-bot <bot_user_id>` to make or reset
+another bot, any free `bot_…` ID, that they own; the server keeps each bot's
+owner, and only the owner may replace its token. A purge of the owner revokes
+those bots' tokens and leaves them with no owner, until an admin or mod takes
+one over with `/invite-bot <bot_user_id>`. A bot posts under the registered quotas, keeps its rooms, renames itself
 with `me` only to a name with "bot" in it (any case), and cannot invite bots. An account whose only role is
 `bot` that neither signs in nor posts for 7 days is signed out: its tokens
 are revoked and it leaves its rooms, while its account and posts stay. An
