@@ -2596,15 +2596,22 @@ export class SqliteStore {
   /**
    * Whether a `user_id` may not be issued: an identity has it, `/rename`
    * retired it, or `/purge` or the idle prune retired it and it is not yet
-   * freed (dueRetiredUserIds). Registration picks ids with it.
+   * freed (dueRetiredUserIds); or, for a user's, its own bot's ID
+   * (`bot_<user_id>`) is a bot already, one a mod named
+   * (`/invite-bot <bot_user_id>`), which the user could never take as theirs.
+   * Registration picks ids with it.
    */
   userIdTaken(userId: string): boolean {
     this.ensureReady();
-    return this.reserved("userIdTaken", { reads: 8 }, false, this.clock.now(), () => this.idTaken(userId));
+    return this.reserved("userIdTaken", { reads: 12, writes: 2 }, false, this.clock.now(), () => this.idTaken(userId));
   }
 
-  private idTaken(userId: string): boolean {
-    return this.identityRow(userId) !== null || this.metaValue(META_RENAMED_PREFIX + userId) !== "" || this.metaValue(META_PURGED_PREFIX + userId) !== "";
+  /** userIdTaken, inside a reservation. `mover`: a user moving to `userId` (/rename), whose own bot there moves with them. */
+  private idTaken(userId: string, mover?: string): boolean {
+    if (this.identityRow(userId) !== null || this.metaValue(META_RENAMED_PREFIX + userId) !== "" || this.metaValue(META_PURGED_PREFIX + userId) !== "") return true;
+    if (userId.startsWith(BOT_PREFIX)) return false;
+    const botId = BOT_PREFIX + userId;
+    return this.identityRow(botId)?.tier === "bot" && (mover === undefined || this.botOwnerOf(botId) !== mover);
   }
 
   /** `/rename`: one move to a new `user_id` (moveIdentities). */
@@ -2702,7 +2709,8 @@ export class SqliteStore {
     if (merging && move.into === "new") throw new StoreError("invalid_params", `user_id ${to} is taken`.slice(0, 200));
     if (!merging && move.into === "existing") throw new StoreError("invalid_params", `${to} is not a registered user`.slice(0, 200));
     if (!merging) {
-      if (this.idTaken(to)) throw new StoreError("invalid_params", `user_id ${to} is taken`.slice(0, 200));
+      // Their own bot, moved first (`bot_<to>`, still theirs), doesn't take `to`.
+      if (this.idTaken(to, from)) throw new StoreError("invalid_params", `user_id ${to} is taken`.slice(0, 200));
       // A bot by role keeps its user_id; an owner's bot moves only to another owner's bot ID, with its owner.
       if (kind(identity) === "bot" || (identity.tier === "bot") !== to.startsWith(BOT_PREFIX)) throw new StoreError("denied", "Bot user_id is fixed");
     } else {

@@ -37,11 +37,14 @@ export function issuableShape(userId: string): boolean {
 
 /**
  * The shape of a bot's `user_id` a mod may choose (`/invite-bot
- * <bot_user_id>`): `bot_`, then what an admin may issue (issuableShape),
- * 64 characters in all, so its mention reads whole.
+ * <bot_user_id>`): `bot_`, then what an admin may issue (issuableShape)
+ * without `.`, 64 characters in all, so its mention reads whole. No `.`, so
+ * none is `bot_` and an external sign-in's name (`alice.bsky.social`,
+ * externalUserId), which a later account could take as its `user_id`.
  */
 export function customBotShape(userId: string): boolean {
-	return userId.length <= 64 && userId.startsWith(BOT_ID_PREFIX) && issuableShape(userId.slice(BOT_ID_PREFIX.length));
+	const named = userId.slice(BOT_ID_PREFIX.length);
+	return userId.length <= 64 && userId.startsWith(BOT_ID_PREFIX) && !named.includes(".") && issuableShape(named);
 }
 
 /**

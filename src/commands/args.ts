@@ -73,7 +73,7 @@ export function issuableUserId(userId: string): IssuableUserId {
 export function botIdArg(word: string): BotIdArg {
 	const userId = stripMention(word);
 	if (!customBotShape(userId)) {
-		throw usageError("bot_user_id must start with bot_, then 1 to 60 letters, digits, _, . or -, starting with a letter or digit and ending with a letter, digit or _");
+		throw usageError("bot_user_id must start with bot_, then 1 to 60 letters, digits, _ or -, starting with a letter or digit and ending with a letter, digit or _");
 	}
 	return userId as BotIdArg;
 }

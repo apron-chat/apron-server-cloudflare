@@ -131,8 +131,8 @@ it("makes a mod's named bot, resets its token on a second run, and refuses it to
 	const max = await mod(admin, otherId);
 	const botId = unique('bot_publicist');
 	try {
-		// Malformed: not bot_…, nothing after bot_, or more than one word.
-		for (const line of ['/invite-bot publicist', '/invite-bot bot_', '/invite-bot bot_-x', `/invite-bot bot_${'x'.repeat(61)}`]) {
+		// Malformed: not bot_…, nothing after bot_, a `.`, too long, or more than one word.
+		for (const line of ['/invite-bot publicist', '/invite-bot bot_', '/invite-bot bot_-x', '/invite-bot bot_alice.bsky.social', `/invite-bot bot_${'x'.repeat(61)}`]) {
 			expect((await command(mia, `bad-${line}`, line)).frame.error.message, line).toMatch(/^bot_user_id must start with bot_/);
 		}
 		expect((await command(mia, 'two', `/invite-bot ${botId} extra`)).frame.error.message).toBe('Usage: /invite-bot [<bot_user_id>]');
@@ -259,4 +259,24 @@ it("refuses a named bot's ID once a purge has retired it", async () => {
 		expect(await owners(botId)).toBeUndefined();
 		expect((await command(rae, 'again', `/invite-bot ${botId}`)).frame.error).toMatchObject({ code: -32602, message: `user_id ${botId} is taken` });
 	} finally { admin.close(); rae.close(); }
+});
+
+it("keeps a named bot's <id> from any later account, so each account can have its own bot", async () => {
+	const admin = await signedInAdmin();
+	const modId = unique('kay');
+	const kay = await mod(admin, modId);
+	const id = unique('later');
+	const movingId = unique('mover');
+	const mover = await signedIn(movingId);
+	try {
+		await invite(kay, 'make', `/invite-bot bot_${id}`);
+		expect((await command(admin, 'invite-token', `/invite-token ${id}`)).frame.error).toMatchObject({ code: -32602, message: `user_id ${id} is taken` });
+		expect((await command(admin, 'rename', `/rename ${movingId} ${id}`)).frame.error).toMatchObject({ code: -32602, message: `user_id ${id} is taken` });
+		expect(await runInDurableObject(stub(), (instance) => (instance as unknown as { store: Store }).store.accounts.idTaken(id))).toBe(true);
+		// A user renamed with their own bot still moves, the bot with them.
+		await invite(mover, 'own', '/invite-bot');
+		const free = unique('free');
+		expect((await command(admin, 'rename-free', `/rename ${movingId} ${free}`)).frame.result).toEqual({});
+		expect(await owners(`bot_${free}`)).toBe(free);
+	} finally { admin.close(); kay.close(); mover.close(); }
 });
