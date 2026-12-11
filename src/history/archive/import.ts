@@ -298,9 +298,11 @@ function placeWrites(plan: StreamPlan, view: ChainView, published: number, repor
 		report.logIdRange = { first: Math.min(range?.first ?? id, id), last: Math.max(range?.last ?? id, id) };
 		if (tiers[0] !== 0) continue;
 		const room = perRoom[written.room[at]!]!;
-		if (room.head && id < room.last) room.ordered = false;
 		if (!room.head) room.firstHead = at;
 		room.head += 1;
+		// A thread's move copied into a parent changes nothing there (Store.restoreRoom): it may come out of the parent's order.
+		if (written.roomCopy[at]) continue;
+		if (room.last && id < room.last) room.ordered = false;
 		room.last = id;
 	}
 	for (const [at, tier] of view.tiers.entries()) if (placed[at]) report.placed[tier.name] = placed[at];

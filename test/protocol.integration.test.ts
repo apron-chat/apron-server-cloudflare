@@ -585,8 +585,11 @@ it('creates threads with room_set, delivers only to joined rooms, and moves mess
 		expect(again.skipped).toEqual([{ method: 'room_update', params: { joined: [joinedRoom], users: online } }]);
 
 		// Any participant may save a thread; `updated` reaches the room's and
-		// the parent's members, and the result follows it.
-		bob.send({ id: 'rename', method: 'room_set', params: { room_id: roomId, title: 'Deploys', parent_room_id: 'ignored' } });
+		// the parent's members, and the result follows it. Its own
+		// parent_room_id is an ordinary save; another one moves it (§4.2.4),
+		// which only a moderator may.
+		expect((await request(bob, 'move', 'room_set', { room_id: roomId, title: 'Moved', parent_room_id: 'elsewhere' })).error.code).toBe(-32001);
+		bob.send({ id: 'rename', method: 'room_set', params: { room_id: roomId, title: 'Deploys', parent_room_id: 'general' } });
 		const renamedReply = await until(bob, (frame) => frame.id === 'rename');
 		expect(renamedReply.frame.result).toEqual({ room_id: roomId });
 		const renamed = renamedReply.skipped.find((frame) => frame.method === 'room_update')!.params.updated[0];
