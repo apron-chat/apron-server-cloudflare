@@ -116,7 +116,7 @@ within it:
   `/invite-device remove <id>` (tokens for other devices), `/logins` (the
   ways they sign in; `/passkeys` before, which still works), and
   with webhooks `/webhook [pause|resume|remove]` and `/webhook add <url>
-  [mentions,replies,private,joined] [full|thin]` (their bot's webhooks),
+  [mentions,replies,private,joined,reactions] [full|thin]` (their bot's webhooks),
   and all registered users, bots included, have `/avatar` with uploads (all
   below); anyone who may post has, with live text, `/embed-terminal
   [<title>]` and `/embed-append [<markdown>]` (below); those with the role
@@ -318,17 +318,24 @@ within it:
   verifies the url (Standard Webhooks endpoint verification) before calling
   it, then calls it, signed with Ed25519 (`v2a`), for each new message, a
   guest's included, that mentions the bot, replies to it, or is in its
-  private room (the default; `joined` adds every message in its rooms),
+  private room (the default; `joined` adds every message in its rooms,
+  and `reactions` each other user's new reaction set in its rooms: a set,
+  a removal included, but not the bot's own, and not the sets a moved
+  message carries to its new room),
   and when it is added to or
   removed from a room, whether or not the bot has a connection open, and
   with no wait, coalescing or mute. Each call carries the messages, every
   trigger each matches, their rooms, the complete objects of their users,
-  the replied-to message, and a 15-minute token that signs in as the bot
+  the replied-to message, for each reaction set the reacted message as it
+  is now (where this server's SQLite still holds it: one that moved down
+  to the history tier below since is left out, as the protocol allows,
+  rather than read from D1 for each call), and a 15-minute token that signs in as the bot
   to post, react, show typing, read history and leave in its rooms and in
   the rooms the call lists (a public room it was mentioned in but has not
   joined, say), and to list its rooms and read its profile; a `thin` call
   carries only the rooms with new records. The bot may answer with frames,
-  requests or notifications, at least 40 and two for each message, which
+  requests or notifications, at least 40 and two for each record that
+  called it (a message, a reaction set, its own membership), which
   run as it with only that token's powers and within its ordinary rate
   limits; what failed comes back in an error call. The state is
   `verifying`, `on`, `paused` (by its owner, or after five calls in a row
@@ -338,6 +345,21 @@ within it:
   failed calls verifies again, and retries at once a call waiting for a
   retry. Webhooks do not lapse; a bot with one that is called is not
   signed out as idle. Its owner adds, sees, pauses, resumes and removes it with `/webhook`.
+  With extension `ext:push_filters`, a bot's `push_register` may add
+  `ext.push_filters.reactions`: `emojis` (1 to 16), so that only a
+  change that adds or removes one of them calls it, and
+  `all_public_rooms`, so that sets in public rooms it has not joined call
+  it too. `all_public_rooms` is for accounts with the role `bot` only (an
+  owner's bot holds it), and only together with `emojis`: a bot asks for
+  every public room's reactions, which costs calls from the server's daily
+  5,000, so it is not for people's accounts, which hold no webhook here
+  anyway, and a bot gets only the emoji it acts on. Either refusal is
+  `denied`. An account that loses the role `bot` afterwards is called as
+  if `all_public_rooms` were not set: only for rooms it joined. Registering again replaces
+  the filters; `/webhook add` keeps them while it keeps the trigger
+  `reactions`. A filter this server does not apply, an unknown one, one
+  of a trigger the registration lacks (even an empty `reactions: {}`), or any filter of a web push
+  registration fails the registration as `invalid_params`.
   At most 1,000 calls a bot and 5,000 in all a day, verifications
   included; see
   [SPEC section 4.4](../SPEC.md#webhooks) and [limits](limits.md#webhooks).

@@ -10,7 +10,7 @@
 import type { AccountUsageSnapshot } from "../account-usage";
 import type { BudgetSnapshot, CostEstimate } from "../budget-ledger";
 import type { StoredCredential, StoredIdentity } from "../domain";
-import type { WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
+import type { PushFilters, WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
 import type { MirrorState, RemoteLinkRecord, RemoteUserRecord } from "./remote";
 import type { ChunkIndex } from "../history/cold/chunks";
 import type { QueuedRewrite } from "../history/records";
@@ -1102,7 +1102,7 @@ export interface Webhooks {
   /** A user's registrations, from memory. */
   of(userId: string, now?: number): WebhookRecord[];
   /** `push_register` kind `webhook` (WebhooksModule.register). */
-  register(input: { userId: string; url: string; server: string; triggers: number; mode: WebhookMode; endpointId: string; now?: number }): { hook: WebhookRecord; verify: boolean };
+  register(input: { userId: string; url: string; server: string; triggers: number; mode: WebhookMode; endpointId: string; filters?: PushFilters; now?: number }): { hook: WebhookRecord; verify: boolean };
   /** `push_unregister`: whether a registration of `url` went. */
   remove(input: { userId: string; url: string; now?: number }): boolean;
   /** Removes a registration by its endpoint ID (a 410, or its bot's owner). */
@@ -1122,6 +1122,8 @@ export interface Webhooks {
   messageRoom(messageId: string, now?: number): string | null;
   /** A message as it is now (not deleted), for a call's `reply_to`: one metered lookup. */
   message(messageId: string, now?: number): MessageSnapshot | null;
+  /** A message's current snapshot, a tombstone included, for a call that carries a reaction set: one metered lookup. */
+  snapshot(messageId: string, now?: number): MessageSnapshot | null;
   /** Calls made today, for `/status`. */
   callsToday(now?: number): number;
 }

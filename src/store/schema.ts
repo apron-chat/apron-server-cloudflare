@@ -118,7 +118,8 @@ export const PUSH_FAILURE_COLUMN_PROBE = "SELECT failure FROM push_subscriptions
 /**
  * Webhook registrations (protocol §4.9.4, push kind `webhook`; webhooks.ts),
  * keyed by user and endpoint, with each one's `endpoint_id`, the server
- * address its calls name, its triggers (`wake`), mode (`format`), state and reason (`error`). At most
+ * address its calls name, its triggers (`wake`), mode (`format`), state, reason (`error`)
+ * and filters (`filters`, extension `ext:push_filters`; WEBHOOK_FILTERS_COLUMN_DDL). At most
  * WEBHOOK_LIMITS.perServer rows, all read at once, so no index. Additive,
  * without a new schema version (a rollback to code without it keeps every
  * other table, and ignores this one): in SCHEMA_DDL for a new object, and
@@ -136,8 +137,22 @@ export const WEBHOOKS_DDL = `CREATE TABLE IF NOT EXISTS webhooks (
     failures INTEGER NOT NULL DEFAULT 0,
     created_ms INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL,
+    filters TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (user_id, url)
   ) WITHOUT ROWID`;
+
+/**
+ * A webhook registration's filters (extension `ext:push_filters`), as JSON,
+ * `''` for none: a column of `webhooks`. Additive, without a new schema
+ * version, as `push_subscriptions.failure` is: in WEBHOOKS_DDL for a new
+ * table, and added to an older one by the first read of the registrations
+ * (WebhooksModule.all), which fails on the missing column, or by the
+ * first query that names it (WebhooksModule.ensureTable), which the probe,
+ * reading no row, tells is missing. Code before it names its columns, so
+ * a rollback reads the table as before and ignores the filters.
+ */
+export const WEBHOOK_FILTERS_COLUMN_DDL = "ALTER TABLE webhooks ADD COLUMN filters TEXT NOT NULL DEFAULT ''";
+export const WEBHOOK_FILTERS_COLUMN_PROBE = "SELECT filters FROM webhooks LIMIT 0";
 
 /**
  * Who owns each bot that `/invite-bot` made (Store.botOwner): `bot_id` the

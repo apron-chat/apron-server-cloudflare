@@ -15,7 +15,7 @@ import { dayCount, dayFor, integerColumn, parseJson, parseRoles, utf8Bytes } fro
 import type { MessageSnapshot } from "./types";
 import type { Sql, StoreCore } from "./core";
 import { MAX_PUSH_URL_BYTES } from "../domain";
-import { WEBHOOKS_DDL } from "./schema";
+import { WEBHOOK_FILTERS_COLUMN_DDL, WEBHOOK_FILTERS_COLUMN_PROBE, WEBHOOKS_DDL } from "./schema";
 
 /**
  * The trigger `records` (protocol §4.9.2) in a registration's bitmask:
@@ -23,6 +23,33 @@ import { WEBHOOKS_DDL } from "./schema";
  * `ext:remote` registers it here, with the mode `thin` (src/remote/).
  */
 export const RECORDS_TRIGGER = 32;
+
+/**
+ * The trigger `reactions` (protocol §4.9.2) in a registration's bitmask:
+ * other users' new reaction sets (§4.7) in the rooms the account joined.
+ * Push kind `webhook` only: a web push carries a message, which cannot say
+ * what a reaction changed (§4.9.3). Not a WAKE_SCOPES bit, so web push
+ * never parses or advertises it.
+ */
+export const REACTIONS_TRIGGER = 64;
+
+/** The triggers a webhook registration may hold: those that select messages, `records` (ext:remote's links) and `reactions`. */
+export const WEBHOOK_TRIGGER_BITS = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined | RECORDS_TRIGGER | REACTIONS_TRIGGER;
+
+/**
+ * A registration's filters (extension `ext:push_filters`), as
+ * `push_register` sends them in `ext.push_filters`: each key a trigger,
+ * applied only while the registration holds that trigger. This server
+ * applies only those of `reactions`.
+ */
+export interface PushFilters {
+  reactions?: {
+    /** The trigger matches only a change that adds or removes one of these (each as kept: fully qualified, §4.7). */
+    emojis?: string[];
+    /** The trigger also matches in public rooms that the account has not joined; absent for false. */
+    all_public_rooms?: true;
+  };
+}
 
 /** The states a webhook is in (protocol §4.9.1, §4.9.4); `paused` while its bot's owner paused it. */
 export type WebhookState = "verifying" | "on" | "failing" | "paused";
@@ -50,6 +77,8 @@ export interface WebhookRecord {
   reason?: string;
   /** Calls given up in a row since the last that succeeded. */
   failures: number;
+  /** Its filters (extension `ext:push_filters`), absent for none. */
+  filters?: PushFilters;
   createdMs: number;
   updatedMs: number;
 }
@@ -66,10 +95,17 @@ interface RawWebhookRow {
   failures: number;
   created_ms: number;
   updated_ms: number;
+  filters: string;
 }
 
-/** The columns: `wake` holds the triggers, `format` the mode, and `error` the reason, as earlier code named them. */
-const COLUMNS = "user_id, url, endpoint_id, server, wake, format, state, error, failures, created_ms, updated_ms";
+/**
+ * The columns: `wake` holds the triggers, `format` the mode, `error` the
+ * reason, as earlier code named them, and `filters` the filters as JSON
+ * (`''` for none; WEBHOOK_FILTERS_COLUMN_DDL).
+ */
+const COLUMNS = "user_id, url, endpoint_id, server, wake, format, state, error, failures, created_ms, updated_ms, filters";
+/** Largest filters kept, in bytes of JSON: what `ext.push_filters` may hold (MAX_FILTER_EMOJIS of MAX_EMOJI_BYTES) with room to spare. */
+const MAX_FILTERS_BYTES = 2_048;
 /** Longest `reason` kept, in bytes. */
 const MAX_REASON_BYTES = 200;
 /** Limiter scope of the day's call counters: `global`, and `user:<user_id>` for each bot. */
@@ -87,14 +123,39 @@ export function storedReason(text: string): string {
   return /^(frame \d+ failed|frames not run|only the first \d+ frames)/.test(bare) ? "" : bare;
 }
 
+/**
+ * Filters as stored, from their JSON: only what this server applies, each
+ * value of its type (anything else is left out, as none). Undefined for none.
+ */
+export function storedFilters(text: string | null | undefined): PushFilters | undefined {
+  if (!text) return undefined;
+  const value = parseJson<unknown>(text, null);
+  if (!value || typeof value !== "object") return undefined;
+  const reactions = (value as Record<string, unknown>).reactions;
+  if (!reactions || typeof reactions !== "object") return undefined;
+  const { emojis, all_public_rooms: allPublic } = reactions as Record<string, unknown>;
+  const kept: NonNullable<PushFilters["reactions"]> = {
+    ...(Array.isArray(emojis) ? { emojis: emojis.filter((emoji): emoji is string => typeof emoji === "string") } : {}),
+    ...(allPublic === true ? { all_public_rooms: true as const } : {}),
+  };
+  return Object.keys(kept).length ? { reactions: kept } : undefined;
+}
+
+/** Filters as the `filters` column holds them: JSON, or `''` for none. */
+function filtersColumn(filters: PushFilters | undefined): string {
+  const kept = storedFilters(filters ? JSON.stringify(filters) : "");
+  return kept ? JSON.stringify(kept) : "";
+}
+
 function record(row: RawWebhookRow): WebhookRecord {
   const state = (["verifying", "on", "failing", "paused"] as const).find((value) => value === row.state) ?? "failing";
   const reason = row.error ? storedReason(row.error) : "";
+  const filters = storedFilters(row.filters);
   return {
     userId: row.user_id, url: row.url, endpointId: row.endpoint_id, server: row.server, triggers: integerColumn(row.wake),
     // `knock`, the mode's name before protocol v11's final revision, is `thin`.
     mode: row.format === "thin" || row.format === "knock" ? "thin" : "full", state, ...(reason ? { reason } : {}),
-    failures: integerColumn(row.failures), createdMs: integerColumn(row.created_ms), updatedMs: integerColumn(row.updated_ms),
+    failures: integerColumn(row.failures), ...(filters ? { filters } : {}), createdMs: integerColumn(row.created_ms), updatedMs: integerColumn(row.updated_ms),
   };
 }
 
@@ -130,7 +191,7 @@ export class WebhooksModule {
   /** Every registration, once read: what a message is matched against with no SQL. */
   private cache: WebhookRecord[] | undefined;
 
-  /** Whether this instance has made sure the table exists (WEBHOOKS_DDL). */
+  /** Whether this instance has made sure the table exists (WEBHOOKS_DDL), with its `filters` column (WEBHOOK_FILTERS_COLUMN_DDL). */
   private tableReady = false;
 
   /** The day each call allowance was found spent on (chargeCall): `global`, and `user:<user_id>` for each bot. */
@@ -144,14 +205,22 @@ export class WebhooksModule {
   }
 
   /**
-   * Makes the table where an object made before it lacks it, once an
-   * instance. Every query here runs after `all`, whose read finds whether it
-   * is there, and so does /purge, which names the table. Kept as made only
-   * once the transaction that made it commits (the journal).
+   * Makes the table where an object made before it lacks it, and adds its
+   * `filters` column where a table made before that lacks it (the probe
+   * reads no row), once an instance. Every query here runs after `all`,
+   * whose read finds whether both are there, and so does /purge, which
+   * names the table. Kept as made only once the transaction that made it
+   * commits (the journal).
    */
   ensureTable(sql: Sql): void {
     if (this.tableReady) return;
     sql.exec(WEBHOOKS_DDL);
+    try {
+      sql.rows(WEBHOOK_FILTERS_COLUMN_PROBE);
+    } catch (error) {
+      if (!/no such column/i.test(error instanceof Error ? error.message : String(error))) throw error;
+      sql.exec(WEBHOOK_FILTERS_COLUMN_DDL);
+    }
     this.tableReady = true;
   }
 
@@ -174,13 +243,14 @@ export class WebhooksModule {
     const rows = this.core.reserved("webhooks", { reads: 8 + WEBHOOK_LIMITS.perServer, writes: 4 }, false, now, (sql) => {
       const read = () => sql.rows<RawWebhookRow>(`SELECT ${COLUMNS} FROM webhooks LIMIT ?`, WEBHOOK_LIMITS.perServer);
       if (this.tableReady) return read();
-      // The read itself is the probe: only an object made before the table lacks it.
+      // The read itself is the probe: only an object made before the table, or before its
+      // `filters` column, lacks it.
       try {
         const found = read();
         this.tableReady = true;
         return found;
       } catch (error) {
-        if (!/no such table/i.test(error instanceof Error ? error.message : String(error))) throw error;
+        if (!/no such (table|column)/i.test(error instanceof Error ? error.message : String(error))) throw error;
       }
       this.ensureTable(sql);
       return read();
@@ -198,20 +268,23 @@ export class WebhooksModule {
    * `push_register` kind `webhook`: keeps the user's registration of `url`.
    * Only for accounts webhookAccount allows (`denied` otherwise), read from
    * the identity row. Registering a held `url` again keeps its `endpoint_id`
-   * and its state (protocol §4.9.1), and changes its triggers, mode and
-   * server; one `verifying` or `failing` is verified again, staying as it is
+   * and its state (protocol §4.9.1), and changes its triggers, mode,
+   * server and filters (ext:push_filters: none given leaves none); one `verifying` or `failing` is verified again, staying as it is
    * (its `reason` kept) until the verification decides; one its owner
    * paused stays paused. A new one starts `verifying`, with a fresh
    * `endpoint_id`, within WEBHOOK_LIMITS.perUser for the user and perServer
    * for the server (`denied` past either). `verify` says whether the caller
    * sends an endpoint verification now.
    */
-  register(input: { userId: string; url: string; server: string; triggers: number; mode: WebhookMode; endpointId: string; now?: number }): { hook: WebhookRecord; verify: boolean } {
+  register(input: { userId: string; url: string; server: string; triggers: number; mode: WebhookMode; endpointId: string; filters?: PushFilters; now?: number }): { hook: WebhookRecord; verify: boolean } {
     this.core.ensureReady();
     if (utf8Bytes(input.url) > MAX_PUSH_URL_BYTES) throw new StoreError("too_large", "url is too long");
-    if (!Number.isInteger(input.triggers) || input.triggers <= 0 || (input.triggers & ~(WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private | WAKE_SCOPES.joined | RECORDS_TRIGGER)) !== 0) {
+    if (!Number.isInteger(input.triggers) || input.triggers <= 0 || (input.triggers & ~WEBHOOK_TRIGGER_BITS) !== 0) {
       throw new StoreError("invalid_params", "triggers must select a trigger this server supports for webhooks");
     }
+    // Registering again replaces the filters: none given, none kept (ext:push_filters).
+    const filters = filtersColumn(input.filters);
+    if (utf8Bytes(filters) > MAX_FILTERS_BYTES) throw new StoreError("too_large", "ext.push_filters is too large");
     const now = input.now ?? this.core.clock.now();
     const all = this.all(now);
     const rows = WEBHOOK_LIMITS.perUser + 2;
@@ -227,25 +300,29 @@ export class WebhooksModule {
           throw new StoreError("denied", `Accounts hold at most ${WEBHOOK_LIMITS.perUser} webhooks; unregister one first`);
         }
         if (all.length >= WEBHOOK_LIMITS.perServer) throw new StoreError("denied", "This server holds as many webhooks as it can");
-        sql.ensureGrowthCapacity(2 * MAX_PUSH_URL_BYTES);
+        sql.ensureGrowthCapacity(2 * MAX_PUSH_URL_BYTES + utf8Bytes(filters));
         sql.exec(
-          `INSERT INTO webhooks (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, 'verifying', '', 0, ?, ?)`,
-          input.userId, input.url, input.endpointId, input.server, input.triggers, input.mode, effective, effective,
+          `INSERT INTO webhooks (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, 'verifying', '', 0, ?, ?, ?)`,
+          input.userId, input.url, input.endpointId, input.server, input.triggers, input.mode, effective, effective, filters,
         );
-        return { row: { ...record({ user_id: input.userId, url: input.url, endpoint_id: input.endpointId, server: input.server, wake: input.triggers, format: input.mode, state: "verifying", error: "", failures: 0, created_ms: effective, updated_ms: effective }) }, verify: true };
+        return { row: { ...record({ user_id: input.userId, url: input.url, endpoint_id: input.endpointId, server: input.server, wake: input.triggers, format: input.mode, state: "verifying", error: "", failures: 0, created_ms: effective, updated_ms: effective, filters }) }, verify: true };
       }
       const held = record(existing);
       // Stopped after calls given up in a row (webhookStopped): registering again ends that, and it
       // is `failing`, its reason kept, until the verification this starts passes (§4.9.1).
       const failures = webhookStopped(held) ? 0 : held.failures;
-      const changed = held.triggers !== input.triggers || held.mode !== input.mode || held.server !== input.server || existing.format !== input.mode || failures !== held.failures;
+      const changed = held.triggers !== input.triggers || held.mode !== input.mode || held.server !== input.server || existing.format !== input.mode || failures !== held.failures
+        || existing.filters !== filters;
       if (changed) {
+        if (utf8Bytes(filters) > utf8Bytes(existing.filters)) sql.ensureGrowthCapacity(utf8Bytes(filters));
         sql.exec(
-          "UPDATE webhooks SET wake = ?, format = ?, server = ?, failures = ?, updated_ms = ? WHERE user_id = ? AND url = ?",
-          input.triggers, input.mode, input.server, failures, effective, input.userId, input.url,
+          "UPDATE webhooks SET wake = ?, format = ?, server = ?, failures = ?, filters = ?, updated_ms = ? WHERE user_id = ? AND url = ?",
+          input.triggers, input.mode, input.server, failures, filters, effective, input.userId, input.url,
         );
       }
-      const row: WebhookRecord = { ...held, triggers: input.triggers, mode: input.mode, server: input.server, failures, ...(changed ? { updatedMs: effective } : {}) };
+      const { filters: _held, ...rest } = held;
+      const kept = storedFilters(filters);
+      const row: WebhookRecord = { ...rest, triggers: input.triggers, mode: input.mode, server: input.server, failures, ...(kept ? { filters: kept } : {}), ...(changed ? { updatedMs: effective } : {}) };
       return { row, verify: held.state === "verifying" || held.state === "failing" };
     }));
     this.invalidate();
@@ -364,6 +441,20 @@ export class WebhooksModule {
       const row = sql.currentMessage(messageId, sql.logState().history_floor);
       const snapshot = row ? parseJson<MessageSnapshot>(row.snapshot_json) : null;
       return snapshot && !snapshot.deleted ? snapshot : null;
+    });
+  }
+
+  /**
+   * A message's current snapshot, a tombstone included, for a call that
+   * carries a reaction set (protocol §4.9.4: the current snapshot of the
+   * message): null when SQLite holds it no longer (unknown, expired, or
+   * moved down to a tier below). One metered lookup.
+   */
+  snapshot(messageId: string, now = this.core.clock.now()): MessageSnapshot | null {
+    this.core.ensureReady();
+    return this.core.reserved("webhookSnapshot", { reads: 8 }, false, now, (sql) => {
+      const row = sql.currentMessage(messageId, sql.logState().history_floor);
+      return row ? parseJson<MessageSnapshot>(row.snapshot_json) : null;
     });
   }
 
