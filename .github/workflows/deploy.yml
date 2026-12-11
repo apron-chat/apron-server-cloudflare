@@ -11,11 +11,12 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  # Everything but the Vitest suite, which the test job splits in two.
+  checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     concurrency:
-      group: test-${{ github.ref }}
+      group: checks-${{ github.ref }}
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -26,14 +27,48 @@ jobs:
           node-version-file: .node-version
           cache: npm
       - run: npm ci
+      # Checks generated-policy freshness too.
       - run: npm run typecheck
-      - run: npm test
+      - run: node --test scripts/budget.test.mjs scripts/fs-blob-store.test.mjs
       # @apron/archive as consumers install it: compiled, and loadable by plain Node.
       - run: npm run build -w @apron/archive
       - run: node --input-type=module -e "const lib = await import('./packages/archive/dist/index.js'); if (typeof lib.readArchive !== 'function') throw new Error('readArchive missing from the build')"
 
+  # The Vitest suite (what `npm test` runs after the checks above), in two
+  # shards on runners of their own: most of its time is each test file's start.
+  test:
+    name: test (${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      # Both shards finish, so one run shows every failing test.
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    concurrency:
+      group: test-${{ github.ref }}-${{ matrix.shard }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      # Vitest's record of each file's duration, so the slowest files start
+      # first rather than one ending the run alone, and its prebundled
+      # dependencies. After npm ci, which empties node_modules.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vite/vitest
+          key: vitest-${{ runner.os }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: vitest-${{ runner.os }}-${{ matrix.shard }}-
+      - run: npx vitest run --shard=${{ matrix.shard }}/2
+
   deploy:
-    needs: test
+    needs: [checks, test]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -84,7 +119,7 @@ jobs:
   # packages/archive/scripts/build.mjs). Without an NPM_TOKEN secret it only
   # says what it would publish.
   publish-archive:
-    needs: test
+    needs: [checks, test]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 10
