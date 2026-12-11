@@ -139,6 +139,25 @@ export const WEBHOOKS_DDL = `CREATE TABLE IF NOT EXISTS webhooks (
     PRIMARY KEY (user_id, url)
   ) WITHOUT ROWID`;
 
+/**
+ * Who owns each bot that `/invite-bot` made (Store.botOwner): `bot_id` the
+ * bot's `user_id`, `owner_id` the registered user who may replace its token,
+ * or `''` once that user is gone (an orphaned bot, which a mod may adopt).
+ * Indexed by owner, so a rename, merge or removal of an owner finds their
+ * bots without a scan. A bot made before this table has no row, and is owned
+ * by the user its `user_id` names (`bot_<owner>`). Additive, without a new
+ * schema version (a rollback to code without it ignores it): in SCHEMA_DDL
+ * for a new object, and made by the first use of an older one
+ * (Store.ensureBotOwners).
+ */
+export const BOT_OWNERS_DDL = [
+  `CREATE TABLE IF NOT EXISTS bot_owners (
+    bot_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  "CREATE INDEX IF NOT EXISTS bot_owners_owner_idx ON bot_owners (owner_id)",
+];
+
 /** The indexes of schema 9's tables that schema 10 rebuilds (upgradeFromSchema9), dropped before the rebuild creates its own. */
 export const SCHEMA_9_INDEXES = [
   "records_log_idx", "records_retention_idx", "message_state_latest_idx", "reaction_state_log_idx",
@@ -329,6 +348,7 @@ export const SCHEMA_DDL = `
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS push_wakes_woken_idx ON push_wakes (woken_ms);
   ${WEBHOOKS_DDL};
+  ${BOT_OWNERS_DDL.join(";\n  ")};
   CREATE TABLE IF NOT EXISTS user_status (
     user_id TEXT PRIMARY KEY,
     status TEXT NOT NULL DEFAULT 'online',
@@ -401,6 +421,7 @@ export const TABLE_OWNERS: Readonly<Record<string, string>> = {
   accepted_requests: "sqlite-store.ts",
   credentials: "sqlite-store.ts",
   identities: "sqlite-store.ts",
+  bot_owners: "sqlite-store.ts",
   log_state: "sqlite-store.ts",
   maintenance: "sqlite-store.ts",
   memberships: "sqlite-store.ts",

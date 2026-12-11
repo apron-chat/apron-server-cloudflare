@@ -5,7 +5,7 @@
  * has always answered with (or, for a count past its limit, `denied`).
  */
 import type { ProtocolError } from "../protocol";
-import { ADMIN_USER_ID, issuableShape } from "../user-ids";
+import { ADMIN_USER_ID, customBotShape, issuableShape } from "../user-ids";
 
 declare const brand: unique symbol;
 /** A `T` that went through the parser named `B`. */
@@ -15,6 +15,8 @@ export type Brand<T, B extends string> = T & { readonly [brand]: B };
 export type UserIdArg = Brand<string, "UserIdArg">;
 /** A `user_id` an admin may issue (`/invite-token`, `/rename`): well formed, not a guest's or bot's, and not `admin`. */
 export type IssuableUserId = Brand<string, "IssuableUserId">;
+/** A bot's `user_id` a mod chose (`/invite-bot <bot_user_id>`): of customBotShape. */
+export type BotIdArg = Brand<string, "BotIdArg">;
 /** A room ID as typed (`/history export`); the export says which it does not know. */
 export type RoomIdArg = Brand<string, "RoomIdArg">;
 /** A sign-up invite's count (`/invite-code`): 0, which revokes, to its limit. */
@@ -65,6 +67,15 @@ export function issuableUserId(userId: string): IssuableUserId {
 		throw usageError("user_id must be 1 to 64 letters, digits, _, . or -, starting with a letter or digit, ending with a letter, digit or _, and not guest_ or bot_");
 	}
 	return userId as IssuableUserId;
+}
+
+/** `/invite-bot`'s optional bot `user_id` (a leading `@` is allowed), which must be of customBotShape. */
+export function botIdArg(word: string): BotIdArg {
+	const userId = stripMention(word);
+	if (!customBotShape(userId)) {
+		throw usageError("bot_user_id must start with bot_, then 1 to 60 letters, digits, _, . or -, starting with a letter or digit and ending with a letter, digit or _");
+	}
+	return userId as BotIdArg;
 }
 
 /** Room IDs as typed, any number of them. */

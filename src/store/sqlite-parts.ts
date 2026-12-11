@@ -42,6 +42,7 @@ export function sqliteAccounts(sqlite: SqliteStore): Accounts {
     setRole: (input) => sqlite.setRole(input),
     withRole: (role, limit, now) => sqlite.usersWithRole(role, limit, now),
     registerBot: (input) => sqlite.registerBot(input),
+    botOwner: (botId) => sqlite.getBotOwner(botId),
     markBotActive: (userId, now) => sqlite.markBotActive(userId, now),
     markBotSignedOut: (userId, now) => sqlite.markBotSignedOut(userId, now),
     idleBots: (input) => sqlite.idleBots(input),

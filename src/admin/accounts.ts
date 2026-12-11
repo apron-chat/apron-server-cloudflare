@@ -162,7 +162,7 @@ export class AccountAdmin {
 		// command before anything is purged, and again where nothing interleaves, for a merge made meanwhile.
 		let retiredInto = accounts.retiredInto(existing);
 		for (const id of userIds) host.closeConnectionsOf(id, "Removed by an admin");
-		let purged = { messages: 0, reactions: 0, deletedUploads: [] as string[] };
+		let purged = { messages: 0, reactions: 0, deletedUploads: [] as string[], orphanedBots: [] as string[] };
 		await host.runMutation(async () => {
 			// A retired id is checked again where nothing interleaves: the daily
 			// sweep may have freed it meanwhile, and a new account taken it.
@@ -190,8 +190,17 @@ export class AccountAdmin {
 		// A sign-in that read the identity before the purge and finished after
 		// the closes above would stay connected as a deleted user: close again.
 		for (const id of userIds) host.closeConnectionsOf(id, "Removed by an admin");
+		// Bots of theirs that a mod named (/invite-bot <bot_user_id>) stay, orphaned,
+		// but their tokens, which the purged user holds, no longer sign in.
+		if (purged.orphanedBots.length) {
+			await host.tokens.forget(purged.orphanedBots);
+			for (const id of purged.orphanedBots) host.closeConnectionsOf(id, "Bot token revoked: its owner was removed");
+		}
 		const uploads = purged.deletedUploads.length;
-		host.notice(admin.socket, admin.roomId, `Purged \`${userId}\`: ${purged.messages} message${purged.messages === 1 ? "" : "s"}, ${purged.reactions} reaction set${purged.reactions === 1 ? "" : "s"}, ${uploads} upload${uploads === 1 ? "" : "s"}.`);
+		const orphaned = purged.orphanedBots.length
+			? ` Their other bots stay, signed out and with no owner, until a mod runs /invite-bot for them: ${purged.orphanedBots.map((id) => `\`${id}\``).join(", ")}.`
+			: "";
+		host.notice(admin.socket, admin.roomId, `Purged \`${userId}\`: ${purged.messages} message${purged.messages === 1 ? "" : "s"}, ${purged.reactions} reaction set${purged.reactions === 1 ? "" : "s"}, ${uploads} upload${uploads === 1 ? "" : "s"}.${orphaned}`);
 		host.reply(admin.socket, admin.request, {});
 	}
 

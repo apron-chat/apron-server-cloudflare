@@ -106,6 +106,7 @@ import {
 	STORAGE_UNAVAILABLE,
 } from "./store";
 import {
+	BOT_INVITER_ROLES,
 	BOT_MODERATOR_ROLES,
 	BOT_NAME_PATTERN,
 	BOT_NAME_RULE,
@@ -146,7 +147,7 @@ import {
 	BLUESKY_CALLBACK_PATH, BLUESKY_CLIENT_METADATA_PATH, BLUESKY_FLOW_TTL_MS, BlueskyError, blueskyClient, blueskyClientMetadata, LOOPBACK_CALLBACK_HOST, newDpopKey, parseAccountInput,
 	pushAuthorization, redeemAuthorization, resolveAccount, type Fetcher,
 } from "./atproto";
-import { arity, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, requiredUserId, roomIdArgs, stripMention, userIdArg, usageError, type InviteUses, type IssuableUserId, type PasskeyNumber, type RoomIdArg, type UserIdArg } from "./commands/args";
+import { arity, botIdArg, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, requiredUserId, roomIdArgs, stripMention, userIdArg, usageError, type BotIdArg, type InviteUses, type IssuableUserId, type PasskeyNumber, type RoomIdArg, type UserIdArg } from "./commands/args";
 import { noAuditSink, type AuditSink } from "./commands/audit";
 import { type AdminCapability, assertAdmin, assertRoles, type RoleCapability } from "./commands/capability";
 import { commandList, defineCommands, dispatchCommand, helpText, type OfferedCommand } from "./commands/registry";
@@ -7026,7 +7027,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/**
 	 * Whether this connection's user may add `userId` to a room or remove
 	 * them from one (§4.2.2): an admin may for anyone, and a registered user
-	 * for their own bot, say to have it keep a thread's `description` current.
+	 * for a bot they own (their own `bot_<user_id>`, or another a mod named),
+	 * say to have it keep a thread's `description` current.
 	 * While `addmember` is on (the default), any registered user may also add
 	 * anyone. Whoever may move others' messages (mayMoveAny), a threader bot
 	 * included, may add anyone to a thread (`thread`), whatever `addmember`
@@ -7036,6 +7038,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private assertMayManage(attachment: ConnectionAttachment, userId: string, roomId: string, adding: boolean, thread = false): void {
 		const owner = attachment.tier === "registered" && !hasRole(attachment, "bot");
 		if (owner && (userId === BOT_ID_PREFIX + attachment.userId || hasRole(attachment, "admin"))) return;
+		// Another bot of theirs, one a mod named (/invite-bot <bot_user_id>).
+		if (owner && isBotId(userId) && this.store.accounts.botOwner(userId) === attachment.userId) return;
 		if (owner && adding && this.addMemberOn(true)) return;
 		if (adding && thread && mayMoveAny(attachment)) return;
 		if (owner && !adding && this.store.rooms.creator(roomId, nowMs()) === attachment.userId) return;
@@ -10750,10 +10754,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			run: ({ cap, runtime, socket, request, roomId }, args) => runtime.historyCommand(cap, socket, request, roomId, args),
 		}),
 		ownerCommand({
-			name: "invite-bot", usageErrors: "violation",
-			forms: [{ description: "Get a sign-in token for your bot; a new one replaces the last" }],
-			parse: noArgs,
-			run: ({ runtime, socket, attachment, request, roomId }) => runtime.inviteBot(socket, attachment, request, roomId),
+			name: "invite-bot", usageErrors: "reply",
+			forms: [{ hint: "[<bot_user_id>]", description: "Get a sign-in token for your bot; a new one replaces the last. An admin or a mod may name another bot_ user_id, for another bot of theirs" }],
+			parse: ({ words, usage }) => {
+				if (words.length > 2) throw usageError(`Usage: ${usage}`);
+				return words.length === 2 ? botIdArg(words[1]) : undefined;
+			},
+			run: ({ runtime, socket, attachment, request, roomId }, botId) => runtime.inviteBot(socket, attachment, request, roomId, botId),
 		}),
 		adminCommand({
 			name: "invite-code", usageErrors: "reply",
@@ -13147,19 +13154,29 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * `/invite-bot`: creates the sender's bot, `bot_<user_id>` named after
-	 * the sender, or renames it after the sender's current name, and mints its
-	 * bearer token. The token replaces the last one, whose connections close.
-	 * It goes to this connection only, in a `~private` notice (Appendix A.1),
-	 * before the result (§1).
+	 * `/invite-bot [<bot_user_id>]`: creates the sender's bot, `bot_<user_id>`
+	 * named after the sender, or renames it after the sender's current name,
+	 * and mints its bearer token. A sender holding one of BOT_INVITER_ROLES
+	 * may name another bot ID instead (`requested`): a new one is theirs,
+	 * named its `user_id`; one of theirs keeps its name; one whose owner is
+	 * gone becomes theirs. Anyone else naming one is `denied`. The store
+	 * keeps who owns each bot, and refuses another owner's (registerBot).
+	 * The token replaces the last one, whose connections close. It goes to
+	 * this connection only, in a `~private` notice (Appendix A.1), before the
+	 * result (§1).
 	 */
-	private async inviteBot(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string): Promise<void> {
+	private async inviteBot(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, requested?: BotIdArg): Promise<void> {
 		const ownerId = attachment.userId!;
-		const botId = BOT_ID_PREFIX + ownerId;
-		const name = botName(attachment.name || ownerId, this.config.limits);
+		const inviter = BOT_INVITER_ROLES.some((role) => hasRole(attachment, role));
+		if (requested !== undefined && !inviter) {
+			throw { name: "denied", message: `/invite-bot <bot_user_id> needs one of the roles ${BOT_INVITER_ROLES.join(", ")}` } satisfies ProtocolError;
+		}
+		const botId = requested ?? BOT_ID_PREFIX + ownerId;
+		const custom = botId !== BOT_ID_PREFIX + ownerId;
+		const name = custom ? fitName(botId, this.config.limits) : botName(attachment.name || ownerId, this.config.limits);
 		let bot!: ReturnType<Accounts["registerBot"]>;
 		await this.runMutation(async () => {
-			bot = this.store.accounts.registerBot({ ownerId, botId, name, now: nowMs(), ipKey: attachment.ipKey });
+			bot = this.store.accounts.registerBot({ ownerId, botId, name, now: nowMs(), ipKey: attachment.ipKey, custom, adopt: inviter });
 			// A new bot's logged join of `general` goes to its members (§4.2.2).
 			for (const record of bot.broadcasts) this.broadcastRecord(record);
 		});
@@ -13175,7 +13192,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Those who share a room with the bot see its new name (§3.3).
 		if (bot.renamed) {
 			const stored = this.store.accounts.get(botId);
-			this.announceUser(socket, { user_id: botId, name, roles: stored?.roles ?? ["bot"] }, stored?.rooms ?? []);
+			this.announceUser(socket, { user_id: botId, name: bot.name, roles: stored?.roles ?? ["bot"] }, stored?.rooms ?? []);
 		}
 		const endpoint = connectionAttachment(socket)?.endpoint ?? attachment.endpoint ?? "this server's WebSocket URL";
 		this.send(socket, {
@@ -13185,7 +13202,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				from: { ...PRIVATE_IDENTITY },
 				body: {
 					text: [
-						`Your bot signs in as **${name}** (\`${botId}\`) with this token. It replaces any earlier one, and anyone who has it can post as your bot, so keep it secret.`,
+						`Your bot signs in as **${bot.name}** (\`${botId}\`) with this token. It replaces any earlier one, and anyone who has it can post as your bot, so keep it secret.`,
 						"```\n" + token + "\n```",
 						"If you're using an LLM, you can give it these instructions:",
 						"```\n" + [

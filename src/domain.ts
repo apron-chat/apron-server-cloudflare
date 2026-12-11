@@ -205,6 +205,13 @@ export const JOINED_WAKE_ROLES: readonly string[] = ["admin", "mod"];
  * purged or renamed.
  */
 export const EMOJI_ROLES: readonly string[] = ["admin", "mod", "friend"];
+/**
+ * The roles whose holders may name the bot `/invite-bot` makes or resets
+ * (`/invite-bot <bot_user_id>`), for bots beyond their own `bot_<user_id>`,
+ * and take over one whose owner is gone. Anyone else's `/invite-bot` is
+ * always for their own bot.
+ */
+export const BOT_INVITER_ROLES: readonly string[] = ["admin", "mod"];
 
 /** A `user_status` or `room_mutes` row's `mute_until_ms` for a mute that lasts until changed (`mute: true`). */
 export const MUTE_FOREVER = Number.MAX_SAFE_INTEGER;

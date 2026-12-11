@@ -259,8 +259,12 @@ out, and add anyone to a thread with `room_join` and their `user_id`. The token 
 signs out connections that used the old one, and renames the bot after your
 current name. The first invite counts as a registration. A bot that neither
 signs in nor posts for a week is signed out and taken out of its rooms (what
-it posted stays); run `/invite-bot` again for a new token. See
-[SPEC section 5](../SPEC.md#bots).
+it posted stays); run `/invite-bot` again for a new token.
+
+An admin or mod may run more than one bot: `/invite-bot bot_publicist` makes
+`bot_publicist` (any free `bot_…` ID), named after its ID and owned by them,
+and running it again replaces its token, keeping the name the bot gave
+itself. Only its owner may do that. See [SPEC section 5](../SPEC.md#bots).
 
 A bot that runs only when called, such as a serverless function, can have
 the server call its HTTPS URL instead of keeping a connection open (push kind

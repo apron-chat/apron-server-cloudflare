@@ -502,7 +502,7 @@ describe('store uploads', () => {
 			const before = sqliteOf(store).countIdentities();
 
 			const purged = store.accounts.purge({ userIds: ['mallory', 'bot_mallory'], now: clock.value });
-			expect(purged).toEqual({ messages: 1, reactions: 1, deletedUploads: [writeOf(theirs.result).write.key] });
+			expect(purged).toEqual({ messages: 1, reactions: 1, deletedUploads: [writeOf(theirs.result).write.key], orphanedBots: [] });
 			expect(store.accounts.get('mallory')).toBeNull();
 			expect(sqliteOf(store).countIdentities()).toBe(before - 1);
 			const sql = state.storage.sql;

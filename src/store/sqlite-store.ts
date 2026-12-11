@@ -56,7 +56,7 @@ import {
 import { SettledMeta } from "../settled-meta";
 import { contentPolicy, type ContentPolicy } from "../content/policy";
 import {
-  lastActiveSql, MEMBER_TABLES, privateRange, PUBLIC_ROOMS, ROOM_COLUMNS, ROOM_FIELDS_BYTES, ROOM_FIELDS_TOTAL_DDL, ROOM_INDEX_DDL, roomKind, SCHEMA_10_COPIED_COLUMNS,
+  BOT_OWNERS_DDL, lastActiveSql, MEMBER_TABLES, privateRange, PUBLIC_ROOMS, ROOM_COLUMNS, ROOM_FIELDS_BYTES, ROOM_FIELDS_TOTAL_DDL, ROOM_INDEX_DDL, roomKind, SCHEMA_10_COPIED_COLUMNS,
   SCHEMA_10_DROPPED_INDEXES, SCHEMA_9_INDEXES, SCHEMA_DDL, SCHEMA_VERSION, SEEN_COLUMN_PROBE, UPGRADABLE_SCHEMA_VERSION,
 } from "./schema";
 import {
@@ -349,6 +349,9 @@ export class SqliteStore {
     this.live = new LiveTextModule(this.core, this.admission, this.uploads);
     this.historyLog = new HistoryModule(this.core, this.admission);
     this.caps = new RoomCapsModule(this.core);
+    // `bot_owners` made inside a transaction that rolls back is gone again: so is the flag.
+    let botOwnersReady = false;
+    this.journals.push({ begin: () => { botOwnersReady = this.botOwnersReady; }, commit: () => {}, rollback: () => { this.botOwnersReady = botOwnersReady; } });
   }
 
   /** Initializes schema once. Calling this on every hibernation wake is safe. */
@@ -2661,10 +2664,13 @@ export class SqliteStore {
       count("SELECT COUNT(*) AS count FROM user_status WHERE user_id = ?", userId) +
       count("SELECT COUNT(*) AS count FROM room_mutes WHERE user_id = ?", userId) +
       count("SELECT COUNT(*) AS count FROM accepted_requests WHERE user_id = ?", userId) +
-      count("SELECT COUNT(*) AS count FROM credentials WHERE user_id = ?", userId);
+      count("SELECT COUNT(*) AS count FROM credentials WHERE user_id = ?", userId) +
+      // The bots they own, and their own owner row if they are a bot.
+      count("SELECT COUNT(*) AS count FROM bot_owners INDEXED BY bot_owners_owner_idx WHERE owner_id = ?", userId) + 1;
     const sizingReads = 64 + input.moves.length * (2 * (8 * MAX_MEMBERSHIP_ROWS + MAX_PUSH_SUBSCRIPTIONS_PER_USER + MAX_PUSH_WAKES_PER_USER + 1 + MAX_ROOM_MUTES_PER_USER + MAX_PASSKEYS_PER_USER + 64) + this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS);
     const rows = this.reserved("moveIdentities", { reads: sizingReads }, false, now, () => {
       this.webhooks.ensureTable(this.sqlHandle);
+      this.ensureBotOwners();
       return input.moves.reduce((sum, { from, to }) => sum + perUser(from) + perUser(to) +
         count("SELECT COUNT(*) AS count FROM rooms WHERE json_extract(fields_json, '$.creator_id') = ?", from), 0);
     });
@@ -2810,6 +2816,7 @@ export class SqliteStore {
       this.rawExec(`DELETE FROM ${table} WHERE user_id = ?`, from);
     }
     this.webhooks.invalidate();
+    this.moveBotOwners(from, to);
     // Limiter rows move in SQL: their cached copies are written out and dropped first, both users'.
     for (const scope of scopes) {
       this.limiters.writeOut(scope, `user:${from}`, now);
@@ -2882,11 +2889,11 @@ export class SqliteStore {
    * to forget them (§3.3.3). Returns what went, and the R2 objects the caller
    * deletes.
    */
-  purgeUsers(input: { userIds: readonly string[]; now?: number }): { messages: number; reactions: number; deletedUploads: string[] } {
+  purgeUsers(input: { userIds: readonly string[]; now?: number }): { messages: number; reactions: number; deletedUploads: string[]; orphanedBots: string[] } {
     this.ensureReady();
     const now = input.now ?? this.clock.now();
     const ids = [...new Set(input.userIds)].filter((id) => id.length > 0).slice(0, 4);
-    if (!ids.length) return { messages: 0, reactions: 0, deletedUploads: [] };
+    if (!ids.length) return { messages: 0, reactions: 0, deletedUploads: [], orphanedBots: [] };
     const marks = ids.map(() => "?").join(", ");
     // The scans below read at most this many rows each. Only an admin can
     // purge, so it is charged to the day's budget but never refused by it.
@@ -2960,6 +2967,7 @@ export class SqliteStore {
       }
       if (this.config.remote) this.remote.forgetLinks(this.sqlHandle, ids);
       this.webhooks.invalidate();
+      const orphanedBots = this.orphanBots(JSON.stringify(ids));
       // Their limiter rows, by primary key, and the count the cap reads lowered by as many.
       const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (${marks})`;
       const limiterKeys = [...USER_LIMIT_SCOPES, ...ids.map((id) => `user:${id}`)];
@@ -2982,7 +2990,7 @@ export class SqliteStore {
         this.writeMeta(removedAtKey(position, userId), "");
       }
       if (identities) this.adjustCount("identity_count", -identities);
-      return { messages: messages.length, reactions: integerColumn(reactions), deletedUploads };
+      return { messages: messages.length, reactions: integerColumn(reactions), deletedUploads, orphanedBots };
     }), true);
   }
 
@@ -3105,6 +3113,8 @@ export class SqliteStore {
           this.rawExec(`DELETE FROM ${table} WHERE user_id IN (SELECT value FROM json_each(?))`, list);
         }
         this.webhooks.invalidate();
+        // Another bot of theirs (a mod's) keeps running, an orphan.
+        this.orphanBots(list);
         const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (SELECT value FROM json_each(?))`;
         const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(ids.map((id) => `user:${id}`))];
         const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
@@ -3993,36 +4003,139 @@ export class SqliteStore {
   }
 
   /**
-   * Creates or renames a registered owner's bot (`/invite-bot`): an identity
-   * with no credential, which signs in only with the bearer token the caller
-   * keeps. A new bot counts as a registration against the same daily and
-   * identity caps as a passkey, and starts in `general`, a logged membership
-   * (§4.2.2) returned in `broadcasts`. An existing bot only takes the new name.
+   * Creates a bot for `ownerId` (`/invite-bot`), or takes an existing one
+   * back: an identity with no credential, which signs in only with the
+   * bearer token the caller keeps, and whose owner (`bot_owners`) may replace
+   * that token. `botId` is the owner's own bot (`bot_<ownerId>`), or another
+   * `bot_…` ID a mod chose (`custom`). A new bot counts as a registration
+   * against the same daily and identity caps as a passkey, and starts in
+   * `general`, a logged membership (§4.2.2) returned in `broadcasts`. An
+   * existing bot must be the owner's, or an orphan (its owner gone) that
+   * `adopt` lets them take; the owner's own bot takes `name`, and a
+   * custom one keeps the name it has. A custom ID must be free: never held
+   * or retired, and not `bot_<user_id>` of another account, which is kept
+   * for that account's own bot.
    */
-  registerBot(input: { ownerId: string; botId: string; name: string; now: number; ipKey: string }): {
-    userId: string; name: string; created: boolean; renamed: boolean; broadcasts: Broadcast[];
+  registerBot(input: { ownerId: string; botId: string; name: string; now: number; ipKey: string; custom?: boolean; adopt?: boolean }): {
+    userId: string; name: string; created: boolean; renamed: boolean; adopted: boolean; broadcasts: Broadcast[];
   } {
     this.ensureReady();
     ensureText(input.name, "name", this.config.maxNameBytes);
     if ([...input.name].length > this.config.maxNameCodePoints) throw new StoreError("too_large", "name is too long");
-    const existing = this.reserved("registerBot", { reads: 16 }, false, input.now, () => {
+    const existing = this.reserved("registerBot", { reads: 24, writes: 4 }, false, input.now, () => {
       const owner = this.identityRow(input.ownerId);
       // A bot, an owner's or one made by `/role … bot`, owns no bot of its own.
       if (!owner || owner.tier !== "registered" || parseRoles(owner.roles_json).includes("bot")) throw new StoreError("denied", "Only registered users may invite a bot");
-      return this.identityRow(input.botId);
+      const row = this.identityRow(input.botId);
+      if (!row) {
+        if (input.custom) this.assertCustomBotId(input.botId, input.ownerId);
+        return null;
+      }
+      if (row.tier !== "bot") throw new StoreError("denied", `${input.botId} is not a bot`.slice(0, 200));
+      const owned = this.botOwnerOf(input.botId);
+      if (owned !== input.ownerId && !(owned === "" && input.adopt)) {
+        throw new StoreError("denied", (owned === "" ? `${input.botId} has no owner, and only an admin or a mod may take it over` : `${input.botId} belongs to another user`).slice(0, 200));
+      }
+      return { name: row.name, adopted: owned !== input.ownerId };
     });
     if (existing) {
-      if (existing.tier !== "bot") throw new StoreError("internal_error", "bot identity is taken");
-      const renamed = existing.name !== input.name;
-      if (renamed) {
-        this.reserved("registerBot", { reads: 8, writes: 8 }, false, input.now, () => {
-          this.rawExec("UPDATE identities SET name = ?, updated_ms = ? WHERE user_id = ?", input.name, this.effectiveNow(input.now), input.botId);
-        });
-      }
-      return { userId: input.botId, name: input.name, created: false, renamed, broadcasts: [] };
+      const name = input.custom ? existing.name : input.name;
+      const renamed = existing.name !== name;
+      this.reserved("registerBot", { reads: 12, writes: 12 }, false, input.now, () => this.transaction(() => {
+        if (renamed) this.rawExec("UPDATE identities SET name = ?, updated_ms = ? WHERE user_id = ?", name, this.effectiveNow(input.now), input.botId);
+        // Kept for a bot made before owners were (an owner's own bot), or taken over.
+        this.writeBotOwner(input.botId, input.ownerId);
+      }));
+      return { userId: input.botId, name, created: false, renamed, adopted: existing.adopted, broadcasts: [] };
     }
-    const created = this.createKeylessIdentity({ userId: input.botId, name: input.name, tier: "bot", roles: ["bot"], now: input.now, ipKey: input.ipKey });
-    return { userId: input.botId, name: input.name, created: true, renamed: false, broadcasts: created.broadcasts };
+    const created = this.createKeylessIdentity({
+      userId: input.botId, name: input.name, tier: "bot", roles: ["bot"], now: input.now, ipKey: input.ipKey,
+      // Checked again where nothing interleaves: another mod may have just taken the ID.
+      beforeCreate: () => { if (input.custom) this.assertCustomBotId(input.botId, input.ownerId); },
+      onCreate: () => this.writeBotOwner(input.botId, input.ownerId),
+    });
+    return { userId: input.botId, name: input.name, created: true, renamed: false, adopted: false, broadcasts: created.broadcasts };
+  }
+
+  /**
+   * Who owns a bot (`bot_owners`): the registered user who may replace its
+   * token, `""` for an orphan whose owner is gone, or undefined for an ID
+   * that is no bot. A bot made before owners were kept is its `user_id`'s
+   * (`bot_<owner>`).
+   */
+  getBotOwner(botId: string): string | undefined {
+    this.ensureReady();
+    return this.reserved("getBotOwner", { reads: 8, writes: 2 }, false, this.clock.now(), () => {
+      const row = this.identityRow(botId);
+      return row?.tier === "bot" ? this.botOwnerOf(botId) : undefined;
+    });
+  }
+
+  /** Whether this instance has made sure `bot_owners` exists (ensureBotOwners). */
+  private botOwnersReady = false;
+
+  /**
+   * Makes `bot_owners` and its index where an older object lacks them
+   * (BOT_OWNERS_DDL), inside the caller's reservation. Kept as made only
+   * once the transaction that made it commits (the journal the constructor
+   * adds), as the webhooks table is.
+   */
+  private ensureBotOwners(): void {
+    if (this.botOwnersReady) return;
+    for (const statement of BOT_OWNERS_DDL) this.rawExec(statement);
+    this.botOwnersReady = true;
+  }
+
+  /** A bot's owner from its row, `""` for an orphan, else the user its `bot_<owner>` ID names; inside a reservation. */
+  private botOwnerOf(botId: string): string {
+    this.ensureBotOwners();
+    const row = this.rawRows<{ owner_id: string }>("SELECT owner_id FROM bot_owners WHERE bot_id = ?", botId)[0];
+    return row ? row.owner_id : botId.slice(BOT_PREFIX.length);
+  }
+
+  private writeBotOwner(botId: string, ownerId: string): void {
+    this.ensureBotOwners();
+    this.rawExec("INSERT INTO bot_owners (bot_id, owner_id) VALUES (?, ?) ON CONFLICT (bot_id) DO UPDATE SET owner_id = excluded.owner_id", botId, ownerId);
+  }
+
+  /**
+   * Refuses a custom bot ID (registerBot) that is held or retired, or that
+   * is `bot_<user_id>` of an account other than `ownerId`'s (held or
+   * retired), kept for that account's own bot.
+   */
+  private assertCustomBotId(botId: string, ownerId: string): void {
+    if (this.idTaken(botId)) throw new StoreError("invalid_params", `user_id ${botId} is taken`.slice(0, 200));
+    const named = botId.slice(BOT_PREFIX.length);
+    if (named !== ownerId && this.idTaken(named)) throw new StoreError("denied", `${botId} is kept for ${named}'s own bot`.slice(0, 200));
+  }
+
+  /**
+   * Keeps `bot_owners` right as a move commits (moveIdentity): a bot that
+   * moves keeps its owner under its new ID (where `to` is a bot already,
+   * `to`'s owner stays), and the bots `from` owned are `to`'s.
+   */
+  private moveBotOwners(from: string, to: string): void {
+    this.ensureBotOwners();
+    this.rawExec("UPDATE OR IGNORE bot_owners SET bot_id = ? WHERE bot_id = ?", to, from);
+    this.rawExec("DELETE FROM bot_owners WHERE bot_id = ?", from);
+    this.rawExec("UPDATE bot_owners SET owner_id = ? WHERE owner_id = ?", to, from);
+  }
+
+  /**
+   * Keeps `bot_owners` right as accounts are removed (/purge, the idle
+   * prune), `list` their IDs as one JSON parameter: the rows of removed
+   * bots go, and bots left whose owner was removed become orphans
+   * (`owner_id` `''`), so no later holder of the owner's ID takes them.
+   * Returns those orphaned.
+   */
+  private orphanBots(list: string): string[] {
+    this.ensureBotOwners();
+    this.rawExec("DELETE FROM bot_owners WHERE bot_id IN (SELECT value FROM json_each(?))", list);
+    const orphaned = this.rawRows<{ bot_id: string }>(
+      "SELECT bot_id FROM bot_owners INDEXED BY bot_owners_owner_idx WHERE owner_id IN (SELECT value FROM json_each(?))", list,
+    ).map((row) => row.bot_id);
+    if (orphaned.length) this.rawExec("UPDATE bot_owners SET owner_id = '' WHERE owner_id IN (SELECT value FROM json_each(?))", list);
+    return orphaned;
   }
 
   /**
@@ -4284,7 +4397,7 @@ export class SqliteStore {
    */
   private createKeylessIdentity(input: {
     userId: string; name: string; tier: "bot" | "registered"; roles?: string[]; now: number; ipKey: string;
-    rooms?: readonly string[]; ext?: Record<string, unknown>; uncharged?: boolean; onCreate?: () => void;
+    rooms?: readonly string[]; ext?: Record<string, unknown>; uncharged?: boolean; beforeCreate?: () => void; onCreate?: () => void;
   }): { broadcasts: Broadcast[] } {
     ensureText(input.name, "name", this.config.maxNameBytes);
     if ([...input.name].length > this.config.maxNameCodePoints) throw new StoreError("too_large", "name is too long");
@@ -4303,6 +4416,7 @@ export class SqliteStore {
       const effective = this.effectiveNow(input.now);
       return this.transaction(() => {
         if (this.identityRow(input.userId)) throw new StoreError("invalid_params", "This account already exists");
+        input.beforeCreate?.();
         if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "Registration closed: Server is not accepting more users at this time", { data: { reason: "registration_closed" } });
         if (!alerting && !input.uncharged) this.admission.chargeRegistration(this.sqlHandle, input.ipKey, effective);
         const extJson = input.ext ? JSON.stringify(input.ext) : "";

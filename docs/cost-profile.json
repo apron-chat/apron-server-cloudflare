@@ -1,12 +1,12 @@
 {
-	"version": "19b813b-dirty",
-	"commit": "19b813b239fb71f3058ca144e95132015ebdcb2e",
+	"version": "1fdb441-dirty",
+	"commit": "1fdb441e4d715f2d679fcfa9095ab778627efec7",
 	"heldAlarms": 0,
 	"steps": [
 		{
 			"step": "object.wake (construct, schema ready)",
-			"reads": 57,
-			"writes": 78,
+			"reads": 60,
+			"writes": 81,
 			"reservedReads": 512,
 			"reservedWrites": 512
 		},
