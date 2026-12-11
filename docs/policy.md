@@ -334,7 +334,8 @@ within it:
   the rooms the call lists (a public room it was mentioned in but has not
   joined, say), and to list its rooms and read its profile; a `thin` call
   carries only the rooms with new records. The bot may answer with frames,
-  requests or notifications, at least 40 and two for each message, which
+  requests or notifications, at least 40 and two for each message or
+  reaction set that called it, which
   run as it with only that token's powers and within its ordinary rate
   limits; what failed comes back in an error call. The state is
   `verifying`, `on`, `paused` (by its owner, or after five calls in a row
@@ -349,9 +350,11 @@ within it:
   change that adds or removes one of them calls it, and
   `all_public_rooms`, so that sets in public rooms it has not joined call
   it too. `all_public_rooms` is for accounts with the role `bot` only (an
-  owner's bot holds it): a bot asks for every public room's reactions, which
-  costs calls from the server's daily 5,000, so it is not for people's
-  accounts, which hold no webhook here anyway. Registering again replaces
+  owner's bot holds it), and only together with `emojis`: a bot asks for
+  every public room's reactions, which costs calls from the server's daily
+  5,000, so it is not for people's accounts, which hold no webhook here
+  anyway, and a bot gets only the emoji it acts on. Either refusal is
+  `denied`. Registering again replaces
   the filters; `/webhook add` keeps them while it keeps the trigger
   `reactions`. A filter this server does not apply, an unknown one, one
   of a trigger the registration lacks, or any filter of a web push

@@ -81,12 +81,13 @@ export const WEBHOOK_LIMITS = {
 } as const;
 
 /**
- * The frames a response to a call of `messages` messages may run (§4.9.4:
- * at least two, and two for each message the call carries):
- * WEBHOOK_LIMITS.framesPerResponse, or two a message where that is more.
+ * The frames a response to a call may run, for `records` records that
+ * called the webhook (§4.9.4: at least two for each, messages and reaction
+ * sets, not the snapshots that only help read the call):
+ * WEBHOOK_LIMITS.framesPerResponse, or two a record where that is more.
  */
-export function framesAllowed(messages: number): number {
-	return Math.max(WEBHOOK_LIMITS.framesPerResponse, 2 * Math.max(0, Math.floor(messages)));
+export function framesAllowed(records: number): number {
+	return Math.max(WEBHOOK_LIMITS.framesPerResponse, 2 * Math.max(0, Math.floor(records)));
 }
 
 /** One signing key: its private key, and its public key as raw bytes and as `whpk_` text. */

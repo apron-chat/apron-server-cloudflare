@@ -8791,6 +8791,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (filters?.reactions?.all_public_rooms && !roles.includes("bot")) {
 			throw { name: "denied", message: "ext.push_filters.reactions.all_public_rooms is for accounts with the role bot only" } satisfies ProtocolError;
 		}
+		// Server policy too: only with `emojis`, so every public reaction does not spend the server's calls.
+		if (filters?.reactions?.all_public_rooms && !filters.reactions.emojis?.length) {
+			throw { name: "denied", message: "ext.push_filters.reactions.all_public_rooms is allowed here only with ext.push_filters.reactions.emojis" } satisfies ProtocolError;
+		}
 		const mode = optionalString(params, "mode") ?? "full";
 		if (!WEBHOOK_MODES.includes(mode as WebhookMode)) throw { name: "invalid_params", message: `mode must be one of ${WEBHOOK_MODES.join(", ")}` } satisfies ProtocolError;
 		if (utf8Bytes(sent) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
@@ -9387,9 +9391,33 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const you = webhookYou(identity);
 		// A link's calls carry no token (the recipe): it signs in with its own.
 		const tokenless = (hook.triggers & RECORDS_TRIGGER) !== 0;
+		// For each reaction set, a full call's snapshot of its message as the call is first sent (retries
+		// resend it unchanged), a tombstone included (§4.9.4: a full call SHOULD carry it), one lookup each
+		// message: a record that helps read the call, so not in `matches` or the call's bounds, but its
+		// room is one of the call's `rooms`, where the token acts too (a move may have taken it to another
+		// public room). Left out where the bot can no longer see the message's room (moved to a private
+		// room it is not in), where that room would be past the rooms a token names, and where SQLite no
+		// longer holds it (moved down to D1 since the reaction, which needs it held): not read from the
+		// tier below.
+		const snapshotRecords: MessageSnapshot[] = [];
+		if (hook.mode !== "thin") {
+			const carried = new Set(messages.map((message) => message.log_id));
+			for (const messageId of new Set(reactionSets.map((set) => set.message_id))) {
+				let current: MessageSnapshot | null = null;
+				try { current = webhooks.snapshot(messageId, now); } catch { /* left out */ }
+				if (!current?.log_id || carried.has(current.log_id)) continue;
+				if (isPrivateRoomId(current.room_id) && !rooms.has(current.room_id)) continue;
+				if (!callRooms.has(current.room_id)) {
+					if (callRooms.size >= MAX_WEBHOOK_TOKEN_ROOMS) continue;
+					callRooms.set(current.room_id, current.log_id);
+				}
+				carried.add(current.log_id);
+				snapshotRecords.push(current);
+			}
+		}
 		// The token acts in the bot's rooms and in those the call lists, such as a public room it
-		// has not joined where it was mentioned (§3.5.1: posting needs no join). Each attempt
-		// carries its own (§4.9.4), signed as it is sent; this first one also sizes the call.
+		// has not joined where it was mentioned (§3.5.1: posting needs no join), or a snapshot's.
+		// Each attempt carries its own (§4.9.4), signed as it is sent; this first one also sizes the call.
 		const tokenRooms = [...callRooms.keys()];
 		const tokenFor = async (at: number) => {
 			const expires = at + WEBHOOK_TOKEN_TTL_MS;
@@ -9435,22 +9463,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 				}
 				return shown;
 			});
-			// For each reaction set, the snapshot of its message as the call is first sent (retries resend
-			// it unchanged), a tombstone included (§4.9.4: a full call SHOULD carry it), one lookup each
-			// message: a record that helps read the call, so not in `matches` or the call's bounds. Left
-			// out where the bot can no longer see the message's room (moved to a private room it is not
-			// in), and where SQLite no longer holds it (moved down to D1 since the reaction, which needs
-			// it held): not read from the tier below.
-			const snapshots: Array<Record<string, unknown>> = [];
-			const carried = new Set(messages.map((message) => message.log_id));
-			for (const messageId of new Set(reactionSets.map((set) => set.message_id))) {
-				let current: MessageSnapshot | null = null;
-				try { current = webhooks.snapshot(messageId, now); } catch { /* left out */ }
-				if (!current?.log_id || carried.has(current.log_id)) continue;
-				if (isPrivateRoomId(current.room_id) && !rooms.has(current.room_id)) continue;
-				carried.add(current.log_id);
-				snapshots.push(this.webhookMessage(current, users));
-			}
+			// The reacted messages' snapshots (read above, as the token names their rooms).
+			const snapshots = snapshotRecords.map((current) => this.webhookMessage(current, users));
 			for (const set of reactionSets) for (const entry of set.reactions) this.webhookUser(entry.from.user_id, users);
 			// Every message in log_id order, those that called it and the snapshots alike (§4.9.4).
 			const inOrder = (list: Array<Record<string, unknown>>) => snapshots.length
@@ -9566,7 +9580,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * expires): on a connection in memory only (WebhookSocket), through the
 	 * same path as a socket's frames, so each is charged, limited and
 	 * deduplicated as any request (§1.2), and gets no result. At most
-	 * framesAllowed(`messages`) run: each request past them is refused
+	 * framesAllowed(`records`, the records that called the webhook, messages and reaction sets) run: each request past them is refused
 	 * (`denied`), and a line that is not a frame is skipped. Then, if a
 	 * request failed, was refused, or a line was not a frame, an error call
 	 * reports each (sendWebhookErrors); nothing here changes the
@@ -9576,11 +9590,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async runWebhookFrames(
 		hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; rooms: string[]; avatar?: string; ext?: Record<string, unknown> },
-		text: string, until: number, callRooms: readonly string[] = [], messages = 0,
+		text: string, until: number, callRooms: readonly string[] = [], records = 0,
 	): Promise<void> {
 		const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => this.webhookLine(line));
 		if (!lines.length) return;
-		const allowed = framesAllowed(messages);
+		const allowed = framesAllowed(records);
 		const toRun = Math.min(allowed, lines.filter((line) => line.error === undefined).length);
 		const errors: Record<string, unknown>[] = [];
 		const note = (reply: Record<string, unknown>) => { if (errors.length < WEBHOOK_LIMITS.errorsPerCall) errors.push(reply); };
