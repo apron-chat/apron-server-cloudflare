@@ -23,6 +23,88 @@ function roundtripScenes(): Record<string, string> {
 	return { ROUNDTRIP_SCENES: JSON.stringify(scenes), ...(process.env.ROUNDTRIP_ONLY ? { ROUNDTRIP_ONLY: "true" } : {}) };
 }
 
+/**
+ * Test files that may share one Workers runtime (Vitest's `isolate: false`):
+ * they never reach the server's one Durable Object (`DEMO` by OBJECT_NAME,
+ * through SELF, test/helpers/socket or a stub), so what one leaves in storage
+ * can't change another's result. Each other file gets a runtime and storage
+ * of its own, which costs a fresh import of the whole Worker (over a second,
+ * where these share one). A new file runs isolated until it is listed here;
+ * list it only if it keeps to its own Durable Object names, tables and keys,
+ * and restores any timers or mocks it changes.
+ */
+const SHARED_RUNTIME = [
+	"packages/archive/test/codec.test.ts",
+	"packages/archive/test/export.test.ts",
+	"packages/archive/test/format.test.ts",
+	"packages/archive/test/ids.test.ts",
+	"packages/archive/test/plan-parity.test.ts",
+	"packages/archive/test/plan.test.ts",
+	"packages/archive/test/replay.test.ts",
+	"packages/archive/test/stream.test.ts",
+	"packages/archive/test/validate.test.ts",
+	"test/active-users.test.ts",
+	"test/budget-guard.test.ts",
+	"test/budget-ledger.test.ts",
+	"test/burn.test.ts",
+	"test/config-ip-frame.test.ts",
+	"test/content/body.test.ts",
+	"test/content/embeds.test.ts",
+	"test/content/emoji.test.ts",
+	"test/content/media.test.ts",
+	"test/content/policy.test.ts",
+	"test/content/snapshot.test.ts",
+	"test/content/user.test.ts",
+	"test/deadline.test.ts",
+	"test/external-helpers.test.ts",
+	"test/history.integration.test.ts",
+	"test/history/backup-size.test.ts",
+	"test/history/blob-store.test.ts",
+	"test/history/chain.test.ts",
+	"test/history/config.test.ts",
+	"test/history/export-import.test.ts",
+	"test/history/records.test.ts",
+	"test/history/roundtrip.integration.test.ts",
+	"test/history/schedule.test.ts",
+	"test/history/stall.test.ts",
+	"test/history/store-restore.integration.test.ts",
+	"test/history/streaming-import.integration.test.ts",
+	"test/history/streaming-import.test.ts",
+	"test/history/tiers.test.ts",
+	"test/limiter-cache.test.ts",
+	"test/limiter.test.ts",
+	"test/live-text-cost.integration.test.ts",
+	"test/live-text-slots.integration.test.ts",
+	"test/live-text.test.ts",
+	"test/maintenance.integration.test.ts",
+	"test/merge-store.integration.test.ts",
+	"test/metrics.test.ts",
+	"test/mutations.test.ts",
+	"test/notify.test.ts",
+	"test/oauth.test.ts",
+	"test/presence.test.ts",
+	"test/private-rooms.test.ts",
+	"test/refusals.test.ts",
+	"test/room-caps.integration.test.ts",
+	"test/settled-meta.test.ts",
+	"test/stalls.test.ts",
+	"test/store/history-state.test.ts",
+	"test/store/operation-names.test.ts",
+	"test/store/push.test.ts",
+	"test/store/table-ownership.test.ts",
+	"test/upload-token.test.ts",
+	"test/webhook.test.ts",
+	"test/webpush.test.ts",
+];
+
+/**
+ * Prebundled for the tests, as `wrangler deploy` bundles them for production:
+ * loaded as hundreds of modules, viem alone took about 2.5 s of each isolated
+ * test file's start. ox, under viem, names `node:worker_threads` in a path the
+ * Worker never takes, so Node's built-in modules stay outside the bundle.
+ */
+const PREBUNDLED = ["viem", "viem/actions", "viem/chains", "viem/ens", "viem/siwe", "@simplewebauthn/server"];
+
 export default defineConfig({
 	plugins: [
 		cloudflareTest({
@@ -76,6 +158,10 @@ export default defineConfig({
 		}),
 	],
 	test: {
-		include: ["test/**/*.test.ts", "packages/*/test/**/*.test.ts"],
+		deps: { optimizer: { ssr: { enabled: true, include: PREBUNDLED, rolldownOptions: { external: [/^node:/] } } } },
+		projects: [
+			{ extends: true, test: { name: "shared", include: SHARED_RUNTIME, isolate: false } },
+			{ extends: true, test: { name: "isolated", include: ["test/**/*.test.ts", "packages/*/test/**/*.test.ts"], exclude: SHARED_RUNTIME } },
+		],
 	},
 });
