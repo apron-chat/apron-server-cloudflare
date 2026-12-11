@@ -232,8 +232,14 @@ describe("filters of a push registration (extension ext:push_filters)", () => {
 		expect(pushFiltersParam({}, "webhook")).toBeUndefined();
 		expect(pushFiltersParam({ ext: { other: true } }, "webhook")).toBeUndefined();
 		expect(filters({})).toEqual({});
-		expect(filters({ reactions: {} })).toEqual({});
-		expect(filters({ reactions: { all_public_rooms: false } })).toEqual({});
+		// Kept with no filter in it, so a registration without the trigger is refused (registerWebhook); the store keeps none.
+		expect(filters({ reactions: {} })).toEqual({ reactions: {} });
+		expect(filters({ reactions: { all_public_rooms: false } })).toEqual({ reactions: {} });
+		// An `ext` that is not an object holds no extension's fields: ignored, for either kind.
+		for (const ext of ["x", ["push_filters"], 1, null]) {
+			expect(pushFiltersParam({ ext }, "webhook")).toBeUndefined();
+			expect(pushFiltersParam({ ext }, "webpush")).toBeUndefined();
+		}
 		expect(filters({ reactions: { all_public_rooms: true } })).toEqual({ reactions: { all_public_rooms: true } });
 		// Fully qualified, as §4.7 keeps a set; entries that differ only in U+FE0F are one.
 		expect(filters({ reactions: { emojis: ["🐛", "❤", "❤\u{FE0F}", ":party:"] } })).toEqual({ reactions: { emojis: ["🐛", "❤\u{FE0F}", ":party:"] } });
@@ -246,9 +252,9 @@ describe("filters of a push registration (extension ext:push_filters)", () => {
 		expect(refusal({ "a b": {} }).message).toBe("ext.push_filters.… is not a filter that this server applies");
 		// Web push has no trigger reactions here, so none of its filters apply.
 		expect(refusal({ reactions: { emojis: ["🐛"] } }, "webpush")).toEqual({ name: "invalid_params", message: "ext.push_filters.reactions is not a filter that this server applies to webpush" });
+		expect(refusal({ reactions: {} }, "webpush")).toEqual({ name: "invalid_params", message: "ext.push_filters.reactions is not a filter that this server applies to webpush" });
 		expect(filters({}, "webpush")).toEqual({});
 		expect(refusal("all").name).toBe("invalid_params");
-		expect(() => pushFiltersParam({ ext: "x" }, "webhook")).toThrow();
 		expect(refusal({ reactions: [] }).name).toBe("invalid_params");
 		expect(refusal({ reactions: { all_public_rooms: "yes" } }).name).toBe("invalid_params");
 		expect(refusal({ reactions: { emojis: "🐛" } }).name).toBe("invalid_params");

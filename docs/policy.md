@@ -334,8 +334,8 @@ within it:
   the rooms the call lists (a public room it was mentioned in but has not
   joined, say), and to list its rooms and read its profile; a `thin` call
   carries only the rooms with new records. The bot may answer with frames,
-  requests or notifications, at least 40 and two for each message or
-  reaction set that called it, which
+  requests or notifications, at least 40 and two for each record that
+  called it (a message, a reaction set, its own membership), which
   run as it with only that token's powers and within its ordinary rate
   limits; what failed comes back in an error call. The state is
   `verifying`, `on`, `paused` (by its owner, or after five calls in a row
@@ -354,10 +354,11 @@ within it:
   every public room's reactions, which costs calls from the server's daily
   5,000, so it is not for people's accounts, which hold no webhook here
   anyway, and a bot gets only the emoji it acts on. Either refusal is
-  `denied`. Registering again replaces
+  `denied`. An account that loses the role `bot` afterwards is called as
+  if `all_public_rooms` were not set: only for rooms it joined. Registering again replaces
   the filters; `/webhook add` keeps them while it keeps the trigger
   `reactions`. A filter this server does not apply, an unknown one, one
-  of a trigger the registration lacks, or any filter of a web push
+  of a trigger the registration lacks (even an empty `reactions: {}`), or any filter of a web push
   registration fails the registration as `invalid_params`.
   At most 1,000 calls a bot and 5,000 in all a day, verifications
   included; see

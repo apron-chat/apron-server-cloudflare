@@ -50,6 +50,28 @@ async function botOf(owner: Peer): Promise<{ peer: Peer; botId: string; token: s
 	return { peer, botId: you.user_id, token };
 }
 
+/**
+ * A registered user an admin made a bot (`/role <user_id> bot`), signed in
+ * with an invite token, whose user_id starts `bot_`: it may hold a webhook
+ * here whether or not it keeps the role (webhookAccount).
+ */
+async function roleBot(): Promise<{ peer: Peer; botId: string }> {
+	const botId = unique('bot_rolebot');
+	const token = `apron_invite_${'A'.repeat(11)}${crypto.randomUUID().replace(/-/g, '')}`;
+	const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token)))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+	await runInDurableObject(stub(), async (instance, state) => {
+		const runtime = instance as unknown as Runtime;
+		runtime.store.accounts.createInvited({ userId: botId, name: `${botId} bot`, now: Date.now(), ipKey: `ip-${botId}` });
+		runtime.store.accounts.setRole({ userId: botId, role: 'bot' });
+		await state.storage.put(`invite-token:${digest}`, { v: 1, userId: botId });
+		await state.storage.put(`invite:${botId}`, { v: 1, tokenKey: `invite-token:${digest}` });
+	});
+	const peer = await connect(null);
+	await peer.next();
+	expect((await request(peer, 'auth', 'auth', { scheme: 'token', token })).result.you).toMatchObject({ user_id: botId, roles: ['bot'] });
+	return { peer, botId };
+}
+
 /** Waits until the object counts none of a user's connections, once they closed. */
 async function disconnected(userId: string): Promise<void> {
 	await vi.waitFor(async () => {
@@ -166,6 +188,19 @@ describe('registration', () => {
 			});
 			expect(filtered.error).toMatchObject({ code: -32602, message: 'ext.push_filters.reactions is not a filter that this server applies to webpush' });
 		} finally { person.close(); }
+		// A separate connection, below the repeated-violation close.
+		const again = await signedIn(unique('pushfilters'));
+		try {
+			const url = () => `https://push.example.net/w/${crypto.randomUUID()}`;
+			// Even with no filter in it: a filter of a trigger the server ignores for web push.
+			const empty = await request(again, 'empty', 'push_register', { kind: 'webpush', url: url(), subscription_keys: keys, triggers: ['mentions'], ext: { push_filters: { reactions: {} } } });
+			expect(empty.error).toMatchObject({ code: -32602, message: 'ext.push_filters.reactions is not a filter that this server applies to webpush' });
+			// An `ext` that is not an object holds no filter: ignored, as before the extension.
+			for (const ext of ['not an object', ['push_filters'], 1, null]) {
+				const reply = await request(again, `ext-${JSON.stringify(ext)}`, 'push_register', { kind: 'webpush', url: url(), subscription_keys: keys, triggers: ['mentions'], ext });
+				expect(reply.error, JSON.stringify(ext)).toBeUndefined();
+			}
+		} finally { again.close(); }
 	});
 
 	it('refuses filters it does not apply, unknown keys included, and all_public_rooms for an account without the role bot or without emojis', async () => {
@@ -233,6 +268,33 @@ describe('registration', () => {
 		} finally { await forget(secondId); another.close(); second.close(); }
 	});
 
+	it('refuses an empty reactions without the trigger, takes it as no filter with it, and ignores an ext that is not an object', async () => {
+		const owner = await signedIn(unique('emptyowner'));
+		const { peer: bot, botId, token } = await botOf(owner);
+		const url = `https://bot.example/empty/${crypto.randomUUID()}`;
+		try {
+			// A filter of a trigger the registration lacks, though it filters nothing (as the Go server has it): listed, or by default.
+			const peer = await connect(null);
+			await peer.next();
+			await request(peer, 'auth', 'auth', { scheme: 'token', token });
+			try {
+				for (const triggers of [{ triggers: ['mentions'] }, {}]) {
+					const reply = await request(peer, `empty-${JSON.stringify(triggers)}`, 'push_register', { kind: 'webhook', url, ...triggers, ext: { push_filters: { reactions: {} } } });
+					expect(reply.error).toMatchObject({ code: -32602, message: 'ext.push_filters.reactions needs the trigger reactions in triggers' });
+				}
+			} finally { peer.close(); }
+			expect(await hookOf(botId, url)).toBeUndefined();
+			// With the trigger, it is no filter.
+			expect((await request(bot, 'empty', 'push_register', { kind: 'webhook', url, triggers: ['reactions'], ext: { push_filters: { reactions: {} } } })).error).toBeUndefined();
+			expect((await hookOf(botId, url))?.filters).toBeUndefined();
+			// An `ext` that is not an object holds no filter: ignored, as other methods' `ext` is.
+			for (const ext of ['push_filters', ['push_filters'], null]) {
+				expect((await request(bot, `ext-${JSON.stringify(ext)}`, 'push_register', { kind: 'webhook', url, triggers: ['mentions'], ext })).error, JSON.stringify(ext)).toBeUndefined();
+			}
+			expect((await hookOf(botId, url))?.triggers).toBe(1);
+		} finally { await forget(botId); owner.close(); bot.close(); }
+	});
+
 	it('keeps the filters with the registration, through a restart, and replaces them when registered again', async () => {
 		const owner = await signedIn(unique('keeper'));
 		const { peer: bot, botId, token } = await botOf(owner);
@@ -268,6 +330,12 @@ describe('registration', () => {
 				await request(again, 'refilter', 'push_register', { kind: 'webhook', url, triggers: ['reactions'], ext: { push_filters: { reactions: { emojis: ['👍'] } } } });
 				await exchange(owner, 'add-same', 'command', { room_id: 'general', body: { text: `/webhook add ${url}` } });
 				expect((await hookOf(botId, url))?.filters).toEqual({ reactions: { emojis: ['👍'] } });
+				// Other triggers given, `reactions` among them: kept too.
+				await exchange(owner, 'add-more', 'command', { room_id: 'general', body: { text: `/webhook add ${url} mentions,reactions thin` } });
+				const more = await hookOf(botId, url);
+				expect(more?.triggers).toBe(1 | 64);
+				expect(more?.mode).toBe('thin');
+				expect(more?.filters).toEqual({ reactions: { emojis: ['👍'] } });
 				await exchange(owner, 'add-mentions', 'command', { room_id: 'general', body: { text: `/webhook add ${url} mentions` } });
 				const changed = await hookOf(botId, url);
 				expect(changed?.triggers).toBe(1);
@@ -481,6 +549,156 @@ describe('calls for reactions', () => {
 			owner.close(); other.close(); reactor.close();
 		}
 	});
+});
+
+describe('rooms the bot may not see', () => {
+	it('queues no call for a set in a room the bot cannot see, also with no call being made', async () => {
+		const owner = await signedIn(unique('idleowner'));
+		const memberId = unique('idlemember');
+		const member = await signedIn(memberId);
+		const { peer: bot, botId } = await botOf(owner);
+		const url = `https://bot.example/idle/${crypto.randomUUID()}`;
+		await registered(bot, botId, url, { triggers: ['reactions'] });
+		bot.close();
+		await disconnected(botId);
+		// Each set queued for this webhook, by room: a queued set starts a call (drainWebhook) when none is being made.
+		const queued: string[] = [];
+		await runInDurableObject(stub(), (instance) => {
+			const runtime = instance as unknown as { queueWebhook(hook: { url: string }, item: { reaction?: { record: { room_id: string } } }): void };
+			const original = runtime.queueWebhook;
+			runtime.queueWebhook = function (this: unknown, hook, item) {
+				if (hook.url === url && item.reaction) queued.push(item.reaction.record.room_id);
+				return original.call(this, hook, item);
+			};
+		});
+		try {
+			const privateRoom = (await request(owner, 'private', 'room_set', { private: true })).result.room_id as string;
+			expect((await request(owner, 'add-member', 'room_join', { room_id: privateRoom, user_id: memberId })).error).toBeUndefined();
+			const hidden = await post(owner, 'Not for the bot', privateRoom);
+			await react(member, hidden, ['🔒']);
+			const shown = await post(owner, 'For the bot');
+			await react(member, shown, ['👍']);
+			await vi.waitFor(() => expect(callsTo(url)).toHaveLength(1));
+			// The private room's set never reached the queue, though no call was being made.
+			expect(queued).toEqual(['general']);
+			expect(callsTo(url)[0].reactions).toEqual([expect.objectContaining({ message_id: shown })]);
+		} finally {
+			await runInDurableObject(stub(), (instance) => { delete (instance as unknown as { queueWebhook?: unknown }).queueWebhook; });
+			await forget(botId); owner.close(); member.close();
+		}
+	});
+
+	it('calls as without all_public_rooms once the account no longer holds the role bot', async () => {
+		const owner = await signedIn(unique('roleowner'));
+		const reactor = await signedIn(unique('rolereactor'));
+		// Not an owner's bot, which always keeps the role.
+		const { peer: bot, botId } = await roleBot();
+		const url = `https://bot.example/role/${crypto.randomUUID()}`;
+		await registered(bot, botId, url, { triggers: ['reactions'], ext: { push_filters: { reactions: { emojis: ['🔥'], all_public_rooms: true } } } });
+		// The bot leaves `general` and joins one of its threads: general is public but not joined.
+		const thread = (await request(owner, 'thread', 'room_set', { parent_room_id: 'general', title: 'Joined thread' })).result.room_id as string;
+		expect((await request(bot, 'leave', 'room_leave', { room_id: 'general' })).error).toBeUndefined();
+		expect((await request(bot, 'join', 'room_join', { room_id: thread })).error).toBeUndefined();
+		bot.close();
+		await disconnected(botId);
+		const sets = () => callsTo(url).flatMap((call) => call.reactions ?? []).map((set: { message_id: string }) => set.message_id);
+		try {
+			// A bot: every public room's 🔥.
+			const before = await post(owner, 'Before');
+			await react(reactor, before, ['🔥']);
+			await vi.waitFor(() => expect(sets()).toEqual([before]));
+			// No longer a bot (a `bot_` account still holds its webhook): only the rooms it joined.
+			await runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).store.accounts.setRole({ userId: botId, role: 'bot', on: false }); });
+			const inGeneral = await post(owner, 'In general');
+			const inThread = await post(owner, 'In the thread', thread);
+			await react(reactor, inGeneral, ['🔥']);
+			await react(reactor, inThread, ['🔥']);
+			await vi.waitFor(() => expect(sets()).toEqual([before, inThread]));
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(sets()).toEqual([before, inThread]);
+		} finally { await forget(botId); owner.close(); reactor.close(); }
+	});
+
+	// A message cannot move into or out of a private room here, so a snapshot is never in a private room
+	// its set is not in; what the bot no longer sees is a set in a private room it was removed from.
+	it('drops a set that waited in a private room the bot was removed from before the call', async () => {
+		const owner = await signedIn(unique('privowner'));
+		const carolId = unique('privcarol');
+		const carol = await signedIn(carolId);
+		const { peer: bot, botId } = await botOf(owner);
+		const url = `https://bot.example/privleft/${crypto.randomUUID()}`;
+		await registered(bot, botId, url, { triggers: ['reactions'] });
+		bot.close();
+		await disconnected(botId);
+		let release!: () => void;
+		try {
+			const privateRoom = (await request(owner, 'private', 'room_set', { private: true })).result.room_id as string;
+			for (const userId of [carolId, botId]) expect((await request(owner, `add-${userId}`, 'room_join', { room_id: privateRoom, user_id: userId })).error).toBeUndefined();
+			// The bot's join calls it.
+			await vi.waitFor(() => expect(callsTo(url)).toHaveLength(1));
+			const first = await post(owner, 'Held call');
+			const hidden = await post(owner, 'Private', privateRoom);
+			holds.set(url, new Promise<void>((resolve) => { release = resolve; }));
+			await react(carol, first, ['👍']);
+			await vi.waitFor(() => expect(callsTo(url)).toHaveLength(2));
+			// Still a member: the set waits for the next call. Then the owner removes the bot.
+			await react(carol, hidden, ['🔒']);
+			expect((await request(owner, 'remove-bot', 'room_leave', { room_id: privateRoom, user_id: botId })).error).toBeUndefined();
+			release();
+			await vi.waitFor(() => expect(callsTo(url)).toHaveLength(3));
+			const call = callsTo(url)[2];
+			// Its removal calls it; the set, checked again as the call is made, does not, nor is its message carried.
+			expect(call).not.toHaveProperty('reactions');
+			expect(JSON.stringify(call)).not.toContain(hidden);
+			expect(call.memberships).toEqual([expect.objectContaining({ room_id: privateRoom, members: [expect.objectContaining({ joined: false, user: expect.objectContaining({ user_id: botId }) })] })]);
+		} finally { release?.(); await forget(botId); owner.close(); carol.close(); }
+	});
+
+	it('leaves out a snapshot whose room is past the 20 rooms that a call\'s token names', async () => {
+		const owner = await signedIn(unique('capowner'));
+		// Several posters and reactors, to stay under each one's posting limit.
+		const posters = [owner];
+		for (let index = 0; index < 4; index++) posters.push(await signedIn(unique('capposter')));
+		const reactors: Peer[] = [];
+		for (let index = 0; index < 3; index++) reactors.push(await signedIn(unique('capreactor')));
+		const { peer: bot, botId } = await botOf(owner);
+		const url = `https://bot.example/cap/${crypto.randomUUID()}`;
+		// In `general`, the bot sees its threads.
+		await registered(bot, botId, url, { triggers: ['reactions'] });
+		bot.close();
+		await disconnected(botId);
+		let release!: () => void;
+		holds.set(url, new Promise<void>((resolve) => { release = resolve; }));
+		try {
+			const first = await post(owner, 'Held call');
+			// 20 threads with a message each, and a 21st the last message moves to, by the same poster.
+			const threads: string[] = [];
+			const messages: string[] = [];
+			for (let index = 0; index <= 20; index++) {
+				const poster = posters[index % posters.length];
+				const thread = (await request(poster, `thread-${index}`, 'room_set', { parent_room_id: 'general', title: `Cap ${index}` })).result.room_id as string;
+				threads.push(thread);
+				if (index < 20) messages.push(await post(poster, `Cap message ${index}`, thread));
+			}
+			await react(reactors[0], first, ['👍']);
+			await vi.waitFor(() => expect(callsTo(url)).toHaveLength(1));
+			for (const [index, messageId] of messages.entries()) await react(reactors[index % reactors.length], messageId, ['🐛']);
+			// The last message moves to the 21st thread (19 % 5 = 0 posted it, and 20 % 5 = 0 made that thread).
+			const last = messages[19];
+			expect((await request(posters[19 % posters.length], 'move', 'message', { message_id: last, room_id: threads[20], body: { text: 'Cap message 19' } })).error).toBeUndefined();
+			release();
+			await vi.waitFor(() => expect(callsTo(url)).toHaveLength(2));
+			const call = callsTo(url)[1];
+			// Every set, in its 20 rooms; the moved message's snapshot would be a 21st: left out.
+			expect(call.reactions.map((set: { message_id: string }) => set.message_id)).toEqual(messages);
+			expect(call.rooms.map((room: { room_id: string }) => room.room_id).sort()).toEqual(threads.slice(0, 20).sort());
+			expect(call.messages.map((message: { message_id: string }) => message.message_id)).toEqual(messages.slice(0, 19));
+		} finally {
+			release();
+			await forget(botId);
+			for (const peer of [...posters, ...reactors]) peer.close();
+		}
+	}, 30_000);
 });
 
 describe('schema', () => {

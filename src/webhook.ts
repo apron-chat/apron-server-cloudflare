@@ -82,8 +82,9 @@ export const WEBHOOK_LIMITS = {
 
 /**
  * The frames a response to a call may run, for `records` records that
- * called the webhook (§4.9.4: at least two for each, messages and reaction
- * sets, not the snapshots that only help read the call):
+ * called the webhook (§4.9.4: at least two for each, messages, reaction
+ * sets, the bot's own memberships and a link's records, not the snapshots
+ * that only help read the call):
  * WEBHOOK_LIMITS.framesPerResponse, or two a record where that is more.
  */
 export function framesAllowed(records: number): number {

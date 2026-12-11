@@ -2285,12 +2285,14 @@ function filterName(name: string): string {
  * fails with `invalid_params`, as the extension asks; past the count,
  * `denied`, and an entry past its size `too_large`, as for `triggers`. A
  * filter of a trigger the registration lacks is refused by registerWebhook,
- * which knows its triggers. Other keys of `ext` are not this extension's.
+ * which knows its triggers, an empty `reactions` (`{}`) too, which is
+ * returned as such (the store keeps none). Other keys of `ext` are not
+ * this extension's, and an `ext` that is not an object is ignored.
  */
 export function pushFiltersParam(params: Record<string, unknown>, kind: "webpush" | "webhook"): PushFilters | undefined {
+	// An `ext` that is not an object holds no extension's fields: ignored, as other methods' `ext` is (objectField).
 	const ext = params.ext;
-	if (ext === undefined) return undefined;
-	if (!isObject(ext)) throw { name: "invalid_params", message: "ext must be an object" } satisfies ProtocolError;
+	if (!isObject(ext)) return undefined;
 	const value = ext.push_filters;
 	if (value === undefined) return undefined;
 	if (!isObject(value)) throw { name: "invalid_params", message: "ext.push_filters must be an object" } satisfies ProtocolError;
@@ -2326,7 +2328,8 @@ export function pushFiltersParam(params: Record<string, unknown>, kind: "webpush
 				throw unapplied(`ext.push_filters.reactions.${filterName(key)}`);
 			}
 		}
-		if (Object.keys(reactions).length) filters.reactions = reactions;
+		// Kept even with no filter in it (`{}`), so that registerWebhook refuses it without the trigger, as any other.
+		filters.reactions = reactions;
 	}
 	return filters;
 }
@@ -2351,13 +2354,16 @@ export function reactionChangeSelected(filters: PushFilters | undefined, before:
  * Whether a webhook's bot, in `rooms`, may be called for a reaction set in
  * `roomId` (§4.9.2 `reactions`): in a room it joined, or a thread whose
  * parent it joined, as `joined` counts them (webhookReasonsSeen); with the
- * filter `all_public_rooms` (ext:push_filters), in any public room too. A
- * private room only for its members.
+ * filter `all_public_rooms` (ext:push_filters), in any public room too,
+ * while the account still holds the role `bot` (`isBot`, asked only then):
+ * the policy registerWebhook checks, checked again where it applies, so an
+ * account that lost the role is called as without the filter. A private
+ * room only for its members.
  */
-function reactionSeen(hook: WebhookRecord, roomId: string, rooms: ReadonlySet<string>, parentOf: () => string | undefined): boolean {
+function reactionSeen(hook: WebhookRecord, roomId: string, rooms: ReadonlySet<string>, parentOf: () => string | undefined, isBot: () => boolean): boolean {
 	if (rooms.has(roomId)) return true;
 	if (isPrivateRoomId(roomId)) return false;
-	if (hook.filters?.reactions?.all_public_rooms) return true;
+	if (hook.filters?.reactions?.all_public_rooms && isBot()) return true;
 	const parent = parentOf();
 	return parent !== undefined && rooms.has(parent);
 }
@@ -9104,10 +9110,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * trigger `reactions`, and is not the reactor's (only `records` matches
 	 * a user's own records), whose filters (ext:push_filters) select it:
 	 * with `emojis`, only a change that adds or removes one of them
-	 * (reactionChangeSelected). The room is checked as the call is made, and
-	 * while a call is being made also here (reactionSeen: a room the bot or
-	 * the thread's parent joined, or with `all_public_rooms` any public
-	 * room), as webhookFor checks membership. A record that re-logs sets
+	 * (reactionChangeSelected). The room is checked here, before the set is
+	 * queued, whether or not a call is being made, so a set in a room the
+	 * bot cannot see starts no call (reactionSeen: a room the bot or the
+	 * thread's parent joined, or with `all_public_rooms`, for a bot, any
+	 * public room), and again as the call is made. A record that re-logs sets
 	 * (a moved message's) is not a new set, and never comes here. From
 	 * memory: no SQL unless a webhook may be called.
 	 */
@@ -9139,15 +9146,19 @@ export class ApronDemoServer extends DurableObject<Env> {
 				this.webhookQueue(hook.endpointId).gap = true;
 				continue;
 			}
-			// Behind a call being made, a set the bot may not see takes none of the places that wait.
-			if (this.webhookQueues.get(hook.endpointId)?.running) {
-				let rooms: Set<string> | null = null;
-				try {
-					const listed = this.liveRoomsOf(hook.userId) ?? this.store.accounts.get(hook.userId)?.rooms;
-					if (listed) rooms = new Set(listed);
-				} catch { /* the call checks it */ }
-				if (rooms && !reactionSeen(hook, record.room_id, rooms, parentOf)) continue;
-			}
+			// A set the bot may not see starts no call, nor takes one of the places that wait behind a call
+			// being made: checked here whether or not one is, from a connection of the bot's own (no SQL),
+			// else its identity row, read at most once, also for its role where `all_public_rooms` asks.
+			let account: StoredIdentity | null | undefined;
+			const accountOf = () => {
+				if (account === undefined) {
+					try { account = this.store.accounts.get(hook.userId); } catch { account = null; }
+				}
+				return account;
+			};
+			const listed = this.liveRoomsOf(hook.userId) ?? accountOf()?.rooms;
+			// Unknown (not read): the call checks it.
+			if (listed && !reactionSeen(hook, record.room_id, new Set(listed), parentOf, () => accountOf()?.roles.includes("bot") ?? true)) continue;
 			this.queueWebhook(hook, { reaction: change });
 		}
 	}
@@ -9352,7 +9363,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const reaction = item.reaction?.record;
 			// The registration as it is now: its trigger and filters may have changed while the set waited.
 			if (reaction && (!(hook.triggers & REACTIONS_TRIGGER) || !reactionChangeSelected(hook.filters, item.reaction!.before, reaction.reactions[0]?.emojis ?? [])
-				|| !reactionSeen(hook, reaction.room_id, rooms, () => roomOf(reaction.room_id)?.parent_room_id))) continue;
+				|| !reactionSeen(hook, reaction.room_id, rooms, () => roomOf(reaction.room_id)?.parent_room_id, () => identity.roles.includes("bot")))) continue;
 			// A room the token cannot name too: this and what follows wait for the next call.
 			// A membership's room is listed in `rooms` in either mode (§4.9.4).
 			const roomId = message?.room_id ?? reaction?.room_id ?? (typeof item.membership?.room_id === "string" ? item.membership.room_id : item.record?.room_id);
@@ -9549,8 +9560,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 				// A success after calls given up is `on` again, with no reason (§4.9.1); one paused,
 				// removed or being verified again meanwhile stays as it is, and its frames do not run.
 				const current = webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, from: WEBHOOK_CALLED_STATES, now: nowMs() });
-				// Two frames for each record it carries that called it, a reaction set as a message (§4.9.4).
-				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, tokenRooms, messages.length + reactionSets.length);
+				// Two frames for each record it carries that called it (§4.9.4): messages, reaction sets, the bot's own
+				// memberships and a link's records alike, not the snapshots that only help read the call.
+				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, tokenRooms, messages.length + reactionSets.length + memberships.size + recordsCalled);
 				return;
 			}
 			if (outcome.status === 410) {

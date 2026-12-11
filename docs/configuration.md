@@ -726,7 +726,7 @@ Limits (fixed in `src/webhook.ts`, `WEBHOOK_LIMITS`; [limits](limits.md#webhooks
 2 webhooks a bot, 32 on the server, 1,000 calls a bot and 5,000 on the server
 each UTC day, 20 messages and 256 KiB a call, 40 frames run from an answer
 (of its first 256 KiB), or two for each record that called the webhook
-(messages and reaction sets, not snapshots) where that is more, at most 100 errors in an error call, 30 seconds to answer, and retries
+(messages, reaction sets, the bot's own memberships and a link's records, not snapshots) where that is more, at most 100 errors in an error call, 30 seconds to answer, and retries
 after 5 and 30 seconds.
 
 Calls are outbound requests from the Durable Object, which no Worker or
