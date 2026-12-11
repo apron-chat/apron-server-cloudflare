@@ -106,8 +106,10 @@ it('lets only a mod or admin name the bot, and leaves everyone else with their o
 		const refused = await command(user, 'named', `/invite-bot ${botId}`);
 		expect(refused.frame.error).toMatchObject({ code: -32001, message: '/invite-bot <bot_user_id> needs one of the roles admin, mod' });
 		expect(refused.notice).toBeUndefined();
-		// Even their own bot's ID: the argument is a mod's.
-		expect((await command(user, 'own-named', `/invite-bot bot_${userId}`)).frame.error.code).toBe(-32001);
+		// Even their own bot's ID, a malformed one, or two: any argument is a mod's.
+		for (const line of [`/invite-bot bot_${userId}`, '/invite-bot alice.bsky.social', `/invite-bot ${botId} extra`]) {
+			expect((await command(user, `own-${line}`, line)).frame.error.code, line).toBe(-32001);
+		}
 		expect(await owners(botId)).toBeUndefined();
 
 		// Without one, the same bot as always, owned by them.
@@ -279,4 +281,38 @@ it("keeps a named bot's <id> from any later account, so each account can have it
 		expect((await command(admin, 'rename-free', `/rename ${movingId} ${free}`)).frame.result).toEqual({});
 		expect(await owners(`bot_${free}`)).toBe(free);
 	} finally { admin.close(); kay.close(); mover.close(); }
+});
+
+/** Drops a bot's `bot_owners` row, as for a bot made before owners were kept. */
+const forgetOwner = (botId: string) => runInDurableObject(stub(), (_instance, state) => { state.storage.sql.exec('DELETE FROM bot_owners WHERE bot_id = ?', botId); });
+
+it('gives a user with a dotted user_id their own bot, and keeps owners of bots made before owners were kept through a rename and a merge', async () => {
+	const admin = await signedInAdmin();
+	const dottedId = `${unique('ada').toLowerCase().replace('_', '')}.bsky.social`;
+	const dotted = await signedIn(dottedId);
+	const oldId = unique('old');
+	const old = await signedIn(oldId);
+	const modId = unique('mo');
+	const mo = await mod(admin, modId);
+	const helper = unique('bot_helper');
+	try {
+		// A dotted user_id's own bot, which no mod could have named first.
+		expect((await invite(dotted, 'dotted', '/invite-bot')).text).toContain(`(\`bot_${dottedId}\`)`);
+
+		// A rename of an owner whose bot has no row: the bot moves with them, still theirs.
+		await invite(old, 'own', '/invite-bot');
+		await forgetOwner(`bot_${oldId}`);
+		const newId = unique('new');
+		expect((await command(admin, 'rename', `/rename ${oldId} ${newId}`)).frame.result).toEqual({});
+		expect(await owners(`bot_${newId}`)).toBe(newId);
+
+		// A named bot merged into a bot with no row: that bot stays its owner's.
+		await invite(mo, 'helper', `/invite-bot ${helper}`);
+		await forgetOwner(`bot_${newId}`);
+		expect((await command(admin, 'merge', `/merge-accounts ${helper} bot_${newId}`)).frame.result).toEqual({});
+		expect(await owners(`bot_${newId}`)).toBe(newId);
+		expect((await command(mo, 'take', `/invite-bot bot_${newId}`)).frame.error.code).toBe(-32001);
+		await until(old, (frame) => frame.method === 'user' && frame.params.you?.user_id === newId);
+		await invite(old, 'own-again', '/invite-bot');
+	} finally { admin.close(); dotted.close(); old.close(); mo.close(); }
 });

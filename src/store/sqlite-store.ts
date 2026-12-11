@@ -2824,7 +2824,7 @@ export class SqliteStore {
       this.rawExec(`DELETE FROM ${table} WHERE user_id = ?`, from);
     }
     this.webhooks.invalidate();
-    this.moveBotOwners(from, to);
+    this.moveBotOwners(from, to, identity.tier === "bot", merging && target.tier === "bot");
     // Limiter rows move in SQL: their cached copies are written out and dropped first, both users'.
     for (const scope of scopes) {
       this.limiters.writeOut(scope, `user:${from}`, now);
@@ -4120,10 +4120,17 @@ export class SqliteStore {
   /**
    * Keeps `bot_owners` right as a move commits (moveIdentity): a bot that
    * moves keeps its owner under its new ID (where `to` is a bot already,
-   * `to`'s owner stays), and the bots `from` owned are `to`'s.
+   * `to`'s owner stays), and the bots `from` owned are `to`'s. A bot with no
+   * row yet (made before owners were kept) is first given the owner its ID
+   * names, `fromBot` and `toBot` saying which are bots of an owner (tier
+   * `bot`): so a rename's bot, moved first, is still its owner's when the
+   * owner follows (idTaken), and a merge into such a bot keeps its owner.
    */
-  private moveBotOwners(from: string, to: string): void {
+  private moveBotOwners(from: string, to: string, fromBot: boolean, toBot: boolean): void {
     this.ensureBotOwners();
+    const implicit = "INSERT OR IGNORE INTO bot_owners (bot_id, owner_id) VALUES (?, ?)";
+    if (fromBot) this.rawExec(implicit, from, from.slice(BOT_PREFIX.length));
+    if (toBot) this.rawExec(implicit, to, to.slice(BOT_PREFIX.length));
     this.rawExec("UPDATE OR IGNORE bot_owners SET bot_id = ? WHERE bot_id = ?", to, from);
     this.rawExec("DELETE FROM bot_owners WHERE bot_id = ?", from);
     this.rawExec("UPDATE bot_owners SET owner_id = ? WHERE owner_id = ?", to, from);

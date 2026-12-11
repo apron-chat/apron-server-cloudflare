@@ -10756,11 +10756,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		ownerCommand({
 			name: "invite-bot", usageErrors: "reply",
 			forms: [{ hint: "[<bot_user_id>]", description: "Get a sign-in token for your bot; a new one replaces the last. An admin or a mod may name another bot_ user_id, for another bot of theirs" }],
-			parse: ({ words, usage }) => {
-				if (words.length > 2) throw usageError(`Usage: ${usage}`);
-				return words.length === 2 ? botIdArg(words[1]) : undefined;
-			},
-			run: ({ runtime, socket, attachment, request, roomId }, botId) => runtime.inviteBot(socket, attachment, request, roomId, botId),
+			// The words after the name, checked once the sender may name a bot at all (inviteBot).
+			parse: ({ words }) => words.slice(1),
+			run: ({ runtime, socket, attachment, request, roomId }, named) => runtime.inviteBot(socket, attachment, request, roomId, named),
 		}),
 		adminCommand({
 			name: "invite-code", usageErrors: "reply",
@@ -13165,12 +13163,15 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * this connection only, in a `~private` notice (Appendix A.1), before the
 	 * result (§1).
 	 */
-	private async inviteBot(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, requested?: BotIdArg): Promise<void> {
+	private async inviteBot(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, named: readonly string[]): Promise<void> {
 		const ownerId = attachment.userId!;
 		const inviter = BOT_INVITER_ROLES.some((role) => hasRole(attachment, role));
-		if (requested !== undefined && !inviter) {
+		// Any argument at all is a mod's, refused before its shape is.
+		if (named.length && !inviter) {
 			throw { name: "denied", message: `/invite-bot <bot_user_id> needs one of the roles ${BOT_INVITER_ROLES.join(", ")}` } satisfies ProtocolError;
 		}
+		if (named.length > 1) throw usageError("Usage: /invite-bot [<bot_user_id>]");
+		const requested: BotIdArg | undefined = named.length ? botIdArg(named[0]) : undefined;
 		const botId = requested ?? BOT_ID_PREFIX + ownerId;
 		const custom = botId !== BOT_ID_PREFIX + ownerId;
 		const name = custom ? fitName(botId, this.config.limits) : botName(attachment.name || ownerId, this.config.limits);
