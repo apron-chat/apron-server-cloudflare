@@ -175,7 +175,7 @@ describe('server frame (v11)', () => {
 			expect(push.webpush).toMatchObject({ vapid_key: env.VAPID_PUBLIC_KEY, triggers: ['mentions', 'replies', 'private', 'unread'] });
 			const key = await importWebhookSigningKey(env.WEBHOOK_SIGNING_KEY!);
 			// `records` with ext:remote (REMOTE_SELF, which vitest.config.ts sets): only a link registers it.
-			expect(push.webhook).toEqual({ signature_keys: [key.publicText], triggers: ['mentions', 'replies', 'private', 'joined', 'records'], modes: ['full', 'thin'] });
+			expect(push.webhook).toEqual({ signature_keys: [key.publicText], triggers: ['mentions', 'replies', 'private', 'joined', 'reactions', 'records'], modes: ['full', 'thin'] });
 			expect(push.webhook.signature_keys[0]).toMatch(/^whpk_[A-Za-z0-9+/]{43}=$/);
 		} finally { peer.close(); }
 	});
@@ -183,7 +183,7 @@ describe('server frame (v11)', () => {
 	it('refuses webpush triggers that select none it supports for the user, which used to push for nothing', async () => {
 		const browser = await testBrowser();
 		const keys = { p256dh: browser.p256dh, auth: browser.auth };
-		const lists = [[], ['ext:x'], ['joined'], ['records']];
+		const lists = [[], ['ext:x'], ['joined'], ['records'], ['reactions'], ['reactions', 'records']];
 		// Two bad requests per connection, below the repeated-violation close.
 		for (let index = 0; index < lists.length; index += 2) {
 			const peer = await signedIn(unique('wakeless'));

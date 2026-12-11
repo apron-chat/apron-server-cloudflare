@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigError, loadConfig } from "../src/config";
-import { storedReason } from "../src/store/webhooks";
+import { storedFilters, storedReason } from "../src/store/webhooks";
+import { pushFiltersParam, reactionChangeSelected } from "../src/index";
 import {
 	base64Decode, base64Encode, checkVerificationResponse, describeOutcome, framesAllowed, importWebhookSigningKey, newWebhookId, parseWebhookSigningKeys, postWebhook, retryDelay, signWebhook,
 	signWebhookToken, verificationResponse, verifyWebhookSignature, verifyWebhookToken, webhookRoomTag, webhookTokenNamesRoom, WEBHOOK_LIMITS, WEBHOOK_TOKEN_MAX_CHARS, WEBHOOK_TOKEN_PREFIX,
@@ -213,5 +214,83 @@ describe("a response's body (protocol §4.9.4)", () => {
 		expect(await read(exact)).toBe(exact);
 		// A single line past the limit leaves nothing.
 		expect(await read(`{"method": "x", "params": {"pad": "${"y".repeat(limit)}"}}`)).toBe("");
+	});
+});
+
+describe("filters of a push registration (extension ext:push_filters)", () => {
+	const filters = (value: unknown, kind: "webpush" | "webhook" = "webhook") => pushFiltersParam({ ext: { push_filters: value } }, kind);
+	const refusal = (value: unknown, kind: "webpush" | "webhook" = "webhook") => {
+		try {
+			filters(value, kind);
+		} catch (error) {
+			return error as { name: string; message: string };
+		}
+		throw new Error("not refused");
+	};
+
+	it("reads the filters of the trigger reactions: emojis kept as a reaction set keeps them, and all_public_rooms", () => {
+		expect(pushFiltersParam({}, "webhook")).toBeUndefined();
+		expect(pushFiltersParam({ ext: { other: true } }, "webhook")).toBeUndefined();
+		expect(filters({})).toEqual({});
+		// Kept with no filter in it, so a registration without the trigger is refused (registerWebhook); the store keeps none.
+		expect(filters({ reactions: {} })).toEqual({ reactions: {} });
+		expect(filters({ reactions: { all_public_rooms: false } })).toEqual({ reactions: {} });
+		// An `ext` that is not an object holds no extension's fields: ignored, for either kind.
+		for (const ext of ["x", ["push_filters"], 1, null]) {
+			expect(pushFiltersParam({ ext }, "webhook")).toBeUndefined();
+			expect(pushFiltersParam({ ext }, "webpush")).toBeUndefined();
+		}
+		expect(filters({ reactions: { all_public_rooms: true } })).toEqual({ reactions: { all_public_rooms: true } });
+		// Fully qualified, as §4.7 keeps a set; entries that differ only in U+FE0F are one.
+		expect(filters({ reactions: { emojis: ["🐛", "❤", "❤\u{FE0F}", ":party:"] } })).toEqual({ reactions: { emojis: ["🐛", "❤\u{FE0F}", ":party:"] } });
+	});
+
+	it("fails a registration with a filter it does not apply, an unknown one included, as invalid_params", () => {
+		expect(refusal({ mentions: {} })).toEqual({ name: "invalid_params", message: "ext.push_filters.mentions is not a filter that this server applies" });
+		expect(refusal({ reactions: { since: "1" } })).toEqual({ name: "invalid_params", message: "ext.push_filters.reactions.since is not a filter that this server applies" });
+		expect(refusal({ "ext:x": {} }).message).toBe("ext.push_filters.ext:x is not a filter that this server applies");
+		expect(refusal({ "a b": {} }).message).toBe("ext.push_filters.… is not a filter that this server applies");
+		// Web push has no trigger reactions here, so none of its filters apply.
+		expect(refusal({ reactions: { emojis: ["🐛"] } }, "webpush")).toEqual({ name: "invalid_params", message: "ext.push_filters.reactions is not a filter that this server applies to webpush" });
+		expect(refusal({ reactions: {} }, "webpush")).toEqual({ name: "invalid_params", message: "ext.push_filters.reactions is not a filter that this server applies to webpush" });
+		expect(filters({}, "webpush")).toEqual({});
+		expect(refusal("all").name).toBe("invalid_params");
+		expect(refusal({ reactions: [] }).name).toBe("invalid_params");
+		expect(refusal({ reactions: { all_public_rooms: "yes" } }).name).toBe("invalid_params");
+		expect(refusal({ reactions: { emojis: "🐛" } }).name).toBe("invalid_params");
+		expect(refusal({ reactions: { emojis: [""] } }).name).toBe("invalid_params");
+		// At least one emoji: an empty list would select nothing.
+		expect(refusal({ reactions: { emojis: [] } })).toEqual({ name: "invalid_params", message: "ext.push_filters.reactions.emojis must list at least one emoji" });
+		expect(refusal({ reactions: { emojis: ["a\u0007"] } }).name).toBe("invalid_params");
+		expect(refusal({ reactions: { emojis: ["x".repeat(65)] } }).name).toBe("too_large");
+		// As many as a reaction set holds.
+		expect(filters({ reactions: { emojis: Array.from({ length: 16 }, (_, index) => `:e${index}:`) } })?.reactions?.emojis).toHaveLength(16);
+		expect(refusal({ reactions: { emojis: Array.from({ length: 17 }, (_, index) => `:e${index}:`) } }).name).toBe("denied");
+	});
+
+	it("selects only a change that adds or removes one of emojis, compared without U+FE0F", () => {
+		const bug = { reactions: { emojis: ["🐛"] } };
+		expect(reactionChangeSelected(undefined, [], ["👍"])).toBe(true);
+		expect(reactionChangeSelected({ reactions: { all_public_rooms: true } }, ["👍"], [])).toBe(true);
+		expect(reactionChangeSelected(bug, ["👍"], ["👍", "🐛"])).toBe(true);
+		expect(reactionChangeSelected(bug, ["👍", "🐛"], ["🐛"])).toBe(false);
+		expect(reactionChangeSelected(bug, ["👍", "🐛"], ["👍"])).toBe(true);
+		expect(reactionChangeSelected(bug, [], ["👍"])).toBe(false);
+		const heart = { reactions: { emojis: ["❤"] } };
+		expect(reactionChangeSelected(heart, [], ["❤\u{FE0F}"])).toBe(true);
+		expect(reactionChangeSelected({ reactions: { emojis: ["❤\u{FE0F}"] } }, ["❤"], [])).toBe(true);
+		// Only U+FE0F is left out (§4.7): a skin tone is another emoji.
+		expect(reactionChangeSelected({ reactions: { emojis: ["👍"] } }, [], ["👍🏽"])).toBe(false);
+		expect(reactionChangeSelected({ reactions: { emojis: ["👍🏽"] } }, ["👍🏽"], ["👍"])).toBe(true);
+		// The same emoji with and without U+FE0F is no change.
+		expect(reactionChangeSelected(heart, ["❤"], ["❤\u{FE0F}", "👍"])).toBe(false);
+	});
+
+	it("reads stored filters back, leaving out what it does not apply", () => {
+		expect(storedFilters("")).toBeUndefined();
+		expect(storedFilters("not json")).toBeUndefined();
+		expect(storedFilters('{"reactions":{"emojis":["🐛"],"all_public_rooms":true}}')).toEqual({ reactions: { emojis: ["🐛"], all_public_rooms: true } });
+		expect(storedFilters('{"reactions":{"all_public_rooms":false,"x":1}}')).toBeUndefined();
+		expect(storedFilters('{"mentions":{}}')).toBeUndefined();
 	});
 });

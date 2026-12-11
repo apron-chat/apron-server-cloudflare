@@ -55,8 +55,8 @@ export type {
 } from "./parts";
 export type { MirrorRoom, MirrorServer, MirrorState, QueuedMembership, RemoteLinkRecord, RemoteUserRecord, SentRequest } from "./remote";
 export { MAX_LINKS } from "./remote";
-export type { WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
-export { RECORDS_TRIGGER, webhookAccount, webhookStopped } from "./webhooks";
+export type { PushFilters, WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
+export { REACTIONS_TRIGGER, RECORDS_TRIGGER, webhookAccount, webhookStopped } from "./webhooks";
 export type {
   AccountingGuard, Broadcast, ClaimedPush, EmojiDraft, EmojiEdit, EmojiEntry, Identity, LiveEntry, LiveFinish, MessageSnapshot, MovedIdentity, OverrunNotice,
   PendingHistory, PendingUpload, PushCandidate, StoreRemoteInput, PushClaim, PushRegistrationState, PushSubscriptionRecord, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord,

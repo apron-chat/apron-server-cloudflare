@@ -46,7 +46,7 @@ async function mirrorOf<T>(
 				changeMemberNow: (change) => store.rooms.changeMembership({ ...change, now: Date.now() }).changed,
 				reply: () => undefined, notice: () => undefined, userChanged: () => undefined,
 				mintLinkToken: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
-				wakeAt: async () => undefined, pushFor: () => undefined, mayDial: () => true, olderOriginal: async () => undefined,
+				wakeAt: async () => undefined, pushFor: () => undefined, reactionsFor: () => undefined, mayDial: () => true, olderOriginal: async () => undefined,
 				...host,
 			};
 			return { mirror: new Federation(full) as unknown as Internals, store };

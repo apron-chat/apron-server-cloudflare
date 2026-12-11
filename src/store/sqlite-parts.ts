@@ -267,6 +267,7 @@ export function sqliteWebhooks(sqlite: SqliteStore): Webhooks {
     spent: (userId, now) => hooks.spent(userId, now),
     messageRoom: (messageId, now) => hooks.messageRoom(messageId, now),
     message: (messageId, now) => hooks.message(messageId, now),
+    snapshot: (messageId, now) => hooks.snapshot(messageId, now),
     callsToday: (now) => hooks.callsToday(now),
   };
 }

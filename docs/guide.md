@@ -266,10 +266,12 @@ A bot that runs only when called, such as a serverless function, can have
 the server call its HTTPS URL instead of keeping a connection open (push kind
 `webhook`, [recipes/bot.md](https://github.com/shazow/apron/blob/main/recipes/bot.md)).
 Run `/webhook add <url>` to register one for your bot, optionally with its
-triggers (`mentions,replies,private,joined`) and `thin`. The notice gives its
+triggers (`mentions,replies,private,joined,reactions`) and `thin`. The notice gives its
 `endpoint_id`: give it to the bot, which answers the server's verification
 with it. Until the bot has it, the verification fails, so then run
-`/webhook add <url>` again: it keeps the triggers and mode you gave.
+`/webhook add <url>` again: it keeps the triggers and mode you gave, and
+the filters (`ext:push_filters`) the bot registered while you keep the
+trigger `reactions`.
 `/webhook` shows its state, and `/webhook pause`, `resume` and `remove`
 control it. A bot that keeps a connection can register its own with
 `push_register`.

@@ -326,6 +326,12 @@ export interface StoreMutationResult {
   deduplicated?: boolean;
   /** For `me`: the user's `ext` after the write, and the keys it changed (§4.13). */
   profile?: { ext?: Record<string, unknown>; changed?: Record<string, unknown> };
+  /**
+   * For `reactions` that changed the user's set (§4.7): its record, and the
+   * set before it as kept (an expired one is none), so the push trigger
+   * `reactions` tells what the change added or removed (ext:push_filters).
+   */
+  reactions?: { record: ReactionsRecord; before: string[] };
 }
 
 /** A history page (§4.3): each array is omitted when empty, and the bounds with it. */
