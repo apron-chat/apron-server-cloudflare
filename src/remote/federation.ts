@@ -21,7 +21,7 @@
  * index.ts calls in through a few marked hooks; FederationHost is what
  * this module needs of it.
  */
-import type { Broadcast, MessageSnapshot, MirrorRoom, MirrorServer, MirrorState, Remote as RemoteStore, RemoteUserRecord, RoomRecord, SentRequest, Store, StoreMutationInput } from "../store";
+import type { Broadcast, MessageSnapshot, MirrorRoom, MirrorServer, MirrorState, Remote as RemoteStore, RemoteUserRecord, RoomRecord, SentRequest, Store, StoreMutationInput, StoreMutationResult } from "../store";
 import { StoreError } from "../store";
 import type { ProtocolError, RequestFrame } from "../protocol";
 import { apronLink } from "../protocol";
@@ -85,6 +85,8 @@ export interface FederationHost {
 	wakeAt(at: number): Promise<void>;
 	/** A new copy wakes its readers by push, as any new message does (§4.9). */
 	pushFor(message: MessageSnapshot): void;
+	/** A copied reaction set calls webhooks with the trigger `reactions`, as any new set does (§4.9.2). */
+	reactionsFor(change: NonNullable<StoreMutationResult["reactions"]>): void;
 	/** Whether the server may dial out now: not paused, not out of capacity. */
 	mayDial(): boolean;
 	/**
@@ -1402,6 +1404,7 @@ export class Federation {
 						remote: { copy: { server, message_id: record.message_id as string }, ...(user.remote ? { user: user.remote as Record<string, unknown> } : {}) },
 					});
 					for (const broadcast of result.broadcasts) this.host.broadcastRecord(broadcast);
+					if (result.reactions) this.host.reactionsFor(result.reactions);
 				} catch (error) {
 					// A set this server refuses all the same: it stays as it was.
 					if (!(error instanceof StoreError)) throw error;

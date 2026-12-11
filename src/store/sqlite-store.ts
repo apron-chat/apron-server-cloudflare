@@ -5132,7 +5132,10 @@ export class SqliteStore {
     } else if (existing) {
       this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", message.message_id, input.userId);
     }
-    return { result: {}, broadcasts: [{ method: "reactions", params: clone(record) as unknown as Record<string, unknown>, rooms: [message.room_id] }] };
+    return {
+      result: {}, broadcasts: [{ method: "reactions", params: clone(record) as unknown as Record<string, unknown>, rooms: [message.room_id] }],
+      reactions: { record: clone(record), before: [...currentSet] },
+    };
   }
 
   /**

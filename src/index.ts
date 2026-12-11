@@ -3,7 +3,7 @@ import { beginUpgrade, finishUpgrade, firstKind, legacyBegin, offerUpgrade, pass
 import { AsyncLocalStorage } from "node:async_hooks";
 import { AuthError, AuthTooLargeError, candidateUserIdFor, MEMBER_NAME, UnknownCredentialError, WebAuthnService, type ChallengeRecord, type CredentialRepository } from "./auth";
 import { isAllowedOrigin, loadConfig, MAX_SERVER_DESCRIPTION_BYTES, pushHostAllowed, validServerDescription, validServerTitle, type RuntimeConfig, type ServerMetadata } from "./config";
-import { ACCOUNT_USAGE_POLICY, ADMISSION_BUDGET, PLAN, IDLE_CHANGES_PER_CONNECTION_MINUTE, MAX_FRAME_LEASE, MAX_PENDING_WAKES, MAX_PUSH_CANDIDATES, MAX_ROOM_METADATA_TOTAL_LIMIT, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, thresholdRecords, DEGRADE_SHARE, EXHAUSTED_SHARE } from "./budget";
+import { ACCOUNT_USAGE_POLICY, ADMISSION_BUDGET, PLAN, MAX_REACTION_EMOJIS_PER_USER, IDLE_CHANGES_PER_CONNECTION_MINUTE, MAX_FRAME_LEASE, MAX_PENDING_WAKES, MAX_PUSH_CANDIDATES, MAX_ROOM_METADATA_TOTAL_LIMIT, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, thresholdRecords, DEGRADE_SHARE, EXHAUSTED_SHARE } from "./budget";
 import { MAX_LISTING_MEMBERS } from "@apron/archive";
 import { type ImportReport, importArchive } from "./history/archive/import";
 import { archiveChain, blobStoreOf, buildHistoryChain, D1_TIER, d1Off, HEAD_TIER, HISTORY_CODECS, historyLayout, layoutTiered } from "./history/config";
@@ -27,7 +27,7 @@ import { notifyTrigger, TIER_LABEL, type NoticeChannels, type ServerTier, type T
 import { AUDIO_TYPES, sniffAudio } from "./content/media/audio";
 import { IMAGE_TYPES, sniffImage } from "./content/media/image";
 import { TEXT_CONTENT_TYPE, TEXT_TYPES, sniffText } from "./content/media/text";
-import { isEmojiKey, MAX_EMOJI_NAME_CHARS } from "./content/emoji";
+import { emojiIdentity, isEmojiKey, MAX_EMOJI_BYTES, MAX_EMOJI_NAME_CHARS, qualifyEmoji } from "./content/emoji";
 import { liveInputLimit, liveResultEmbed, uploadResultEmbed } from "./content/embeds";
 import { MAX_USER_EXT_BYTES, clientUserExt, mergeExt, userExtFits, withoutRemoteExt } from "./content/user";
 import { EMPTY_MESSAGE, limitData } from "./store-error";
@@ -97,11 +97,13 @@ import {
 	type StoredServerMetadata,
 	type UploadFinish,
 	type UploadWrite,
+	type PushFilters,
 	type WebhookMode,
 	type WebhookRecord,
 	type WebhookState,
 	webhookAccount,
 	webhookStopped,
+	REACTIONS_TRIGGER,
 	RECORDS_TRIGGER,
 	STORAGE_UNAVAILABLE,
 } from "./store";
@@ -958,8 +960,16 @@ function isGuestId(userId: string): boolean {
 const ALERT_IP_KEY = "alert";
 /** Admins one alert mentions and pushes to: as many as one message may wake, which bounds the claim's reservation. */
 const MAX_ALERT_ADMINS = PUSH_POLICY?.wakesPerMessage ?? 10;
-/** The triggers this server supports for push kind `webhook` (§4.9.2): not `records`. */
-const WEBHOOK_TRIGGERS = ["mentions", "replies", "private", "joined"] as const;
+/**
+ * The triggers this server supports for push kind `webhook` (§4.9.2): not
+ * `records` (but for ext:remote's links). `reactions` is for webhooks only:
+ * a web push carries a message, which cannot say what a reaction changed.
+ */
+const WEBHOOK_TRIGGERS = ["mentions", "replies", "private", "joined", "reactions"] as const;
+/** The triggers of a webhook's `triggers` that are not WAKE_SCOPES: `reactions`, as its bit (REACTIONS_TRIGGER). */
+const WEBHOOK_ONLY_TRIGGERS: Readonly<Record<string, number>> = { reactions: REACTIONS_TRIGGER };
+/** The triggers a webhook may be registered for (WEBHOOK_TRIGGERS), as a bitmask. */
+const WEBHOOK_TRIGGER_MASK = MESSAGE_WAKE | REACTIONS_TRIGGER;
 /** Without `triggers`, a webhook's (§4.9.2: `mentions`, `replies`, and `private` for a webhook). */
 const DEFAULT_WEBHOOK_TRIGGERS = WAKE_SCOPES.mentions | WAKE_SCOPES.replies | WAKE_SCOPES.private;
 /** The modes this server offers for webhook calls (§4.9.4). */
@@ -2236,6 +2246,122 @@ function scopeNames(mask: number): string[] {
 	return Object.entries(WAKE_SCOPES).flatMap(([name, bit]) => mask & bit ? [name] : []);
 }
 
+/** A webhook's triggers by name, in WEBHOOK_TRIGGERS' order: WAKE_SCOPES' and `reactions`. */
+function webhookTriggerNames(mask: number): string[] {
+	return [...scopeNames(mask), ...Object.entries(WEBHOOK_ONLY_TRIGGERS).flatMap(([name, bit]) => mask & bit ? [name] : [])];
+}
+
+/**
+ * A webhook's filters in `/webhook`'s prose, after its triggers: those of
+ * `reactions` while it holds that trigger (ext:push_filters), else nothing.
+ */
+function webhookFiltersText(hook: WebhookRecord): string {
+	const reactions = hook.triggers & REACTIONS_TRIGGER ? hook.filters?.reactions : undefined;
+	if (!reactions) return "";
+	const parts = [
+		...(reactions.emojis?.length ? [`only for ${reactions.emojis.join(" ")}`] : []),
+		...(reactions.all_public_rooms ? ["in every public room"] : []),
+	];
+	return parts.length ? ` (reactions ${parts.join(", ")})` : "";
+}
+
+/** Emoji an `ext.push_filters.reactions.emojis` lists at most (extension `ext:push_filters`): as many as a reaction set holds. */
+const MAX_FILTER_EMOJIS = MAX_REACTION_EMOJIS_PER_USER;
+
+/** One `ext.push_filters` name in an error message: as sent where short and plain, else `…`. */
+function filterName(name: string): string {
+	return /^[A-Za-z0-9_:.-]{1,64}$/.test(name) ? name : "…";
+}
+
+/**
+ * A `push_register`'s `ext.push_filters` (extension `ext:push_filters`),
+ * undefined when absent: each key a trigger, whose filters apply only while
+ * the registration holds it. This server applies, for `webhook` only, the
+ * filters of `reactions`: `emojis` (1 to MAX_FILTER_EMOJIS entries, each
+ * as a reaction entry is kept: fully qualified, duplicates that differ only
+ * in U+FE0F collapsed, §4.7; an empty list is `invalid_params`) and
+ * `all_public_rooms` (a boolean). Any other key, at either level, or any
+ * filter for `webpush`, is a filter it does not apply, and the registration
+ * fails with `invalid_params`, as the extension asks; past the count,
+ * `denied`, and an entry past its size `too_large`, as for `triggers`. A
+ * filter of a trigger the registration lacks is refused by registerWebhook,
+ * which knows its triggers. Other keys of `ext` are not this extension's.
+ */
+export function pushFiltersParam(params: Record<string, unknown>, kind: "webpush" | "webhook"): PushFilters | undefined {
+	const ext = params.ext;
+	if (ext === undefined) return undefined;
+	if (!isObject(ext)) throw { name: "invalid_params", message: "ext must be an object" } satisfies ProtocolError;
+	const value = ext.push_filters;
+	if (value === undefined) return undefined;
+	if (!isObject(value)) throw { name: "invalid_params", message: "ext.push_filters must be an object" } satisfies ProtocolError;
+	const unapplied = (path: string) => ({ name: "invalid_params", message: `${path} is not a filter that this server applies${kind === "webpush" ? " to webpush" : ""}` }) satisfies ProtocolError;
+	const filters: PushFilters = {};
+	for (const [trigger, entry] of Object.entries(value)) {
+		if (trigger !== "reactions" || kind !== "webhook") throw unapplied(`ext.push_filters.${filterName(trigger)}`);
+		if (!isObject(entry)) throw { name: "invalid_params", message: "ext.push_filters.reactions must be an object" } satisfies ProtocolError;
+		const reactions: NonNullable<PushFilters["reactions"]> = {};
+		for (const [key, filter] of Object.entries(entry)) {
+			if (key === "all_public_rooms") {
+				if (typeof filter !== "boolean") throw { name: "invalid_params", message: "ext.push_filters.reactions.all_public_rooms must be a boolean" } satisfies ProtocolError;
+				if (filter) reactions.all_public_rooms = true;
+			} else if (key === "emojis") {
+				if (!Array.isArray(filter) || filter.some((emoji) => typeof emoji !== "string" || emoji === "")) {
+					throw { name: "invalid_params", message: "ext.push_filters.reactions.emojis must be an array of emoji" } satisfies ProtocolError;
+				}
+				if (!filter.length) throw { name: "invalid_params", message: "ext.push_filters.reactions.emojis must list at least one emoji" } satisfies ProtocolError;
+				if (filter.length > MAX_FILTER_EMOJIS) throw { name: "denied", message: `ext.push_filters.reactions.emojis lists at most ${MAX_FILTER_EMOJIS} emoji` } satisfies ProtocolError;
+				const emojis: string[] = [];
+				const seen = new Set<string>();
+				for (const emoji of filter as string[]) {
+					if (utf8Bytes(emoji) > MAX_EMOJI_BYTES) throw { name: "too_large", message: `Emoji in ext.push_filters.reactions.emojis are at most ${MAX_EMOJI_BYTES} bytes` } satisfies ProtocolError;
+					// eslint-disable-next-line no-control-regex
+					if (/[\u0000-\u001f\u007f]/.test(emoji)) throw { name: "invalid_params", message: "Emoji in ext.push_filters.reactions.emojis must not contain control characters" } satisfies ProtocolError;
+					const kept = isEmojiKey(emoji) ? emoji : qualifyEmoji(emoji);
+					if (seen.has(emojiIdentity(kept))) continue;
+					seen.add(emojiIdentity(kept));
+					emojis.push(kept);
+				}
+				reactions.emojis = emojis;
+			} else {
+				throw unapplied(`ext.push_filters.reactions.${filterName(key)}`);
+			}
+		}
+		if (Object.keys(reactions).length) filters.reactions = reactions;
+	}
+	return filters;
+}
+
+/**
+ * Whether a reaction change (§4.7), from the user's set `before` to
+ * `after`, is one a registration's `emojis` filter selects: one that adds
+ * or removes one of them (extension `ext:push_filters`), emoji compared
+ * without U+FE0F (§4.7). Without the filter, every change is.
+ */
+export function reactionChangeSelected(filters: PushFilters | undefined, before: readonly string[], after: readonly string[]): boolean {
+	const wanted = filters?.reactions?.emojis;
+	if (!wanted) return true;
+	const was = new Set(before.map(emojiIdentity));
+	const now = new Set(after.map(emojiIdentity));
+	const changed = [...[...was].filter((emoji) => !now.has(emoji)), ...[...now].filter((emoji) => !was.has(emoji))];
+	const selected = new Set(wanted.map(emojiIdentity));
+	return changed.some((emoji) => selected.has(emoji));
+}
+
+/**
+ * Whether a webhook's bot, in `rooms`, may be called for a reaction set in
+ * `roomId` (§4.9.2 `reactions`): in a room it joined, or a thread whose
+ * parent it joined, as `joined` counts them (webhookReasonsSeen); with the
+ * filter `all_public_rooms` (ext:push_filters), in any public room too. A
+ * private room only for its members.
+ */
+function reactionSeen(hook: WebhookRecord, roomId: string, rooms: ReadonlySet<string>, parentOf: () => string | undefined): boolean {
+	if (rooms.has(roomId)) return true;
+	if (isPrivateRoomId(roomId)) return false;
+	if (hook.filters?.reactions?.all_public_rooms) return true;
+	const parent = parentOf();
+	return parent !== undefined && rooms.has(parent);
+}
+
 /**
  * One thing a webhook call carries: a new message and every trigger it may
  * match (§4.9.4 `matches`, `joined` before membership is checked as the call
@@ -2255,7 +2381,18 @@ interface WebhookItem {
 	users?: unknown[];
 	/** Any record of a room, for the trigger `records` (a link's webhook, extension `ext:remote`): its room and `log_id`. */
 	record?: { room_id: string; log_id: string };
+	/**
+	 * Another user's new reaction set, for the trigger `reactions` (§4.9.2):
+	 * a full call carries it in `reactions`, and the current snapshot of its
+	 * message in `messages`, as a record that helps read the call (§4.9.4).
+	 * With the set before it, so the call checks the registration's filters
+	 * as they are then.
+	 */
+	reaction?: ReactionChange;
 }
+
+/** A reaction set's change (§4.7) as the store committed it: its record, and the user's set before it. */
+type ReactionChange = NonNullable<StoreMutationResult["reactions"]>;
 
 /**
  * One webhook's calls in memory: what waits for the next call, whether one
@@ -2326,7 +2463,7 @@ const MAX_TRIGGER_ENTRIES = 16;
  * asks; an array that is too long, or entries that are not short strings,
  * are refused.
  */
-function triggersParam(params: Record<string, unknown>): number | undefined {
+function triggersParam(params: Record<string, unknown>, extra: Readonly<Record<string, number>> = {}): number | undefined {
 	const value = params.triggers;
 	if (value === undefined) return undefined;
 	if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
@@ -2336,7 +2473,10 @@ function triggersParam(params: Record<string, unknown>): number | undefined {
 	if (value.length > MAX_TRIGGER_ENTRIES) throw { name: "denied", message: `triggers lists at most ${MAX_TRIGGER_ENTRIES} trigger names` } satisfies ProtocolError;
 	if (value.some((entry) => entry.length > 64)) throw { name: "too_large", message: "Trigger names in triggers are at most 64 characters" } satisfies ProtocolError;
 	let mask = 0;
-	for (const entry of value as string[]) if (Object.hasOwn(WAKE_SCOPES, entry)) mask |= WAKE_SCOPES[entry as keyof typeof WAKE_SCOPES];
+	for (const entry of value as string[]) {
+		if (Object.hasOwn(WAKE_SCOPES, entry)) mask |= WAKE_SCOPES[entry as keyof typeof WAKE_SCOPES];
+		else if (Object.hasOwn(extra, entry)) mask |= extra[entry];
+	}
 	return mask;
 }
 
@@ -4066,7 +4206,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * connection whose user may push for it (wakesJoined), since a server
 	 * advertises only the triggers it implements. `webhook`, where WEBHOOK_SIGNING_KEY is set,
 	 * carries the `whpk_` keys that sign its calls, its triggers (`joined`
-	 * for every bot, which alone may register one) and its modes; and with
+	 * for every bot, which alone may register one, and `reactions`, which
+	 * web push does not offer) and its modes; and with
 	 * extension `ext:remote` on, `records`, which only a link registers here
 	 * (mode `thin`, handleLinkWebhook): the protocol lets a server ignore a
 	 * trigger it does not support for the user (§4.9.2).
@@ -4125,6 +4266,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 					...(emoji ? ["ext:emoji"] : []),
 					// ext:remote hook: shared rooms and their mirrors (src/remote/), with REMOTE_SELF only.
 					...(this.remote ? ["ext:remote"] : []),
+					// Filters of a webhook's trigger `reactions` (pushFiltersParam), where webhooks are on.
+					...(this.webhookSigning ? ["ext:push_filters"] : []),
 					// With `external`, this server is its own authorization server
 					// with the standard OAuth parts (ext:oauth): the metadata, the
 					// token endpoint (tokenEndpoint), and CORS on both.
@@ -6772,6 +6915,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		let started = false;
 		let liveEnded = false;
 		let created: MessageSnapshot | undefined;
+		// A changed reaction set, which may call webhooks (§4.9.2 `reactions`).
+		let reacted: ReactionChange | undefined;
 		// A new live text first ends any a lost instance left open (recoverLiveTexts).
 		if (method === "message" && this.config.liveText && hasLiveEmbed(request.params)) await this.recoverLiveTexts();
 		await this.runMutation(async () => {
@@ -6787,6 +6932,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			for (const entry of result.liveStarted ?? []) started = this.noteLiveDeadline(liveDeadline(entry)) || started;
 			// Only a new message wakes anyone: not an edit, move, or retry (§4.9).
 			if (method === "message" && !result.deduplicated && result.message?.prev_log_id === undefined) created = result.message;
+			if (method === "reactions" && !result.deduplicated) reacted = result.reactions;
 		});
 		this.noteBotActive(attachment.userId ?? identity.user_id, attachment.roles ?? []);
 		if (created) {
@@ -6802,6 +6948,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// A guest's message calls webhooks too (§4.9.4), but pushes to no one (wakeFor).
 			this.wakeFor(created, identity.tier === "registered", older);
 		}
+		if (reacted) this.webhookForReactions(reacted);
 		// Pending writes that never come are failed by the alarm (§4.8.3).
 		if (started) await this.rescheduleAlarm();
 		// A live text a save ended leaves no alarm for its deadline.
@@ -8491,6 +8638,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (wake !== undefined && (wake & ~(this.wakesJoined(attachment) ? 0 : WAKE_SCOPES.joined)) === 0) {
 			throw { name: "invalid_params", message: "triggers does not select a trigger that this server supports for webpush" } satisfies ProtocolError;
 		}
+		// ext:push_filters: this server applies no filter to web push, so a registration that names one fails.
+		pushFiltersParam(params, "webpush");
 		const pushId = optionalString(params, "push_id");
 		if (pushId !== undefined && !PUSH_ID_PATTERN.test(pushId)) throw { name: "invalid_params", message: "push_id must be 1 to 64 letters, digits, _ or -" } satisfies ProtocolError;
 		// A url past the size limit is too_large (§1.1); other endpoint problems are invalid_params.
@@ -8594,13 +8743,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 	// message that calls no webhook reads no row for it.
 
 	/**
-	 * `push_register` kind `webhook`: `{kind: "webhook", url, triggers?, mode?}`
+	 * `push_register` kind `webhook`: `{kind: "webhook", url, triggers?, mode?, ext?}`
 	 * from a bot (webhookAccount: an owner's bot, or a registered user with
 	 * the role `bot`); anyone else's is `denied`. The url is any public https
 	 * host (webhookEndpointError); `triggers`
 	 * defaults to `mentions`, `replies` and `private`, and a list with none
 	 * of WEBHOOK_TRIGGERS is `invalid_params`; `mode` is `full` (the
-	 * default) or `thin`. The result is `{endpoint_id, state, reason?}`
+	 * default) or `thin`; `ext.push_filters` holds the filters
+	 * (pushFiltersParam), which registering again replaces. The result is `{endpoint_id, state, reason?}`
 	 * (webhookResult); a `url` registered again keeps its `endpoint_id` and
 	 * its state. A new registration, or one still `verifying` or `failing`,
 	 * is verified after the result (verifyWebhook), which carries what the
@@ -8613,7 +8763,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			throw { name: "denied", message: "Only bots may register a webhook here" } satisfies ProtocolError;
 		}
 		const server = attachment.endpoint ?? `wss://${this.config.serverHost}/`;
-		const { hook, verify } = this.registerWebhook(webhooks, attachment.userId!, request.params, server);
+		const { hook, verify } = this.registerWebhook(webhooks, attachment.userId!, request.params, server, attachment.roles ?? []);
 		this.reply(socket, request, webhookResult(hook));
 		this.startWebhook(hook, verify);
 	}
@@ -8626,12 +8776,21 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * the ProtocolError of a bad param. Call startWebhook once the result
 	 * that carries its `endpoint_id` is sent.
 	 */
-	private registerWebhook(webhooks: Webhooks, userId: string, params: Record<string, unknown>, server: string): { hook: WebhookRecord; verify: boolean } {
+	private registerWebhook(webhooks: Webhooks, userId: string, params: Record<string, unknown>, server: string, roles: readonly string[]): { hook: WebhookRecord; verify: boolean } {
 		const sent = requiredString(params, "url");
-		const requested = triggersParam(params);
+		const requested = triggersParam(params, WEBHOOK_ONLY_TRIGGERS);
 		// `unread` is web push's (§4.9.2): ignored here, as triggers the kind does not offer are.
-		const triggers = requested !== undefined ? requested & MESSAGE_WAKE : DEFAULT_WEBHOOK_TRIGGERS;
+		const triggers = requested !== undefined ? requested & WEBHOOK_TRIGGER_MASK : DEFAULT_WEBHOOK_TRIGGERS;
 		if (triggers === 0) throw { name: "invalid_params", message: "triggers does not select a trigger that this server supports for webhooks" } satisfies ProtocolError;
+		const filters = pushFiltersParam(params, "webhook");
+		// Filters apply only with their trigger (ext:push_filters): one the registration lacks is refused.
+		if (filters?.reactions && !(triggers & REACTIONS_TRIGGER)) {
+			throw { name: "invalid_params", message: "ext.push_filters.reactions needs the trigger reactions in triggers" } satisfies ProtocolError;
+		}
+		// Server policy (ext:push_filters): every reaction in every public room is for bots only.
+		if (filters?.reactions?.all_public_rooms && !roles.includes("bot")) {
+			throw { name: "denied", message: "ext.push_filters.reactions.all_public_rooms is for accounts with the role bot only" } satisfies ProtocolError;
+		}
 		const mode = optionalString(params, "mode") ?? "full";
 		if (!WEBHOOK_MODES.includes(mode as WebhookMode)) throw { name: "invalid_params", message: `mode must be one of ${WEBHOOK_MODES.join(", ")}` } satisfies ProtocolError;
 		if (utf8Bytes(sent) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
@@ -8639,7 +8798,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (problem) throw { name: "invalid_params", message: problem } satisfies ProtocolError;
 		const url = new URL(sent).href;
 		if (utf8Bytes(url) > MAX_PUSH_URL_BYTES) throw { name: "too_large", message: `url is at most ${MAX_PUSH_URL_BYTES} bytes` } satisfies ProtocolError;
-		const registered = webhooks.register({ userId, url, server, triggers, mode: mode as WebhookMode, endpointId: newWebhookId("wh_"), now: nowMs() });
+		const registered = webhooks.register({ userId, url, server, triggers, mode: mode as WebhookMode, endpointId: newWebhookId("wh_"), ...(filters ? { filters } : {}), now: nowMs() });
 		// One registration a user and url (§4.9.1): a web push one of the same url gives way.
 		this.store.push?.remove({ userId, url, now: nowMs() });
 		return registered;
@@ -8936,6 +9095,60 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
+	 * The webhooks another user's new reaction set calls (§4.9.2 `reactions`,
+	 * §4.7): each registration that is called (webhookCallable), holds the
+	 * trigger `reactions`, and is not the reactor's (only `records` matches
+	 * a user's own records), whose filters (ext:push_filters) select it:
+	 * with `emojis`, only a change that adds or removes one of them
+	 * (reactionChangeSelected). The room is checked as the call is made, and
+	 * while a call is being made also here (reactionSeen: a room the bot or
+	 * the thread's parent joined, or with `all_public_rooms` any public
+	 * room), as webhookFor checks membership. A record that re-logs sets
+	 * (a moved message's) is not a new set, and never comes here. From
+	 * memory: no SQL unless a webhook may be called.
+	 */
+	private webhookForReactions(change: ReactionChange): void {
+		const webhooks = this.store.webhooks;
+		const record = change.record;
+		const set = record.reactions[0];
+		if (!webhooks || !this.webhookSigning || !set || record.reactions.length !== 1) return;
+		let live: WebhookRecord[];
+		try {
+			live = webhooks.all().filter((hook) => hook.userId !== set.from.user_id && hook.triggers & REACTIONS_TRIGGER);
+		} catch (error) {
+			console.warn(JSON.stringify({ event: "webhook_lookup_failed", reason: errorToProtocol(error).message }));
+			return;
+		}
+		this.resumeWebhookVerifications();
+		if (!live.length) return;
+		let parent: { id: string | undefined } | undefined;
+		const parentOf = (): string | undefined => {
+			if (parent) return parent.id;
+			parent = { id: undefined };
+			try { parent.id = this.store.rooms.get(record.room_id, nowMs())?.parent_room_id; } catch { /* taken as none */ }
+			return parent.id;
+		};
+		for (const hook of live) {
+			if (!reactionChangeSelected(hook.filters, change.before, set.emojis)) continue;
+			// Selected but not sent (§4.9.4): the next call leaves `since` out, the room unchecked.
+			if (!webhookCallable(hook)) {
+				this.webhookQueue(hook.endpointId).gap = true;
+				continue;
+			}
+			// Behind a call being made, a set the bot may not see takes none of the places that wait.
+			if (this.webhookQueues.get(hook.endpointId)?.running) {
+				let rooms: Set<string> | null = null;
+				try {
+					const listed = this.liveRoomsOf(hook.userId) ?? this.store.accounts.get(hook.userId)?.rooms;
+					if (listed) rooms = new Set(listed);
+				} catch { /* the call checks it */ }
+				if (rooms && !reactionSeen(hook, record.room_id, rooms, parentOf)) continue;
+			}
+			this.queueWebhook(hook, { reaction: change });
+		}
+	}
+
+	/**
 	 * A change to a bot's rooms that its connections get as `room_update`
 	 * (sendToUser): the membership record that changed its own membership
 	 * always calls its webhooks (§4.9.4), with the record's room in `joined`
@@ -9121,6 +9334,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		};
 		// The records a link's webhook was called for (trigger `records`, ext:remote).
 		let recordsCalled = 0;
+		// Other users' reaction sets that called it (trigger `reactions`), in log order.
+		const reactionSets: Array<ReactionChange["record"]> = [];
+		// Each item's place among those that call it (a message or a reaction set), where the call is cut in two to fit.
+		const called: number[] = [];
 		for (const [index, item] of items.entries()) {
 			const message = item.message;
 			let why = item.reasons ?? 0;
@@ -9128,9 +9345,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 				why = webhookReasonsSeen(why, message.room_id, rooms, () => roomOf(message.room_id)?.parent_room_id);
 				if (!(why & hook.triggers)) continue;
 			}
+			const reaction = item.reaction?.record;
+			// The registration as it is now: its trigger and filters may have changed while the set waited.
+			if (reaction && (!(hook.triggers & REACTIONS_TRIGGER) || !reactionChangeSelected(hook.filters, item.reaction!.before, reaction.reactions[0]?.emojis ?? [])
+				|| !reactionSeen(hook, reaction.room_id, rooms, () => roomOf(reaction.room_id)?.parent_room_id))) continue;
 			// A room the token cannot name too: this and what follows wait for the next call.
 			// A membership's room is listed in `rooms` in either mode (§4.9.4).
-			const roomId = message?.room_id ?? (typeof item.membership?.room_id === "string" ? item.membership.room_id : item.record?.room_id);
+			const roomId = message?.room_id ?? reaction?.room_id ?? (typeof item.membership?.room_id === "string" ? item.membership.room_id : item.record?.room_id);
 			if (roomId !== undefined && !callRooms.has(roomId) && callRooms.size >= MAX_WEBHOOK_TOKEN_ROOMS) {
 				queue.items.unshift(...items.slice(index));
 				items = items.slice(0, index);
@@ -9149,13 +9370,20 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (laterLogId(item.record.log_id, newest)) newest = item.record.log_id;
 				noteRoom(item.record.room_id, item.record.log_id);
 			}
+			if (reaction) {
+				called.push(index);
+				reactionSets.push(reaction);
+				if (laterLogId(reaction.log_id, newest)) newest = reaction.log_id;
+				noteRoom(reaction.room_id, reaction.log_id);
+			}
 			if (!message) continue;
+			called.push(index);
 			messages.push(message);
 			matched.set(message.message_id, (matched.get(message.message_id) ?? 0) | why);
 			if (laterLogId(message.log_id, newest)) newest = message.log_id;
 			noteRoom(message.room_id, message.log_id);
 		}
-		if (!messages.length && !joined.length && !left.length && !recordsCalled) return;
+		if (!messages.length && !joined.length && !left.length && !recordsCalled && !reactionSets.length) return;
 		const you = webhookYou(identity);
 		// A link's calls carry no token (the recipe): it signs in with its own.
 		const tokenless = (hook.triggers & RECORDS_TRIGGER) !== 0;
@@ -9174,7 +9402,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// A full call's records in log_id order, and its bounds over all of them (§4.9.4).
 		const byLogId = (a: { log_id: string }, b: { log_id: string }) => laterLogId(a.log_id, b.log_id) ? 1 : laterLogId(b.log_id, a.log_id) ? -1 : 0;
 		const ownMemberships = [...memberships.values()].sort(byLogId);
-		const bounds = [messages[0]?.log_id, messages.at(-1)?.log_id, ownMemberships[0]?.log_id, ownMemberships.at(-1)?.log_id].filter((id): id is string => id !== undefined);
+		reactionSets.sort(byLogId);
+		// Only the records that called the webhook: not the snapshots carried to help read the reaction sets (§4.9.4).
+		const bounds = [messages[0]?.log_id, messages.at(-1)?.log_id, ownMemberships[0]?.log_id, ownMemberships.at(-1)?.log_id, reactionSets[0]?.log_id, reactionSets.at(-1)?.log_id]
+			.filter((id): id is string => id !== undefined);
 		const first = bounds.reduce<string | undefined>((low, id) => low === undefined || laterLogId(low, id) ? id : low, undefined);
 		const latest = bounds.reduce<string | undefined>((high, id) => laterLogId(id, high) ? id : high, undefined);
 		let fields: Record<string, unknown>;
@@ -9204,6 +9435,27 @@ export class ApronDemoServer extends DurableObject<Env> {
 				}
 				return shown;
 			});
+			// For each reaction set, the snapshot of its message as the call is first sent (retries resend
+			// it unchanged), a tombstone included (§4.9.4: a full call SHOULD carry it), one lookup each
+			// message: a record that helps read the call, so not in `matches` or the call's bounds. Left
+			// out where the bot can no longer see the message's room (moved to a private room it is not
+			// in), and where SQLite no longer holds it (moved down to D1 since the reaction, which needs
+			// it held): not read from the tier below.
+			const snapshots: Array<Record<string, unknown>> = [];
+			const carried = new Set(messages.map((message) => message.log_id));
+			for (const messageId of new Set(reactionSets.map((set) => set.message_id))) {
+				let current: MessageSnapshot | null = null;
+				try { current = webhooks.snapshot(messageId, now); } catch { /* left out */ }
+				if (!current?.log_id || carried.has(current.log_id)) continue;
+				if (isPrivateRoomId(current.room_id) && !rooms.has(current.room_id)) continue;
+				carried.add(current.log_id);
+				snapshots.push(this.webhookMessage(current, users));
+			}
+			for (const set of reactionSets) for (const entry of set.reactions) this.webhookUser(entry.from.user_id, users);
+			// Every message in log_id order, those that called it and the snapshots alike (§4.9.4).
+			const inOrder = (list: Array<Record<string, unknown>>) => snapshots.length
+				? [...list, ...snapshots].sort((a, b) => byLogId(a as { log_id: string }, b as { log_id: string }))
+				: list;
 			const roomList = tokenRooms.flatMap((roomId) => {
 				const room = roomOf(roomId);
 				if (!room) return [];
@@ -9223,7 +9475,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 				...(first !== undefined ? { first_log_id: first, last_log_id: latest } : {}),
 				token, token_expires: String(expires), ...(skipped ? { skipped } : {}),
 				...(matches.length ? { matches } : {}),
-				...(out.length ? { messages: out } : {}),
+				...(out.length || snapshots.length ? { messages: inOrder(out) } : {}),
+				...(reactionSets.length ? { reactions: reactionSets } : {}),
 				...(ownMemberships.length ? { memberships: ownMemberships } : {}),
 				...(roomList.length ? { rooms: roomList } : {}),
 				...(joined.length ? { joined } : {}),
@@ -9234,18 +9487,24 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// without the `rooms` and `users` that only help read the call, then the later
 			// records put back for the next call, which the bot reads as any other.
 			const callBytes = () => utf8Bytes(JSON.stringify({ method: "webhook", params: { server: hook.server, you, attempt: WEBHOOK_LIMITS.retryDelaysMs.length + 1, ...(since !== undefined ? { since } : {}), ...fields } }));
-			if (callBytes() > WEBHOOK_LIMITS.callBytes && out.length) fields.messages = bare;
+			if (callBytes() > WEBHOOK_LIMITS.callBytes && out.length) fields.messages = inOrder(bare);
 			if (callBytes() > WEBHOOK_LIMITS.callBytes) {
 				delete fields.rooms;
 				delete fields.users;
 			}
-			if (callBytes() > WEBHOOK_LIMITS.callBytes && messages.length > 1) {
-				// Keep the first half of the messages (and the room changes before them) in this call.
-				const cut = items.indexOf(items.find((item) => item.message === messages[Math.ceil(messages.length / 2)])!);
+			if (callBytes() > WEBHOOK_LIMITS.callBytes && called.length > 1) {
+				// Keep the first half of the records that called it (and the room changes before them) in this call.
+				const cut = called[Math.ceil(called.length / 2)];
 				if (cut > 0) {
 					queue.items.unshift(...items.slice(cut));
 					return this.callWebhook(hook, items.slice(0, cut), queue);
 				}
+			}
+			// One record that still does not fit: without the snapshot that only helps read it (a SHOULD).
+			// Splitting keeps each reaction set's snapshot with it, as the call it goes to reads its own.
+			if (callBytes() > WEBHOOK_LIMITS.callBytes && snapshots.length) {
+				if (out.length) fields.messages = bare;
+				else delete fields.messages;
 			}
 		}
 		if (!webhooks.chargeCall(hook.userId, now)) {
@@ -9276,7 +9535,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 				// A success after calls given up is `on` again, with no reason (§4.9.1); one paused,
 				// removed or being verified again meanwhile stays as it is, and its frames do not run.
 				const current = webhooks.update({ userId: hook.userId, endpointId: hook.endpointId, state: "on", reason: null, failures: 0, from: WEBHOOK_CALLED_STATES, now: nowMs() });
-				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, tokenRooms, messages.length);
+				// Two frames for each record it carries that called it, a reaction set as a message (§4.9.4).
+				if (current && outcome.body) await this.runWebhookFrames(current, identity, outcome.body, expires, tokenRooms, messages.length + reactionSets.length);
 				return;
 			}
 			if (outcome.status === 410) {
@@ -9553,16 +9813,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 			} catch {
 				// Not a URL: registerWebhook refuses it.
 			}
-			const triggers = args.triggers ?? (held ? scopeNames(held.triggers) : undefined);
+			const triggers = args.triggers ?? (held ? webhookTriggerNames(held.triggers) : undefined);
 			const mode = args.mode ?? held?.mode;
-			const params = { url: args.url, ...(triggers ? { triggers } : {}), ...(mode ? { mode } : {}) };
-			const { hook, verify } = this.registerWebhook(webhooks, botId, params, attachment.endpoint ?? `wss://${this.config.serverHost}/`);
+			// Its filters (ext:push_filters), which only the bot's push_register sets, are kept while it keeps their trigger.
+			const keep = held?.filters?.reactions && triggers?.includes("reactions") ? held.filters : undefined;
+			const params = { url: args.url, ...(triggers ? { triggers } : {}), ...(mode ? { mode } : {}), ...(keep ? { ext: { push_filters: keep } } : {}) };
+			const { hook, verify } = this.registerWebhook(webhooks, botId, params, attachment.endpoint ?? `wss://${this.config.serverHost}/`, this.store.accounts.get(botId)?.roles ?? []);
 			const next = hook.state === "paused"
 				? "It stays paused: `/webhook resume` verifies it again."
 				: verify
 					? "The server verifies the url now. Until the bot answers with this endpoint_id, the verification fails, so once the bot has it, run this command again."
 					: "It is verified, so it is not verified again.";
-			this.sendNotice(socket, roomId, `Registered ${hook.url} for your bot (\`${botId}\`): ${hook.state}, called for ${scopeNames(hook.triggers).join(", ")}, mode ${hook.mode}. Its \`endpoint_id\` is \`${hook.endpointId}\`: the bot answers the verification with it, so give it to the bot. ${next}`);
+			this.sendNotice(socket, roomId, `Registered ${hook.url} for your bot (\`${botId}\`): ${hook.state}, called for ${webhookTriggerNames(hook.triggers).join(", ")}${webhookFiltersText(hook)}, mode ${hook.mode}. Its \`endpoint_id\` is \`${hook.endpointId}\`: the bot answers the verification with it, so give it to the bot. ${next}`);
 			this.reply(socket, request, {});
 			this.startWebhook(hook, verify);
 			return;
@@ -9600,7 +9862,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const split = reason?.indexOf(": ") ?? -1;
 			const why = reason === undefined ? "" : split > 0 ? `; the last ${reason.slice(0, split)} failed: ${reason.slice(split + 2)}` : `; ${reason}`;
 			const state = webhookStopped(hook) ? "paused after its calls failed, until the bot registers it again or you resume it" : hook.state;
-			lines.push(`- ${hook.url} (\`${hook.endpointId}\`): ${state}, called for ${scopeNames(hook.triggers).join(", ")}, mode ${hook.mode}${why}`);
+			lines.push(`- ${hook.url} (\`${hook.endpointId}\`): ${state}, called for ${webhookTriggerNames(hook.triggers).join(", ")}${webhookFiltersText(hook)}, mode ${hook.mode}${why}`);
 		}
 		this.sendNotice(socket, roomId, [`${verb}Your bot's webhooks (\`${botId}\`):`, ...lines].join("\n"));
 		this.reply(socket, request, {});
@@ -10922,7 +11184,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			name: "webhook", usageErrors: "reply",
 			forms: [
 				{ description: "Show your bot's webhooks: where they call, their state, and why they last failed" },
-				{ words: "add", hint: "<url> [mentions,replies,private,joined] [full|thin]", description: "Register a webhook for your bot, and show the endpoint_id it answers the verification with" },
+				{ words: "add", hint: "<url> [mentions,replies,private,joined,reactions] [full|thin]", description: "Register a webhook for your bot, and show the endpoint_id it answers the verification with" },
 				{ words: "pause", description: "Stop your bot's webhooks calling, keeping their settings" },
 				{ words: "remove", description: "Remove your bot's webhooks" },
 				{ words: "resume", description: "Let your bot's paused webhooks call again, once verified" },
@@ -12678,6 +12940,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			// A copy sends pushes like any message (§4.9).
 			pushFor: (message) => this.wakeFor(message),
+			// A copied reaction set calls webhooks like any (§4.9.2 `reactions`).
+			reactionsFor: (change) => this.webhookForReactions(change),
 			// Nothing is dialed while the server is paused or out of capacity.
 			mayDial: () => {
 				const now = nowMs();

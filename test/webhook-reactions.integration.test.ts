@@ -1,0 +1,455 @@
+import { env, evictDurableObject, runInDurableObject } from 'cloudflare:test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { connect as open, exchange, request, type Peer } from './helpers/socket';
+import { importWebhookSigningKey, verificationResponse } from '../src/webhook';
+import type { Store } from '../src/store';
+import { testBrowser } from './helpers/webpush';
+
+// The push trigger `reactions` (protocol §4.9.2) for push kind `webhook`
+// (§4.9.4), and its filters (extension `ext:push_filters`), against the real
+// Durable Object: other users' new reaction sets call a bot's webhook, a full
+// call carries the current snapshot of each reacted message, and the filters
+// pick the emoji and the rooms. In a file of its own, so that the reactions
+// here call no webhook of test/webhook.integration.test.ts.
+
+let nextIp = 1;
+const stub = () => env.DEMO.getByName('public-demo-v1');
+const connect = (origin: string | null = 'http://localhost:5173') => open({ ip: `198.51.100.${nextIp++}`, origin });
+const unique = (prefix: string) => `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+
+type Runtime = { store: Store; issueSession(userId: string, origin: string, now: number): Promise<string>; webhookRetryDelaysMs: readonly number[] };
+type Hit = { url: string; headers: Headers; body: string; json: any };
+
+async function register(userId: string): Promise<void> {
+	await runInDurableObject(stub(), (instance) => {
+		(instance as unknown as Runtime).store.accounts.register({
+			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
+		});
+	});
+}
+
+async function signedIn(userId: string): Promise<Peer> {
+	await register(userId);
+	const token = await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).issueSession(userId, 'http://localhost:5173', Date.now()));
+	const peer = await connect();
+	await peer.next();
+	expect((await request(peer, 'auth', 'auth', { scheme: 'token', token })).result.you.user_id).toBe(userId);
+	return peer;
+}
+
+/** The owner's bot (`/invite-bot`), signed in with its token: an account with the role `bot`. */
+async function botOf(owner: Peer): Promise<{ peer: Peer; botId: string; token: string }> {
+	const { skipped } = await exchange(owner, 'invite-bot', 'command', { room_id: 'general', body: { text: '/invite-bot' } });
+	const notice = skipped.find((frame) => frame.method === 'message' && frame.params.from.user_id === '~private')!;
+	const token = notice.params.body.text.match(/```\n(apron_bot_[A-Za-z0-9_-]+)\n```/)![1];
+	const peer = await connect(null);
+	await peer.next();
+	const you = (await request(peer, 'auth', 'auth', { scheme: 'token', token })).result.you;
+	expect(you.roles).toEqual(['bot']);
+	return { peer, botId: you.user_id, token };
+}
+
+/** Waits until the object counts none of a user's connections, once they closed. */
+async function disconnected(userId: string): Promise<void> {
+	await vi.waitFor(async () => {
+		const open = await runInDurableObject(stub(), (_instance, state) => state.getWebSockets()
+			.filter((socket) => socket.readyState === 1)
+			.map((socket) => socket.deserializeAttachment() as { userId?: string; closing?: boolean })
+			.filter((attachment) => attachment.userId === userId && !attachment.closing).length);
+		expect(open).toBe(0);
+	});
+}
+
+/** A call, not a verification nor an error call. */
+const isCall = (hit: Hit) => hit.json?.method === 'webhook' && hit.headers.get('webhook-challenge') === null && hit.json.params.errors === undefined;
+
+let cachedKey: Uint8Array<ArrayBuffer> | undefined;
+const publicKey = async () => cachedKey ??= (await importWebhookSigningKey(env.WEBHOOK_SIGNING_KEY!)).publicKey;
+
+/**
+ * One stand-in for every outbound request: a verification is answered for
+ * the endpoint the url was registered with (`endpoints`), a call with 202.
+ */
+const endpoints = new Map<string, string>();
+let hits: Hit[] = [];
+function endpoint(): void {
+	hits = [];
+	vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+		const request = new Request(input as RequestInfo, init as RequestInit);
+		const body = await request.text();
+		let json: any;
+		try { json = JSON.parse(body); } catch { json = undefined; }
+		hits.push({ url: request.url, headers: request.headers, body, json });
+		const challenge = request.headers.get('webhook-challenge');
+		if (challenge === null) return new Response(null, { status: 202 });
+		const id = endpoints.get(request.url);
+		const answer = id ? await verificationResponse(await publicKey(), id, challenge) : null;
+		return new Response(null, { status: 204, headers: answer ? { 'webhook-challenge-response': answer } : {} });
+	});
+}
+
+/** The calls made to `url`, in order. */
+const callsTo = (url: string) => hits.filter((hit) => hit.url === url && isCall(hit)).map((hit) => hit.json.params);
+
+/** A bot's registration of `url`, as stored. */
+function hookOf(botId: string, url: string) {
+	return runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.webhooks!.of(botId).find((hook) => hook.url === url));
+}
+
+/** Registers the bot's webhook over its connection and waits for it to be verified. */
+async function registered(bot: Peer, botId: string, url: string, params: Record<string, unknown>): Promise<string> {
+	const reply = await request(bot, `register-${crypto.randomUUID()}`, 'push_register', { kind: 'webhook', url, ...params });
+	expect(reply.error).toBeUndefined();
+	endpoints.set(url, reply.result.endpoint_id);
+	await vi.waitFor(async () => expect((await hookOf(botId, url))?.state).toBe('on'));
+	return reply.result.endpoint_id;
+}
+
+/** Removes the bot's webhooks, so that the reactions of later tests call none of them. */
+async function forget(botId: string): Promise<void> {
+	await runInDurableObject(stub(), (instance) => {
+		const webhooks = (instance as unknown as Runtime).store.webhooks!;
+		for (const hook of webhooks.of(botId)) webhooks.forget({ userId: botId, endpointId: hook.endpointId });
+	});
+}
+
+async function post(peer: Peer, text: string, roomId = 'general'): Promise<string> {
+	const reply = await request(peer, `post-${crypto.randomUUID()}`, 'message', { room_id: roomId, body: { text } });
+	expect(reply.error).toBeUndefined();
+	return reply.result.message_id;
+}
+
+async function react(peer: Peer, messageId: string, emojis: string[]): Promise<void> {
+	const reply = await request(peer, `react-${crypto.randomUUID()}`, 'reactions', { message_id: messageId, emojis });
+	expect(reply.error, JSON.stringify(emojis)).toBeUndefined();
+}
+
+afterEach(() => { vi.restoreAllMocks(); });
+beforeEach(async () => {
+	await runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).webhookRetryDelaysMs = [50, 50]; });
+	endpoint();
+});
+
+describe('registration', () => {
+	it('offers the trigger reactions to webhooks only, with ext:push_filters', async () => {
+		const peer = await connect();
+		try {
+			const server = (await peer.next()).params;
+			expect(server.capabilities).toContain('ext:push_filters');
+			expect(server.push.webhook.triggers).toContain('reactions');
+			// `records` only for ext:remote's links, as before.
+			expect(server.push.webhook.triggers).toEqual(['mentions', 'replies', 'private', 'joined', 'reactions', 'records']);
+			// A web push carries a message, which cannot say what a reaction changed.
+			expect(server.push.webpush.triggers).not.toContain('reactions');
+		} finally { peer.close(); }
+
+		// For web push, `reactions` is a trigger it does not offer, and no filter applies.
+		const browser = await testBrowser();
+		const keys = { p256dh: browser.p256dh, auth: browser.auth };
+		const person = await signedIn(unique('pushfilters'));
+		try {
+			const url = () => `https://push.example.net/w/${crypto.randomUUID()}`;
+			expect((await request(person, 'only-reactions', 'push_register', { kind: 'webpush', url: url(), subscription_keys: keys, triggers: ['reactions'] })).error?.code).toBe(-32602);
+			const filtered = await request(person, 'filtered', 'push_register', {
+				kind: 'webpush', url: url(), subscription_keys: keys, triggers: ['mentions'], ext: { push_filters: { reactions: { emojis: ['🐛'] } } },
+			});
+			expect(filtered.error).toMatchObject({ code: -32602, message: 'ext.push_filters.reactions is not a filter that this server applies to webpush' });
+		} finally { person.close(); }
+	});
+
+	it('refuses filters it does not apply, unknown keys included, and all_public_rooms for an account without the role bot', async () => {
+		const owner = await signedIn(unique('filterowner'));
+		const { peer: bot, botId, token } = await botOf(owner);
+		const url = `https://bot.example/filters/${crypto.randomUUID()}`;
+		try {
+			const cases: Array<[string, unknown, number]> = [
+				['an unknown trigger', { 'ext:x': {} }, -32602],
+				['a trigger with no filters here', { mentions: { emojis: ['🐛'] } }, -32602],
+				['an unknown filter', { reactions: { since: '1' } }, -32602],
+				['emojis that is not a list', { reactions: { emojis: '🐛' } }, -32602],
+				['all_public_rooms that is not a boolean', { reactions: { all_public_rooms: 1 } }, -32602],
+				['an empty emojis', { reactions: { emojis: [] } }, -32602],
+				['too many emojis', { reactions: { emojis: Array.from({ length: 17 }, (_, index) => `:e${index}:`) } }, -32001],
+			];
+			// Two bad requests per connection, below the repeated-violation close.
+			for (let index = 0; index < cases.length; index += 2) {
+				const peer = await connect(null);
+				await peer.next();
+				await request(peer, 'auth', 'auth', { scheme: 'token', token });
+				try {
+					for (const [label, filters, code] of cases.slice(index, index + 2)) {
+						const reply = await request(peer, `bad-${label}`, 'push_register', { kind: 'webhook', url, triggers: ['reactions'], ext: { push_filters: filters } });
+						expect(reply.error?.code, label).toBe(code);
+					}
+				} finally { peer.close(); }
+			}
+			// Filters of a trigger the registration does not hold: listed, or by default.
+			const peer = await connect(null);
+			await peer.next();
+			await request(peer, 'auth', 'auth', { scheme: 'token', token });
+			try {
+				const listed = await request(peer, 'without-trigger', 'push_register', { kind: 'webhook', url, triggers: ['mentions'], ext: { push_filters: { reactions: { emojis: ['🐛'] } } } });
+				expect(listed.error).toMatchObject({ code: -32602, message: 'ext.push_filters.reactions needs the trigger reactions in triggers' });
+				const defaults = await request(peer, 'default-triggers', 'push_register', { kind: 'webhook', url, ext: { push_filters: { reactions: { all_public_rooms: true } } } });
+				expect(defaults.error).toMatchObject({ code: -32602, message: 'ext.push_filters.reactions needs the trigger reactions in triggers' });
+			} finally { peer.close(); }
+			// Nothing was registered: a registration depends on each of its filters.
+			expect(await hookOf(botId, url)).toBeUndefined();
+			expect((await request(bot, 'good', 'push_register', { kind: 'webhook', url, triggers: ['reactions'], ext: { push_filters: { reactions: { emojis: ['🐛'], all_public_rooms: true } } } })).error).toBeUndefined();
+		} finally { await forget(botId); owner.close(); bot.close(); }
+
+		// A `bot_` account that holds no role `bot` may hold a webhook here, but not every public room's reactions.
+		const roleless = unique('bot_roleless');
+		const peer = await signedIn(roleless);
+		try {
+			const refused = await request(peer, 'all-public', 'push_register', {
+				kind: 'webhook', url: `https://bot.example/roleless/${crypto.randomUUID()}`, triggers: ['reactions'], ext: { push_filters: { reactions: { all_public_rooms: true } } },
+			});
+			expect(refused.error).toMatchObject({ code: -32001, message: 'ext.push_filters.reactions.all_public_rooms is for accounts with the role bot only' });
+			expect((await request(peer, 'emojis-only', 'push_register', {
+				kind: 'webhook', url: `https://bot.example/roleless/${crypto.randomUUID()}`, triggers: ['reactions'], ext: { push_filters: { reactions: { emojis: ['🐛'] } } },
+			})).error).toBeUndefined();
+		} finally { await forget(roleless); peer.close(); }
+	});
+
+	it('keeps the filters with the registration, through a restart, and replaces them when registered again', async () => {
+		const owner = await signedIn(unique('keeper'));
+		const { peer: bot, botId, token } = await botOf(owner);
+		const url = `https://bot.example/keep/${crypto.randomUUID()}`;
+		try {
+			const endpointId = await registered(bot, botId, url, { triggers: ['reactions'], ext: { push_filters: { reactions: { emojis: ['🐛', '❤'], all_public_rooms: true } } } });
+			// Kept as a reaction set keeps an emoji: fully qualified.
+			expect((await hookOf(botId, url))?.filters).toEqual({ reactions: { emojis: ['🐛', '❤️'], all_public_rooms: true } });
+			const stored = () => runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ filters: string }>('SELECT filters FROM webhooks WHERE url = ?', url).one().filters);
+			expect(JSON.parse(await stored())).toEqual({ reactions: { emojis: ['🐛', '❤️'], all_public_rooms: true } });
+			// The owner's `/webhook` shows them.
+			const { skipped } = await exchange(owner, 'show', 'command', { room_id: 'general', body: { text: '/webhook' } });
+			const shown = skipped.find((frame) => frame.method === 'message' && frame.params.from.user_id === '~private')!.params.body.text;
+			expect(shown).toContain('called for reactions (reactions only for 🐛 ❤️, in every public room), mode full');
+			// Read again from SQLite after a restart.
+			bot.close();
+			await disconnected(botId);
+			await evictDurableObject(stub());
+			await runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).webhookRetryDelaysMs = [50, 50]; });
+			expect((await hookOf(botId, url))?.filters).toEqual({ reactions: { emojis: ['🐛', '❤️'], all_public_rooms: true } });
+			// Registering again replaces them: other filters, then none.
+			const again = await connect(null);
+			await again.next();
+			expect((await request(again, 'auth', 'auth', { scheme: 'token', token })).result.you.user_id).toBe(botId);
+			try {
+				const replaced = await request(again, 'replace', 'push_register', { kind: 'webhook', url, triggers: ['reactions'], ext: { push_filters: { reactions: { emojis: ['👍'] } } } });
+				expect(replaced.result).toEqual({ endpoint_id: endpointId, state: 'on' });
+				expect((await hookOf(botId, url))?.filters).toEqual({ reactions: { emojis: ['👍'] } });
+				expect((await request(again, 'clear', 'push_register', { kind: 'webhook', url, triggers: ['reactions'] })).result).toEqual({ endpoint_id: endpointId, state: 'on' });
+				expect((await hookOf(botId, url))?.filters).toBeUndefined();
+				expect(await stored()).toBe('');
+				// The owner's `/webhook add` keeps them while the registration keeps the trigger reactions, and drops them with it.
+				await request(again, 'refilter', 'push_register', { kind: 'webhook', url, triggers: ['reactions'], ext: { push_filters: { reactions: { emojis: ['👍'] } } } });
+				await exchange(owner, 'add-same', 'command', { room_id: 'general', body: { text: `/webhook add ${url}` } });
+				expect((await hookOf(botId, url))?.filters).toEqual({ reactions: { emojis: ['👍'] } });
+				await exchange(owner, 'add-mentions', 'command', { room_id: 'general', body: { text: `/webhook add ${url} mentions` } });
+				const changed = await hookOf(botId, url);
+				expect(changed?.triggers).toBe(1);
+				expect(changed?.filters).toBeUndefined();
+			} finally { again.close(); }
+		} finally { await forget(botId); owner.close(); }
+	});
+});
+
+describe('calls for reactions', () => {
+	it('calls for another user\'s reaction set, with the message\'s current snapshot, but not for the bot\'s own', async () => {
+		const ownerId = unique('reactowner');
+		const owner = await signedIn(ownerId);
+		const carolId = unique('carol');
+		const carol = await signedIn(carolId);
+		const { peer: bot, botId, token } = await botOf(owner);
+		const url = `https://bot.example/reactions/${crypto.randomUUID()}`;
+		await registered(bot, botId, url, { triggers: ['reactions'] });
+		try {
+			const messageId = await post(owner, 'The deploy button does nothing in Safari.');
+			// The bot's own reaction matches no trigger but `records` (§4.9.2).
+			await react(bot, messageId, ['👀']);
+			bot.close();
+			await disconnected(botId);
+			// The message is edited before Carol reacts: the call carries it as it is now.
+			expect((await request(owner, 'edit', 'message', { message_id: messageId, body: { text: 'The deploy button does nothing in Safari 18.' } })).error).toBeUndefined();
+			await react(carol, messageId, ['👍', '🐛']);
+			await vi.waitFor(() => expect(callsTo(url)).toHaveLength(1));
+			const [call] = callsTo(url);
+			// Only the reaction set called the webhook: it alone bounds the call, and no message is in `matches` (§4.9.4).
+			expect(call.reactions).toEqual([{ log_id: expect.any(String), message_id: messageId, room_id: 'general', reactions: [{ from: expect.objectContaining({ user_id: carolId }), emojis: ['👍', '🐛'] }] }]);
+			const setLogId = call.reactions[0].log_id;
+			expect(call.first_log_id).toBe(setLogId);
+			expect(call.last_log_id).toBe(setLogId);
+			expect(call).not.toHaveProperty('matches');
+			expect(call.messages).toEqual([expect.objectContaining({ message_id: messageId, room_id: 'general', body: expect.objectContaining({ text: 'The deploy button does nothing in Safari 18.' }), prev_log_id: messageId, from: expect.objectContaining({ user_id: ownerId }) })]);
+			expect(BigInt(call.messages[0].log_id)).toBeLessThan(BigInt(setLogId));
+			expect(call.rooms).toEqual([expect.objectContaining({ room_id: 'general' })]);
+			expect(call.users.map((user: { user_id: string }) => user.user_id).sort()).toEqual([carolId, ownerId].sort());
+			// None of the bot's own sets came.
+			expect(JSON.stringify(callsTo(url))).not.toContain('👀');
+
+			// A removal is a new set too, and the next call says where this one ended.
+			await react(carol, messageId, []);
+			await vi.waitFor(() => expect(callsTo(url)).toHaveLength(2));
+			const removal = callsTo(url)[1];
+			expect(removal.since).toBe(setLogId);
+			expect(removal.reactions).toEqual([expect.objectContaining({ message_id: messageId, reactions: [{ from: expect.objectContaining({ user_id: carolId }), emojis: [] }] })]);
+
+			// A reaction set and a new message in one call: `matches` and the bounds name only what called it.
+			const back = await connect(null);
+			await back.next();
+			await request(back, 'auth', 'auth', { scheme: 'token', token });
+			try {
+				expect((await request(back, 'mentions', 'push_register', { kind: 'webhook', url, triggers: ['reactions', 'mentions'] })).error).toBeUndefined();
+			} finally { back.close(); }
+			const mention = await request(owner, 'mention', 'message', { room_id: 'general', body: { text: `@${botId} look`, mentions: [botId] } });
+			await vi.waitFor(() => expect(callsTo(url)).toHaveLength(3));
+			const mentioned = callsTo(url)[2];
+			expect(mentioned.matches).toEqual([{ message_id: mention.result.message_id, triggers: ['mentions', 'joined'] }]);
+			expect(mentioned).not.toHaveProperty('reactions');
+		} finally { await forget(botId); owner.close(); carol.close(); }
+	});
+
+	it('calls a thin webhook with only the room of the reaction set', async () => {
+		const owner = await signedIn(unique('thinowner'));
+		const reactor = await signedIn(unique('thinreactor'));
+		const { peer: bot, botId } = await botOf(owner);
+		const url = `https://bot.example/thin/${crypto.randomUUID()}`;
+		await registered(bot, botId, url, { triggers: ['reactions'], mode: 'thin' });
+		bot.close();
+		await disconnected(botId);
+		try {
+			const messageId = await post(owner, 'Thin');
+			await react(reactor, messageId, ['🎉']);
+			await vi.waitFor(() => expect(callsTo(url)).toHaveLength(1));
+			const [call] = callsTo(url);
+			expect(Object.keys(call).sort()).toEqual(['attempt', 'latest_log_id', 'rooms', 'server', 'token', 'token_expires', 'you']);
+			expect(call.rooms).toEqual([{ room_id: 'general', latest_log_id: expect.stringMatching(/^\d+$/) }]);
+			expect(BigInt(call.rooms[0].latest_log_id)).toBeGreaterThanOrEqual(BigInt(call.latest_log_id));
+			// The call's token reads the set back with history.
+			const reader = await connect(null);
+			try {
+				await reader.next();
+				expect((await request(reader, 'auth', 'auth', { scheme: 'token', token: call.token })).result.you.user_id).toBe(botId);
+				const page = (await request(reader, 'read', 'history', { room_id: 'general' })).result;
+				expect(page.reactions).toContainEqual(expect.objectContaining({ log_id: call.latest_log_id, message_id: messageId }));
+			} finally { reader.close(); }
+		} finally { await forget(botId); owner.close(); reactor.close(); }
+	});
+
+	it('with an emojis filter, calls only for a change that adds or removes one of them, compared without U+FE0F', async () => {
+		const owner = await signedIn(unique('bugowner'));
+		const reactor = await signedIn(unique('bugreactor'));
+		const { peer: bot, botId } = await botOf(owner);
+		const url = `https://bot.example/bugs/${crypto.randomUUID()}`;
+		await registered(bot, botId, url, { triggers: ['reactions'], ext: { push_filters: { reactions: { emojis: ['🐛', '❤'] } } } });
+		bot.close();
+		await disconnected(botId);
+		/** The emojis of each set the calls since `from` carried, in order. */
+		const sets = (from: number) => callsTo(url).slice(from).flatMap((call) => call.reactions.map((set: { reactions: Array<{ emojis: string[] }> }) => set.reactions[0].emojis));
+		try {
+			const messageId = await post(owner, 'Crash on save');
+			// 👍 alone is no change of 🐛 or ❤: no call.
+			await react(reactor, messageId, ['👍']);
+			// Adds 🐛: a call, whose set holds it, so the bot reads it as added (recipes/bot.md).
+			await react(reactor, messageId, ['👍', '🐛']);
+			await vi.waitFor(() => expect(sets(0)).toEqual([['👍', '🐛']]));
+			// Removes 👍 only, then adds 👀: no call. Removes 🐛: a call, whose set lacks it.
+			await react(reactor, messageId, ['🐛']);
+			await react(reactor, messageId, ['🐛', '👀']);
+			await react(reactor, messageId, ['👀']);
+			await vi.waitFor(() => expect(sets(0)).toEqual([['👍', '🐛'], ['👀']]));
+			// ❤ with U+FE0F is the filter's ❤; the same heart without it again is no change.
+			await react(reactor, messageId, ['👀', '❤\u{FE0F}']);
+			await vi.waitFor(() => expect(sets(0)).toHaveLength(3));
+			await react(reactor, messageId, ['👀', '❤']);
+			await react(reactor, messageId, ['❤']);
+			await react(reactor, messageId, []);
+			await vi.waitFor(() => expect(sets(0)).toHaveLength(4));
+			expect(sets(0)).toEqual([['👍', '🐛'], ['👀'], ['👀', '❤️'], []]);
+			// Each call's message is the reacted one, carried once.
+			for (const call of callsTo(url)) expect(call.messages).toEqual([expect.objectContaining({ message_id: messageId })]);
+		} finally { await forget(botId); owner.close(); reactor.close(); }
+	});
+
+	it('calls for public rooms the bot has not joined only with all_public_rooms, and never for a private room it is not in', async () => {
+		const owner = await signedIn(unique('publicowner'));
+		const reactorId = unique('publicreactor');
+		const reactor = await signedIn(reactorId);
+		const { peer: joinedBot, botId: joinedId } = await botOf(owner);
+		const other = await signedIn(unique('publicowner2'));
+		const { peer: publicBot, botId: publicId } = await botOf(other);
+		const joinedUrl = `https://bot.example/joined/${crypto.randomUUID()}`;
+		const publicUrl = `https://bot.example/public/${crypto.randomUUID()}`;
+		await registered(joinedBot, joinedId, joinedUrl, { triggers: ['reactions'] });
+		await registered(publicBot, publicId, publicUrl, { triggers: ['reactions'], ext: { push_filters: { reactions: { all_public_rooms: true } } } });
+		// Both bots leave `general`.
+		for (const bot of [joinedBot, publicBot]) expect((await request(bot, 'leave', 'room_leave', { room_id: 'general' })).error).toBeUndefined();
+		joinedBot.close();
+		publicBot.close();
+		await disconnected(joinedId);
+		await disconnected(publicId);
+		try {
+			// Their own leaves called them: those calls are not about reactions.
+			await vi.waitFor(() => expect(callsTo(joinedUrl)).toHaveLength(1));
+			await vi.waitFor(() => expect(callsTo(publicUrl)).toHaveLength(1));
+			const messageId = await post(owner, 'Public news');
+			const thread = (await request(owner, 'thread', 'room_set', { parent_room_id: 'general', title: 'Public thread' })).result.room_id as string;
+			const threadMessage = await post(owner, 'In a thread', thread);
+			const privateRoom = (await request(owner, 'private', 'room_set', { private: true })).result.room_id as string;
+			expect((await request(owner, 'add-reactor', 'room_join', { room_id: privateRoom, user_id: reactorId })).error).toBeUndefined();
+			const privateMessage = await post(owner, 'Private', privateRoom);
+			await react(reactor, messageId, ['🔥']);
+			await react(reactor, threadMessage, ['🧵']);
+			await react(reactor, privateMessage, ['🔒']);
+			// The bot with all_public_rooms hears of the public room and its thread, not of the private room.
+			await vi.waitFor(() => expect(callsTo(publicUrl).flatMap((call) => call.reactions ?? []).map((set: { message_id: string }) => set.message_id)).toEqual([messageId, threadMessage]));
+			// The other hears of none: its next call, for the owner adding it to the private room, carries no reaction set.
+			expect((await request(owner, 'add-bot', 'room_join', { room_id: privateRoom, user_id: joinedId })).error).toBeUndefined();
+			await vi.waitFor(() => expect(callsTo(joinedUrl)).toHaveLength(2));
+			expect(callsTo(joinedUrl).flatMap((call) => call.reactions ?? [])).toEqual([]);
+			// Now a member, it hears of the private room's sets.
+			await react(reactor, privateMessage, ['🔒', '✅']);
+			await vi.waitFor(() => expect(callsTo(joinedUrl).flatMap((call) => call.reactions ?? []).map((set: { room_id: string }) => set.room_id)).toEqual([privateRoom]));
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(callsTo(publicUrl).flatMap((call) => call.reactions ?? []).map((set: { room_id: string }) => set.room_id)).not.toContain(privateRoom);
+		} finally {
+			await forget(joinedId);
+			await forget(publicId);
+			owner.close(); other.close(); reactor.close();
+		}
+	});
+});
+
+describe('schema', () => {
+	it('adds webhooks.filters to a table made before it, keeping its registrations', async () => {
+		const object = env.DEMO.getByName(`schema-webhook-filters-${crypto.randomUUID()}`);
+		const now = Date.now();
+		await runInDurableObject(object, (instance, state) => {
+			const { store } = instance as unknown as Runtime;
+			store.accounts.register({
+				userId: 'bot_filters', name: 'Filters', userHandle: 'handle-bot_filters', now, ipKey: 'ip-bot_filters',
+				credential: { credentialId: 'cred-bot_filters', userId: 'bot_filters', publicKey: 'AAAA', counter: 0 },
+			});
+			store.webhooks!.register({ userId: 'bot_filters', url: 'https://bot.example/old', server: 'wss://demo.test/ws', triggers: 1, mode: 'full', endpointId: 'wh_old', now });
+			// Last: code before the column made the table without it.
+			state.storage.sql.exec('ALTER TABLE webhooks DROP COLUMN filters');
+		});
+		await evictDurableObject(object);
+		await runInDurableObject(object, (instance, state) => {
+			const { store } = instance as unknown as Runtime;
+			const columns = () => state.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('webhooks')").toArray().map((row) => row.name);
+			expect(columns()).not.toContain('filters');
+			// The first read adds it, and reads the registration as before, with no filters.
+			expect(store.webhooks!.all()).toEqual([expect.objectContaining({ userId: 'bot_filters', url: 'https://bot.example/old', endpointId: 'wh_old' })]);
+			expect(store.webhooks!.all()[0]).not.toHaveProperty('filters');
+			expect(columns()).toContain('filters');
+			const { hook } = store.webhooks!.register({
+				userId: 'bot_filters', url: 'https://bot.example/old', server: 'wss://demo.test/ws', triggers: 64, mode: 'full', endpointId: 'wh_new', filters: { reactions: { emojis: ['🐛'] } }, now,
+			});
+			expect(hook).toMatchObject({ endpointId: 'wh_old', triggers: 64, filters: { reactions: { emojis: ['🐛'] } } });
+		});
+	});
+});
