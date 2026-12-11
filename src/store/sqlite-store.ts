@@ -99,11 +99,13 @@ export class SqliteStore {
   private readonly transactionSync?: <T>(closure: () => T) => T;
   private initialized = false;
   /**
-   * The newest kept `user_id` change's log position (META_RENAMED_NEWEST), 0
+   * The newest kept `user_id` change's log position (META_RENAMED_NEWEST), -1
    * when none is kept: never older than the newest kept, so where it is
    * older than a client's position, nothing is read for the changes.
    */
-  private renamedNewest = 0;
+  private renamedNewest = -1;
+  /** Whether the last dueRetiredUserIds freed a full batch of `user_id` changes, so more may be due. */
+  private renamedSweepFull = false;
   /** Threads a listing names, the most recently active (listRooms, budget.ts listedThreads): older ones are read by their room_id, and exported (allRooms). */
   private get listedThreadCount(): number {
     return listedThreads(this.config.maxThreads);
@@ -382,7 +384,9 @@ export class SqliteStore {
       const unsafeMarker = (markers.get(META_ACCOUNTING_UNSAFE) ?? "").trim().toLowerCase();
       this.accountingMarker.load(unsafeMarker || "0");
       this.guardMarker.load(markers.get(META_ACCOUNTING_GUARD) ?? "");
-      this.renamedNewest = Number(markers.get(META_RENAMED_NEWEST) ?? 0) || 0;
+      // Absent, none is kept; unreadable, every one is read, as if one were newer than any position.
+      const newest = markers.get(META_RENAMED_NEWEST);
+      this.renamedNewest = newest === undefined ? -1 : Number.isSafeInteger(Number(newest)) ? Number(newest) : Number.MAX_SAFE_INTEGER;
       this.guard = parseGuard(this.guardMarker.persisted!);
       if (unsafeMarker === "1" || unsafeMarker === "true") {
         // The permanent overrun stop of earlier versions: overruns no longer
@@ -2004,9 +2008,14 @@ export class SqliteStore {
     return this.reserved("renamedSince", { reads: 16 + limit * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => this.renamedRows(after, limit));
   }
 
+  /** AccountStore.moreChangesDue: the last dueRetiredUserIds freed a full batch of `user_id` changes, and more may be due. */
+  moreChangesDue(): boolean {
+    return this.renamedSweepFull;
+  }
+
   /** Whether a `user_id` change at or after log position `after` may be kept (renamedNewest): none read otherwise. */
   private renamedKept(after: number): boolean {
-    return this.renamedNewest > 0 && this.renamedNewest >= after;
+    return this.renamedNewest >= 0 && this.renamedNewest >= after;
   }
 
   /** renamedSince within a reservation the caller holds. */
@@ -3157,9 +3166,10 @@ export class SqliteStore {
     this.ensureReady();
     const end = META_PURGED_PREFIX.slice(0, -1) + ";";
     // The `user_id` changes kept, freed with them: read only while any is (renamedNewest).
-    const kept = this.renamedNewest > 0;
+    const kept = this.renamedNewest >= 0;
     const changes = kept ? 2 * RETIRED_SWEEP_BATCH : 0;
     let cleared = false;
+    let full = false;
     const due = this.reserved("dueRetiredUserIds", { reads: 16 + 4 * this.config.registeredAccounts + changes, writes: 8 + 4 * RETIRED_SWEEP_BATCH + changes + (kept ? 1 : 0) }, true, now, () => this.transaction(() => {
       const state = this.logState();
       const legacy = this.rawRows<{ key: string }>(
@@ -3170,7 +3180,7 @@ export class SqliteStore {
       const floor = this.publishedFloor();
       const below = floor > state.last_log_id ? Number.MAX_SAFE_INTEGER : floor - RETIRED_MARKER_MARGIN;
       // `user_id` changes the floor has passed: a client resuming from before one rebuilds (renamedSince).
-      const passed = kept ? this.rawRows<{ key: string }>("SELECT key FROM _meta WHERE key >= ? AND key < ? LIMIT ?",
+      const passed = kept ? this.rawRows<{ key: string }>("SELECT key FROM _meta WHERE key >= ? AND key < ? ORDER BY key LIMIT ?",
         renamedAtKey(0, ""), renamedAtKey(Math.max(0, below), ""), RETIRED_SWEEP_BATCH).map((row) => row.key) : [];
       if (passed.length) this.rawExec("DELETE FROM _meta WHERE key IN (SELECT value FROM json_each(?))", JSON.stringify(passed));
       // Every one freed (the newest among those passed, all in one batch): none is kept.
@@ -3180,7 +3190,8 @@ export class SqliteStore {
       }
       // More left than one batch: an id is freed only below the changes still kept, or one issued again would be
       // told as the account a change before it went to. The rest go on later runs.
-      const last = passed.length === RETIRED_SWEEP_BATCH ? passed[passed.length - 1] : undefined;
+      full = passed.length === RETIRED_SWEEP_BATCH;
+      const last = full ? passed[passed.length - 1] : undefined;
       const free = last === undefined ? below : Number(last.slice(META_RENAMED_AT_PREFIX.length, META_RENAMED_AT_PREFIX.length + 16));
       return this.rawRows<{ key: string }>(
         "SELECT key FROM _meta WHERE key >= ? AND key < ? AND CAST(value AS INTEGER) > 1 AND CAST(value AS INTEGER) < ? ORDER BY CAST(value AS INTEGER) LIMIT ?",
@@ -3188,7 +3199,8 @@ export class SqliteStore {
       ).map((row) => row.key.slice(META_PURGED_PREFIX.length));
     }), false);
     // Once committed: a change made meanwhile (none can be, in one synchronous call) would have raised it.
-    if (cleared) this.renamedNewest = 0;
+    if (cleared) this.renamedNewest = -1;
+    this.renamedSweepFull = full;
     return due;
   }
 

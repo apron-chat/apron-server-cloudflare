@@ -179,7 +179,10 @@ it('frees a retired user id only once the user_id changes before its marker are 
 		post('second');
 		store.lifecycle.runCleanup(clock.now);
 		expect(store.accounts.dueRetiredIds(clock.now)).toEqual([]);
+		// A full batch of changes: more are due, for the next run rather than tomorrow's.
+		expect(store.accounts.moreChangesDue()).toBe(true);
 		expect(store.accounts.dueRetiredIds(clock.now)).toEqual(['stale']);
+		expect(store.accounts.moreChangesDue()).toBe(false);
 		expect(sql.exec("SELECT count(*) AS n FROM _meta WHERE key LIKE 'renamed_at:%'").one().n).toBe(0);
 	});
 });

@@ -37,6 +37,7 @@ export function sqliteAccounts(sqlite: SqliteStore): Accounts {
     pruneIdle: (now, connected) => sqlite.pruneIdleIdentities(now, connected),
     idlePruned: (now) => sqlite.idlePruned(now),
     dueRetiredIds: (now) => sqlite.dueRetiredUserIds(now),
+    moreChangesDue: () => sqlite.moreChangesDue(),
     freeRetiredIds: (userIds, now) => sqlite.freeRetiredUserIds(userIds, now),
     setRole: (input) => sqlite.setRole(input),
     withRole: (role, limit, now) => sqlite.usersWithRole(role, limit, now),

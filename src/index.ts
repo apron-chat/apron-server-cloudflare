@@ -11894,7 +11894,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 				await this.tokens.forget([...due, ...due.filter((userId) => !isBotId(userId)).map((userId) => BOT_ID_PREFIX + userId)], "maintenance");
 				this.store.accounts.freeRetiredIds(due, now);
 			}
-			if (due.length >= RETIRED_SWEEP_BATCH) {
+			// A full batch of either: more are due, freed in the next run rather than tomorrow's.
+			if (due.length >= RETIRED_SWEEP_BATCH || this.store.accounts.moreChangesDue()) {
 				done = false;
 				this.idlePruneAt = now;
 				this.maintenanceSoon(now);

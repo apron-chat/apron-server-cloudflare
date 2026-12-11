@@ -171,6 +171,8 @@ export interface Accounts {
    * account can sign in to a new one under the id.
    */
   dueRetiredIds(now?: number): string[];
+  /** Whether the last dueRetiredIds freed as many `user_id` changes as one call does: more may be due, and ids held back behind them. */
+  moreChangesDue(): boolean;
   /** Frees retired `user_id`s (dueRetiredUserIds), their tokens revoked: they may be issued again. */
   freeRetiredIds(userIds: readonly string[], now?: number): void;
   /**
