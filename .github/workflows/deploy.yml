@@ -29,7 +29,7 @@ jobs:
       - run: npm ci
       # Checks generated-policy freshness too.
       - run: npm run typecheck
-      - run: node --test scripts/budget.test.mjs scripts/fs-blob-store.test.mjs
+      - run: npm run test:scripts
       # @apron/archive as consumers install it: compiled, and loadable by plain Node.
       - run: npm run build -w @apron/archive
       - run: node --input-type=module -e "const lib = await import('./packages/archive/dist/index.js'); if (typeof lib.readArchive !== 'function') throw new Error('readArchive missing from the build')"
