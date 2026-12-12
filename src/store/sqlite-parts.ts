@@ -28,6 +28,8 @@ export function sqliteAccounts(sqlite: SqliteStore): Accounts {
     tokenMoveDone: (move) => sqlite.tokenMoveDone(move),
     idTaken: (userId) => sqlite.userIdTaken(userId),
     register: (input) => sqlite.registerIdentity(input),
+    admitWaiting: (userId, now) => sqlite.admitWaiting(userId, now),
+    isWaiting: (userId, now) => sqlite.isWaiting(userId, now),
     createInvited: (input) => sqlite.createInvitedIdentity(input),
     ensureAdmin: (input) => sqlite.ensureAdminUser(input),
     rename: (input) => sqlite.renameIdentity(input),
@@ -85,6 +87,9 @@ export function sqliteRooms(sqlite: SqliteStore): Rooms {
     topLevelIds: (now) => sqlite.topLevelRoomIds(now),
     changeMembership: (input) => sqlite.changeMembership(input),
     chargeGuestMembership: (input) => sqlite.chargeGuestMembership(input),
+    ensureLobby: (roomId, now) => sqlite.ensureLobbyRoom(roomId, now),
+    lobbyRefusal: (roomId, now) => sqlite.lobbyRoomRefusal(roomId, now),
+    logGuestMembership: (input) => sqlite.logGuestMembership(input),
     removeEmptyThread: (roomId, now) => sqlite.removeEmptyThread(roomId, now),
     memberCount: (roomId, now) => sqlite.roomMemberCount(roomId, now),
     dormantMembers: (roomId, limit, now) => sqlite.dormantMembers(roomId, limit, now),
@@ -99,6 +104,7 @@ export function sqliteMessages(sqlite: SqliteStore): Messages {
     author: (messageId, now) => sqlite.messageAuthor(messageId, now),
     needsOlderReference: (query) => sqlite.needsOlderReference(query),
     unknownMessage: (messageId) => sqlite.unknownMessage(messageId),
+    visibleAuthor: (messageId, viewerId, now) => sqlite.visibleMessageAuthor(messageId, viewerId, now),
     historyAcrossTiers: (query) => sqlite.historyLog.historyAcrossTiers(query),
   };
 }
@@ -138,6 +144,7 @@ export function sqliteAdmission(sqlite: SqliteStore): Admission {
     reserveAuthAttempt: (input) => sqlite.admission.reserveAuthAttempt(input),
     chargeEmailSend: (input) => sqlite.admission.chargeEmailSend(input),
     reserveGuestNumbers: (count, now) => sqlite.admission.reserveGuestNumbers(count, now),
+    checkGuestName: (input) => sqlite.checkGuestName(input),
     reserveFrames: (input) => sqlite.admission.reserveFrames(input),
     reserveConnection: (input) => sqlite.admission.reserveConnection(input),
     checkConnectionBudget: (now) => sqlite.checkConnectionBudget(now),
@@ -188,6 +195,7 @@ export function sqliteOps(sqlite: SqliteStore): Ops {
 export function sqliteLifecycle(sqlite: SqliteStore): Lifecycle {
   return {
     initialize: () => sqlite.initialize(),
+    setAccess: (access) => sqlite.setAccess(access),
     requiresReset: () => sqlite.requiresReset(),
     resetStorage: () => sqlite.resetStorage(),
     scheduleAlarm: (socketDeadline, now) => sqlite.scheduleAlarm(socketDeadline, now),

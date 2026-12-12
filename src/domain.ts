@@ -1,6 +1,6 @@
 /** The durable/runtime boundary shared by the WebSocket server and SQLite store, and the chat's domain rules both apply: rooms, roles, names, caps and mutes. */
 
-import { CALIBRATED_THREAD_LIMIT, MAX_CREATED_ROOMS, MAX_LISTED_USER_ROOMS, MAX_PRIVATE_MEMBERSHIPS_PER_USER, MAX_USER_ROOMS, SEEN_WRITE_GRANULARITY_MS } from "./budget";
+import { CALIBRATED_THREAD_LIMIT, MAX_CREATED_ROOMS, MAX_LISTED_USER_ROOMS, MAX_LOBBY_ROOMS, MAX_PRIVATE_MEMBERSHIPS_PER_USER, MAX_TOP_LEVEL_ROOMS, MAX_USER_ROOMS, SEEN_WRITE_GRANULARITY_MS } from "./budget";
 
 export interface Identity {
 	user_id: string;
@@ -93,6 +93,12 @@ export interface StoredIdentity {
 	 * when none is recorded. A sign-in carries it onto the connection.
 	 */
 	seen?: number;
+	/**
+	 * The account waits in the lobby (identity tier `waiting`, `ACCESS=lobby`):
+	 * made by self sign-up there, it sees only the lobby until welcomed.
+	 * Kept whatever the mode; only `lobby` restricts it.
+	 */
+	waiting?: boolean;
 }
 
 /**
@@ -166,7 +172,29 @@ export const BOT_NAME_RULE = "Bot names must contain the substring \"bot\"";
 export const ROOM_CREATOR_ROLES: readonly string[] = ["admin", "mod"];
 export { MAX_CREATED_ROOMS };
 // MAX_USER_ROOMS and MAX_LISTED_USER_ROOMS size a room listing too (budget.ts, roomListingWorstBytes).
-export { MAX_LISTED_USER_ROOMS, MAX_USER_ROOMS };
+export { MAX_LISTED_USER_ROOMS, MAX_LOBBY_ROOMS, MAX_TOP_LEVEL_ROOMS, MAX_USER_ROOMS };
+/**
+ * An identity's tier while it waits in the lobby (`ACCESS=lobby`): an
+ * account its owner made themselves, which sees only the lobby until an
+ * admin or mod welcomes it in (admitWaiting). It acts as `registered`
+ * wherever no lobby restricts it. An additive value: no schema version.
+ */
+export const WAITING_TIER = "waiting";
+/**
+ * The role every guest shows (§3.3.4), so a guest that takes a member's
+ * name does not pass for the member.
+ */
+export const GUEST_ROLE = "guest";
+/**
+ * Roles the server computes for display (a guest's `guest`, and in lobby
+ * mode a waiting account's `waiting`, a welcomed guest's `welcomed`): never
+ * stored or given with `/role`, so they select no limits.
+ */
+export const COMPUTED_ROLES: readonly string[] = [GUEST_ROLE, "waiting", "welcomed"];
+/** The lobby room's title, as made (ensureLobbyRoom); admins and mods may change it. */
+export const LOBBY_TITLE = "Public Lobby";
+/** The refusal of a room creation or save by a guest or waiting account in the lobby. */
+export const LOBBY_ROOMS_DENIED = "Only members can start or change rooms and threads here. An admin or mod can welcome you in";
 /** Most roles one user holds, so the column stays small. */
 export const MAX_ROLES_PER_USER = 8;
 /** A role name: lowercase letters, digits, `_` or `-`, starting with a letter. */

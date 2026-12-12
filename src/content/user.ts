@@ -37,6 +37,33 @@ export function userExtFits(ext: Record<string, unknown> | undefined): boolean {
 }
 
 /**
+ * Characters a display name drops rather than refuses (Unicode general
+ * categories Cc, Cf, Co, Cs, Cn): controls, format characters such as
+ * bidirectional overrides and zero-width joiners (which also breaks emoji
+ * ZWJ sequences into their parts, as the Go server does), private use,
+ * lone surrogates, and unassigned code points, which the PRECIS Nickname
+ * profile disallows.
+ */
+const INVISIBLE_IN_NAMES = /[\p{Cc}\p{Cf}\p{Co}\p{Cs}\p{Cn}]/gu;
+
+/**
+ * A display name as this server keeps it (protocol §3.3: the server may
+ * alter names, and `you.name` is the answer), close to the Go server's
+ * prepareName: the characters INVISIBLE_IN_NAMES lists dropped, then the
+ * PRECIS Nickname profile (RFC 8266): every space separator mapped to
+ * U+0020, NFKC compatibility normalization, runs of spaces folded to one,
+ * and leading and trailing spaces trimmed. An unassigned code point is
+ * dropped with the rest, where Go's PRECIS refuses the whole name, so a
+ * name never empties for one character this runtime's Unicode does not
+ * know. `""` means no name: each path treats it as it treats a name left
+ * out or removed. The length limits apply to the result. Names stored
+ * before are kept as they are.
+ */
+export function cleanName(name: string): string {
+	return name.replace(INVISIBLE_IN_NAMES, "").replace(/\p{Zs}/gu, " ").normalize("NFKC").replace(/\p{Zs}/gu, " ").replace(/ {2,}/g, " ").trim();
+}
+
+/**
  * A recorded user (§3.3): `user_id`, and `name` when it has a non-empty
  * one; with `remote`, a remote user's or a link's `ext.remote`
  * (extension `ext:remote`: the server sets it on every user object of
