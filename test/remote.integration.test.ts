@@ -501,6 +501,26 @@ it('/remote unshare in a shared room takes the links out of it and its threads',
 	} finally { admin.close(); link.close(); }
 });
 
+it('moves no thread into or out of a room shared with another server', async () => {
+	const server = 'ws://127.0.0.1:8098/ws';
+	const { peer: admin } = await freshAdmin();
+	const shared = (await request(admin, unique('room'), 'room_set', { title: unique('Shared') })).result.room_id as string;
+	const plain = (await request(admin, unique('plain'), 'room_set', { title: unique('Plain') })).result.room_id as string;
+	const out = (await request(admin, unique('thread'), 'room_set', { parent_room_id: shared, title: 'Out' })).result.room_id as string;
+	const into = (await request(admin, unique('thread2'), 'room_set', { parent_room_id: plain, title: 'In' })).result.room_id as string;
+	const invited = await command(admin, unique('invite'), `/remote invite ${server}`, shared);
+	const token = invited.notice!.params.body.text.match(/&token=(apron_invite_[A-Za-z0-9_-]{43})/)![1];
+	const { peer: link } = await signIn(token);
+	try {
+		const refusal = { code: DENIED, message: 'Threads cannot be moved into or out of a room shared with another server' };
+		expect((await request(admin, unique('out'), 'room_set', { room_id: out, parent_room_id: plain })).error).toMatchObject(refusal);
+		expect((await request(admin, unique('in'), 'room_set', { room_id: into, parent_room_id: shared })).error).toMatchObject(refusal);
+		// Unshared, it moves.
+		await command(admin, unique('unshare'), '/remote unshare', shared);
+		expect((await request(admin, unique('moved'), 'room_set', { room_id: into, parent_room_id: shared })).result).toEqual({ room_id: into });
+	} finally { admin.close(); link.close(); }
+});
+
 it('makes and saves a thread of a shared room as a remote user, and joins the link to it', async () => {
 	const server = 'ws://127.0.0.1:8096/ws';
 	const { peer: admin } = await freshAdmin();

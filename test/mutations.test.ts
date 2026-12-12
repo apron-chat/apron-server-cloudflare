@@ -359,8 +359,10 @@ it("creates only thread rooms and merges into their client fields on save", asyn
 
 		// Any participant may save a thread's metadata. A save merges (§4.2.4):
 		// omitted fields keep their values, `ext` merges (§4.13), and
-		// parent_room_id and private are fixed.
-		const saved = store.messages.mutate(op(clock, "alice", "save", "room_set", { room_id: roomId, parent_room_id: "elsewhere", private: true }));
+		// private is fixed. The thread's own parent_room_id is an ordinary
+		// save; another moves it, which only a moderator may (thread moves, below).
+		expect(errorCode(() => store.messages.mutate(op(clock, "alice", "move", "room_set", { room_id: roomId, parent_room_id: "elsewhere" })))).toBe("denied");
+		const saved = store.messages.mutate(op(clock, "alice", "save", "room_set", { room_id: roomId, parent_room_id: "general", private: true }));
 		expect(saved.result).toEqual({ room_id: roomId });
 		expect(saved.created).toBe(false);
 		expect(saved.room).toMatchObject({ room_id: roomId, parent_room_id: "general", title: "Deploy", description: "Deploy chatter: *incidents* too" });
@@ -999,6 +1001,86 @@ it("lets every moderator role, the built-in admin included, move anyone's messag
 			store.messages.mutate(op(clock, mover, `${mover}-guest-out`, "message", resubmit(moved as unknown as Record<string, unknown>, "general")));
 		}
 	}, { ...ROOMY, uploads: { ...UPLOAD_POLICY!, mediaOrigin: "https://media.test" } });
+});
+
+it("moves a thread to another top-level room for those who may move others' messages: one room record in the thread's and both parents' logs", async () => {
+	await withStore("thread-moves", (store, clock, state) => {
+		for (const userId of ["ada", "tia", "reg"]) store.accounts.createInvited({ userId, name: userId, now: clock.value, ipKey: "ip-test" });
+		store.accounts.setRole({ userId: "ada", role: "admin", on: true, now: clock.value });
+		store.accounts.setRole({ userId: "tia", role: "threader", on: true, now: clock.value });
+		const save = (userId: string, requestId: string, params: Record<string, unknown>) => store.messages.mutate(op(clock, userId, requestId, "room_set", params));
+		const ops = String(save("ada", "ops", { title: "Ops" }).result.room_id);
+		const other = String(save("ada", "other", { title: "Other" }).result.room_id);
+		const secret = String(save("reg", "secret", { private: true, title: "Secret" }).result.room_id);
+		const threadId = thread(store, clock, "deploy", { title: "Deploy" });
+		post(store, clock, "alice", "in-thread", { room_id: threadId, body: { text: "kept" } });
+		const nested = String(save("alice", "nested", { parent_room_id: ops, title: "Under ops" }).result.room_id);
+		const roomRows = (logId: string) => state.storage.sql.exec<{ room_id: string; record_json: string }>(
+			"SELECT room_id, record_json FROM records WHERE log_id = ? AND kind = 'room' ORDER BY room_id", Number(logId)).toArray();
+
+		// Refusals: who may move (not a guest, nor a registered user without a role), and where to.
+		for (const userId of ["alice", "reg"]) expect(errorCode(() => save(userId, `${userId}-move`, { room_id: threadId, parent_room_id: ops }))).toBe("denied");
+		// A private room is unknown to whoever is not in it, as one that does not exist; to a member, no thread moves into it.
+		expect(errorCode(() => save("tia", "into-private", { room_id: threadId, parent_room_id: secret }))).toBe("invalid_params");
+		store.accounts.setRole({ userId: "reg", role: "threader", on: true, now: clock.value });
+		expect(errorCode(() => save("reg", "into-private-member", { room_id: threadId, parent_room_id: secret }))).toBe("denied");
+		expect(errorCode(() => save("tia", "into-thread", { room_id: threadId, parent_room_id: nested }))).toBe("denied");
+		expect(errorCode(() => save("tia", "into-itself", { room_id: threadId, parent_room_id: threadId }))).toBe("invalid_params");
+		expect(errorCode(() => save("tia", "unknown", { room_id: threadId, parent_room_id: "404" }))).toBe("invalid_params");
+		expect(errorCode(() => save("tia", "not-a-string", { room_id: threadId, parent_room_id: 7 }))).toBe("invalid_params");
+		// A save never clears a parent or adds one: a thread stays a thread, a top-level room stays one.
+		for (const cleared of [null, ""]) expect(errorCode(() => save("tia", `clear-${String(cleared)}`, { room_id: threadId, parent_room_id: cleared }))).toBe("invalid_params");
+		expect(errorCode(() => save("ada", "room-under", { room_id: other, parent_room_id: ops }))).toBe("invalid_params");
+		expect(errorCode(() => save("reg", "private-under", { room_id: secret, parent_room_id: ops }))).toBe("invalid_params");
+		expect(store.rooms.get(threadId)?.parent_room_id).toBe("general");
+		// Its own parent is an ordinary save, by anyone.
+		const same = save("alice", "same", { room_id: threadId, parent_room_id: "general", description: "Rollout" });
+		expect(same.movedFrom).toBeUndefined();
+		expect(roomRows(same.room!.log_id).map((row) => row.room_id)).toEqual([threadId]);
+
+		// A threader moves it: one room record, with the new parent, in the thread's log and both parents'.
+		const generalBefore = Number(store.rooms.get("general")!.latest_log_id);
+		const moved = save("tia", "move", { room_id: threadId, parent_room_id: ops, title: "Deploys" });
+		expect(moved.result).toEqual({ room_id: threadId });
+		expect(moved.movedFrom).toBe("general");
+		expect(moved.room).toMatchObject({ room_id: threadId, parent_room_id: ops, title: "Deploys", description: "Rollout" });
+		expect(store.rooms.get(threadId)).toMatchObject({ parent_room_id: ops, log_id: moved.room!.log_id });
+		const rows = roomRows(moved.room!.log_id);
+		expect(rows.map((row) => row.room_id).sort()).toEqual([threadId, "general", ops].sort());
+		expect(new Set(rows.map((row) => row.record_json)).size).toBe(1);
+		expect(JSON.parse(rows[0].record_json)).toMatchObject({ room_id: threadId, parent_room_id: ops, log_id: moved.room!.log_id });
+		// Both parents' heads moved to it; the thread keeps its messages, members and id.
+		expect(Number(store.rooms.get("general")!.latest_log_id)).toBeGreaterThan(generalBefore);
+		expect(store.rooms.get("general")!.latest_log_id).toBe(moved.room!.log_id);
+		expect(store.rooms.get(ops)!.latest_log_id).toBe(moved.room!.log_id);
+		expect(store.rooms.list().filter((room) => room.parent_room_id === ops).map((room) => room.room_id).sort()).toEqual([threadId, nested].sort());
+
+		// Catching up on either parent brings the move, as its record, without the parent's delivery fields.
+		const page = (roomId: string) => sqliteOf(store).historyLog.historyPage({ roomId, after: "0", limit: 100, now: clock.value });
+		for (const parent of ["general", ops]) {
+			const record = page(parent).rooms?.find((room) => room.room_id === threadId);
+			expect(record).toMatchObject({ room_id: threadId, log_id: moved.room!.log_id, parent_room_id: ops, title: "Deploys" });
+			expect(record).not.toHaveProperty("latest_log_id");
+		}
+		expect(page(threadId).rooms?.at(-1)).toMatchObject({ log_id: moved.room!.log_id, parent_room_id: ops, latest_log_id: store.rooms.get(threadId)!.latest_log_id });
+		// The joined rooms' log together holds it once.
+		const joined = sqliteOf(store).historyLog.historyPage({ roomIds: ["general", ops, threadId], after: "0", limit: 100, now: clock.value });
+		expect(joined.rooms?.filter((room) => room.log_id === moved.room!.log_id)).toHaveLength(1);
+		// Moving it back takes the same right.
+		expect(errorCode(() => save("alice", "back", { room_id: threadId, parent_room_id: "general" }))).toBe("denied");
+		const back = save("ada", "back-admin", { room_id: threadId, parent_room_id: "general" });
+		expect(back.movedFrom).toBe(ops);
+		expect(roomRows(back.room!.log_id).map((row) => row.room_id).sort()).toEqual([threadId, "general", ops].sort());
+
+		// Emptied and removed, the thread leaves its parents' history too: no room record of it comes back from there.
+		expect(store.rooms.removeEmptyThread(threadId, clock.value)).toBe(true);
+		for (const parent of ["general", ops]) expect(page(parent).rooms?.some((room) => room.room_id === threadId) ?? false).toBe(false);
+		expect(sqliteOf(store).historyLog.historyPage({ roomIds: ["general", ops], after: "0", limit: 100, now: clock.value }).rooms?.some((room) => room.room_id === threadId) ?? false).toBe(false);
+		// Without the role, no moves.
+		store.accounts.setRole({ userId: "tia", role: "threader", on: false, now: clock.value });
+		expect(errorCode(() => save("tia", "after", { room_id: nested, parent_room_id: "general" }))).toBe("denied");
+		expect(store.ops.accountingStatus().unsafe).toBe(false);
+	}, { ...ROOMY, maxPrivateRooms: 10 });
 });
 
 it("lets an admin or a mod create and edit top-level rooms, which hold threads and count against the thread ceiling", async () => {

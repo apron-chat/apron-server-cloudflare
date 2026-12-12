@@ -58,6 +58,19 @@ describe("exportArchive", () => {
 		}
 	});
 
+	it("writes a thread's move in the thread's own records only, and none of a thread no longer listed", async () => {
+		const move = (stored: string): ChatRecord => ({ room_id: stored, log_id: 30, commit_ms: 30, kind: "room", record_json: JSON.stringify({ room_id: "20", log_id: "30", parent_room_id: "later", title: "Thread" }) });
+		const created: ChatRecord = { room_id: "20", log_id: 20, commit_ms: 20, kind: "room", record_json: JSON.stringify({ room_id: "20", log_id: "20", parent_room_id: "general", title: "Thread" }) };
+		const listed: ArchivedRoom[] = [{ listing: { room_id: "general" }, joined: false }, { listing: { room_id: "later" }, joined: false }, { listing: { room_id: "20", parent_room_id: "later" }, joined: false }];
+		// The source serves the move in the thread's history and in both parents', as a server does.
+		const source = memorySource(listed, [message(10, "general", "ada"), created, move("general"), move("later"), move("20")], users);
+		const all = readArchive((await exported(source)).text);
+		expect(all.records.filter((record) => record.kind === "room").map((record) => `${record.log_id}@${record.room_id}`)).toEqual(["20@20", "30@20"]);
+		// A thread deleted since (its listing gone) leaves no record behind in its parents.
+		const gone = readArchive((await exported(memorySource(listed.slice(0, 2), [message(10, "general", "ada"), move("general"), move("later")], users))).text);
+		expect(gone.records.filter((record) => record.kind === "room")).toEqual([]);
+	});
+
 	it("writes the header, every room's listing, then records with the users each page names first", async () => {
 		const source = memorySource(rooms, records, users);
 		const { text, report } = await exported(source, { header: { server: "wss://here" }, exportedAt: "2026-01-01T00:00:00.000Z" });

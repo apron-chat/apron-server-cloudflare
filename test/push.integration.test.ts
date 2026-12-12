@@ -2355,6 +2355,32 @@ describe('push subscriptions in the store', () => {
 		});
 	});
 
+	it('checks a moved thread\'s room mutes against its new parent', async () => {
+		const keys = await browserKeys();
+		await withStore('push-moved-mute', { push: { ...POLICY } }, (store, clock) => {
+			registerUser(store, clock, 'rho');
+			registerUser(store, clock, 'ada');
+			store.accounts.setRole({ userId: 'ada', role: 'admin', on: true, now: clock.value });
+			store.push!.register({ userId: 'rho', url: 'https://push.example.net/rho', ...keys, now: clock.value });
+			const save = (requestId: string, params: Record<string, unknown>) => store.messages.mutate({
+				userId: 'ada', ipKey: 'ip-ada', requestId, method: 'room_set', now: clock.value, identity: { user_id: 'ada' }, params,
+			});
+			const ops = save('ops', { title: 'Ops' }).result.room_id as string;
+			const thread = save('thread', { parent_room_id: 'general', title: 'A thread' }).result.room_id as string;
+			store.reads.setRoomMute({ userId: 'rho', roomId: ops, untilMs: MUTE_FOREVER, now: clock.value });
+			const reply = () => store.push!.claim({ senderId: 'sender', roomId: thread, candidates: [{ userId: 'rho', reasons: WAKE_SCOPES.replies }], now: clock.value });
+			// Under general, which Rho did not mute, a reply wakes.
+			expect(reply().subscriptions).toHaveLength(1);
+			// Moved under ops, which Rho muted, it does not.
+			expect(save('move', { room_id: thread, parent_room_id: ops }).movedFrom).toBe('general');
+			clock.value += POLICY.coalesceSeconds * 1_000;
+			expect(reply()).toEqual({ subscriptions: [], skipped: 0 });
+			// Back under general, it wakes again.
+			save('back', { room_id: thread, parent_room_id: 'general' });
+			expect(reply().subscriptions).toHaveLength(1);
+		});
+	});
+
 	it('keeps joined only for admins and mods, wakes them for rooms they joined or a thread\'s parent, and checks the role again', async () => {
 		const keys = await browserKeys();
 		await withStore('push-joined', config, (store, clock, state) => {

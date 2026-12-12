@@ -182,7 +182,10 @@ Rooms come in three kinds:
 
 - **Threads.** Any signed-in user may create one with `room_set` and the
   `parent_room_id` of a public top-level room. A thread's `description`
-  (CommonMark) says what it is about, and any participant may change it.
+  (CommonMark) says what it is about, and any participant may change it. An
+  `admin`, `mod` or `threader` may move a thread to another public top-level
+  room with `room_set` and its new `parent_room_id`: it keeps its members and
+  history, and the move shows in both rooms.
 - **Top-level rooms.** Only an `admin` or `mod` may create one (`room_set`
   without `parent_room_id`, at most 16, kept for good) or edit one, and only
   an `admin` may edit `general` itself.
@@ -255,7 +258,7 @@ You can add your bot to a thread, say to keep its `description` current,
 with `room_join` and its `user_id`, and remove it with `room_leave` the same
 way. An admin may give your bot the role `threader` (`/role bot_<your
 user_id> threader`): it may then move anyone's messages into a thread or back
-out, and add anyone to a thread with `room_join` and their `user_id`. The token does not expire. Running `/invite-bot` again replaces it,
+out, move threads between top-level rooms, and add anyone to a thread with `room_join` and their `user_id`. The token does not expire. Running `/invite-bot` again replaces it,
 signs out connections that used the old one, and renames the bot after your
 current name. The first invite counts as a registration. A bot that neither
 signs in nor posts for a week is signed out and taken out of its rooms (what
