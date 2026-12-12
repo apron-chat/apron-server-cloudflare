@@ -65,6 +65,8 @@ declare global {
 		TERMINAL_VIEWER_URL?: string;
 		ACTIVITY?: string;
 		GUEST_POSTING?: string;
+		ACCESS?: string;
+		LOBBY_ROOM?: string;
 		PRESENCE?: string;
 		APRON_ADMIN_TOKEN?: string;
 		REMOTE_SELF?: string;
@@ -132,6 +134,8 @@ declare global {
 			TERMINAL_VIEWER_URL?: string;
 			ACTIVITY?: string;
 			GUEST_POSTING?: string;
+			ACCESS?: string;
+			LOBBY_ROOM?: string;
 			PRESENCE?: string;
 			APRON_ADMIN_TOKEN?: string;
 			REMOTE_SELF?: string;
