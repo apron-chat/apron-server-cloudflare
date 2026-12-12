@@ -3,7 +3,7 @@ import { beginUpgrade, finishUpgrade, firstKind, legacyBegin, offerUpgrade, pass
 import { AsyncLocalStorage } from "node:async_hooks";
 import { emailCode, emailInbox, emailLink, emailLinkToken, emailMessage, emailRemovedNotice, isEmailCode, normalizeEmail, parseEmailLinkToken, validEmailState, type EmailMessage, type EmailPurpose } from "./email";
 import { AuthError, AuthTooLargeError, candidateUserIdFor, MEMBER_NAME, UnknownCredentialError, WebAuthnService, type ChallengeRecord, type CredentialRepository } from "./auth";
-import { isAllowedOrigin, loadConfig, MAX_SERVER_DESCRIPTION_BYTES, pushExpiryDays, pushHostAllowed, validServerDescription, validServerTitle, type RuntimeConfig, type ServerMetadata } from "./config";
+import { ConfigError, isAllowedOrigin, loadConfig, MAX_SERVER_DESCRIPTION_BYTES, pushExpiryDays, pushHostAllowed, validServerDescription, validServerTitle, type RuntimeConfig, type ServerMetadata } from "./config";
 import { ACCOUNT_USAGE_POLICY, ADMISSION_BUDGET, PLAN, MAX_REACTION_EMOJIS_PER_USER, IDLE_CHANGES_PER_CONNECTION_MINUTE, MAX_FRAME_LEASE, MAX_PENDING_WAKES, MAX_PUSH_CANDIDATES, MAX_ROOM_METADATA_TOTAL_LIMIT, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, thresholdRecords, DEGRADE_SHARE, EXHAUSTED_SHARE } from "./budget";
 import { MAX_LISTING_MEMBERS } from "@apron/archive";
 import { type ImportReport, importArchive } from "./history/archive/import";
@@ -30,7 +30,7 @@ import { IMAGE_TYPES, sniffImage } from "./content/media/image";
 import { TEXT_CONTENT_TYPE, TEXT_TYPES, sniffText } from "./content/media/text";
 import { emojiIdentity, isEmojiKey, MAX_EMOJI_BYTES, MAX_EMOJI_NAME_CHARS, qualifyEmoji } from "./content/emoji";
 import { liveInputLimit, liveResultEmbed, uploadResultEmbed } from "./content/embeds";
-import { MAX_USER_EXT_BYTES, clientUserExt, mergeExt, userExtFits, withoutRemoteExt } from "./content/user";
+import { MAX_USER_EXT_BYTES, cleanName, clientUserExt, mergeExt, userExtFits, withoutRemoteExt } from "./content/user";
 import { EMPTY_MESSAGE, limitData } from "./store-error";
 import { ADMIN_USER_ID, BOT_ID_PREFIX, externalUserId, isBotId } from "./user-ids";
 import { looksLikeUploadToken, signUploadToken, verifyUploadToken } from "./upload-token";
@@ -110,6 +110,8 @@ import {
 } from "./store";
 import {
 	BOT_INVITER_ROLES,
+	LOBBY_ROOMS_DENIED,
+	ROOM_CREATOR_ROLES,
 	BOT_MODERATOR_ROLES,
 	BOT_NAME_PATTERN,
 	BOT_NAME_RULE,
@@ -131,6 +133,8 @@ import {
 	nextRoomMuteEnd,
 	PUSH_ID_PATTERN,
 	ROLE_PATTERN,
+	GUEST_ROLE,
+	WAITING_TIER,
 	ROOM_ID,
 	seenStands,
 	type StoredCredential,
@@ -488,6 +492,25 @@ interface ConnectionAttachment {
 	 * it sends a new one (syncServer).
 	 */
 	wakeJoined?: boolean;
+	/**
+	 * Where the lobby (`ACCESS=lobby`) holds this connection's user:
+	 * `waiting`, a waiting account (identity tier `waiting`) seeing only the
+	 * lobby; `welcomed`, a guest an admin or mod welcomed with `/welcome`,
+	 * whose next account on this connection is a member. Never stored: a
+	 * guest's goes with it. Clients are told with `~private` notices only.
+	 */
+	lobby?: "waiting" | "welcomed";
+	/**
+	 * A guest's logged join of the lobby that its leave has not yet closed
+	 * (guestLobbyChange): only a logged join gets a logged leave, once.
+	 */
+	lobbyLogged?: true;
+	/**
+	 * Which `server` frame this connection was last sent (ServerView, as
+	 * frameKind names it), when it is not the frame every connection opens
+	 * with, so a sign-in or a welcome that changes it sends a new one.
+	 */
+	sv?: string;
 	closing?: boolean;
 }
 
@@ -1044,7 +1067,53 @@ function historyArgs(words: readonly string[], usage: string): HistoryArgs {
 /** Why a guest's post, reaction, join, leave, or room change is denied while guests only read. */
 const GUEST_READ_ONLY = "Guests can only read. Sign in or register to post or join rooms";
 /** Features an admin can turn off and on with `/toggle`. */
-type ToggleFeature = "activity" | "uploads" | "presence" | "addmember" | "livetext";
+type ToggleFeature = "activity" | "uploads" | "presence" | "addmember" | "livetext" | "lobby";
+/** The features `/toggle` turns off and on: every override in `_meta` but the lobby's, which `/lobby` sets. */
+type AdminToggle = Exclude<ToggleFeature, "lobby">;
+
+/**
+ * Which `server` frame a connection gets (serverAnnouncement): `pre`
+ * before it signs in, `restricted` while the lobby holds its user (a guest
+ * or a waiting account, `ACCESS=lobby`), `member` otherwise.
+ */
+type ServerView = "pre" | "restricted" | "member";
+
+/** `/lobby open|close`'s word as the lobby's state to set: true for open, false for close. */
+function lobbyState(word: string | undefined): boolean | undefined {
+	const lower = word?.toLowerCase();
+	return lower === "open" ? true : lower === "close" ? false : undefined;
+}
+
+/** `/welcome`'s usage error, when nothing names its target (welcomeTarget). */
+const WELCOME_USAGE = "Usage: /welcome <user_id>, or /welcome in reply to their message";
+
+/**
+ * `/welcome`'s target from its line, in the order both servers use: the
+ * one distinct entry of `body.mentions`, whatever the text; else the
+ * typed `user_id` when it is the one word after the command, its leading
+ * `@` taken off (trailing spaces are gone with the split); else nothing
+ * yet, for the reply's author (welcomeTarget). Several mentions are the
+ * usage error.
+ */
+function welcomeArgs(words: readonly string[], body: Readonly<Record<string, unknown>>): { userId?: UserIdArg } {
+	const mentions = Array.isArray(body.mentions) ? [...new Set(body.mentions.filter((entry): entry is string => typeof entry === "string" && entry.length > 0))] : [];
+	if (mentions.length === 1) return { userId: mentions[0] as UserIdArg };
+	if (mentions.length > 1) throw usageError(WELCOME_USAGE);
+	const typed = words.length === 2 ? stripMention(words[1]) : "";
+	if (typed) return { userId: typed as UserIdArg };
+	return {};
+}
+
+/** The refusal of a sign-up, or of a waiting account's sign-in, where only invite links let people in. */
+const INVITE_ONLY = "Server is invite-only. Ask an admin for an invite link";
+/** The refusal of a bot's sign-in, by its token or a webhook call's, while its owner waits to be let in (ownerWaiting). */
+const OWNER_WAITING = "Bots of accounts waiting in the lobby can't sign in until an admin or mod welcomes their owner in";
+/** The refusal of a guest or a sign-up while the lobby is closed (`/lobby close`), as the protocol's recipe and the Go server word it. */
+const LOBBY_CLOSED = "The Public Lobby is closed. Ask for an invite link.";
+/** The refusal of `/remote invite` in the lobby or one of its threads (ext:remote, `ACCESS=lobby`). */
+const LOBBY_NOT_SHARED = "Public Lobby can't be shared with other servers";
+/** Who may run `/welcome <user_id>` and `/lobby`: admins and mods. */
+const LOBBY_MODERATOR_ROLES = ROOM_CREATOR_ROLES;
 /**
  * The registered user `APRON_ADMIN_TOKEN` signs in as (ADMIN_USER_ID, `admin`)
  * is always an admin. Registered users are `<name>_<digits>` or `u_…`, so no
@@ -1326,6 +1395,8 @@ interface PasskeySignIn {
 	handle?: string;
 	/** An addition's: the sign-ins of the account that the new one takes the place of. */
 	replaces?: readonly string[];
+	/** The account waits in the lobby (Store identity tier `waiting`). */
+	waiting?: boolean;
 }
 
 interface IdentityShape {
@@ -1461,7 +1532,7 @@ function endpointOf(request: Request): string | undefined {
 
 /** "Bot of <owner>", cut to the name limits by whole code points. */
 function botName(owner: string, limits: { maxNameCodePoints: number; maxNameBytes: number }): string {
-	return fitName(`Bot of ${owner}`, limits);
+	return fitName(cleanName(`Bot of ${owner}`), limits);
 }
 
 /** `text` cut to the name limits by whole code points. */
@@ -1696,6 +1767,9 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 			frameTimes: Array.isArray(attachment.frameTimes) ? attachment.frameTimes.slice(-120) : [],
 			...throttleState(attachment),
 			...(attachment.wakeJoined === true ? { wakeJoined: true } : {}),
+			...(attachment.lobby === "waiting" || attachment.lobby === "welcomed" ? { lobby: attachment.lobby } : {}),
+			...(attachment.lobbyLogged === true ? { lobbyLogged: true } : {}),
+			...(typeof attachment.sv === "string" && attachment.sv.length <= 16 ? { sv: attachment.sv } : {}),
 			...(attachment.unreadOwed === true ? { unreadOwed: true } : {}),
 			...(unreadPushMark(attachment.unreadPush) ?? {}),
 			...(attachment.closing ? { closing: true } : {}),
@@ -1882,7 +1956,7 @@ function connectionDeadlines(attachment: ConnectionAttachment): Array<[Connectio
  * connection now is, its rooms and credential, and the read cursors it
  * wrote for the user before.
  */
-const SIGN_IN_FIELDS = ["tier", "userId", "name", "avatar", "roles", "ext", "rooms", "listedJoined", "credential", "agent", "authScheme", "reads", "readsAt", "webhookUntil", "webhookRooms"] as const satisfies ReadonlyArray<keyof ConnectionAttachment>;
+const SIGN_IN_FIELDS = ["tier", "userId", "name", "avatar", "roles", "ext", "rooms", "listedJoined", "credential", "agent", "authScheme", "reads", "readsAt", "webhookUntil", "webhookRooms", "lobby"] as const satisfies ReadonlyArray<keyof ConnectionAttachment>;
 
 /**
  * Writes the fields `owned` of a copy of a connection's attachment read
@@ -2123,7 +2197,7 @@ function publicIdentity(attachment: ConnectionAttachment): { user_id: string; na
  */
 type UserDetail = "recorded" | "current" | "complete";
 
-/** What is known of a user, from a connection or an identity row: `roles` only for a registered user. */
+/** What is known of a user, from a connection or an identity row: a guest's `roles` are `["guest"]` (GUEST_ROLE). */
 interface UserFacts {
 	user_id: string;
 	name?: string;
@@ -2148,7 +2222,7 @@ function attachmentFacts(attachment: ConnectionAttachment): UserFacts | null {
 	if (!identity) return null;
 	return {
 		user_id: identity.user_id, ...(identity.name ? { name: identity.name } : {}), ...(attachment.avatar ? { avatar: attachment.avatar } : {}),
-		...(attachment.tier === "registered" ? { roles: attachment.roles ?? [] } : {}), ...(attachment.ext ? { ext: attachment.ext } : {}),
+		roles: attachment.tier === "registered" ? attachment.roles ?? [] : [GUEST_ROLE], ...(attachment.ext ? { ext: attachment.ext } : {}),
 	};
 }
 
@@ -3550,6 +3624,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private readonly botActiveAt = new Map<string, number>();
 	/** Admins' `/toggle`s, once read: a feature absent here has not been read yet. */
 	private readonly toggles = new Map<ToggleFeature, boolean | undefined>();
+	/** Whether the lobby room is known to exist (applyAccess). */
+	private lobbyReady = false;
 	/**
 	 * Live texts this instance holds, by the id in their `url`: in memory
 	 * only, so an evicted or redeployed instance loses them, and the next one
@@ -3597,11 +3673,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private readonly held = new Map<WebSocketConnection, unknown[]>();
 	/**
-	 * Room IDs known to exist (true) or not (false), so relaying activity needs
-	 * no storage read. Lost on hibernation and refilled from listings, record
-	 * broadcasts, and one lookup per unknown ID; bounded like the rooms table.
+	 * Room IDs known to exist or not (false), so relaying activity needs no
+	 * storage read: for one that exists, its parent (null for a top-level
+	 * room) once a record showed it, else true. Lost on hibernation and
+	 * refilled from listings, record broadcasts, and one lookup per unknown
+	 * ID; bounded like the rooms table.
 	 */
-	private readonly knownRooms = new Map<string, boolean>();
+	private readonly knownRooms = new Map<string, string | null | boolean>();
 	/** The top-level rooms' IDs, once read; kept current by room_set, and such rooms are never removed. */
 	private topLevelRooms: string[] | undefined;
 	/**
@@ -3782,16 +3860,22 @@ export class ApronDemoServer extends DurableObject<Env> {
 				this.accountUsage.restore(this.store.ops.accountUsageSnapshot());
 				this.attackPauseRecord = null;
 				console.warn(JSON.stringify({ event: "storage_schema_reset" }));
+				this.applyAccess(false);
 			});
 		} else {
 			this.store.lifecycle.initialize();
 			this.accountUsage.restore(this.store.ops.accountUsageSnapshot());
 			try { this.attackPauseRecord = parseAttackPause(this.store.admission.attackPause()); } catch { /* read at the first event instead */ }
+			this.applyAccess(false);
+			// A LOBBY_ROOM the store refuses stops the object as a bad setting does.
+			if (this.config.access === "lobby") this.assertLobbyRoom();
 		}
 	}
 
 	async fetch(request: Request): Promise<Response> {
 		this.stalls.event(() => this.awakeSnapshot());
+		// The lobby room, once per start or wake (ACCESS=lobby).
+		if (this.config.access === "lobby" && !this.lobbyReady) this.applyAccess();
 		// A live text streams for minutes by design: its requests are counted
 		// in flight while the object answers them, not timed (a reader's
 		// stream outlives its request: `live` in the awake snapshot counts it).
@@ -3843,6 +3927,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			...(origin ? { origin } : {}),
 			...(endpoint ? { endpoint } : {}),
 			openedAt: nowMs(),
+			// Which `server` frame it opens with, where that depends on who signs in (frameKind).
+			...(this.config.access !== "public" ? { sv: this.frameKind("pre") } : {}),
 			authDeadline: nowMs() + this.config.limits.authTimeoutSeconds * 1_000,
 			pendingFrames: 0,
 			pendingBytes: 0,
@@ -4385,14 +4471,29 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return push;
 	}
 
-	private serverAnnouncement(origin: string | null, endpoint: string | undefined, wakeJoined = false): Record<string, unknown> {
+	private serverAnnouncement(origin: string | null, endpoint: string | undefined, wakeJoined = false, view: ServerView = "pre"): Record<string, unknown> {
 		const limits = this.config.limits;
 		const presence = this.presenceMode();
-		const emoji = this.emojiCatalogUrl();
-		const general = this.generalDescription();
+		// Before sign-in where nobody comes in by themselves (`private`, or a
+		// closed lobby), the frame says nothing of the rooms: no description
+		// read from one, no emoji catalog, no `ext`.
+		const closed = view === "pre" && !this.selfSignUp();
+		const kind = this.frameKind(view);
+		const emoji = closed ? undefined : this.emojiCatalogUrl();
+		// A user the lobby holds, or anyone before sign-in while it is open, reads the lobby's description.
+		const lobby = this.lobbyId();
+		const general = closed ? undefined : kind === "lobby" && lobby !== undefined ? this.roomDescription(lobby) : this.generalDescription();
 		const server = originOfEndpoint(endpoint);
 		const external = this.config.externalSignIn && server !== undefined && this.pageServes(server);
 		const externalWays = external ? this.externalWays(server) : [];
+		const passkeys = this.passkeysOfferedTo(origin, endpoint);
+		const signUp = this.selfSignUp();
+		// Explicitly the room description read above as the fallback: none where nothing is read from a room.
+		const metadata = this.serverMetadata({ description: general });
+		const lobbyIsDescription = kind === "lobby" && metadata.description !== undefined && metadata.description === roomServerDescription(general);
+		// Extension `ext:auth_external`: `external`'s ways, which a begin's `prefer` opens the page on; how to sign in, so
+		// sent where the frame says nothing of the rooms too.
+		const authExternal = externalWays.length > 1 ? { auth_external: { options: externalWays } } : {};
 		return {
 			method: "server",
 			params: {
@@ -4441,22 +4542,29 @@ export class ApronDemoServer extends DurableObject<Env> {
 				// tokens from anywhere (bots, invites, sessions from the page).
 				// `email` only with AUTH_EMAIL_FROM; `external` only with
 				// AUTH_EXTERNAL, for clients that implement nothing else.
-				auth: [...(this.passkeysOfferedTo(origin, endpoint) ? ["webauthn"] : []), ...(this.config.email ? ["email"] : []), "token", ...(external ? ["external"] : []), "guest"],
+				// No `guest` where nobody comes in by themselves (selfSignUp).
+				auth: [...(passkeys ? ["webauthn"] : []), ...(this.config.email ? ["email"] : []), "token", ...(external ? ["external"] : []), ...(signUp ? ["guest"] : [])],
 				// Schemes that create an account (§3.2): a passkey registration (or
 				// `external`, whose page can create one), an address that no
 				// account holds, and a token only as an
 				// admin's sign-up invite (`/invite-code`); other tokens sign in to
 				// existing users. A guest is a throwaway identity for one
 				// connection, not an account, so `guest` is listed only in `auth`.
-				signup: [...(this.passkeysOfferedTo(origin, endpoint) ? ["webauthn"] : []), ...(this.config.email ? ["email"] : []), "token", ...(external ? ["external"] : [])],
+				// Where nobody comes in by themselves, only the invite link (`token`).
+				signup: signUp ? [...(passkeys ? ["webauthn"] : []), ...(this.config.email ? ["email"] : []), "token", ...(external ? ["external"] : [])] : ["token"],
 				// External sign-in's one way, where its page has only one (ext:auth_external): its name, as a label (§3.2).
 				...(externalWays.length === 1 ? { labels: { external: externalWays[0].label } } : {}),
 				// For the sign-in screen (§3.2); the `~private` welcome below goes in a room.
-				welcome: general ?? this.signInWelcome(),
+				// Where the lobby's description is already the frame's description,
+				// no `welcome` at all: neither it again nor a generated one beside it.
+				// (There is no operator-set welcome to keep: `welcome` is a room's
+				// description or generated.)
+				...(lobbyIsDescription ? {} : { welcome: general ?? this.signInWelcome() }),
 				// What the server is, for lists of servers (§3.1): what admins set
 				// with `/server`, else SERVER_TITLE, SERVER_DESCRIPTION and
-				// SERVER_AVATAR (config.ts), else for the description `general`'s.
-				...this.serverMetadata(general),
+				// SERVER_AVATAR (config.ts), else for the description the room
+				// description read above (`general`'s, the lobby's, or none).
+				...metadata,
 				// Answered by the runtime without waking the object (see PING_REQUEST).
 				ping: limits.pingSeconds,
 				// Push (§4.9): each kind's configuration with the triggers it
@@ -4474,15 +4582,15 @@ export class ApronDemoServer extends DurableObject<Env> {
 				// (private rooms only) with `activity`, else `false`.
 				// `private_rooms`: the most private rooms one user may be in.
 				// What each user may do is in `you` (permissions).
-				ext: {
+				// Nothing of it before sign-in where nobody comes in by themselves, but for how to sign in (`auth_external`).
+				...(closed ? (externalWays.length > 1 ? { ext: authExternal } : {}) : { ext: {
 					settings: { read_cursors: this.activityOn(), read_receipts: this.activityOn() ? "private" : false, private_rooms: this.config.limits.privateMembershipsPerUser },
 					...(this.config.uploads ? { media: this.mediaSettings(this.config.uploads) } : {}),
 					// Extension `ext:emoji`: where clients fetch the catalog, which
 					// changes with it (publishEmoji).
 					...(emoji ? { emoji: { catalog_url: emoji } } : {}),
-					// Extension `ext:auth_external`: `external`'s ways, which a begin's `prefer` opens the page on.
-					...(externalWays.length > 1 ? { auth_external: { options: externalWays } } : {}),
-				},
+					...authExternal,
+				} }),
 			},
 		};
 	}
@@ -4502,6 +4610,25 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
+	 * Which `server` frame a view gets, by what differs between them: `full`
+	 * in `public` (one frame for everyone); `closed` before sign-in where
+	 * nobody comes in by themselves (`private`, a closed lobby); `lobby` for
+	 * a user the lobby holds, and before sign-in while it is open (the
+	 * lobby's description); `member` for anyone else (`general`'s).
+	 */
+	private frameKind(view: ServerView): string {
+		if (this.config.access === "public") return "full";
+		if (view === "member") return "member";
+		if (view === "pre") return this.selfSignUp() ? (this.config.access === "lobby" ? "lobby" : "member") : "closed";
+		return "lobby";
+	}
+
+	/** Which `server` frame a connection gets now (ServerView). */
+	private viewOf(state: ConnectionAttachment): ServerView {
+		return state.tier === "pending" ? "pre" : this.restricted(state) ? "restricted" : "member";
+	}
+
+	/**
 	 * The server's `title`, `description` and `avatar` (§3.1): each as an
 	 * admin set it with `/server`, else as the deployment's variable sets it,
 	 * else none, but for the description, which is then the default room
@@ -4509,9 +4636,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * one is within the description rules. The stored ones are read once
 	 * after a wake; while that read cannot be afforded, the variables apply.
 	 */
-	private serverMetadata(general = this.generalDescription()): ServerMetadata {
+	private serverMetadata(room: { description: string | undefined } | "general" = "general"): ServerMetadata {
 		const metadata: ServerMetadata = { ...this.config.server, ...this.storedServerMetadata() };
-		const fallback = metadata.description === undefined ? roomServerDescription(general) : undefined;
+		// The room whose description is the fallback: `general`'s by default,
+		// else the one given, whose `undefined` means no fallback at all.
+		const fallbackFrom = room === "general" ? this.generalDescription() : room.description;
+		const fallback = metadata.description === undefined ? roomServerDescription(fallbackFrom) : undefined;
 		return fallback ? { ...metadata, description: fallback } : metadata;
 	}
 
@@ -4575,8 +4705,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * none or its read cannot be afforded.
 	 */
 	private generalDescription(): string | undefined {
+		return this.roomDescription(ROOM_ID);
+	}
+
+	/** A room's description, or undefined when it has none or its read cannot be afforded. */
+	private roomDescription(roomId: string): string | undefined {
 		try {
-			return this.store.rooms.get(ROOM_ID, nowMs())?.description;
+			return this.store.rooms.get(roomId, nowMs())?.description;
 		} catch {
 			return undefined;
 		}
@@ -4589,6 +4724,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * with are the client's to show, from `auth` and `signup`.
 	 */
 	private signInWelcome(): string {
+		if (this.config.access !== "public" && !this.selfSignUp()) {
+			return "**This server is invite-only.** Sign in, or join with an invite link from an admin; add another way to sign in once you're in, so you can sign in again without it.";
+		}
+		if (this.config.access === "lobby") {
+			return "**Welcome to the Public Lobby.** Introduce yourself there as a guest; an admin or moderator can welcome you in. Register to keep your place, or sign in if you have an account.";
+		}
 		const guests = this.config.guestPosting ? "Guests can post under a new name each visit." : "Guests can read along.";
 		const invites = "An admin's invite token also creates an account; add another way to sign in once you're in, so you can sign in again without it.";
 		return `**Apron public demo.** ${guests} **Sign in or register** to post, react, and start threads. ${invites} Bots sign in with a token their owner gets from \`/invite-bot\`.`;
@@ -4597,7 +4738,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/** The `~private` welcome, after the `server` frame; where guests only read, it says so (Appendix B). */
 	private welcome(): Record<string, unknown> {
 		const lines = [`Welcome to Apron Chat. Server version: \`${this.serverVersion()}\``];
-		if (!this.config.guestPosting) lines.push("Guests can read. *Sign in or register* to participate.");
+		if (this.config.access !== "public") {
+			lines.push(!this.selfSignUp() ? "This server is invite-only: sign in, or use an invite link."
+				: this.config.guestPosting ? "Guests see the Public Lobby. Introduce yourself there; an admin or moderator can welcome you in."
+				: "Guests see the Public Lobby, and can read it; an admin or moderator can welcome you in.");
+		} else if (!this.config.guestPosting) lines.push("Guests can read. *Sign in or register* to participate.");
 		return { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text: lines.join("\n\n"), format: "markdown" } } };
 	}
 
@@ -4954,6 +5099,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const params = request.params;
 		const scheme = requiredString(params, "scheme");
 		if (scheme === "guest") {
+			// No guests where nobody comes in by themselves (`private`, a closed lobby).
+			if (!this.selfSignUp()) throw { name: "unsupported", message: this.closedRefusal() } satisfies ProtocolError;
+			this.applyAccess();
 			// A requested `name` or `user_id` is not honored: guests are
 			// `guest_<n>` from a server-wide counter, never reissued, with a
 			// generated name they keep (§3.2 lets the server assign identity).
@@ -4964,14 +5112,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 			setSignInClient(attachment, params);
 			attachment.name = `Guest ${number}`.slice(0, Math.min(this.config.limits.maxNameCodePoints, this.config.limits.maxNameBytes));
 			delete attachment.ext;
-			// A new guest has joined the default room (§3.4).
-			attachment.rooms = [...DEFAULT_JOINED_ROOMS];
+			// A new guest has joined the default room (§3.4): the lobby, where there is one.
+			attachment.rooms = this.config.access === "lobby" ? [this.config.lobbyRoom] : [...DEFAULT_JOINED_ROOMS];
+			delete attachment.lobby;
 			delete attachment.listedJoined;
 			writeAttachment(socket, attachment);
 			// A guest has no stored status or mutes: its choice lives on this connection.
 			this.prepareStatus(socket);
 			this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment) });
 			this.afterSignIn(socket);
+			// The lobby's members see the guest arrive (guestLobbyChange), a join
+			// charged as its own `room_join` would be.
+			await this.guestLobbyChange(socket, connectionAttachment(socket) ?? attachment, true, true);
 			await this.rescheduleAlarm();
 			return;
 		}
@@ -5010,6 +5162,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only (use /admin to make more)" } satisfies ProtocolError;
 		}
 		const step = requiredString(params, "step");
+		// A new account only where people come in by themselves (`private` and
+		// a closed lobby take invite links); signing in, and adding a passkey,
+		// still work.
+		if (action === "register" && !adding && !this.selfSignUp()) throw { name: "denied", message: this.closedRefusal() } satisfies ProtocolError;
 		const origin = this.requestOrigin(socket);
 		// A ceremony in the client needs one of AUTH_PASSKEY_RP_ORIGINS; the passkey page
 		// serves every other client, on the server's own origin (protocol §4.10.1).
@@ -5122,6 +5278,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				signIn.ext = identity?.ext;
 				signIn.seen = identity?.seen;
 				signIn.handle = identity?.userHandle;
+				signIn.waiting = identity?.waiting === true;
 				return identity ? { user_id: identity.userId, name: identity.name, tier: "registered" } : null;
 			},
 			registerCredential: (input) => {
@@ -5136,8 +5293,22 @@ export class ApronDemoServer extends DurableObject<Env> {
 					return { user_id: added.userId, name: added.name };
 				}
 				signIn.handle = input.userHandle;
+				// A new account (§4.10) only where people come in by themselves.
+				if (!this.selfSignUp()) throw { name: "denied", message: this.closedRefusal() } satisfies ProtocolError;
 				// A guest registering on its connection keeps the rooms it had joined.
-				const identity = this.store.accounts.register({ ...input, ...(attachment.tier === "anonymous" && attachment.rooms ? { rooms: attachment.rooms } : {}) });
+				const guest = connectionAttachment(socket) ?? attachment;
+				const guestRooms = guest.tier === "anonymous" ? guest.rooms : undefined;
+				// In the lobby, an account people make themselves waits there, and
+				// one a guest an admin or mod welcomed makes is a member, who
+				// starts in `general` too.
+				const lobby = this.lobbyId();
+				const welcomed = lobby !== undefined && guest.tier === "anonymous" && guest.lobby === "welcomed";
+				const waiting = lobby !== undefined && !welcomed;
+				const rooms = waiting ? guestRooms ?? [lobby]
+					: welcomed ? [...(guestRooms ?? []), ...DEFAULT_JOINED_ROOMS]
+					: guestRooms;
+				signIn.waiting = waiting;
+				const identity = this.store.accounts.register({ ...input, ...(rooms ? { rooms } : {}), ...(waiting ? { waiting } : {}) });
 				// Each starting room's logged join goes to the room's other members
 				// before anything else can commit (§4.2.2), and to this connection
 				// after its `auth` result (§3.2).
@@ -5186,6 +5357,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// so a failure leaves neither an orphan session nor a changed
 		// connection. The storage writes awaited in between hold the input
 		// gate, so no other event changes the user's status or mutes meanwhile.
+		// Refused before a session exists, so none is left behind.
+		if (signIn.waiting && this.config.access === "private") throw { name: "denied", message: INVITE_ONLY } satisfies ProtocolError;
 		const stored = this.readStatusInputs(finished.identity.user_id, signIn.seen);
 		const token = await this.issueSession(finished.identity.user_id, options.origin, nowMs(), signIn.handle);
 		const sessionCredential = await sessionKey(token);
@@ -5200,13 +5373,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			throw { name: "denied", message: "This sign-in is no longer on the account" } satisfies ProtocolError;
 		}
 		const previous = this.guestBefore(socket, attachment);
-		this.becomeRegistered(socket, attachment, request, { userId: finished.identity.user_id, name: finished.identity.name, avatar: signIn.avatar, roles: signIn.roles, ext: signIn.ext },
+		this.becomeRegistered(socket, attachment, request, { userId: finished.identity.user_id, name: finished.identity.name, avatar: signIn.avatar, roles: signIn.roles, ext: signIn.ext, waiting: signIn.waiting },
 			this.registeredRooms(socket, finished.identity.user_id), sessionCredential);
 		this.prepareStatus(socket, stored);
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), token });
 		recordMetric(this.runtimeEnv.METRICS, "sign_in", [method, options.newAccount ? "new" : "login"]);
 		this.releaseDeliveries(socket);
-		this.guestLeaves(socket, attachment, previous, options.newAccount);
+		await this.guestLeaves(socket, attachment, previous, options.newAccount);
 		this.makeRoomFor(socket, finished.identity.user_id);
 		this.afterSignIn(socket, stored);
 		this.refreshAvatar(finished.identity.user_id);
@@ -5814,12 +5987,20 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const legacy = old !== undefined && "legacy" in old;
 		const upgrade = old !== undefined && "upgrade" in old ? old.upgrade : undefined;
 		const action = upgrade ? "register" : chosen;
+		// The new account's name, cleaned as every display name is; nothing left is no name.
+		const given = (parsed.value as Partial<PasskeyPageRequest>).name;
+		const cleaned = given === undefined ? undefined : cleanName(given);
 		const value: PasskeyPageRequest = { ...parsed.value, action };
+		if (cleaned) value.name = cleaned;
+		else delete value.name;
 		const named = page === "authorize" && value.name !== undefined;
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
 		if (value.name !== undefined && ([...value.name].length > maxNameCodePoints || utf8Bytes(value.name) > maxNameBytes)) {
 			return pageJson(400, { error: "The name for the new account is too long. Start again from the app with a shorter one." });
 		}
+		// A new account only where people come in by themselves (selfSignUp).
+		// An upgrade from an AUTH_PASSKEY_LEGACY_RP_ID passkey adds one to an existing account.
+		if (action === "register" && !value.request && !upgrade && !this.selfSignUp()) return pageJson(403, this.pageClosed());
 		const now = nowMs();
 		this.store.admission.reserveAuthAttempt({ ipKey, now });
 		await this.noteLegacySince();
@@ -5857,6 +6038,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		await this.putSignInRecord(PAGE_CEREMONY_KEY_PREFIX + await sha256Hex(begun.challenge.challengeId), ceremony);
 		await this.rescheduleAlarm();
 		return pageJson(200, { challenge_id: begun.challenge.challengeId, public_key: begun.publicKey });
+	}
+
+	/** The passkey page's refusal of a new account where selfSignUp says no. */
+	private pageClosed(): Record<string, unknown> {
+		return { error: this.config.access === "private" ? "This server is invite-only. Ask an admin for an invite link." : "The Public Lobby is closed. Ask for an invite link." };
 	}
 
 	/**
@@ -5908,6 +6094,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async finishPageCeremony(ceremony: StoredPageCeremony, challengeId: string, body: Record<string, unknown>, origin: string, ipKey: string, now: number): Promise<{ status: number; body: Record<string, unknown> }> {
 		const out = (status: number, answer: Record<string, unknown>) => ({ status, body: answer });
 		const action = ceremony.challenge.action;
+		// A new account only where people come in by themselves: a ceremony
+		// begun before the mode changed issues no code (selfSignUp).
+		if (action === "register" && !ceremony.addsUserId && !this.selfSignUp()) return out(403, this.pageClosed());
 		let credential: Record<string, unknown>;
 		try {
 			credential = passkeyCredentialParam(body, action);
@@ -6082,14 +6271,22 @@ export class ApronDemoServer extends DurableObject<Env> {
 				return identity ? { user_id: identity.userId, name: identity.name } : null;
 			},
 			registerCredential: (input) => {
+				// A new account only where people come in by themselves; in the
+				// lobby it waits there, as one made on a connection does
+				// (passkeySignIn). Refused, the token request is `invalid_grant`.
+				if (!this.selfSignUp()) throw { name: "denied", message: this.closedRefusal() } satisfies ProtocolError;
+				const lobby = this.lobbyId();
+				if (lobby !== undefined) this.applyAccess();
 				handle = input.userHandle;
-				const identity = this.store.accounts.register(input);
+				const identity = this.store.accounts.register({ ...input, ...(lobby !== undefined ? { waiting: true, rooms: [lobby] } : {}) });
 				for (const record of identity.broadcasts) this.broadcastRecord(record);
 				return { user_id: identity.userId, name: identity.name };
 			},
 			updateCredentialCounter: (credentialId, counter) => this.store.credentials.updateCounter(credentialId, counter),
 		};
 		const finished = await this.redeemPasskeyCode(code, repository, ipKey);
+		// A waiting account gets no session where it cannot sign in (`private`).
+		if (this.config.access === "private" && this.store.accounts.get(finished.identity.user_id)?.waiting) throw { name: "denied", message: INVITE_ONLY } satisfies ProtocolError;
 		const token = await this.issueSession(finished.identity.user_id, undefined, nowMs(), handle);
 		// Here, since the client signs in with the token, which is not counted.
 		recordMetric(this.runtimeEnv.METRICS, "sign_in", [code.external?.kind ?? "passkey", code.action === "register" ? "new" : "login"]);
@@ -6346,7 +6543,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * within the name limits. It also seeds the new `user_id` (`foo_1234`).
 	 */
 	private requestedName(params: Record<string, unknown>): string | undefined {
-		const name = optionalString(params, "name")?.trim();
+		const requested = optionalString(params, "name");
+		// Cleaned as every display name is; one that cleans to nothing is none.
+		const name = requested === undefined ? undefined : cleanName(requested);
 		if (!name) return undefined;
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
 		if ([...name].length > maxNameCodePoints || utf8Bytes(name) > maxNameBytes) {
@@ -6369,25 +6568,33 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * After a guest connection signs in (§3.3): a `newAccount` (passkey
-	 * registration, sign-up invite) is the same person under a new
-	 * `user_id`, so those who shared a room with the guest or share one with
-	 * the account get `user` `new` with `old`, and so does the connection
-	 * itself, after its `auth` result: `you` carries no `old` (§3.3.3), so
-	 * this is how its client learns that what the guest posted is the
-	 * account's. Signing in to an existing
-	 * account is not that: the guest departs as a guest that disconnects does
-	 * (its connected memberships go with it, and its status turns `offline`
-	 * after the offline grace, if others were told one), with no `old` link,
-	 * and the account shows only through the usual paths, so an `invisible`
-	 * or `""` account tells others nothing.
+	 * registration, sign-up invite, `external`) is the same person under a
+	 * new `user_id`, so those who shared a room with the guest or share one
+	 * with the account get `user` `new` with `old`, and so does the
+	 * connection itself, after its `auth` result: `you` carries no `old`
+	 * (§3.3.3), so this is how its client learns that what the guest posted
+	 * is the account's. Its `new` carries the account's roles (`waiting` for
+	 * one the lobby holds), not `guest`. In lobby mode the guest's logged
+	 * join of the lobby gets its logged leave after the account's own logged
+	 * joins (the lobby, and `general` for a welcomed or invited guest) and
+	 * before `new` with `old`, so the log shows the guest gone to whoever
+	 * reads it later, and a live client links the two once both are in.
+	 * Signing in to an
+	 * existing account is not that: the guest departs as a guest that
+	 * disconnects does (its connected memberships go with it, its logged
+	 * lobby leave in lobby mode, and its status turns `offline` after the
+	 * offline grace, if others were told one), with no `old` link, and the
+	 * account shows only through the usual paths, so an `invisible` or `""`
+	 * account tells others nothing.
 	 */
-	private guestLeaves(socket: WebSocketConnection, attachment: ConnectionAttachment, previous: ConnectionAttachment | null, newAccount: boolean): void {
+	private async guestLeaves(socket: WebSocketConnection, attachment: ConnectionAttachment, previous: ConnectionAttachment | null, newAccount: boolean): Promise<void> {
 		if (!previous?.userId) return;
 		if (!newAccount) {
 			this.connectionGone(previous);
 			return;
 		}
-		const user = this.current(attachment);
+		if (previous.lobbyLogged) await this.guestLobbyChange(null, previous, false);
+		const user = this.current(connectionAttachment(socket) ?? attachment);
 		const old = publicIdentity(previous);
 		this.announceUser(socket, user, [...(previous.rooms ?? []), ...(attachment.rooms ?? [])], old);
 		if (user && old && old.user_id !== user.user_id) this.deliverTo(socket, { method: "user", params: { new: user, old } });
@@ -6535,7 +6742,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.becomeRegistered(socket, attachment, request, identity, this.liveRoomsOf(identity.userId, socket) ?? identity.rooms, key);
 		this.prepareStatus(socket, stored);
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), token });
-		this.guestLeaves(socket, attachment, previous, false);
+		await this.guestLeaves(socket, attachment, previous, false);
 		this.makeRoomFor(socket, identity.userId);
 		this.afterSignIn(socket, stored);
 		this.refreshAvatar(identity.userId);
@@ -6581,6 +6788,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (!stored || stored.v !== 1 || !isBotId(stored.botId)) throw invalid;
 			const identity = this.store.accounts.get(stored.botId);
 			if (!identity) throw invalid;
+			if (this.ownerWaiting(stored.botId)) throw { name: "denied", message: OWNER_WAITING } satisfies ProtocolError;
 			await this.signInKeyless(socket, attachment, request, identity, undefined, false, key);
 		});
 	}
@@ -6720,10 +6928,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * APRON_ADMIN_TOKEN) are stored, and nothing else (SIGN_IN_FIELDS).
 	 */
 	private becomeRegistered(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame,
-		identity: { userId: string; name?: string; avatar?: string; roles: string[]; ext?: Record<string, unknown> }, rooms: string[], credential: string | undefined): void {
+		identity: { userId: string; name?: string; avatar?: string; roles: string[]; ext?: Record<string, unknown>; waiting?: boolean }, rooms: string[], credential: string | undefined): void {
+		// A waiting account (made in the lobby, never welcomed in) does not
+		// sign in where only invite links let people in; its data stays.
+		if (identity.waiting && this.config.access === "private") throw { name: "denied", message: INVITE_ONLY } satisfies ProtocolError;
 		// The identity was read before the sign-in awaited storage; a `/purge` or
 		// `/rename` meanwhile must not leave this connection signed in as it.
 		if (!this.store.accounts.exists(identity.userId)) throw { name: "denied", message: "That account changed; try again" } satisfies ProtocolError;
+		if (this.config.access === "lobby") this.applyAccess();
 		if (attachment.reads) this.flushReads(attachment, nowMs());
 		attachment.tier = "registered";
 		attachment.userId = identity.userId;
@@ -6732,7 +6944,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 		setAvatar(attachment, identity.avatar);
 		attachment.roles = identity.roles;
 		setExt(attachment, identity.ext);
-		attachment.rooms = rooms;
+		// In the lobby a waiting account sees only it and its threads; another
+		// mode ignores the mark (a member there), but keeps it.
+		if (identity.waiting && this.config.access === "lobby") attachment.lobby = "waiting";
+		else delete attachment.lobby;
+		// The guest's mark goes with it (guestLeaves logs its leave from the copy it kept).
+		delete attachment.lobbyLogged;
+		// A waiting account acts on no role it holds (one given while another
+		// mode ignored the mark, before roles cleared it): none until welcomed.
+		if (attachment.lobby) attachment.roles = [];
+		attachment.rooms = attachment.lobby ? rooms.filter((id) => this.sees(attachment, id)) : rooms;
 		delete attachment.listedJoined;
 		if (credential !== undefined) attachment.credential = credential;
 		else delete attachment.credential;
@@ -6757,7 +6978,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), ...(token ? { token } : {}) });
 		if (created) recordMetric(this.runtimeEnv.METRICS, "sign_in", ["invite", "new"]);
 		this.releaseDeliveries(socket);
-		this.guestLeaves(socket, attachment, previous, created);
+		await this.guestLeaves(socket, attachment, previous, created);
 		this.makeRoomFor(socket, identity.userId);
 		this.afterSignIn(socket, stored);
 		this.refreshAvatar(identity.userId);
@@ -6798,12 +7019,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 				// A connection gone before the sign-up spends no use.
 				if (!open()) return null;
 				const userId = candidateUserIdFor(name, (candidate) => this.store.accounts.idTaken(candidate));
+				// A guest signing up on its connection keeps the rooms it had
+				// joined (the lobby, in lobby mode), as a passkey registration's
+				// does (passkeySignIn), and starts in `general` too: an invite
+				// makes a member.
+				const guest = connectionAttachment(socket) ?? attachment;
+				const rooms = guest.tier === "anonymous" ? [...(guest.rooms ?? []), ...DEFAULT_JOINED_ROOMS] : undefined;
 				// The new user's logged joins reach this connection after its
 				// `auth` result (§3.2); signInKeyless releases them.
 				this.holdDeliveries(socket);
 				try {
 					await this.runMutation(async () => {
-						const created = this.store.accounts.createInvited({ userId, name, now: nowMs(), ipKey: attachment.ipKey });
+						const created = this.store.accounts.createInvited({ userId, name, now: nowMs(), ipKey: attachment.ipKey, ...(rooms ? { rooms } : {}) });
 						for (const record of created.broadcasts) this.broadcastHeld(socket, record);
 					});
 				} catch (error) {
@@ -7200,15 +7427,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async handleMe(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
 		const identity = identityOf(attachment);
 		if (!identity) throw { name: "denied", message: "Authenticate first" } satisfies ProtocolError;
-		const name = optionalString(request.params, "name");
+		// Cleaned as every display name is (cleanName); what the store keeps is this.
+		const given = optionalString(request.params, "name");
+		const name = given === undefined ? undefined : cleanName(given);
+		if (name !== undefined) request.params.name = name;
 		const avatar = optionalString(request.params, "avatar");
 		const status = optionalString(request.params, "status");
 		// The keys the server owns, `permissions` and `remote` (ext:remote), are ignored like `roles`.
 		const ext = withoutRemoteExt(clientUserExt(objectParam(request.params, "ext", false)));
 		const writesExt = ext !== undefined && Object.keys(ext).length > 0;
-		if (name !== undefined && attachment.tier !== "registered") {
-			throw { name: "denied", message: "Only registered users may change their name" } satisfies ProtocolError;
-		}
+
 		// A bot names itself, so long as the name says it is one (BOT_NAME_PATTERN).
 		if (name !== undefined && hasRole(attachment, "bot") && !BOT_NAME_PATTERN.test(name)) {
 			throw { name: "denied", message: BOT_NAME_RULE } satisfies ProtocolError;
@@ -7237,6 +7465,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.deleteMedia(cleared.deletedUploads);
 			// Announced as its empty value (§3.3), before the result.
 			if (cleared.changed) this.announceAvatar(identity.user_id, "");
+		}
+		// A guest's name lives on its connection, like the rest of its identity.
+		if (name !== undefined && attachment.tier === "anonymous") {
+			this.renameGuest(socket, attachment, request, name, removeAvatar);
+			return;
 		}
 		if (name === undefined && !writesExt) {
 			const current = connectionAttachment(socket) ?? attachment;
@@ -7279,11 +7512,39 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
+	 * A guest's `me` `name` (§3.3), in every mode, read-only guests' too
+	 * (`me` is not in the `write` row): checked and charged as a registered
+	 * user's (Store.checkGuestName), kept on its connection and stored
+	 * nowhere; `""` returns to the generated `Guest <n>`. Announced as any
+	 * profile change: `you` to its other connections and `new` to those who
+	 * share a room with it. Not deduplicated: setting a name twice is the
+	 * same name. No uniqueness is checked: clients show a guest's `user_id`
+	 * beside its name.
+	 */
+	private renameGuest(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, name: string, removeAvatar: boolean): void {
+		const userId = attachment.userId!;
+		const generated = `Guest ${userId.slice("guest_".length)}`.slice(0, Math.min(this.config.limits.maxNameCodePoints, this.config.limits.maxNameBytes));
+		const next = name === "" ? generated : this.store.admission.checkGuestName({ name, ipKey: attachment.ipKey, now: nowMs() });
+		const current = connectionAttachment(socket) ?? attachment;
+		const changed = current.name !== next;
+		for (const peer of this.connectionsOf(userId)) {
+			const state = connectionAttachment(peer);
+			if (!state) continue;
+			state.name = next;
+			writeAttachment(peer, state);
+		}
+		const latest = connectionAttachment(socket) ?? { ...current, name: next };
+		this.reply(socket, request, { you: { ...this.you(latest), ...(removeAvatar ? { avatar: "" } : {}) } });
+		if (changed) this.announceUser(socket, this.current(latest), latest.rooms ?? []);
+	}
+
+	/**
 	 * Guests only read unless `GUEST_POSTING` is on: posting, reacting,
 	 * joining, leaving, and room changes are denied by policy (§3.5, §4.2.2).
 	 * Listing rooms and reading history stay open.
 	 */
 	private assertMayWrite(attachment: ConnectionAttachment): void {
+		// In the lobby, guests post there unless GUEST_POSTING is off (sees keeps them in it).
 		if (attachment.tier === "anonymous" && !this.config.guestPosting) throw { name: "denied", message: GUEST_READ_ONLY } satisfies ProtocolError;
 	}
 
@@ -7355,9 +7616,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async handleMessage(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, actor?: ActAs): Promise<void> {
 		if (!identityOf(attachment)) throw { name: "denied", message: "Authenticate before posting" } satisfies ProtocolError;
 		this.assertMayWrite(attachment);
-		// Without room_id a message goes to the default room (§3.5). Posting does
-		// not require joining; a poster who has not joined gets only the result.
-		optionalString(request.params, "room_id");
+		// Without room_id a message goes to the default room (§3.5), the
+		// lobby for a user it holds. Posting does not require joining; a
+		// poster who has not joined gets only the result.
+		if (optionalString(request.params, "room_id") === undefined && this.restricted(attachment)) request.params.room_id = this.lobbyId();
 		// Server-owned fields are ignored on input (PROTOCOL.md §2).
 		delete request.params.log_id;
 		delete request.params.from;
@@ -7469,6 +7731,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// The server's description follows `general`'s while nothing else
 			// sets it (serverMetadata): read before a save of `general`.
 			const describedBefore = request.params.room_id === ROOM_ID ? this.serverMetadata().description : undefined;
+			// The lobby's description is the `welcome` and description of the
+			// frames the lobby's views get (serverAnnouncement): read before a save of it.
+			const lobbyBefore = request.params.room_id !== undefined && request.params.room_id === this.lobbyId() ? this.roomDescription(request.params.room_id as string) : undefined;
 			let result: StoreMutationResult | undefined;
 			// ext:remote hook: a new thread of a room links share carries their links from its creation.
 			const parentId = request.params.room_id === undefined && typeof request.params.parent_room_id === "string" ? request.params.parent_room_id : undefined;
@@ -7485,7 +7750,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			const room = result.room;
 			if (room && !result.deduplicated) {
-				this.noteRoom(room.room_id, true);
+				this.noteRoom(room.room_id, room);
 				const scope = [room.room_id, ...(room.parent_room_id !== undefined ? [room.parent_room_id] : [])];
 				if (result.created) {
 					if (room.parent_room_id === undefined && !room.private) this.topLevelRooms?.push(room.room_id);
@@ -7503,7 +7768,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 					this.sendToUser(identity.user_id, roomUpdate("updated", room));
 					// A new `general` description that is the server's: every
 					// connection gets a new `server` frame with it.
-					if (room.room_id === ROOM_ID && this.serverMetadata(room.description).description !== describedBefore) this.announceServer();
+					if (room.room_id === ROOM_ID && this.serverMetadata({ description: room.description }).description !== describedBefore) this.announceServer();
+					else if (room.room_id === this.lobbyId() && room.description !== lobbyBefore) this.announceServer();
 				}
 			}
 			this.reply(socket, request, result.result);
@@ -7528,11 +7794,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const roomId = requiredString(request.params, "room_id");
 		const target = optionalUserId(request.params);
 		const known = this.store.rooms.get(roomId, nowMs());
-		this.noteRoom(roomId, known !== null);
+		this.noteRoom(roomId, known);
 		// Only a private room's members see it: to anyone else, joining it or
 		// adding someone to it is a join of a room that does not exist.
 		if (!known || !this.sees(attachment, roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
 		if (target !== undefined && target !== identity.user_id) {
+			// Guests and waiting accounts add nobody.
+			if (this.restricted(attachment)) throw { name: "denied", message: LOBBY_ROOMS_DENIED } satisfies ProtocolError;
 			await this.addMember(socket, attachment, request, known, target);
 			return;
 		}
@@ -7552,6 +7820,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.setRooms(identity.user_id, [...current, roomId]);
 			this.sendToUser(identity.user_id, this.joinedUpdate(known, before.get(roomId), joiner, totals.get(roomId)));
 			this.announceJoiner(identity.user_id, roomId);
+			if (roomId === this.lobbyId()) await this.guestLobbyChange(socket, connectionAttachment(socket) ?? { ...attachment, rooms: [...current, roomId] }, true);
 			this.reply(socket, request, {});
 			return;
 		}
@@ -7607,6 +7876,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!room.private) this.assertMayManage(attachment, userId, room.room_id, true, room.parent_room_id !== undefined);
 		else if (attachment.tier !== "registered" || hasRole(attachment, "bot")) throw { name: "denied", message: "Only a signed-in member who is not a bot can add someone to a private room" } satisfies ProtocolError;
 		if (!this.store.accounts.exists(userId)) throw { name: "invalid_params", message: `${userId} is not a registered user`.slice(0, 200) } satisfies ProtocolError;
+		// A waiting account sees only the lobby and its threads: it is welcomed in, not added elsewhere.
+		const lobby = this.lobbyId();
+		if (lobby !== undefined && room.room_id !== lobby && room.parent_room_id !== lobby && this.store.accounts.isWaiting(userId, nowMs())) {
+			throw { name: "denied", message: `${userId} is waiting in the lobby; /welcome them first`.slice(0, 200) } satisfies ProtocolError;
+		}
 		const totals = new Map<string, number>();
 		const before = this.membersOf([room.room_id], totals);
 		await this.runMutation(async () => {
@@ -7621,7 +7895,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				else if (this.store.webhooks?.of(userId).length) {
 					// A bot with no connection hears of it through its webhook alone (§4.9.4).
 					const stored = this.store.accounts.get(userId);
-					if (stored) this.webhookRoomChange(userId, this.joinedUpdate(change.room ?? room, before.get(room.room_id), { user_id: userId, name: stored.name, roles: stored.roles }, totals.get(room.room_id), change.membership));
+					if (stored) this.webhookRoomChange(userId, this.joinedUpdate(change.room ?? room, before.get(room.room_id), { user_id: userId, name: stored.name, roles: this.storedRoles(stored) }, totals.get(room.room_id), change.membership));
 				}
 				this.announceJoiner(userId, room.room_id);
 			}
@@ -7669,6 +7943,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.setRooms(identity.user_id, current.filter((id) => id !== roomId));
 			this.sendToUser(identity.user_id, roomUpdate("left", { room_id: roomId }));
 			this.removeIfEmpty(roomId);
+			if (roomId === this.lobbyId()) await this.guestLobbyChange(socket, connectionAttachment(socket) ?? attachment, false);
 			this.reply(socket, request, {});
 			return;
 		}
@@ -7720,7 +7995,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			throw { name: "invalid_params", message: "typing must be a non-negative number of seconds" } satisfies ProtocolError;
 		}
 		const read = asDecimalId(request.params.read_message_id, "read_message_id", false);
-		const roomId = request.params.room_id ?? ROOM_ID;
+		const roomId = request.params.room_id ?? this.defaultRoom(attachment);
 		if ((typing !== undefined || read !== undefined) && !validRoomId(roomId)) {
 			throw { name: "invalid_params", message: "room_id must refer to a room" } satisfies ProtocolError;
 		}
@@ -8245,7 +8520,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * addmember` sends it again.
 	 */
 	private permissions(attachment: ConnectionAttachment): Record<string, boolean> {
+		// In the lobby, guests post there unless GUEST_POSTING is off (sees keeps them in it).
 		if (attachment.tier !== "registered") return this.config.guestPosting ? {} : { write: false };
+		// A waiting account adds nobody and moves nothing (LOBBY_ROOMS_DENIED).
+		if (this.restricted(attachment)) return {};
 		return {
 			...(!hasRole(attachment, "bot") && (hasRole(attachment, "admin") || this.addMemberOn()) ? { add_members: true } : {}),
 			...(mayMoveAny(attachment) ? { move_any: true } : {}),
@@ -8875,6 +9153,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private connectionGone(attachment: ConnectionAttachment | null): void {
 		if (!attachment?.userId || (attachment.tier !== "anonymous" && attachment.tier !== "registered")) return;
+		// A guest in the lobby leaves it with its connection, logged for the lobby's members.
+		if (attachment.tier === "anonymous") void this.guestLobbyChange(null, attachment, false);
 		if (attachment.reads) this.flushReads(attachment, nowMs());
 		this.touchPresence(attachment.userId, nowMs(), { hold: true, closing: attachment });
 	}
@@ -9716,8 +9996,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return;
 		}
 		const identity = this.store.accounts.get(hook.userId);
-		// Gone, or no longer a bot: its records are dropped, so the next call has no `since`.
-		if (!identity || !webhookAccount(identity.userId, "registered", identity.roles)) {
+		// Gone, or no longer a bot, or (outside `public`) its owner waits to be
+		// let in, as its connections must (ownerWaiting): its records are
+		// dropped, so the next call has no `since`.
+		if (!identity || !webhookAccount(identity.userId, "registered", identity.roles) || this.ownerWaiting(identity.userId)) {
 			queue.gap = true;
 			return;
 		}
@@ -10186,6 +10468,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const identity = this.store.accounts.get(grant.userId);
 			if (!identity || (identity.createdMs ?? 0) !== grant.createdMs || !webhookAccount(identity.userId, "registered", identity.roles)) throw invalid;
 			if (!this.store.webhooks?.of(identity.userId).some(webhookCallable)) throw invalid;
+			if (this.ownerWaiting(identity.userId)) throw { name: "denied", message: OWNER_WAITING } satisfies ProtocolError;
 			attachment.webhookUntil = grant.expiresMs;
 			if (grant.roomTags.length) attachment.webhookRooms = grant.roomTags;
 			try {
@@ -10216,6 +10499,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `~private` notice.
 	 */
 	private webhookCommand(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, args: WebhookArgs): void {
+		// A waiting account's bot neither signs in nor is called (ownerWaiting): nothing to manage until it is welcomed in.
+		if (this.restricted(attachment)) throw { name: "denied", message: "Accounts waiting in the lobby can't manage webhooks until an admin or mod welcomes them in" } satisfies ProtocolError;
 		const webhooks = this.store.webhooks!;
 		const botId = BOT_ID_PREFIX + attachment.userId!;
 		const now = nowMs();
@@ -11214,7 +11499,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const now = nowMs();
 		// Unjoined top-level rooms: a user in every one has none, and the
 		// answer needs no listing or listing allowance.
-		if (filter === "not_joined" && parent === undefined && roomId === undefined && this.topLevelRoomIds(now).every((id) => joinedIds.has(id))) {
+		const topLevel = () => this.restricted(attachment) ? [this.lobbyId()!] : this.topLevelRoomIds(now);
+		if (filter === "not_joined" && parent === undefined && roomId === undefined && topLevel().every((id) => joinedIds.has(id))) {
 			if (withMembers) result.users = [];
 			this.reply(socket, request, result);
 			return;
@@ -11234,14 +11520,22 @@ export class ApronDemoServer extends DurableObject<Env> {
 		let candidates: RoomRecord[];
 		if (roomId !== undefined) {
 			const room = this.store.rooms.get(roomId, now);
-			this.noteRoom(roomId, room !== null);
+			this.noteRoom(roomId, room);
 			// A private room the user is not in is as unknown as one that does not exist.
 			if (!room || !this.sees(attachment, roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
 			candidates = [room];
 		} else {
-			// The public rooms, and the private ones the user is in: nobody else sees those.
-			const rooms = this.store.rooms.list(now);
-			if (identity.tier === "registered") rooms.push(...this.store.rooms.privateOf(identity.user_id, now));
+			// The public rooms, and the private ones the user is in: nobody else
+			// sees those. A user the lobby holds sees only it and its threads.
+			const restricted = this.restricted(attachment);
+			const lobby = this.lobbyId();
+			const shown = (room: RoomRecord) => !restricted || room.room_id === lobby || room.parent_room_id === lobby;
+			const listed = this.store.rooms.list(now);
+			for (const room of listed) {
+				this.noteRoom(room.room_id, room);
+			}
+			const rooms = listed.filter(shown);
+			if (identity.tier === "registered" && !restricted) rooms.push(...this.store.rooms.privateOf(identity.user_id, now));
 			// A parent is a top-level room, which the listing always names, so
 			// it is found the same whatever the filter.
 			if (parent !== undefined && !rooms.some((room) => room.room_id === parent)) throw { name: "invalid_params", message: "Unknown parent_room_id" } satisfies ProtocolError;
@@ -11250,9 +11544,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (filter !== "not_joined") {
 				const named = new Set(rooms.map((room) => room.room_id));
 				const unnamed = [...joinedIds].filter((id) => !named.has(id) && !isPrivateRoomId(id));
-				if (unnamed.length) rooms.push(...this.store.rooms.byIds(unnamed, now));
+				if (unnamed.length) rooms.push(...this.store.rooms.byIds(unnamed, now).filter(shown));
 			}
-			for (const room of rooms) this.noteRoom(room.room_id, true);
+			for (const room of rooms) this.noteRoom(room.room_id, room);
 			candidates = rooms.filter((room) => parent === undefined ? true : room.parent_room_id === parent);
 		}
 		const byActivity = (a: RoomRecord, b: RoomRecord) => Number(b.latest_log_id) - Number(a.latest_log_id) || Number(b.log_id) - Number(a.log_id);
@@ -11500,6 +11794,22 @@ export class ApronDemoServer extends DurableObject<Env> {
 			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.kick(cap, socket, attachment, request, roomId, userId),
 		}),
 		ownerCommand({
+			name: "lobby", usageErrors: "reply",
+			forms: [{ hint: "[open|close]", description: "Show whether the Public Lobby is open to newcomers; open or close it" }],
+			// Closing the lobby during a raid is moderation: admins and mods (LOBBY_MODERATOR_ROLES).
+			roles: LOBBY_MODERATOR_ROLES,
+			available: (runtime) => runtime.config.access === "lobby",
+			parse: ({ words, usage }) => {
+				if (words.length === 1) return {};
+				arity(words, 1, usage);
+				const set = lobbyState(words[1]);
+				if (set === undefined) throw usageError(`Usage: ${usage}`);
+				return { set };
+			},
+			audit: ({ set }) => ({ target: "lobby", action: set === undefined ? "show" : set ? "open" : "close" }),
+			run: ({ grant, runtime, socket, request, roomId }, { set }) => runtime.lobbyCommand(grant, socket, request, roomId, set),
+		}),
+		ownerCommand({
 			name: "logins", usageErrors: "reply",
 			forms: [
 				// Admin user signs in with APRON_ADMIN_TOKEN only, so it never holds a passkey or another sign-in.
@@ -11633,6 +11943,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 			parse: ({ words, usage }) => webhookArgs(words, usage),
 			run: ({ runtime, socket, attachment, request, roomId }, args) => runtime.webhookCommand(socket, attachment, request, roomId, args),
 		}),
+		ownerCommand({
+			name: "welcome", usageErrors: "reply",
+			forms: [{ hint: "@user", description: "Let a guest or waiting account in the Public Lobby in: a waiting account becomes a member now, and a guest when it registers; the user mentioned, or the author of the message it replies to, if no user_id is given", uses: ["reply_to", "body.mentions"] }],
+			roles: LOBBY_MODERATOR_ROLES,
+			// In `private` too, for waiting accounts left from a lobby, which sign in only once welcomed.
+			available: (runtime) => runtime.config.access !== "public",
+			// The target, in order: the one user in `body.mentions`, else the
+			// typed `user_id` (`@` allowed), else, in reply to a message, its
+			// author (welcomeTarget).
+			parse: ({ words, body }) => welcomeArgs(words, body),
+			run: ({ grant, runtime, socket, attachment, request, roomId }, args) => runtime.welcomeUser(grant, socket, attachment, request, roomId, args),
+		}),
 	]);
 
 	/**
@@ -11651,7 +11973,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (params[name] !== undefined) throw { name: "invalid_params", message: `Commands do not take ${name}, send it as a message instead` } satisfies ProtocolError;
 		}
 		const named = optionalString(params, "room_id");
-		const roomId = named ?? ROOM_ID;
+		const roomId = named ?? this.defaultRoom(attachment);
 		const body = objectParam(params, "body");
 		if (!body) throw { name: "invalid_params", message: "Command needs a body" } satisfies ProtocolError;
 		const text = optionalString(body, "text") ?? "";
@@ -11687,11 +12009,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/** The commands offered now that this connection may run, for `/help` and `ext:command_list`: those that post only for those who may post. */
 	private commandsFor(attachment: ConnectionAttachment): OfferedCommand[] {
 		const posts = attachment.tier !== "anonymous" || this.config.guestPosting;
-		return ApronDemoServer.commandTable.listFor(attachment, this, posts);
+		const offered = ApronDemoServer.commandTable.listFor(attachment, this, posts);
+		// A waiting account invites no bot, nor manages one's webhooks, until it is welcomed in.
+		return this.restricted(attachment) ? offered.filter((command) => !command.forms.some((form) => form.name === "invite-bot" || form.name === "webhook")) : offered;
 	}
 
 	/** The features `/toggle` turns off and on here: uploads, presence and live text only where configured. */
-	private toggleFeatures(): ToggleFeature[] {
+	private toggleFeatures(): AdminToggle[] {
 		return ["activity", ...(this.config.uploads ? ["uploads" as const] : []), ...(this.config.push ? ["presence" as const] : []), "addmember", ...(this.config.liveText ? ["livetext" as const] : [])];
 	}
 
@@ -11771,7 +12095,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * users but admins and bots get `user` `you` with their new
 	 * `permissions`.
 	 */
-	private toggle(cap: AdminCapability, socket: WebSocketConnection, request: RequestFrame, roomId: string, chosen: ToggleFeature): void {
+	private toggle(cap: AdminCapability, socket: WebSocketConnection, request: RequestFrame, roomId: string, chosen: AdminToggle): void {
 		assertAdmin(cap);
 		// Flipped from what is stored, never from a default stood in for it: one that cannot be read refuses the command.
 		this.readToggle(chosen);
@@ -11807,7 +12131,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				for (const ws of this.ctx.getWebSockets()) this.sendShownStatus(ws as WebSocketConnection);
 			}
 		}
-		const notices: Record<ToggleFeature, [string, string]> = {
+		const notices: Record<AdminToggle, [string, string]> = {
 			presence: [
 				"Status is now **on**: others see who is online, idle, busy (`dnd`) or offline.",
 				"Status is now **off**: no one's status is shown, and connected clients were told to clear the ones they were shown.",
@@ -11831,6 +12155,192 @@ export class ApronDemoServer extends DurableObject<Env> {
 		};
 		this.sendNotice(socket, roomId, notices[chosen][on ? 0 : 1]);
 		this.reply(socket, request, {});
+	}
+
+	/**
+	 * `/lobby [open|close]` (admins and mods, `ACCESS=lobby`): alone, a
+	 * `~private` notice saying whether the lobby is open; `open` and `close`
+	 * set it (switchLobby), idempotently. The dispatcher audits each run
+	 * (RoleSpec.audit).
+	 */
+	private lobbyCommand(grant: RoleCapability, socket: WebSocketConnection, request: RequestFrame, roomId: string, set?: boolean): void {
+		assertRoles(grant, LOBBY_MODERATOR_ROLES);
+		if (set === undefined) {
+			// Read from what is stored: one that cannot be read refuses the command.
+			this.readToggle("lobby");
+			this.sendNotice(socket, roomId, this.lobbyOpen()
+				? "The Public Lobby is **open**: anyone may come in as a guest or make an account. `/lobby close` closes it."
+				: "The Public Lobby is **closed**: no new guests or accounts; waiting accounts still see it. `/lobby open` opens it.");
+			this.reply(socket, request, {});
+			return;
+		}
+		this.switchLobby(socket, request, roomId, set);
+	}
+
+	/**
+	 * Closes the lobby (`ACCESS=lobby`) or opens it again, for admins and
+	 * mods: kept in `_meta` (`toggle:lobby`, `off` while closed; open is the
+	 * default). While closed, nobody comes in by themselves: new connections
+	 * get the `server` frame of `private` (no `guest` in `auth`, `token`
+	 * alone in `signup`, nothing read from a room), guest sign-ins and new
+	 * accounts are refused, and the guests connected now (welcomed ones too)
+	 * get a `~private` notice and close with 1008. Waiting accounts still
+	 * sign in and see the lobby, and members still see it. Every other
+	 * connection gets a new `server` frame. The sender gets a `~private`
+	 * notice before the result (§1).
+	 */
+	private switchLobby(socket: WebSocketConnection, request: RequestFrame, roomId: string, open: boolean): void {
+		// Set from what is stored: one that cannot be read refuses the command.
+		this.readToggle("lobby");
+		const was = this.lobbyOpen();
+		// `open` or `close` when it is so already changes nothing.
+		if (open === was) {
+			this.sendNotice(socket, roomId, `The Public Lobby is already **${open ? "open" : "closed"}**.`);
+			this.reply(socket, request, {});
+			return;
+		}
+		this.store.server.setToggle("lobby", open ? undefined : false, nowMs());
+		this.toggles.set("lobby", open ? undefined : false);
+		if (!open) {
+			for (const ws of this.ctx.getWebSockets()) {
+				const peer = ws as WebSocketConnection;
+				const state = openSocket(peer) ? connectionAttachment(peer) : null;
+				if (!state || state.closing || state.tier !== "anonymous") continue;
+				this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text: "The Public Lobby is closed.", format: "markdown" } } });
+				// The connection error with no `id` (§1.1), so its client does not reconnect as a guest.
+				this.send(peer, protocolError(undefined, { name: "denied", message: LOBBY_CLOSED }));
+				this.closePolicy(peer, connectionAttachment(peer) ?? state, 1008, "The Public Lobby is closed");
+			}
+		}
+		this.announceServer();
+		this.sendNotice(socket, roomId, open
+			? "The Public Lobby is now **open**: anyone may come in as a guest or make an account, and see it. What was posted there while it was closed is public again."
+			: "The Public Lobby is now **closed**: no new guests or accounts, and the guests who were here were disconnected. Waiting accounts still see it, and can still be welcomed.");
+		this.reply(socket, request, {});
+	}
+
+	/**
+	 * `/welcome <user_id>` (`ACCESS=lobby` or `private`, admins and mods):
+	 * lets in a user the lobby holds, or in `private` a waiting account left
+	 * from a lobby, which nothing there makes and which signs in only once
+	 * welcomed. A connected guest becomes welcomed (on its connection
+	 * only, never stored): it gets `user` `you` with the role `welcomed`,
+	 * then a `~private` notice, and those who share the lobby get `user`
+	 * `new`; its next account on this connection is a member
+	 * (passkeySignIn). A waiting account is let in at once (admitWaiting). A
+	 * member is told about, and changes nothing; an unknown or departed user
+	 * is `invalid_params`. The sender gets a `~private` notice before the
+	 * result (§1).
+	 */
+	private async welcomeUser(grant: RoleCapability, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, args: { userId?: UserIdArg }): Promise<void> {
+		assertRoles(grant, LOBBY_MODERATOR_ROLES);
+		const userId = args.userId ?? this.welcomeTarget(attachment, request);
+		const welcomer = `@${attachment.userId!}`;
+		if (isGuestId(userId)) {
+			const peers = this.connectionsOf(userId);
+			const states = peers.map((peer) => connectionAttachment(peer)).filter((state): state is ConnectionAttachment => !!state && state.tier === "anonymous");
+			if (!states.length) throw { name: "invalid_params", message: `Guest ${userId} is not connected; send them an invite link instead`.slice(0, 200) } satisfies ProtocolError;
+			if (states.every((state) => state.lobby === "welcomed")) {
+				this.sendNotice(socket, roomId, `@${userId} is welcomed already: they become a member when they register.`);
+				this.reply(socket, request, {});
+				return;
+			}
+			for (const peer of peers) {
+				const state = connectionAttachment(peer);
+				if (!state || state.tier !== "anonymous") continue;
+				state.lobby = "welcomed";
+				writeAttachment(peer, state);
+			}
+			const state = connectionAttachment(peers[0])!;
+			// `you` to the guest, `new` with the role to those who share the lobby.
+			this.announceUser(null, this.current(state), state.rooms ?? []);
+			for (const peer of peers) {
+				this.deliverTo(peer, { method: "message", params: { room_id: this.lobbyId(), from: { ...PRIVATE_IDENTITY }, body: {
+					text: `${welcomer} welcomed you. Register to finish joining; until you do, closing this page ends your visit.`, format: "markdown",
+				} } });
+			}
+			this.sendNotice(socket, roomId, `@${userId} is welcomed: they become a member when they register on that connection. If they leave first, send them an invite link instead.`);
+			this.reply(socket, request, {});
+			return;
+		}
+		const identity = this.store.accounts.get(userId);
+		if (!identity) throw { name: "invalid_params", message: `${userId} is not a registered user`.slice(0, 200) } satisfies ProtocolError;
+		if (!identity.waiting) {
+			this.sendNotice(socket, roomId, `@${userId} is already a member.`);
+			this.reply(socket, request, {});
+			return;
+		}
+		// Another `/welcome` may have let it in meanwhile.
+		const admitted = await this.admitWaiting(attachment, userId, welcomer);
+		this.sendNotice(socket, roomId, admitted ? `@${userId} is now a member, and has joined general.` : `@${userId} is already a member.`);
+		this.reply(socket, request, {});
+	}
+
+	/**
+	 * `/welcome`'s target when its line names none (welcomeArgs): in reply
+	 * to a message (`reply_to`), that message's author, if the sender may
+	 * see it; else the usage error. The same order as the Go server's.
+	 */
+	private welcomeTarget(attachment: ConnectionAttachment, request: RequestFrame): UserIdArg {
+		const replyTo = request.params.reply_to;
+		const messageId = isObject(replyTo) && typeof replyTo.message_id === "string" && replyTo.message_id.length > 0 && replyTo.message_id.length <= 256 ? replyTo.message_id : undefined;
+		const author = messageId === undefined ? null : this.store.messages.visibleAuthor(messageId, attachment.userId!, nowMs());
+		if (!author) throw usageError(WELCOME_USAGE);
+		return author as UserIdArg;
+	}
+
+	/**
+	 * Lets a waiting account in (`/welcome`): it joins `general` (its logged
+	 * membership charged to the welcomer), then its mark is cleared in one
+	 * write. Each connection of it then gets, in the order the Go server
+	 * and the protocol's recipe send them: `user` `you` (its roles without
+	 * `waiting`), with those who share a room with it getting `user` `new`;
+	 * its `server` frame, now a member's (announceUser); `room_update`
+	 * `joined` for `general`; and a `~private` notice. Nothing reconnects:
+	 * clients list the rooms it now sees when `general` arrives, as on any
+	 * join. False when it was not waiting (another `/welcome` let it in).
+	 */
+	private async admitWaiting(welcomerState: ConnectionAttachment, userId: string, welcomer: string): Promise<boolean> {
+		const general = this.store.rooms.get(ROOM_ID, nowMs());
+		const totals = new Map<string, number>();
+		const before = general ? this.membersOf([ROOM_ID], totals) : new Map<string, PublicUser[]>();
+		let change: ReturnType<Store["rooms"]["changeMembership"]> | undefined;
+		let admitted = false;
+		await this.runMutation(async () => {
+			// Joined first, while it still waits: a refused join leaves it
+			// waiting, to be welcomed again, never a member outside `general`.
+			if (general) {
+				change = this.store.rooms.changeMembership({ userId, ipKey: welcomerState.ipKey, roomId: ROOM_ID, join: true, now: nowMs(), actorId: welcomerState.userId });
+				if (change.membership) this.broadcastRecord(change.membership, userId);
+			}
+			admitted = this.store.accounts.admitWaiting(userId, nowMs());
+		});
+		if (!admitted) return false;
+		// Its connections act as the member now: its roles and every room it is
+		// in, `general` included, whether or not it was in it before.
+		const identity = this.store.accounts.get(userId);
+		const peers = this.connectionsOf(userId);
+		for (const peer of peers) {
+			const state = connectionAttachment(peer);
+			if (!state) continue;
+			delete state.lobby;
+			state.roles = identity?.roles ?? [];
+			state.rooms = [...new Set([...(change?.rooms ?? identity?.rooms ?? state.rooms ?? []), ...(general ? [ROOM_ID] : [])])].slice(0, MAX_ATTACHED_ROOMS);
+			writeAttachment(peer, state);
+		}
+		const state = peers.length ? connectionAttachment(peers[0]) : null;
+		// Those who share a room with it see it without `waiting`, connected or not.
+		const shown = state ? { user: this.current(state), rooms: state.rooms ?? [] } : this.currentOf(userId);
+		if (shown) this.announceUser(null, shown.user, shown.rooms);
+		if (!state) return true;
+		const joiner = this.complete(state);
+		if (general && joiner) this.sendToUser(userId, this.joinedUpdate(change?.room ?? general, before.get(ROOM_ID), joiner, totals.get(ROOM_ID), change?.membership));
+		if (general && change?.changed) this.announceJoiner(userId, ROOM_ID);
+		for (const peer of peers) {
+			// In the lobby, where it was (`general` where there is none: `private`).
+			this.deliverTo(peer, { method: "message", params: { room_id: this.lobbyId() ?? ROOM_ID, from: { ...PRIVATE_IDENTITY }, body: { text: `${welcomer} welcomed you in.`, format: "markdown" } } });
+		}
+		return true;
 	}
 
 	/**
@@ -12448,13 +12958,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (!state || state.closing) continue;
 			const origin = state.origin ?? null;
 			const joined = this.wakesJoined(state);
-			const cacheKey = `${joined ? 1 : 0} ${originOfEndpoint(state.endpoint) ?? ""} ${origin ?? ""}`;
+			const view = this.viewOf(state);
+			const cacheKey = `${joined ? 1 : 0} ${view} ${originOfEndpoint(state.endpoint) ?? ""} ${origin ?? ""}`;
 			let frame = frames.get(cacheKey);
 			if (!frame) {
-				frame = this.serverAnnouncement(origin, state.endpoint, joined);
+				frame = this.serverAnnouncement(origin, state.endpoint, joined, view);
 				frames.set(cacheKey, frame);
 			}
-			this.sendServer(socket, state, frame, joined);
+			this.sendServer(socket, state, frame, joined, this.frameKind(view));
 		}
 	}
 
@@ -12469,11 +12980,20 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/** Sends a connection a `server` frame that lists `joined` or not, and keeps which on its attachment. */
-	private sendServer(socket: WebSocketConnection, state: ConnectionAttachment, frame: Record<string, unknown>, joined: boolean): void {
-		if (!this.send(socket, frame) || joined === (state.wakeJoined === true)) return;
+	private sendServer(socket: WebSocketConnection, state: ConnectionAttachment, frame: Record<string, unknown>, joined: boolean, kind: string): void {
+		const sent = this.sentKind(state);
+		if (!this.send(socket, frame) || (joined === (state.wakeJoined === true) && kind === sent)) return;
 		if (joined) state.wakeJoined = true;
 		else delete state.wakeJoined;
+		// `full`, the one frame of `public`, is not kept.
+		if (kind === "full") delete state.sv;
+		else state.sv = kind;
 		writeAttachment(socket, state);
+	}
+
+	/** The kind of `server` frame (frameKind) a connection was last sent: as kept, else the one it opened with. */
+	private sentKind(state: ConnectionAttachment): string {
+		return state.sv ?? "full";
 	}
 
 	/**
@@ -12485,8 +13005,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const state = connectionAttachment(socket);
 		if (!state || state.closing) return;
 		const joined = this.wakesJoined(state);
-		if (joined === (state.wakeJoined === true)) return;
-		this.sendServer(socket, state, this.serverAnnouncement(state.origin ?? null, state.endpoint, joined), joined);
+		const view = this.viewOf(state);
+		const kind = this.frameKind(view);
+		if (joined === (state.wakeJoined === true) && kind === this.sentKind(state)) return;
+		this.sendServer(socket, state, this.serverAnnouncement(state.origin ?? null, state.endpoint, joined, view), joined, kind);
 	}
 
 	/** An admin command's sender, for AccountAdmin. */
@@ -12555,7 +13077,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const hooked = !joiner && !!this.store.webhooks?.of(userId).length;
 		if (hooked) {
 			const stored = this.store.accounts.get(userId);
-			if (stored) joiner = { user_id: userId, name: stored.name, roles: stored.roles, ...(stored.ext ? { ext: stored.ext } : {}) };
+			if (stored) joiner = { user_id: userId, name: stored.name, roles: this.storedRoles(stored), ...(stored.ext ? { ext: stored.ext } : {}) };
 		}
 		if (!joiner) return;
 		for (const roomId of gained) {
@@ -12721,10 +13243,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `users`. A registered user's carries `roles`, `[]` when the user has none
 	 * (§3.3: an empty value means cleared), so any current object clears a
 	 * role the user lost, even for a client that missed the `user`
-	 * notification. Guests carry no `roles`.
+	 * notification. Guests carry `roles` `["guest"]` (GUEST_ROLE).
 	 */
 	private current(attachment: ConnectionAttachment): PublicUser | null {
-		const facts = attachmentFacts(attachment);
+		const facts = this.factsOf(attachment);
 		return facts && userObject(facts, "current");
 	}
 
@@ -12735,8 +13257,20 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * only the `ext` keys it changed, so they use current.
 	 */
 	private complete(attachment: ConnectionAttachment): PublicUser | null {
-		const facts = attachmentFacts(attachment);
+		const facts = this.factsOf(attachment);
 		return facts && userObject(facts, "complete");
+	}
+
+	/**
+	 * A connection's user as UserFacts (attachmentFacts), with the lobby's
+	 * computed roles, never stored nor granted: `waiting` on a waiting
+	 * account, `welcomed` beside `guest` on a guest an admin or mod welcomed.
+	 */
+	private factsOf(attachment: ConnectionAttachment): UserFacts | null {
+		const facts = attachmentFacts(attachment);
+		if (!facts) return facts;
+		if (attachment.tier === "registered") return this.restricted(attachment) ? { ...facts, roles: [...(attachment.roles ?? []), WAITING_TIER] } : facts;
+		return attachment.lobby === "welcomed" && this.config.access === "lobby" ? { ...facts, roles: [GUEST_ROLE, "welcomed"] } : facts;
 	}
 
 	/**
@@ -12748,12 +13282,21 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private userOf(userId: string, detail: UserDetail): { user: PublicUser; rooms: string[] } | null {
 		for (const peer of this.connectionsOf(userId)) {
 			const state = connectionAttachment(peer);
-			const facts = state && !state.closing && state.userId === userId ? attachmentFacts(state) : null;
+			const facts = state && !state.closing && state.userId === userId ? this.factsOf(state) : null;
 			if (facts) return { user: userObject(facts, detail), rooms: this.liveRoomsOf(userId) ?? state!.rooms ?? [] };
 		}
 		if (isGuestId(userId)) return null;
 		const stored = this.store.accounts.get(userId);
-		return stored ? { user: userObject(storedFacts(stored), detail), rooms: stored.rooms } : null;
+		return stored ? { user: userObject(storedFacts({ ...stored, roles: this.storedRoles(stored) }), detail), rooms: stored.rooms } : null;
+	}
+
+	/**
+	 * The roles a stored account shows (§3.3): its stored ones, and the
+	 * computed `waiting` for a waiting account while the server is not
+	 * public, as its connections and the store's listings show it.
+	 */
+	private storedRoles(stored: Pick<StoredIdentity, "roles" | "waiting">): string[] {
+		return stored.waiting && this.config.access !== "public" ? [...stored.roles, WAITING_TIER] : stored.roles;
 	}
 
 	/** A registered user's current object (§3.3) whether or not they are connected (userOf). */
@@ -13277,7 +13820,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const room = result.room;
 			const parent = parentId ?? room?.parent_room_id;
 			if (room && !result.deduplicated && parent !== undefined) {
-				this.noteRoom(room.room_id, true);
+				this.noteRoom(room.room_id, room);
 				this.deliver(roomUpdate("updated", room), [room.room_id, parent]);
 				if (result.membership) this.broadcastRecord(result.membership);
 				// The links in the room join its new thread before the result, so its records reach them from the first.
@@ -13355,7 +13898,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (joiner) this.sendToUser(change.userId, this.joinedUpdate(result.room ?? room, before!.get(change.roomId), joiner, totals.get(change.roomId), result.membership));
 			else if (this.store.webhooks?.of(change.userId).length) {
 				const stored = this.store.accounts.get(change.userId);
-				if (stored) this.webhookRoomChange(change.userId, this.joinedUpdate(result.room ?? room, before!.get(change.roomId), { user_id: change.userId, name: stored.name, roles: stored.roles, ...(stored.ext ? { ext: stored.ext } : {}) }, totals.get(change.roomId), result.membership));
+				if (stored) this.webhookRoomChange(change.userId, this.joinedUpdate(result.room ?? room, before!.get(change.roomId), { user_id: change.userId, name: stored.name, roles: this.storedRoles(stored), ...(stored.ext ? { ext: stored.ext } : {}) }, totals.get(change.roomId), result.membership));
 			}
 			this.announceJoiner(change.userId, change.roomId);
 		} else {
@@ -13375,11 +13918,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 			runMutation: (fn) => this.runMutation(fn),
 			broadcastRecord: (record, exceptUser) => this.broadcastRecord(record, exceptUser),
 			roomChanged: (room) => {
-				this.noteRoom(room.room_id, true);
+				this.noteRoom(room.room_id, room);
 				this.deliver(roomUpdate("updated", room), [room.room_id, ...(room.parent_room_id !== undefined ? [room.parent_room_id] : [])]);
 			},
 			roomCreated: (userId, room, membership) => {
-				this.noteRoom(room.room_id, true);
+				this.noteRoom(room.room_id, room);
 				if (room.parent_room_id === undefined && !room.private) this.topLevelRooms?.push(room.room_id);
 				this.setRooms(userId, [...(this.liveRoomsOf(userId) ?? []), room.room_id]);
 				const peer = this.connectionsOf(userId)[0];
@@ -13467,7 +14010,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		assertAdmin(cap);
 		const remote = this.remote!;
 		const client = attachment as FederationClient;
-		if (args.action === "invite") return remote.invite(socket, client, request, roomId, args.argument);
+		if (args.action === "invite") {
+			// The lobby is never shared (ACCESS=lobby): it holds guests and waiting accounts, and links and remote users don't join it (Store.changeMembership).
+			const lobby = this.lobbyId();
+			if (lobby !== undefined && (roomId === lobby || this.roomParent(roomId) === lobby)) throw { name: "denied", message: LOBBY_NOT_SHARED } satisfies ProtocolError;
+			return remote.invite(socket, client, request, roomId, args.argument);
+		}
 		if (args.action === "connect") return remote.connect(socket, client, request, args.argument);
 		if (args.action === "unshare") return remote.unshare(socket, client, request, roomId);
 		if (args.action === "revoke") return remote.revoke(socket, request, roomId, args.argument);
@@ -14399,7 +14947,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		for (const peer of this.connectionsOf(userId)) {
 			const state = connectionAttachment(peer);
 			if (!state) continue;
-			state.rooms = [...unique];
+			// The lobby holds this user: memberships kept from another mode stay stored, undelivered.
+			state.rooms = this.restricted(state) ? unique.filter((id) => this.sees({ ...state, rooms: unique }, id)) : [...unique];
 			writeAttachment(peer, state);
 		}
 	}
@@ -14470,31 +15019,199 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return this.topLevelRooms ??= this.store.rooms.topLevelIds(now);
 	}
 
-	private noteRoom(roomId: string, exists: boolean): void {
+	/**
+	 * Notes whether a room exists: `room` its record (whose parent is kept
+	 * for roomParent: a thread's never changes), true when it exists, or
+	 * null or false when it does not.
+	 */
+	private noteRoom(roomId: string, room: RoomRecord | boolean | null): void {
+		const known = this.knownRooms.get(roomId);
 		this.knownRooms.delete(roomId);
 		// The rooms table is capped; unknown IDs are bounded by the same size.
 		if (this.knownRooms.size >= 2 * (this.config.limits.threads + 1 + this.config.limits.privateRooms)) this.knownRooms.delete(this.knownRooms.keys().next().value!);
-		this.knownRooms.set(roomId, exists);
+		const parent = typeof room === "object" && room !== null ? room.parent_room_id ?? null : undefined;
+		this.knownRooms.set(roomId, parent !== undefined ? parent : room === true && known !== undefined && known !== false ? known : !!room);
 	}
 
 	/**
-	 * Whether this connection's user may see `roomId`, whether or not it
-	 * exists: any public room, and a private one only while they are in it
-	 * (`attachment.rooms`, kept for every connection of a registered user).
-	 * A path that finds a room it may not see answers as for an unknown room,
-	 * so nobody learns which private rooms exist (§5.3).
+	 * Whether a connection's user may see `roomId` (§5.3), whether or not it
+	 * exists: a private room only while they are in it, and while the lobby
+	 * holds them (restricted: a guest or a waiting account, `ACCESS=lobby`)
+	 * only the lobby and its threads (roomParent, one bounded read per
+	 * unknown room). Every path that names a room asks this, and one it may
+	 * not see is answered as a room that does not exist.
 	 */
 	private sees(attachment: ConnectionAttachment, roomId: string): boolean {
-		return !isPrivateRoomId(roomId) || (attachment.rooms ?? []).includes(roomId);
+		if (isPrivateRoomId(roomId) && !(attachment.rooms ?? []).includes(roomId)) return false;
+		if (!this.restricted(attachment)) return true;
+		const lobby = this.lobbyId()!;
+		return roomId === lobby || this.roomParent(roomId) === lobby;
+	}
+
+	/** A room's parent (null for a top-level room), from knownRooms or one read. Undefined for an unknown room. */
+	private roomParent(roomId: string): string | null | undefined {
+		const known = this.knownRooms.get(roomId);
+		if (known === false) return undefined;
+		if (known !== undefined && known !== true) return known;
+		let room: RoomRecord | null;
+		try {
+			room = this.store.rooms.get(roomId, nowMs());
+		} catch {
+			return undefined;
+		}
+		this.noteRoom(roomId, room);
+		return room ? room.parent_room_id ?? null : undefined;
+	}
+
+	/**
+	 * Whether `botId` is a bot whose owner (Accounts.botOwner) waits to be
+	 * let in (`ACCESS=lobby` or `private`; a bot made while another mode
+	 * ignored the mark): a bot acts for its owner, so it signs in with
+	 * neither its token nor a webhook call's, and its webhooks are not
+	 * called (callWebhook), until the owner is welcomed. No read in `public`,
+	 * nor for a user made a bot with `/role … bot`; else the owner's and the
+	 * owner's identity reads.
+	 */
+	private ownerWaiting(botId: string): boolean {
+		if (this.config.access === "public" || !isBotId(botId)) return false;
+		const owner = this.store.accounts.botOwner(botId);
+		return !!owner && this.store.accounts.get(owner)?.waiting === true;
+	}
+
+	/** The lobby room's `room_id` while the server has a lobby (`ACCESS=lobby`), else undefined. */
+	private lobbyId(): string | undefined {
+		return this.config.access === "lobby" ? this.config.lobbyRoom : undefined;
+	}
+
+	/** Whether the lobby is open (`ACCESS=lobby` and not closed with `/lobby close`). */
+	private lobbyOpen(): boolean {
+		// Fails closed: a toggle that cannot be read now keeps newcomers out.
+		return this.config.access === "lobby" && (this.toggled("lobby", false) ?? true);
+	}
+
+	/**
+	 * Whether people may come in by themselves: as guests, or by making an
+	 * account (a passkey, or `external`). In `public`, always; in `lobby`,
+	 * while it is open; in `private`, never: only invite links let people in.
+	 */
+	private selfSignUp(): boolean {
+		return this.config.access === "public" || this.lobbyOpen();
+	}
+
+	/** The refusal of a guest or a sign-up where selfSignUp says no. */
+	private closedRefusal(): string {
+		return this.config.access === "private" ? INVITE_ONLY : LOBBY_CLOSED;
+	}
+
+	/**
+	 * Whether the lobby holds a connection's user (`ACCESS=lobby`): a guest,
+	 * welcomed or not, or a waiting account. Such a user sees only the lobby
+	 * and its threads (sees).
+	 */
+	private restricted(attachment: Pick<ConnectionAttachment, "tier" | "lobby">): boolean {
+		return this.config.access === "lobby" && (attachment.tier === "anonymous" || attachment.lobby === "waiting");
+	}
+
+	/**
+	 * A guest's join or leave of the lobby (`ACCESS=lobby`), logged as a
+	 * membership record (Store.logGuestMembership) and delivered to the
+	 * lobby's other members, so they see who is there (§4.2.2: guests'
+	 * memberships elsewhere stay out of the log). A join when the guest
+	 * signs in (it starts there: `charged` as one post, as its own
+	 * `room_join` is) or joins it again; a leave when it leaves it, its
+	 * connection closes, or it signs in, to an existing account or a new one
+	 * (guestLeaves). Only a logged join gets a logged leave, once: the
+	 * connection's attachment marks it (`lobbyLogged`), from before the
+	 * commit, so a leave that comes meanwhile is logged after it. Committed
+	 * in the mutation queue, so deliveries keep log order; a refusal (a
+	 * posting limit, an exhausted budget) is logged and changes nothing
+	 * else, and a refused join is unmarked. `socket` is the guest's
+	 * connection while it stays open, else null.
+	 */
+	private async guestLobbyChange(socket: WebSocketConnection | null, state: ConnectionAttachment, joined: boolean, charged = false): Promise<void> {
+		const lobby = this.lobbyId();
+		const userId = state.userId;
+		if (lobby === undefined || state.tier !== "anonymous" || !userId) return;
+		if (joined ? state.lobbyLogged || !(state.rooms ?? []).includes(lobby) : !state.lobbyLogged) return;
+		this.markLobbyLogged(socket, state, joined);
+		try {
+			await this.runMutation(async () => {
+				let record: Broadcast | null;
+				try {
+					record = this.store.rooms.logGuestMembership({ roomId: lobby, userId, name: state.name, joined, now: nowMs(), ...(charged ? { ipKey: state.ipKey } : {}) });
+				} catch (error) {
+					console.warn(JSON.stringify({ event: "lobby_guest_membership_failed", reason: errorToProtocol(error).message }));
+					if (joined) this.markLobbyLogged(socket, state, false);
+					return;
+				}
+				if (record) this.broadcastRecord(record, userId);
+			});
+		} catch { /* logged above */ }
+	}
+
+	/** Marks or unmarks a guest's logged join of the lobby (`lobbyLogged`) on `state` and, while it is open, on its connection. */
+	private markLobbyLogged(socket: WebSocketConnection | null, state: ConnectionAttachment, logged: boolean): void {
+		if (logged) state.lobbyLogged = true;
+		else delete state.lobbyLogged;
+		const latest = socket ? connectionAttachment(socket) : null;
+		if (!socket || !latest || latest === state || latest.userId !== state.userId || latest.tier !== "anonymous") return;
+		if (logged) latest.lobbyLogged = true;
+		else delete latest.lobbyLogged;
+		writeAttachment(socket, latest);
+	}
+
+	/** The room a request without `room_id` is in (§3.5): `general`, or the lobby for a user the lobby holds. */
+	private defaultRoom(attachment: ConnectionAttachment): string {
+		return this.restricted(attachment) ? this.lobbyId()! : ROOM_ID;
+	}
+
+	/**
+	 * Tells the store about the access mode (Store.lobbyRoom) and, in
+	 * `lobby` unless `ensure` is false, makes the lobby room if it is
+	 * missing. The constructor only tells the store, and checks the room
+	 * (assertLobbyRoom); the first request after a start or wake makes sure
+	 * of the room, and a refused write (an exhausted budget) is tried again
+	 * at the next. A LOBBY_ROOM the store refuses for good
+	 * (Rooms.lobbyRefusal) is a ConfigError, which fails the request.
+	 */
+	private applyAccess(ensure = true): void {
+		const lobby = this.lobbyId();
+		this.store.lifecycle.setAccess({ lobbyRoom: lobby ?? null, waitingRefused: this.config.access === "private" });
+		if (lobby === undefined || this.lobbyReady || !ensure) return;
+		try {
+			const made = this.store.rooms.ensureLobby(lobby, nowMs());
+			this.lobbyReady = true;
+			this.noteRoom(lobby, true);
+			this.topLevelRooms = undefined;
+			if (made) console.log(JSON.stringify({ event: "lobby_room_created", room_id: lobby }));
+		} catch (error) {
+			if (error instanceof StoreError && error.data?.reason === "lobby_room") throw new ConfigError(error.message);
+			console.warn(JSON.stringify({ event: "lobby_room_failed", reason: errorToProtocol(error).message }));
+		}
+	}
+
+	/**
+	 * At the start (`ACCESS=lobby`): a LOBBY_ROOM the store refuses
+	 * (Rooms.lobbyRefusal: past the lobby room limit, or shared with
+	 * another server) throws a ConfigError, so the object serves nothing
+	 * with it, as with a bad setting. A read the budget refuses now is left
+	 * to the first request's ensureLobby.
+	 */
+	private assertLobbyRoom(): void {
+		let refusal: string | null = null;
+		try {
+			refusal = this.store.rooms.lobbyRefusal(this.config.lobbyRoom, nowMs());
+		} catch { /* checked again by ensureLobby */ }
+		if (refusal !== null) throw new ConfigError(refusal);
 	}
 
 	/** Whether a room exists, from the cache or one bounded lookup. */
 	private roomExists(roomId: string): boolean {
 		const known = this.knownRooms.get(roomId);
-		if (known !== undefined) return known;
-		const exists = this.store.rooms.get(roomId, nowMs()) !== null;
-		this.noteRoom(roomId, exists);
-		return exists;
+		if (known !== undefined) return known !== false;
+		const room = this.store.rooms.get(roomId, nowMs());
+		this.noteRoom(roomId, room);
+		return room !== null;
 	}
 
 	/** Events of one type from a user's connections within the window. */
