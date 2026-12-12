@@ -335,6 +335,48 @@ it("lets a post reply to a message that left SQLite for D1, as history serves it
 	});
 });
 
+it("with a lobby, finds no message below the hot floor outside it for a waiting account, and keeps lobby replies in the lobby", async () => {
+	await inObject("older-lobby", 100, async (object) => {
+		const { runtime } = object;
+		type Older = { olderReference(attachment: Record<string, unknown>, request: Record<string, unknown>): Promise<OlderReference | undefined> };
+		const older = (userId: string, params: Record<string, unknown>) =>
+			(runtime as unknown as Older).olderReference({ userId, ipKey: `ip-${userId}`, tier: "registered" }, { method: "message", id: crypto.randomUUID(), params });
+		const post = (userId: string, params: Record<string, unknown>, olderReference?: OlderReference) => runtime.store.messages.mutate({
+			userId, ipKey: "ip", requestId: crypto.randomUUID(), method: "message", now: Date.now(),
+			params: { body: { format: "plain", text: "re" }, ...params }, identity: { user_id: userId, name: userId },
+			...(olderReference ? { olderReference } : {}),
+		});
+		// The poster is a member: with a lobby, a user with no account is a guest, who sees only the lobby.
+		runtime.store.accounts.createInvited({ userId: "p", name: "p", now: Date.now(), ipKey: "ip" });
+		runtime.store.lifecycle.setAccess({ lobbyRoom: "lobby", waitingRefused: false });
+		runtime.store.rooms.ensureLobby("lobby");
+		runtime.store.accounts.register({
+			userId: "waiter", name: "Waiter", userHandle: "h-waiter", now: Date.now(), ipKey: "ip-waiter",
+			credential: { credentialId: "c-waiter", userId: "waiter", publicKey: "AAAA", counter: 0 }, waiting: true, rooms: ["lobby"],
+		});
+		const [inGeneral] = await object.post(3);
+		const [inLobby] = await object.post(3, "lobby");
+		await object.post(4);
+		await object.cycles(4);
+		expect(object.hotLogs()).not.toContain(inGeneral);
+		expect(object.hotLogs()).not.toContain(inLobby);
+		const general = { reply_to: { message_id: String(inGeneral) } };
+		const lobby = { reply_to: { message_id: String(inLobby) } };
+		// A waiting account sees the lobby's older messages, and replies to them there; general's are unknown to it.
+		const found = await older("waiter", { ...lobby, room_id: "lobby" });
+		expect(found).toEqual({ message_id: String(inLobby), room_id: "lobby", author_id: "p" });
+		expect(post("waiter", { ...lobby, room_id: "lobby" }, found).message?.reply_to).toEqual(lobby.reply_to);
+		const hidden = await older("waiter", { ...general, room_id: "lobby" });
+		expect(() => post("waiter", { ...general, room_id: "lobby" }, hidden)).toThrow(/refers to a message that is unknown or no longer kept/);
+		// A member's reply in the lobby to general's older message stays out of the lobby; one in general to the lobby's is fine.
+		const below = await older("p", { ...general, room_id: "lobby" });
+		expect(below).toEqual({ message_id: String(inGeneral), room_id: "general", author_id: "p" });
+		expect(() => post("p", { ...general, room_id: "lobby" }, below)).toThrow(/outside the lobby/);
+		const fromGeneral = await older("p", { ...lobby, room_id: "general" });
+		expect(post("p", { ...lobby, room_id: "general" }, fromGeneral).message?.reply_to).toEqual(lobby.reply_to);
+	});
+});
+
 it("moves a flood at the storage watermark down to D1 at once, never before D1 holds it, and posting resumes", async () => {
 	await inObject("pressure-d1", 1_000, async (object) => {
 		const { runtime } = object;

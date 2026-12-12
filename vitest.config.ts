@@ -52,6 +52,7 @@ const SHARED_RUNTIME = [
 	"test/content/embeds.test.ts",
 	"test/content/emoji.test.ts",
 	"test/content/media.test.ts",
+	"test/content/names.test.ts",
 	"test/content/policy.test.ts",
 	"test/content/snapshot.test.ts",
 	"test/content/user.test.ts",

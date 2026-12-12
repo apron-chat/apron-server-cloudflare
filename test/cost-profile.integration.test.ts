@@ -67,6 +67,17 @@ const adapter = {
 		server.alarm = async () => { held.count += 1; };
 		return original;
 	},
+	/**
+	 * Puts the object in access mode `access` (`ACCESS`, with the default
+	 * LOBBY_ROOM), as a deployment's setting would, and readies the lobby
+	 * room where it has one, as the first request after a start does.
+	 */
+	setAccess(instance: unknown, access: 'public' | 'lobby'): void {
+		const server = instance as { config: Record<string, unknown>; lobbyReady: boolean; applyAccess(): void };
+		server.config = { ...server.config, access, lobbyRoom: 'lobby', guestPosting: access === 'lobby' || server.config.guestPosting };
+		server.lobbyReady = false;
+		server.applyAccess();
+	},
 	/** Makes the next alarm a full one (maintenance due now), as an hourly maintenance alarm is. */
 	maintenanceDue(instance: unknown): void {
 		(instance as { deadlines: { maintenance: { soonest(at: number): boolean } } }).deadlines.maintenance.soonest(Date.now() - 1);
@@ -325,8 +336,31 @@ it('profiles the storage cost of a typical session', async () => {
 			for (const peer of peers) peer.close();
 			await sleep(100);
 		});
+
+		// A lobby (ACCESS=lobby): guests' joins and leaves of it are logged,
+		// and a guest's account waits there.
+		await step('lobby: ACCESS=lobby (the lobby room made)', () => runtime((instance) => adapter.setAccess(instance, 'lobby')));
+		const visitor = await step('lobby: guest.auth (a logged join, charged as a post)', async () => {
+			const peer = await open('198.51.100.30');
+			await greeting(peer);
+			expect((await request(peer, 'lobby-guest', 'auth', { scheme: 'guest' })).result.you.user_id).toMatch(/^guest_/);
+			return peer;
+		});
+		await step('lobby: guest closes (a logged leave)', async () => {
+			visitor.close();
+			await sleep(100);
+		});
+		const carol = await open('198.51.100.31');
+		await greeting(carol);
+		expect((await request(carol, 'lobby-guest-2', 'auth', { scheme: 'guest' })).result.you.user_id).toMatch(/^guest_/);
+		before = await settled();
+		await step('lobby: passkey.register (a guest becomes a waiting account: its join, the guest\'s leave, the rename)', async () => {
+			const { finished } = await registerPasskey(carol, 'carol', 'Carol');
+			expect(finished.result.you.roles).toEqual(['waiting']);
+		});
 	} finally {
 		for (const peer of peers) peer.close();
+		await runtime((instance) => adapter.setAccess(instance, 'public'));
 	}
 
 	console.log(`COST_PROFILE_JSON ${JSON.stringify({ version: serverVersion, heldAlarms: held.count, steps })}`);
