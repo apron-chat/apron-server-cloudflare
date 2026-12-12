@@ -107,6 +107,8 @@ const LINES: Record<string, { run?: (users: Users) => string; target?: (users: U
 	'kick': { run: (u) => `/kick ${u.kicked}`, target: (u) => u.kicked, usage: '/kick' },
 	'logins': { usage: '/logins remove' },
 	'merge-accounts': { run: (u) => `/merge-accounts @${u.merged} @${u.mergedInto}`, target: (u) => `${u.merged} -> ${u.mergedInto}`, usage: '/merge-accounts x' },
+	// Offered only with ACCESS=lobby (test/lobby.integration.test.ts); elsewhere an unknown command.
+	'lobby': { usage: '/lobby' },
 	'passkeys': { usage: '/passkeys remove' },
 	'purge': { run: (u) => `/purge ${u.purged}`, target: (u) => u.purged, usage: '/purge' },
 	'remote': { run: () => '/remote list', target: () => undefined, usage: '/remote bogus' },
@@ -116,6 +118,8 @@ const LINES: Record<string, { run?: (users: Users) => string; target?: (users: U
 	'status': { run: () => '/status', target: () => undefined, usage: null },
 	'toggle': { run: () => '/toggle activity', target: () => 'activity', usage: '/toggle' },
 	'webhook': { usage: '/webhook bogus' },
+	// Offered only with ACCESS=lobby (test/lobby.integration.test.ts); elsewhere an unknown command.
+	'welcome': { usage: '/welcome' },
 };
 
 /** What a command line may never leave in an audit event: tokens, and the text it set. */

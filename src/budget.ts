@@ -656,6 +656,18 @@ export const CALIBRATED_THREAD_LIMIT = 100;
  * keeps them from taking all of its slots.
  */
 export const MAX_CREATED_ROOMS = 16;
+/**
+ * Most lobby rooms an object ever makes or adopts (one per LOBBY_ROOM it
+ * ran with, `ACCESS=lobby`): a further LOBBY_ROOM is refused
+ * (ensureLobbyRoom), so the top-level rooms stay within MAX_TOP_LEVEL_ROOMS.
+ */
+export const MAX_LOBBY_ROOMS = 4;
+/**
+ * Most top-level public rooms: `general`, the lobby rooms (at most
+ * MAX_LOBBY_ROOMS), and MAX_CREATED_ROOMS. What a read of every top-level
+ * room is bounded by.
+ */
+export const MAX_TOP_LEVEL_ROOMS = MAX_CREATED_ROOMS + 1 + MAX_LOBBY_ROOMS;
 /** The thread count listings and the public room scans are sized for: `threads`, at least CALIBRATED_THREAD_LIMIT. */
 export function listedThreadScale(threads: number): number {
 	return Math.max(threads, CALIBRATED_THREAD_LIMIT);
@@ -684,17 +696,17 @@ export const ROOM_LISTING_ENTRY_BYTES = 256;
 /**
  * A room listing's worst size: every room it holds at roomMetadataMinBytes
  * each, and what every room holds past that together (roomMetadataTotalBytes,
- * checkRoomFieldsTotal). It holds the rooms it names (`general`, the created
+ * checkRoomFieldsTotal). It holds the rooms it names (`general`, the lobby rooms, the created
  * rooms, listedThreads, and the caller's private rooms, at most
  * privateMembershipsPerUser) and the caller's joined rooms it does not,
  * read by room_id so `joined` is complete (§4.2.1), at most
  * MAX_LISTED_USER_ROOMS. At the defaults, about 1 MiB; with them, `threads`
- * may go up to 513. (An object made before every room was counted counts
+ * may go up to 509. (An object made before every room was counted counts
  * only the rooms a listing names until its first cleanup: ensureRoomFieldsTotal.
  * An admin's import is counted but not refused by the total.)
  */
 export function roomListingWorstBytes(limits: Pick<Limits, "threads" | "privateMembershipsPerUser" | "roomMetadataMinBytes" | "roomMetadataTotalBytes">): number {
-	const rooms = 1 + MAX_CREATED_ROOMS + listedThreads(limits.threads) + limits.privateMembershipsPerUser + MAX_LISTED_USER_ROOMS;
+	const rooms = MAX_TOP_LEVEL_ROOMS + listedThreads(limits.threads) + limits.privateMembershipsPerUser + MAX_LISTED_USER_ROOMS;
 	return rooms * (limits.roomMetadataMinBytes + ROOM_LISTING_ENTRY_BYTES) + limits.roomMetadataTotalBytes;
 }
 // A room's client fields must fit one frame (validateLimits). What rooms hold
@@ -718,7 +730,7 @@ export const MAX_PRIVATE_MEMBERSHIPS_PER_USER = 50;
  */
 export const MAX_USER_ROOMS = 3 * CALIBRATED_THREAD_LIMIT + 1 + MAX_PRIVATE_MEMBERSHIPS_PER_USER;
 /** Most rooms userRooms lists: MAX_USER_ROOMS, the top-level rooms, and a room just joined. What a connection's attachment carries. */
-export const MAX_LISTED_USER_ROOMS = MAX_USER_ROOMS + MAX_CREATED_ROOMS + 2;
+export const MAX_LISTED_USER_ROOMS = MAX_USER_ROOMS + MAX_TOP_LEVEL_ROOMS + 1;
 // The most rooms one registered user may be a member of, private ones
 // included (src/store/limits.ts, MEMBERSHIP_LIMIT_MESSAGE). Rooms are kept as long as
 // their history, so without it the reads of a user's own rooms (their
