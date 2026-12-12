@@ -972,8 +972,9 @@ What grows with the rooms kept, and its bounds:
   from records or listings) is skipped and counted as `membersSkipped`. So the reads
   of a user's own rooms stay bounded: their joined rooms are listed newest
   first, at most `MAX_USER_ROOMS` (351), read in the membership index's order
-  so the read stops there, plus their top-level rooms (at most 17) and a room
-  just joined, however old (`MAX_LISTED_USER_ROOMS`, 370): a connection is
+  so the read stops there, plus their top-level rooms (at most 21: `general`, up to 4 lobby rooms
+  and 16 created ones) and a room just joined, however old
+  (`MAX_LISTED_USER_ROOMS`, 373): a connection is
   delivered to the rooms its user's listing names, and carries them all in
   its attachment. A `/purge`, `/rename` or `/merge-accounts` of them
   reserves for at most that many memberships (a merge, both accounts').
@@ -1218,6 +1219,8 @@ It needs no schema change: the schema version and tables of the older
 version stay as they are, and it adds tables (`history_chunks`) and `_meta`
 keys (`history:*`) that the older version ignores.
 
+Access modes (`ACCESS`) need no schema change either: a waiting account is an identity tier value, which an older version signs in as a member (it knows no `ACCESS`, so it runs public), refusing it only an owner's extras such as adding a passkey; rolling back past them resets nothing.
+
 **Fix forward; do not roll back** once records have moved below SQLite (after
 the first daily cleanup that finds more than `historyHotRecords`' share):
 
@@ -1388,7 +1391,9 @@ implementation and recalibrating its resource model.
 | `ACTIVITY` | `true` advertises and relays typing (cap `activity`, section 4.2 of the spec); `false` turns it off. Unset, the plan decides: on for Workers Paid, off for Free. An admin's `/toggle activity` overrides it until toggled back. With it, registered users' read cursors are kept too (`ext.settings.read_cursors`) |
 | `PRESENCE` | `true` or `false`: whether others see each user's `status` (protocol §4.5); needs push. The status users choose with `me` and their mutes are taken whatever it says. Unset, the plan decides: on for both. An admin's `/toggle presence` overrides it until toggled back. See [User status](#user-status-presence) |
 | `LIVE_TEXT` | `true` or `false`: whether live text (`embed:terminal`, `embed:append`) is on where it is configured (`PUBLIC_ORIGIN` and `UPLOAD_SIGNING_KEY`). Unset, the plan decides: on for Workers Paid, off for Free. An admin's `/toggle livetext` overrides it until toggled back. `LIVE_TEXT_<KEY>` variables set its limits within their ceilings (see [Live text](#live-text)) |
-| `GUEST_POSTING` | `true` lets guests post, react, join and leave rooms, and create threads under the guest quotas; default off in both plans, so guests only list rooms and read history until they sign in (with a passkey or an external sign-in). Announced in each guest's own `you`: `ext.permissions` is `{"write": false}` while guests only read (extension `ext:permissions`) |
+| `GUEST_POSTING` | `true` lets guests post, react, join and leave rooms, and create threads under the guest quotas; default off in both plans, so guests only list rooms and read history until they sign in (with a passkey or an external sign-in). Announced in each guest's own `you`: `ext.permissions` is `{"write": false}` while guests only read (extension `ext:permissions`). With `ACCESS=lobby` it defaults on, whatever the plan, and is for the lobby only (guests post nowhere else); `false` makes them read the lobby only. With `ACCESS=private`, which has no guests, it means nothing |
+| `ACCESS` | `public`, `lobby` or `private`, default `public`: who may come in by themselves ([policy](policy.md#access-modes)). `public`: anyone, as a guest or with a new account. `lobby`: newcomers (guests, and accounts they make themselves, which wait) see only the lobby room (`LOBBY_ROOM`) until an admin or mod lets them in with `/welcome <user_id>`; admins and mods close it to newcomers and open it again with `/lobby close` and `/lobby open`, kept in `_meta` (`toggle:lobby`). `private`: nobody gets in without an admin's token invite: no guests, no account made by a passkey, `external` or the passkey page, and nothing visible before sign-in; members join through `/invite-code` and `/invite-token`, and `/welcome` lets in a waiting account left from `lobby`. Anything else fails the configuration check. Switching needs no migration: waiting accounts are members in `public`, and refused in `private` |
+| `LOBBY_ROOM` | The lobby room's `room_id` with `ACCESS=lobby`, default `lobby`: 1 to 32 lowercase letters, digits, `_` or `-`, starting with a letter, not `general` or `private…` (else the configuration check fails); read and checked only with `ACCESS=lobby`. Made on first start, titled "Public Lobby", permanent, and outside the created-room caps; a room already under the id becomes the lobby as it is. Changing it later makes a new lobby and keeps the old one outside the caps too, as an ordinary public room; an object keeps at most 4 lobby rooms this way. A fifth `LOBBY_ROOM`, or a room shared with or mirrored from another server (`ext:remote`, say a former lobby shared while the server was public), is a configuration error: the object does not start (nor serves a request) with it, and says why (`ConfigError`): set it back to one it had, or run `/remote unshare` in the room with `ACCESS=public` first. Ignored in other modes, where the room stays an ordinary public room |
 | `SERVER_TITLE` | The `server` frame's `title` (protocol §3.1), a one-line plain name within the display-name policy (80 code points); unset or empty, left out, and clients show the server's address. The public demo sets it in `wrangler.production.toml`. An admin's `/server title` overrides it (see [Server title, description and avatar](#server-title-description-and-avatar)) |
 | `SERVER_DESCRIPTION` | The `server` frame's `description`, a few words of CommonMark (at most 500 bytes) saying what the server is about; unset or empty, `general`'s description where it fits, else left out. The public demo sets it in `wrangler.production.toml`. An admin's `/server description` overrides it |
 | `SERVER_AVATAR` | The `server` frame's `avatar`, the server's square icon: an `https:` URL, or a small `data:image/{png,jpeg,gif,webp};base64,` URL (at most 8 KiB); unset or empty, left out. The public demo sets it in `wrangler.production.toml`, to apron-web's icon. An admin's `/server avatar` overrides it |
@@ -1650,8 +1655,11 @@ room it holds at `roomMetadataMinBytes` plus 256 bytes, and
 `roomMetadataTotalBytes` besides. It holds the rooms it names (the caller's
 private rooms, at most `privateMembershipsPerUser`, among them) and the
 caller's joined rooms it does not, read by `room_id` so `joined` is
-complete, at most `MAX_LISTED_USER_ROOMS` (369). At the default room
-metadata limits that is about 1 MiB at 100 threads and allows up to 513; a
+complete, at most `MAX_LISTED_USER_ROOMS` (373), and the top-level rooms
+(`general`, up to 4 lobby rooms and the created ones). Lobby rooms outlast
+`ACCESS=lobby` (an object keeps every one it had), so they are counted on
+every deployment, which lowered the ceiling below from 513. At the default
+room metadata limits that is about 1 MiB at 100 threads and allows up to 509; a
 typical listing is a few KiB (a thread with a short description adds about
 300 bytes). Listing and room-count reservations
 scale with it; what a user's own listing and a connection's attachment carry
