@@ -263,7 +263,7 @@ describe('registration', () => {
 		const secondUrl = `https://bot.example/filters/${crypto.randomUUID()}`;
 		try {
 			const unfiltered = await request(second, 'all-public-unfiltered', 'push_register', { kind: 'webhook', url: secondUrl, triggers: ['reactions'], ext: { push_filters: { reactions: { all_public_rooms: true } } } });
-			expect(unfiltered.error).toMatchObject({ code: -32001, message: 'ext.push_filters.reactions.all_public_rooms is allowed here only with ext.push_filters.reactions.emojis' });
+			expect(unfiltered.error).toMatchObject({ code: -32001, message: 'ext.push_filters.reactions.all_public_rooms is allowed here only with ext.push_filters.reactions.emojis or emojis_on_mine' });
 			expect(await hookOf(secondId, secondUrl)).toBeUndefined();
 		} finally { await forget(secondId); another.close(); second.close(); }
 	});
@@ -397,6 +397,31 @@ describe('calls for reactions', () => {
 			const mentioned = callsTo(url)[2];
 			expect(mentioned.matches).toEqual([{ message_id: mention.result.message_id, triggers: ['mentions', 'joined'] }]);
 			expect(mentioned).not.toHaveProperty('reactions');
+		} finally { await forget(botId); owner.close(); carol.close(); }
+	});
+
+	it('calls for a change of emojis_on_mine only on the bot\'s own message, and for emojis on any', async () => {
+		const owner = await signedIn(unique('mineowner'));
+		const carol = await signedIn(unique('minecarol'));
+		const { peer: bot, botId } = await botOf(owner);
+		const url = `https://bot.example/mine/${crypto.randomUUID()}`;
+		// all_public_rooms is allowed with emojis_on_mine alone too; registering again replaces it with both.
+		await registered(bot, botId, url, { triggers: ['reactions'], ext: { push_filters: { reactions: { emojis_on_mine: ['👍'], all_public_rooms: true } } } });
+		await registered(bot, botId, url, { triggers: ['reactions'], ext: { push_filters: { reactions: { emojis: ['📣'], emojis_on_mine: ['👍', '👎'], all_public_rooms: true } } } });
+		expect((await hookOf(botId, url))?.filters).toEqual({ reactions: { emojis: ['📣'], emojis_on_mine: ['👍', '👎'], all_public_rooms: true } });
+		try {
+			const theirs = await post(owner, 'Ship it');
+			const mine = await post(bot, 'May I publish this?');
+			bot.close();
+			await disconnected(botId);
+			await react(carol, theirs, ['👍']);
+			await react(carol, mine, ['🎉']);
+			await react(carol, theirs, ['👍', '📣']);
+			await react(carol, mine, ['🎉', '👍']);
+			await react(carol, mine, ['👎']);
+			const sets = () => callsTo(url).flatMap((call) => call.reactions ?? []).map((set: any) => [set.message_id, set.reactions[0].emojis]);
+			await vi.waitFor(() => expect(sets()).toHaveLength(3));
+			expect(sets()).toEqual([[theirs, ['👍', '📣']], [mine, ['🎉', '👍']], [mine, ['👎']]]);
 		} finally { await forget(botId); owner.close(); carol.close(); }
 	});
 

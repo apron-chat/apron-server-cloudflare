@@ -243,6 +243,7 @@ describe("filters of a push registration (extension ext:push_filters)", () => {
 		expect(filters({ reactions: { all_public_rooms: true } })).toEqual({ reactions: { all_public_rooms: true } });
 		// Fully qualified, as §4.7 keeps a set; entries that differ only in U+FE0F are one.
 		expect(filters({ reactions: { emojis: ["🐛", "❤", "❤\u{FE0F}", ":party:"] } })).toEqual({ reactions: { emojis: ["🐛", "❤\u{FE0F}", ":party:"] } });
+		expect(filters({ reactions: { emojis: ["📣"], emojis_on_mine: ["👍", "❤"] } })).toEqual({ reactions: { emojis: ["📣"], emojis_on_mine: ["👍", "❤\u{FE0F}"] } });
 	});
 
 	it("fails a registration with a filter it does not apply, an unknown one included, as invalid_params", () => {
@@ -261,6 +262,8 @@ describe("filters of a push registration (extension ext:push_filters)", () => {
 		expect(refusal({ reactions: { emojis: [""] } }).name).toBe("invalid_params");
 		// At least one emoji: an empty list would select nothing.
 		expect(refusal({ reactions: { emojis: [] } })).toEqual({ name: "invalid_params", message: "ext.push_filters.reactions.emojis must list at least one emoji" });
+		expect(refusal({ reactions: { emojis_on_mine: [] } })).toEqual({ name: "invalid_params", message: "ext.push_filters.reactions.emojis_on_mine must list at least one emoji" });
+		expect(refusal({ reactions: { emojis_on_mine: "👍" } }).name).toBe("invalid_params");
 		expect(refusal({ reactions: { emojis: ["a\u0007"] } }).name).toBe("invalid_params");
 		expect(refusal({ reactions: { emojis: ["x".repeat(65)] } }).name).toBe("too_large");
 		// As many as a reaction set holds.
@@ -270,20 +273,33 @@ describe("filters of a push registration (extension ext:push_filters)", () => {
 
 	it("selects only a change that adds or removes one of emojis, compared without U+FE0F", () => {
 		const bug = { reactions: { emojis: ["🐛"] } };
-		expect(reactionChangeSelected(undefined, [], ["👍"])).toBe(true);
-		expect(reactionChangeSelected({ reactions: { all_public_rooms: true } }, ["👍"], [])).toBe(true);
-		expect(reactionChangeSelected(bug, ["👍"], ["👍", "🐛"])).toBe(true);
-		expect(reactionChangeSelected(bug, ["👍", "🐛"], ["🐛"])).toBe(false);
-		expect(reactionChangeSelected(bug, ["👍", "🐛"], ["👍"])).toBe(true);
-		expect(reactionChangeSelected(bug, [], ["👍"])).toBe(false);
+		expect(reactionChangeSelected(undefined, [], ["👍"], false)).toBe(true);
+		expect(reactionChangeSelected({ reactions: { all_public_rooms: true } }, ["👍"], [], false)).toBe(true);
+		expect(reactionChangeSelected(bug, ["👍"], ["👍", "🐛"], false)).toBe(true);
+		expect(reactionChangeSelected(bug, ["👍", "🐛"], ["🐛"], false)).toBe(false);
+		expect(reactionChangeSelected(bug, ["👍", "🐛"], ["👍"], false)).toBe(true);
+		expect(reactionChangeSelected(bug, [], ["👍"], false)).toBe(false);
 		const heart = { reactions: { emojis: ["❤"] } };
-		expect(reactionChangeSelected(heart, [], ["❤\u{FE0F}"])).toBe(true);
-		expect(reactionChangeSelected({ reactions: { emojis: ["❤\u{FE0F}"] } }, ["❤"], [])).toBe(true);
+		expect(reactionChangeSelected(heart, [], ["❤\u{FE0F}"], false)).toBe(true);
+		expect(reactionChangeSelected({ reactions: { emojis: ["❤\u{FE0F}"] } }, ["❤"], [], false)).toBe(true);
 		// Only U+FE0F is left out (§4.7): a skin tone is another emoji.
-		expect(reactionChangeSelected({ reactions: { emojis: ["👍"] } }, [], ["👍🏽"])).toBe(false);
-		expect(reactionChangeSelected({ reactions: { emojis: ["👍🏽"] } }, ["👍🏽"], ["👍"])).toBe(true);
+		expect(reactionChangeSelected({ reactions: { emojis: ["👍"] } }, [], ["👍🏽"], false)).toBe(false);
+		expect(reactionChangeSelected({ reactions: { emojis: ["👍🏽"] } }, ["👍🏽"], ["👍"], false)).toBe(true);
 		// The same emoji with and without U+FE0F is no change.
-		expect(reactionChangeSelected(heart, ["❤"], ["❤\u{FE0F}", "👍"])).toBe(false);
+		expect(reactionChangeSelected(heart, ["❤"], ["❤\u{FE0F}", "👍"], false)).toBe(false);
+	});
+
+	it("selects a change of one of emojis_on_mine only on the account's own message, and either filter's with both", () => {
+		const consent = { reactions: { emojis_on_mine: ["👍", "❤"] } };
+		expect(reactionChangeSelected(consent, [], ["👍"], true)).toBe(true);
+		expect(reactionChangeSelected(consent, [], ["👍"], false)).toBe(false);
+		expect(reactionChangeSelected(consent, ["❤"], [], true)).toBe(true);
+		expect(reactionChangeSelected(consent, [], ["🎉"], true)).toBe(false);
+		const both = { reactions: { emojis: ["📣"], emojis_on_mine: ["👍"] } };
+		expect(reactionChangeSelected(both, [], ["📣"], false)).toBe(true);
+		expect(reactionChangeSelected(both, [], ["📣"], true)).toBe(true);
+		expect(reactionChangeSelected(both, [], ["👍"], false)).toBe(false);
+		expect(reactionChangeSelected(both, ["📣"], ["📣", "👍"], true)).toBe(true);
 	});
 
 	it("reads stored filters back, leaving out what it does not apply", () => {

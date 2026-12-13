@@ -44,8 +44,10 @@ export const WEBHOOK_TRIGGER_BITS = WAKE_SCOPES.mentions | WAKE_SCOPES.replies |
  */
 export interface PushFilters {
   reactions?: {
-    /** The trigger matches only a change that adds or removes one of these (each as kept: fully qualified, §4.7). */
+    /** The trigger matches a change, on any message, that adds or removes one of these (each as kept: fully qualified, §4.7). */
     emojis?: string[];
+    /** The trigger matches a change, on the account's own messages, that adds or removes one of these (kept as `emojis`). */
+    emojis_on_mine?: string[];
     /** The trigger also matches in public rooms that the account has not joined; absent for false. */
     all_public_rooms?: true;
   };
@@ -133,9 +135,10 @@ export function storedFilters(text: string | null | undefined): PushFilters | un
   if (!value || typeof value !== "object") return undefined;
   const reactions = (value as Record<string, unknown>).reactions;
   if (!reactions || typeof reactions !== "object") return undefined;
-  const { emojis, all_public_rooms: allPublic } = reactions as Record<string, unknown>;
+  const { emojis, emojis_on_mine: emojisOnMine, all_public_rooms: allPublic } = reactions as Record<string, unknown>;
   const kept: NonNullable<PushFilters["reactions"]> = {
     ...(Array.isArray(emojis) ? { emojis: emojis.filter((emoji): emoji is string => typeof emoji === "string") } : {}),
+    ...(Array.isArray(emojisOnMine) ? { emojis_on_mine: emojisOnMine.filter((emoji): emoji is string => typeof emoji === "string") } : {}),
     ...(allPublic === true ? { all_public_rooms: true as const } : {}),
   };
   return Object.keys(kept).length ? { reactions: kept } : undefined;

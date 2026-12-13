@@ -5263,7 +5263,7 @@ export class SqliteStore {
     }
     return {
       result: {}, broadcasts: [{ method: "reactions", params: clone(record) as unknown as Record<string, unknown>, rooms: [message.room_id] }],
-      reactions: { record: clone(record), before: [...currentSet] },
+      reactions: { record: clone(record), before: [...currentSet], author: snapshot.from.user_id },
     };
   }
 

@@ -329,9 +329,10 @@ export interface StoreMutationResult {
   /**
    * For `reactions` that changed the user's set (§4.7): its record, and the
    * set before it as kept (an expired one is none), so the push trigger
-   * `reactions` tells what the change added or removed (ext:push_filters).
+   * `reactions` tells what the change added or removed, and the message's
+   * author, so it tells whose message it is (ext:push_filters).
    */
-  reactions?: { record: ReactionsRecord; before: string[] };
+  reactions?: { record: ReactionsRecord; before: string[]; author: string };
 }
 
 /** A history page (§4.3): each array is omitted when empty, and the bounds with it. */

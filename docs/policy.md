@@ -347,10 +347,12 @@ within it:
   signed out as idle. Its owner adds, sees, pauses, resumes and removes it with `/webhook`.
   With extension `ext:push_filters`, a bot's `push_register` may add
   `ext.push_filters.reactions`: `emojis` (1 to 16), so that only a
-  change that adds or removes one of them calls it, and
+  change that adds or removes one of them calls it, `emojis_on_mine`
+  (1 to 16), the same only on the bot's own messages, and
   `all_public_rooms`, so that sets in public rooms it has not joined call
   it too. `all_public_rooms` is for accounts with the role `bot` only (an
-  owner's bot holds it), and only together with `emojis`: a bot asks for
+  owner's bot holds it), and only together with `emojis` or
+  `emojis_on_mine`: a bot asks for
   every public room's reactions, which costs calls from the server's daily
   5,000, so it is not for people's accounts, which hold no webhook here
   anyway, and a bot gets only the emoji it acts on. Either refusal is
