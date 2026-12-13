@@ -1004,6 +1004,8 @@ export interface Uploads {
   startEmoji(input: { userId: string; key: string; now?: number }): PendingUpload;
   /** Who owns an upload (`owner_id`: a user, or SERVER_OWNER or EMOJI_OWNER), or undefined for an unknown key: one row by primary key. */
   owner(key: string, now?: number): string | undefined;
+  /** An avatar upload started for another user (`/avatar override`): its sender and target; undefined for any other upload. */
+  overrideOf(key: string, now?: number): { senderId: string; userId: string } | undefined;
   /** Records a finished (or failed) R2 write of a pending upload, and what it publishes. */
   finish(write: UploadWrite, now?: number): UploadFinish;
   /**

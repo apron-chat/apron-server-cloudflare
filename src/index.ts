@@ -151,7 +151,7 @@ import {
 } from "./atproto";
 import { arity, botIdArg, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, requiredUserId, roomIdArgs, stripMention, userIdArg, usageError, type BotIdArg, type InviteUses, type IssuableUserId, type PasskeyNumber, type RoomIdArg, type UserIdArg } from "./commands/args";
 import { noAuditSink, type AuditSink } from "./commands/audit";
-import { type AdminCapability, assertAdmin, assertRoles, isAdmin, isOwner, type RoleCapability } from "./commands/capability";
+import { type AdminCapability, assertAdmin, assertRoles, type CommandIdentity, isAdmin, isOwner, type RoleCapability } from "./commands/capability";
 import { commandList, defineCommands, dispatchCommand, helpText, type OfferedCommand } from "./commands/registry";
 import { Federation, WAKE_BODY_BYTES, WAKE_ROUTE, type FederationClient, type FederationHost, type MemberChange } from "./remote/federation";
 import { actAsTarget, addressAuthority, isLinkUser, isRemoteForm, linkWebhookUrlError, normalizeAddress, remoteIdError, remoteOf, remoteUserIdCandidate, sameAddress } from "./remote/address";
@@ -11879,9 +11879,27 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `bot_<user_id>`, or another a mod named for them (/invite-bot).
 	 */
 	private assertMayOverrideAvatar(attachment: ConnectionAttachment, target: string): void {
-		if (isAdmin(attachment)) return;
-		if (isOwner(attachment) && isBotId(target) && this.store.accounts.botOwner(target) === attachment.userId) return;
+		if (this.mayOverrideAvatar(attachment, target)) return;
 		throw { name: "denied", message: "Only an admin, or the owner of a bot, can set another user's avatar" } satisfies ProtocolError;
+	}
+
+	/** Whether `identity` may set `target`'s avatar with `/avatar override`: their own, as `/avatar` does; an admin anyone's; an owner a bot they own. */
+	private mayOverrideAvatar(identity: CommandIdentity, target: string): boolean {
+		if (target === identity.userId || isAdmin(identity)) return true;
+		return isOwner(identity) && isBotId(target) && this.store.accounts.botOwner(target) === identity.userId;
+	}
+
+	/**
+	 * Whether a finished `/avatar override` write may still set its target's
+	 * avatar: its sender, as the store has them now, may still do so
+	 * (mayOverrideAvatar), so an admin demoted, or an owner whose bot was
+	 * taken over, while the write was open sets nothing. Other uploads pass.
+	 */
+	private overrideStillAllowed(uploads: Uploads, key: string): boolean {
+		const override = uploads.overrideOf(key, nowMs());
+		if (!override) return true;
+		const sender = this.store.accounts.get(override.senderId);
+		return !!sender && this.mayOverrideAvatar({ tier: "registered", userId: override.senderId, roles: sender.roles }, override.userId);
 	}
 
 	/**
@@ -14097,8 +14115,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!uploads) return false;
 		if (write.key.startsWith("e/")) return this.finishEmoji(uploads, write);
 		let finished: UploadFinish = { accepted: false, broadcasts: [], deletedUploads: [] };
+		// An override whose sender may no longer make it finishes as a failed write, which releases it.
+		const allowed = this.overrideStillAllowed(uploads, write.key);
 		await this.asUploadOwner(uploads, write.key, () => this.runMutation(async () => {
-			finished = uploads.finish(write, nowMs());
+			finished = uploads.finish(allowed ? write : { ...write, ok: false }, nowMs());
 			await this.broadcastRecords(finished.broadcasts);
 		}));
 		this.deleteMedia(finished.deletedUploads);

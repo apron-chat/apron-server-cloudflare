@@ -323,6 +323,7 @@ export function sqliteUploads(sqlite: SqliteStore): Uploads {
     startAvatar: (input) => sqlite.uploads.startAvatarUpload(input),
     startEmoji: (input) => sqlite.uploads.startEmojiUpload(input),
     owner: (key, now) => sqlite.uploads.uploadOwner(key, now),
+    overrideOf: (key, now) => sqlite.uploads.overrideOf(key, now),
     finish: (write, now) => sqlite.uploads.finishUpload(write, now),
     claim: (key, now) => sqlite.uploads.claimUpload(key, now),
     expirePending: (now) => sqlite.uploads.expirePendingUploads(now),

@@ -847,6 +847,16 @@ describe('uploads end to end', () => {
 			const you = (await until(other, (frame) => frame.method === 'user' && frame.params.you?.avatar !== undefined)).frame.params.you;
 			expect(you).toMatchObject({ user_id: otherId, avatar: expect.stringMatching(/^https:\/\/media\.test\/a\//) });
 			expect((await request(other, 'me', 'me', {})).result.you.avatar).toBe(you.avatar);
+			// The write is checked again when it finishes: an admin demoted meanwhile sets nothing.
+			const formerId = unique('former');
+			const former = await signedIn(formerId);
+			expect((await request(admin, 'grant', 'command', { room_id: 'general', body: { text: `/admin ${formerId}` } })).result).toEqual({});
+			const pending = await override(former, 'pending', `/avatar override ${otherId}`);
+			expect(pending.result.embeds[0].write_url).toBeDefined();
+			expect((await request(admin, 'revoke', 'command', { room_id: 'general', body: { text: `/admin remove ${formerId}` } })).result).toEqual({});
+			expect((await put(pending.result.embeds[0].write_url, png())).status).not.toBe(204);
+			expect((await request(other, 'me-after', 'me', {})).result.you.avatar).toBe(you.avatar);
+			former.close();
 		} finally { owner.close(); other.close(); admin.close(); }
 	});
 
