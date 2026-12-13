@@ -2261,12 +2261,13 @@ function webhookFiltersText(hook: WebhookRecord): string {
 	if (!reactions) return "";
 	const parts = [
 		...(reactions.emojis?.length ? [`only for ${reactions.emojis.join(" ")}`] : []),
+		...(reactions.emojis_on_mine?.length ? [`for ${reactions.emojis_on_mine.join(" ")} on its own messages`] : []),
 		...(reactions.all_public_rooms ? ["in every public room"] : []),
 	];
 	return parts.length ? ` (reactions ${parts.join(", ")})` : "";
 }
 
-/** Emoji an `ext.push_filters.reactions.emojis` lists at most (extension `ext:push_filters`): as many as a reaction set holds. */
+/** Emoji an `ext.push_filters.reactions.emojis` or `emojis_on_mine` lists at most (extension `ext:push_filters`): as many as a reaction set holds. */
 const MAX_FILTER_EMOJIS = MAX_REACTION_EMOJIS_PER_USER;
 
 /** One `ext.push_filters` name in an error message: as sent where short and plain, else `…`. */
@@ -2278,10 +2279,10 @@ function filterName(name: string): string {
  * A `push_register`'s `ext.push_filters` (extension `ext:push_filters`),
  * undefined when absent: each key a trigger, whose filters apply only while
  * the registration holds it. This server applies, for `webhook` only, the
- * filters of `reactions`: `emojis` (1 to MAX_FILTER_EMOJIS entries, each
- * as a reaction entry is kept: fully qualified, duplicates that differ only
- * in U+FE0F collapsed, §4.7; an empty list is `invalid_params`) and
- * `all_public_rooms` (a boolean). Any other key, at either level, or any
+ * filters of `reactions`: `emojis` and `emojis_on_mine` (each 1 to
+ * MAX_FILTER_EMOJIS entries, each as a reaction entry is kept: fully
+ * qualified, duplicates that differ only in U+FE0F collapsed, §4.7; an empty
+ * list is `invalid_params`) and `all_public_rooms` (a boolean). Any other key, at either level, or any
  * filter for `webpush`, is a filter it does not apply, and the registration
  * fails with `invalid_params`, as the extension asks; past the count,
  * `denied`, and an entry past its size `too_large`, as for `triggers`. A
@@ -2307,24 +2308,25 @@ export function pushFiltersParam(params: Record<string, unknown>, kind: "webpush
 			if (key === "all_public_rooms") {
 				if (typeof filter !== "boolean") throw { name: "invalid_params", message: "ext.push_filters.reactions.all_public_rooms must be a boolean" } satisfies ProtocolError;
 				if (filter) reactions.all_public_rooms = true;
-			} else if (key === "emojis") {
+			} else if (key === "emojis" || key === "emojis_on_mine") {
+				const path = `ext.push_filters.reactions.${key}`;
 				if (!Array.isArray(filter) || filter.some((emoji) => typeof emoji !== "string" || emoji === "")) {
-					throw { name: "invalid_params", message: "ext.push_filters.reactions.emojis must be an array of emoji" } satisfies ProtocolError;
+					throw { name: "invalid_params", message: `${path} must be an array of emoji` } satisfies ProtocolError;
 				}
-				if (!filter.length) throw { name: "invalid_params", message: "ext.push_filters.reactions.emojis must list at least one emoji" } satisfies ProtocolError;
-				if (filter.length > MAX_FILTER_EMOJIS) throw { name: "denied", message: `ext.push_filters.reactions.emojis lists at most ${MAX_FILTER_EMOJIS} emoji` } satisfies ProtocolError;
+				if (!filter.length) throw { name: "invalid_params", message: `${path} must list at least one emoji` } satisfies ProtocolError;
+				if (filter.length > MAX_FILTER_EMOJIS) throw { name: "denied", message: `${path} lists at most ${MAX_FILTER_EMOJIS} emoji` } satisfies ProtocolError;
 				const emojis: string[] = [];
 				const seen = new Set<string>();
 				for (const emoji of filter as string[]) {
-					if (utf8Bytes(emoji) > MAX_EMOJI_BYTES) throw { name: "too_large", message: `Emoji in ext.push_filters.reactions.emojis are at most ${MAX_EMOJI_BYTES} bytes` } satisfies ProtocolError;
+					if (utf8Bytes(emoji) > MAX_EMOJI_BYTES) throw { name: "too_large", message: `Emoji in ${path} are at most ${MAX_EMOJI_BYTES} bytes` } satisfies ProtocolError;
 					// eslint-disable-next-line no-control-regex
-					if (/[\u0000-\u001f\u007f]/.test(emoji)) throw { name: "invalid_params", message: "Emoji in ext.push_filters.reactions.emojis must not contain control characters" } satisfies ProtocolError;
+					if (/[\u0000-\u001f\u007f]/.test(emoji)) throw { name: "invalid_params", message: `Emoji in ${path} must not contain control characters` } satisfies ProtocolError;
 					const kept = isEmojiKey(emoji) ? emoji : qualifyEmoji(emoji);
 					if (seen.has(emojiIdentity(kept))) continue;
 					seen.add(emojiIdentity(kept));
 					emojis.push(kept);
 				}
-				reactions.emojis = emojis;
+				reactions[key] = emojis;
 			} else {
 				throw unapplied(`ext.push_filters.reactions.${filterName(key)}`);
 			}
@@ -2337,17 +2339,19 @@ export function pushFiltersParam(params: Record<string, unknown>, kind: "webpush
 
 /**
  * Whether a reaction change (§4.7), from the user's set `before` to
- * `after`, is one a registration's `emojis` filter selects: one that adds
- * or removes one of them (extension `ext:push_filters`), emoji compared
- * without U+FE0F (§4.7). Without the filter, every change is.
+ * `after`, on a message that is the registration's account's own when
+ * `mine`, is one a registration's filters select (extension
+ * `ext:push_filters`): one that adds or removes one of `emojis`, or, on its
+ * own message, one of `emojis_on_mine`, emoji compared without U+FE0F
+ * (§4.7). Without either filter, every change is.
  */
-export function reactionChangeSelected(filters: PushFilters | undefined, before: readonly string[], after: readonly string[]): boolean {
-	const wanted = filters?.reactions?.emojis;
-	if (!wanted) return true;
+export function reactionChangeSelected(filters: PushFilters | undefined, before: readonly string[], after: readonly string[], mine: boolean): boolean {
+	const { emojis, emojis_on_mine: emojisOnMine } = filters?.reactions ?? {};
+	if (!emojis && !emojisOnMine) return true;
 	const was = new Set(before.map(emojiIdentity));
 	const now = new Set(after.map(emojiIdentity));
 	const changed = [...[...was].filter((emoji) => !now.has(emoji)), ...[...now].filter((emoji) => !was.has(emoji))];
-	const selected = new Set(wanted.map(emojiIdentity));
+	const selected = new Set([...(emojis ?? []), ...(mine ? emojisOnMine ?? [] : [])].map(emojiIdentity));
 	return changed.some((emoji) => selected.has(emoji));
 }
 
@@ -8801,9 +8805,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (filters?.reactions?.all_public_rooms && !roles.includes("bot")) {
 			throw { name: "denied", message: "ext.push_filters.reactions.all_public_rooms is for accounts with the role bot only" } satisfies ProtocolError;
 		}
-		// Server policy too: only with `emojis`, so every public reaction does not spend the server's calls.
-		if (filters?.reactions?.all_public_rooms && !filters.reactions.emojis?.length) {
-			throw { name: "denied", message: "ext.push_filters.reactions.all_public_rooms is allowed here only with ext.push_filters.reactions.emojis" } satisfies ProtocolError;
+		// Server policy too: only with `emojis` or `emojis_on_mine`, so every public reaction does not spend the server's calls.
+		if (filters?.reactions?.all_public_rooms && !filters.reactions.emojis?.length && !filters.reactions.emojis_on_mine?.length) {
+			throw { name: "denied", message: "ext.push_filters.reactions.all_public_rooms is allowed here only with ext.push_filters.reactions.emojis or emojis_on_mine" } satisfies ProtocolError;
 		}
 		const mode = optionalString(params, "mode") ?? "full";
 		if (!WEBHOOK_MODES.includes(mode as WebhookMode)) throw { name: "invalid_params", message: `mode must be one of ${WEBHOOK_MODES.join(", ")}` } satisfies ProtocolError;
@@ -9113,7 +9117,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * §4.7): each registration that is called (webhookCallable), holds the
 	 * trigger `reactions`, and is not the reactor's (only `records` matches
 	 * a user's own records), whose filters (ext:push_filters) select it:
-	 * with `emojis`, only a change that adds or removes one of them
+	 * with `emojis`, only a change that adds or removes one of them, and with
+	 * `emojis_on_mine`, on the bot's own message, one of those
 	 * (reactionChangeSelected). The room is checked here, before the set is
 	 * queued, whether or not a call is being made, so a set in a room the
 	 * bot cannot see starts no call (reactionSeen: a room the bot or the
@@ -9144,7 +9149,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return parent.id;
 		};
 		for (const hook of live) {
-			if (!reactionChangeSelected(hook.filters, change.before, set.emojis)) continue;
+			if (!reactionChangeSelected(hook.filters, change.before, set.emojis, change.author === hook.userId)) continue;
 			// Selected but not sent (§4.9.4): the next call leaves `since` out, the room unchecked.
 			if (!webhookCallable(hook)) {
 				this.webhookQueue(hook.endpointId).gap = true;
@@ -9366,7 +9371,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			const reaction = item.reaction?.record;
 			// The registration as it is now: its trigger and filters may have changed while the set waited.
-			if (reaction && (!(hook.triggers & REACTIONS_TRIGGER) || !reactionChangeSelected(hook.filters, item.reaction!.before, reaction.reactions[0]?.emojis ?? [])
+			if (reaction && (!(hook.triggers & REACTIONS_TRIGGER) || !reactionChangeSelected(hook.filters, item.reaction!.before, reaction.reactions[0]?.emojis ?? [], item.reaction!.author === hook.userId)
 				|| !reactionSeen(hook, reaction.room_id, rooms, () => roomOf(reaction.room_id)?.parent_room_id, () => identity.roles.includes("bot")))) continue;
 			// A room the token cannot name too: this and what follows wait for the next call.
 			// A membership's room is listed in `rooms` in either mode (§4.9.4).
