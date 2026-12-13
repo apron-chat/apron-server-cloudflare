@@ -15,7 +15,6 @@ import { type RawUploadRow, dayCount, dayFor, emojiObjectKey, integerColumn, isP
 import type { Broadcast, EmojiDraft, EmojiEdit, EmojiEntry, LiveEntry, PendingUpload, StoredServerMetadata, TerminalStored, UploadFinish, UploadPurpose, UploadWrite } from "./types";
 import type { TerminalOutputRef } from "../content/output-ref";
 import type { Sql, StoreCore } from "./core";
-import { UPLOAD_SENDER_COLUMN_DDL, UPLOAD_SENDER_COLUMN_PROBE } from "./schema";
 
 /** Uploads and the server's settings over the store's core: the Uploads part's implementation, and the Server part's. */
 export class UploadsModule {
@@ -171,10 +170,7 @@ export class UploadsModule {
       const owner = input.forUserId ?? input.userId;
       if (owner === input.userId) return this.startUpload(sql, "avatar", input.userId, effective, { embedId: `embed_${randomKey()}` });
       if (!sql.identityRow(owner)) throw new StoreError("invalid_params", `Unknown user ${owner}`.slice(0, 200));
-      const upload = this.startUpload(sql, "avatar", input.userId, effective, { embedId: `embed_${randomKey()}` }, owner);
-      this.ensureSenderColumn(sql);
-      sql.exec("UPDATE uploads SET sender_id = ? WHERE upload_key = ?", input.userId, upload.key);
-      return upload;
+      return this.startUpload(sql, "avatar", input.userId, effective, { embedId: `embed_${randomKey()}` }, owner);
     }));
   }
 
@@ -418,42 +414,6 @@ export class UploadsModule {
    * A write that is not pending, came too late, or whose embed or message is
    * gone is not accepted, and its object is the caller's to delete.
    */
-  /**
-   * Makes `uploads.sender_id` where an object lacks it (UPLOAD_SENDER_COLUMN_DDL),
-   * inside the caller's transaction. Probed every time rather than
-   * remembered, as only `/avatar override` needs it, and a rolled-back
-   * transaction takes the column with it.
-   */
-  private ensureSenderColumn(sql: Sql): void {
-    try {
-      sql.rows(UPLOAD_SENDER_COLUMN_PROBE);
-    } catch (error) {
-      if (!/no such column/i.test(error instanceof Error ? error.message : String(error))) throw error;
-      sql.exec(UPLOAD_SENDER_COLUMN_DDL);
-    }
-  }
-
-  /**
-   * An avatar upload that someone started for another user (`/avatar
-   * override`): who started it and whose avatar it is; undefined for any
-   * other upload, or an unknown key. One row by primary key.
-   */
-  overrideOf(key: string, now = this.core.clock.now()): { senderId: string; userId: string } | undefined {
-    this.core.ensureReady();
-    return this.core.reserved("uploadOverride", { reads: 4 }, false, now, (sql) => {
-      let rows: Array<{ sender_id: string | null; owner_id: string }>;
-      try {
-        rows = sql.rows<{ sender_id: string | null; owner_id: string }>("SELECT sender_id, owner_id FROM uploads WHERE upload_key = ? AND purpose = 'avatar' LIMIT 1", key);
-      } catch (error) {
-        // An object that never had an override has no such column.
-        if (/no such column/i.test(error instanceof Error ? error.message : String(error))) return undefined;
-        throw error;
-      }
-      const row = rows[0];
-      return row?.sender_id ? { senderId: row.sender_id, userId: row.owner_id } : undefined;
-    });
-  }
-
   /** Who owns an upload (`owner_id`: a user, or SERVER_OWNER or EMOJI_OWNER), or undefined for an unknown key: one row by primary key. */
   uploadOwner(key: string, now = this.core.clock.now()): string | undefined {
     this.core.ensureReady();

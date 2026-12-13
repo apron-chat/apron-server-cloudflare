@@ -155,16 +155,6 @@ export const WEBHOOK_FILTERS_COLUMN_DDL = "ALTER TABLE webhooks ADD COLUMN filte
 export const WEBHOOK_FILTERS_COLUMN_PROBE = "SELECT filters FROM webhooks LIMIT 0";
 
 /**
- * Who started an avatar upload for another user (`/avatar override`), so
- * the finished write is checked again against what they may do then;
- * NULL for every other upload. Additive, without a new schema version (a
- * rollback to code without it ignores it): made by the first override of
- * an object (UploadsModule.ensureSenderColumn), and read where it exists.
- */
-export const UPLOAD_SENDER_COLUMN_DDL = "ALTER TABLE uploads ADD COLUMN sender_id TEXT";
-export const UPLOAD_SENDER_COLUMN_PROBE = "SELECT sender_id FROM uploads LIMIT 0";
-
-/**
  * Who owns each bot that `/invite-bot` made (Store.botOwner): `bot_id` the
  * bot's `user_id`, `owner_id` the registered user who may replace its token,
  * or `''` once that user is gone (an orphaned bot, which a mod may adopt).

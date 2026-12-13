@@ -11890,19 +11890,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * Whether a finished `/avatar override` write may still set its target's
-	 * avatar: its sender, as the store has them now, may still do so
-	 * (mayOverrideAvatar), so an admin demoted, or an owner whose bot was
-	 * taken over, while the write was open sets nothing. Other uploads pass.
-	 */
-	private overrideStillAllowed(uploads: Uploads, key: string): boolean {
-		const override = uploads.overrideOf(key, nowMs());
-		if (!override) return true;
-		const sender = this.store.accounts.get(override.senderId);
-		return !!sender && this.mayOverrideAvatar({ tier: "registered", userId: override.senderId, roles: sender.roles }, override.userId);
-	}
-
-	/**
 	 * `/emoji add :name:` with one `upload` embed, and `/emoji remove :name:`
 	 * (extension `ext:emoji`, its suggested convention), for registered users
 	 * holding one of EMOJI_ROLES (`admin`, `mod`, `friend`), not bots. An add's
@@ -14115,10 +14102,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!uploads) return false;
 		if (write.key.startsWith("e/")) return this.finishEmoji(uploads, write);
 		let finished: UploadFinish = { accepted: false, broadcasts: [], deletedUploads: [] };
-		// An override whose sender may no longer make it finishes as a failed write, which releases it.
-		const allowed = this.overrideStillAllowed(uploads, write.key);
 		await this.asUploadOwner(uploads, write.key, () => this.runMutation(async () => {
-			finished = uploads.finish(allowed ? write : { ...write, ok: false }, nowMs());
+			finished = uploads.finish(write, nowMs());
 			await this.broadcastRecords(finished.broadcasts);
 		}));
 		this.deleteMedia(finished.deletedUploads);
