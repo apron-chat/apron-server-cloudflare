@@ -821,6 +821,7 @@ describe('uploads end to end', () => {
 			const invited = await exchange(owner, 'invite', 'command', { body: { text: '/invite-bot' } });
 			expect(invited.frame.result).toEqual({});
 			const botId = `bot_${ownerId}`;
+			const botToken = /```\n(apron_bot_[A-Za-z0-9_-]+)\n```/.exec(invited.skipped.find((frame) => frame.method === 'message' && frame.params.from?.user_id === '~private')!.params.body.text)![1];
 
 			// Owners see the form; their bot's avatar is theirs to set.
 			const help = await exchange(owner, 'help', 'command', { body: { text: '/help' } });
@@ -834,7 +835,15 @@ describe('uploads end to end', () => {
 			const refused = { code: -32001, message: 'Only an admin, or the owner of a bot, can set another user\'s avatar' };
 			expect((await override(owner, 'other', `/avatar override @${otherId}`)).error).toMatchObject(refused);
 			expect((await override(other, 'not-theirs', `/avatar override ${botId}`)).error).toMatchObject(refused);
-			// It names one user, and takes one image (each a policy violation, so spread over two connections).
+			// A bot may not, even its owner's.
+			const bot = await connect(null);
+			await bot.next();
+			expect((await request(bot, 'auth', 'auth', { scheme: 'token', token: botToken })).result.you.user_id).toBe(botId);
+			expect((await override(bot, 'bot', `/avatar override ${ownerId}`)).error).toMatchObject(refused);
+			bot.close();
+			// A mistyped word is refused, rather than set the sender's own avatar.
+			expect((await override(other, 'mistyped', `/avatar overide ${botId}`)).error).toMatchObject({ code: -32602, message: 'Usage: /avatar, or /avatar override @user' });
+			// It names one user, and takes one image (each a policy violation, so spread over connections).
 			for (const text of ['/avatar override', `/avatar override ${otherId} extra`]) {
 				expect((await override(owner, `bad-${text}`, text)).error, text).toMatchObject({ code: -32602, message: 'Usage: /avatar, or /avatar override @user' });
 			}
@@ -847,6 +856,14 @@ describe('uploads end to end', () => {
 			const you = (await until(other, (frame) => frame.method === 'user' && frame.params.you?.avatar !== undefined)).frame.params.you;
 			expect(you).toMatchObject({ user_id: otherId, avatar: expect.stringMatching(/^https:\/\/media\.test\/a\//) });
 			expect((await request(other, 'me', 'me', {})).result.you.avatar).toBe(you.avatar);
+
+			// A bot a mod named for its owner is theirs too (bot_owners, not bot_<owner>).
+			expect((await request(admin, 'mod', 'command', { room_id: 'general', body: { text: `/role ${ownerId} mod` } })).result).toEqual({});
+			const namedId = unique('bot_named');
+			expect((await exchange(owner, 'named', 'command', { body: { text: `/invite-bot ${namedId}` } })).frame.result).toEqual({});
+			const named = await override(owner, 'named-avatar', `/avatar override ${namedId}`);
+			expect((await put(named.result.embeds[0].write_url, png())).status).toBe(204);
+			expect((await until(owner, (frame) => frame.method === 'user' && frame.params.new?.user_id === namedId)).frame.params.new.avatar).toMatch(/^https:\/\/media\.test\/a\//);
 		} finally { owner.close(); other.close(); admin.close(); }
 	});
 

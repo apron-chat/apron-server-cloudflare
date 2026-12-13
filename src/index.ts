@@ -11002,8 +11002,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 			],
 			available: (runtime) => runtime.uploadsOn(),
 			parse: ({ words, body, usage }) => {
-				// `/avatar override <user_id>` takes two words; `/avatar` ignores any.
-				const userId = words[1] === "override" ? (arity(words, 2, usage), requiredUserId(words[2], usage)) : undefined;
+				// `/avatar override <user_id>` takes two words, and `/avatar` none: a
+				// mistyped word, such as `/avatar overide @bob`, would set one's own.
+				const userId = words[1] === "override" ? (arity(words, 2, usage), requiredUserId(words[2], usage)) : (arity(words, 0, usage), undefined);
 				if (!oneUploadEmbed(body.embeds)) throw usageError("Attach one image to /avatar as an upload embed");
 				return { userId };
 			},
@@ -14076,9 +14077,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * Runs an upload write's storage work as the user who started it (ACTOR),
-	 * so an overrun there pauses them rather than the server. The server's
-	 * own uploads (its avatar, custom emoji) have no user and run as the server.
+	 * Runs an upload write's storage work as the user who owns it (ACTOR),
+	 * so an overrun there pauses them rather than the server: who started it,
+	 * except for `/avatar override`, whose upload is its target's. The
+	 * server's own uploads (its avatar, custom emoji) have no user and run as
+	 * the server.
 	 */
 	private asUploadOwner<T>(uploads: Uploads, key: string, fn: () => T): T {
 		let owner: string | undefined;

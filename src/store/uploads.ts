@@ -36,7 +36,10 @@ export class UploadsModule {
    * user's day is `uploadsPerUserDay`, and their live texts' starts, each of
    * which may keep a terminal's output. The server's own avatar uploads
    * (SERVER_OWNER) are charged to the admins who start them, so only the
-   * server-wide `uploadsPerDay` bounds them. A scan of an owner's rows by
+   * server-wide `uploadsPerDay` bounds them. `/avatar override` uploads are
+   * the target's but charged to their sender, so a user can hold a few
+   * more, briefly: each replaces the last avatar, and one never written is
+   * swept when its window closes. A scan of an owner's rows by
    * `uploads_owner_idx` reads up to this many, whatever its other conditions
    * and LIMIT, since the index holds only `owner_id`.
    */
