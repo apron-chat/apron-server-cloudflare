@@ -120,6 +120,7 @@ it('ext:command_list lists each form the user may run, with its hint, uses and r
 		expect(byName.get('emoji add')).toEqual({ name: 'emoji add', group: 'role', description: 'Add a custom emoji, or replace its image, from one attached image', hint: ':<name>:', uses: ['body.embeds'], requires: ['body.embeds'] });
 		expect(byName.get('emoji remove')).toEqual({ name: 'emoji remove', group: 'role', description: 'Remove a custom emoji', hint: ':<name>:' });
 		expect(byName.get('avatar')).toEqual({ name: 'avatar', group: 'member', description: 'Set your avatar from one attached image', uses: ['body.embeds'], requires: ['body.embeds'] });
+		expect(byName.get('avatar override')).toEqual({ name: 'avatar override', group: 'member', description: 'Set the avatar of a bot you own, or as an admin anyone\'s, from one attached image', hint: '@user', uses: ['body.embeds'], requires: ['body.embeds'] });
 		expect(byName.get('server')).toEqual({ name: 'server', group: 'admin', description: 'Show this server\'s title, description, and avatar' });
 		// Without an image, /server avatar clears it: it uses one, and requires none.
 		expect(byName.get('server avatar')).toMatchObject({ uses: ['body.embeds'] });
@@ -144,7 +145,7 @@ it('ext:command_list lists each form the user may run, with its hint, uses and r
 		// A registered user gets their own, and none of the admins'.
 		const own = await list(alice, 'alice-list');
 		expect(own.map(usage)).toEqual(await helped(alice, 'alice-help'));
-		expect(own.map((form) => form.name)).toEqual(['avatar', 'embed-append', 'embed-terminal', 'help', 'invite-bot', 'invite-device add', 'invite-device list', 'invite-device remove', 'logins list', 'logins remove', 'webhook', 'webhook add', 'webhook pause', 'webhook remove', 'webhook resume']);
+		expect(own.map((form) => form.name)).toEqual(['avatar', 'avatar override', 'embed-append', 'embed-terminal', 'help', 'invite-bot', 'invite-device add', 'invite-device list', 'invite-device remove', 'logins list', 'logins remove', 'webhook', 'webhook add', 'webhook pause', 'webhook remove', 'webhook resume']);
 		expect(own.filter((form) => form.name.startsWith('invite-device')).map((form) => form.hint)).toEqual(['[<id>]', undefined, '<id>']);
 		expect(own.find((form) => form.name === 'logins remove')).toEqual({ name: 'logins remove', group: 'member', description: 'Remove one of the ways you sign in, but not the last', hint: '<n>' });
 
@@ -197,7 +198,7 @@ it('ext:command_list follows who may run each command: bots, guests, mods, and b
 
 		// A mod: the owners' commands and /emoji, none of the admins'.
 		await command(admin, 'mod', `/role ${modId} mod`);
-		expect(await listed(mod, 'mod-list')).toEqual(['avatar', 'embed-append', 'embed-terminal', 'emoji add', 'emoji remove', 'help', 'invite-bot', 'invite-device add', 'invite-device list', 'invite-device remove', 'logins list', 'logins remove', 'webhook', 'webhook add', 'webhook pause', 'webhook remove', 'webhook resume']);
+		expect(await listed(mod, 'mod-list')).toEqual(['avatar', 'avatar override', 'embed-append', 'embed-terminal', 'emoji add', 'emoji remove', 'help', 'invite-bot', 'invite-device add', 'invite-device list', 'invite-device remove', 'logins list', 'logins remove', 'webhook', 'webhook add', 'webhook pause', 'webhook remove', 'webhook resume']);
 
 		// A guest who may only read: /help alone; one who may post also gets live text.
 		await guest.next();

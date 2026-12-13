@@ -36,7 +36,10 @@ export class UploadsModule {
    * user's day is `uploadsPerUserDay`, and their live texts' starts, each of
    * which may keep a terminal's output. The server's own avatar uploads
    * (SERVER_OWNER) are charged to the admins who start them, so only the
-   * server-wide `uploadsPerDay` bounds them. A scan of an owner's rows by
+   * server-wide `uploadsPerDay` bounds them. `/avatar override` uploads are
+   * the target's but charged to their sender, so a user can hold a few
+   * more, briefly: each replaces the last avatar, and one never written is
+   * swept when its window closes. A scan of an owner's rows by
    * `uploads_owner_idx` reads up to this many, whatever its other conditions
    * and LIMIT, since the index holds only `owner_id`.
    */
@@ -159,14 +162,18 @@ export class UploadsModule {
 
   /**
    * Starts an avatar upload (protocol §4.8.7): `/avatar` with one `upload`
-   * embed. The avatar is set when the write finishes (finishUpload).
+   * embed. The avatar is set when the write finishes (finishUpload). With
+   * `forUserId` (`/avatar override`), it is that user's, charged to `userId`.
    */
-  startAvatarUpload(input: { userId: string; now?: number }): PendingUpload {
+  startAvatarUpload(input: { userId: string; forUserId?: string; now?: number }): PendingUpload {
     this.core.ensureReady();
     const now = input.now ?? this.core.clock.now();
     return this.core.reserved("startAvatarUpload", { reads: 32, writes: UPLOAD_WRITES + 8 }, false, now, (sql) => sql.transaction(() => {
       const effective = this.core.effectiveNow(now);
-      return this.startUpload(sql, "avatar", input.userId, effective, { embedId: `embed_${randomKey()}` });
+      const owner = input.forUserId ?? input.userId;
+      if (owner === input.userId) return this.startUpload(sql, "avatar", input.userId, effective, { embedId: `embed_${randomKey()}` });
+      if (!sql.identityRow(owner)) throw new StoreError("invalid_params", `Unknown user ${owner}`.slice(0, 200));
+      return this.startUpload(sql, "avatar", input.userId, effective, { embedId: `embed_${randomKey()}` }, owner);
     }));
   }
 

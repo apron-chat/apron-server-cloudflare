@@ -151,7 +151,7 @@ import {
 } from "./atproto";
 import { arity, botIdArg, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, requiredUserId, roomIdArgs, stripMention, userIdArg, usageError, type BotIdArg, type InviteUses, type IssuableUserId, type PasskeyNumber, type RoomIdArg, type UserIdArg } from "./commands/args";
 import { noAuditSink, type AuditSink } from "./commands/audit";
-import { type AdminCapability, assertAdmin, assertRoles, type RoleCapability } from "./commands/capability";
+import { type AdminCapability, assertAdmin, assertRoles, type CommandIdentity, isAdmin, isOwner, type RoleCapability } from "./commands/capability";
 import { commandList, defineCommands, dispatchCommand, helpText, type OfferedCommand } from "./commands/registry";
 import { Federation, WAKE_BODY_BYTES, WAKE_ROUTE, type FederationClient, type FederationHost, type MemberChange } from "./remote/federation";
 import { actAsTarget, addressAuthority, isLinkUser, isRemoteForm, linkWebhookUrlError, normalizeAddress, remoteIdError, remoteOf, remoteUserIdCandidate, sameAddress } from "./remote/address";
@@ -10995,13 +10995,20 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}),
 		registeredCommand({
 			name: "avatar", usageErrors: "violation",
-			forms: [{ description: "Set your avatar from one attached image", uses: ["body.embeds"], requires: ["body.embeds"] }],
+			forms: [
+				{ description: "Set your avatar from one attached image", uses: ["body.embeds"], requires: ["body.embeds"] },
+				// Any owner may make a bot (/invite-bot), so every owner sees it; the handler checks the bot is theirs.
+				{ words: "override", hint: "@user", description: "Set the avatar of a bot you own, or as an admin anyone's, from one attached image", uses: ["body.embeds"], requires: ["body.embeds"], offered: (_runtime, identity) => isOwner(identity) },
+			],
 			available: (runtime) => runtime.uploadsOn(),
-			parse: ({ body }) => {
+			parse: ({ words, body, usage }) => {
+				// `/avatar override <user_id>` takes two words, and `/avatar` none: a
+				// mistyped word, such as `/avatar overide @bob`, would set one's own.
+				const userId = words[1] === "override" ? (arity(words, 2, usage), requiredUserId(words[2], usage)) : (arity(words, 0, usage), undefined);
 				if (!oneUploadEmbed(body.embeds)) throw usageError("Attach one image to /avatar as an upload embed");
-				return {};
+				return { userId };
 			},
-			run: ({ runtime, socket, attachment, request }) => runtime.startAvatar(socket, attachment, request),
+			run: ({ runtime, socket, attachment, request }, { userId }) => runtime.startAvatar(socket, attachment, request, userId),
 		}),
 		publicCommand({
 			name: "embed-append", usageErrors: "violation", posting: true,
@@ -11468,11 +11475,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * `/avatar` with one `upload` embed (§4.8.7): the result carries the
-	 * embed's `write_url`, and the image becomes the sender's avatar when the
-	 * write finishes (finishUpload).
-	 */
-	/**
 	 * `/embed-terminal [<title>]` and `/embed-append [<markdown>]` (live text,
 	 * §4.8.3): checks the policy, charges the post and the start, and answers
 	 * with the write's `{embeds: [{embed_id, kind, write_url}]}`, after a
@@ -11850,17 +11852,42 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return { key, output };
 	}
 
-	private async startAvatar(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
+	/**
+	 * `/avatar` with one `upload` embed (§4.8.7): the result carries the
+	 * embed's `write_url`, and the image becomes the sender's avatar when the
+	 * write finishes (finishUpload). `/avatar override <user_id>` makes it
+	 * the avatar of `target` instead: any user's for an admin, and a bot's
+	 * for its owner (assertMayOverrideAvatar). The upload counts against the
+	 * sender's daily uploads, and belongs to `target`, as their own would.
+	 */
+	private async startAvatar(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, target?: UserIdArg): Promise<void> {
 		// Offered only where uploads are configured (uploadsOn), which is where the store has them.
 		const uploads = this.store.uploads;
 		if (!uploads) throw { name: "unsupported", message: "Uploads are not available here" } satisfies ProtocolError;
+		if (target !== undefined) this.assertMayOverrideAvatar(attachment, target);
 		let started = false;
 		await this.runMutation(async () => {
-			const upload = uploads.startAvatar({ userId: attachment.userId!, now: nowMs() });
+			const upload = uploads.startAvatar({ userId: attachment.userId!, ...(target !== undefined ? { forUserId: target } : {}), now: nowMs() });
 			this.reply(socket, request, await this.withWriteUrls({ embeds: [uploadResultEmbed(upload)] }));
 			started = this.afterUploads({ uploads: [upload] });
 		});
 		if (started) await this.rescheduleAlarm();
+	}
+
+	/**
+	 * Refuses `/avatar override <user_id>` unless the sender is an admin, or
+	 * an owner (not a bot) and `target` a bot they own: their own
+	 * `bot_<user_id>`, or another a mod named for them (/invite-bot).
+	 */
+	private assertMayOverrideAvatar(attachment: ConnectionAttachment, target: string): void {
+		if (this.mayOverrideAvatar(attachment, target)) return;
+		throw { name: "denied", message: "Only an admin, or the owner of a bot, can set another user's avatar" } satisfies ProtocolError;
+	}
+
+	/** Whether `identity` may set `target`'s avatar with `/avatar override`: their own, as `/avatar` does; an admin anyone's; an owner a bot they own. */
+	private mayOverrideAvatar(identity: CommandIdentity, target: string): boolean {
+		if (target === identity.userId || isAdmin(identity)) return true;
+		return isOwner(identity) && isBotId(target) && this.store.accounts.botOwner(target) === identity.userId;
 	}
 
 	/**
@@ -14050,9 +14077,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * Runs an upload write's storage work as the user who started it (ACTOR),
-	 * so an overrun there pauses them rather than the server. The server's
-	 * own uploads (its avatar, custom emoji) have no user and run as the server.
+	 * Runs an upload write's storage work as the user who owns it (ACTOR),
+	 * so an overrun there pauses them rather than the server: who started it,
+	 * except for `/avatar override`, whose upload is its target's. The
+	 * server's own uploads (its avatar, custom emoji) have no user and run as
+	 * the server.
 	 */
 	private asUploadOwner<T>(uploads: Uploads, key: string, fn: () => T): T {
 		let owner: string | undefined;
