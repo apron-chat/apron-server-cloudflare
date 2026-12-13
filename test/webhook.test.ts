@@ -300,12 +300,14 @@ describe("filters of a push registration (extension ext:push_filters)", () => {
 		expect(reactionChangeSelected(both, [], ["📣"], true)).toBe(true);
 		expect(reactionChangeSelected(both, [], ["👍"], false)).toBe(false);
 		expect(reactionChangeSelected(both, ["📣"], ["📣", "👍"], true)).toBe(true);
+		expect(reactionChangeSelected(both, ["👍"], ["👍", "🎉"], true)).toBe(false);
 	});
 
 	it("reads stored filters back, leaving out what it does not apply", () => {
 		expect(storedFilters("")).toBeUndefined();
 		expect(storedFilters("not json")).toBeUndefined();
 		expect(storedFilters('{"reactions":{"emojis":["🐛"],"all_public_rooms":true}}')).toEqual({ reactions: { emojis: ["🐛"], all_public_rooms: true } });
+		expect(storedFilters('{"reactions":{"emojis_on_mine":["👍",1],"all_public_rooms":true}}')).toEqual({ reactions: { emojis_on_mine: ["👍"], all_public_rooms: true } });
 		expect(storedFilters('{"reactions":{"all_public_rooms":false,"x":1}}')).toBeUndefined();
 		expect(storedFilters('{"mentions":{}}')).toBeUndefined();
 	});
