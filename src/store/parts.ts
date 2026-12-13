@@ -986,9 +986,12 @@ export interface Uploads {
   terminalOutputKey(): string;
   /**
    * Starts an avatar upload (protocol §4.8.7): `/avatar` with one `upload`
-   * embed. The avatar is set when the write finishes (finishUpload).
+   * embed. The avatar is set when the write finishes (finishUpload). With
+   * `forUserId` (`/avatar override`), the upload is that user's avatar, and
+   * counts against `userId`'s daily uploads; an unknown user is
+   * `invalid_params`.
    */
-  startAvatar(input: { userId: string; now?: number }): PendingUpload;
+  startAvatar(input: { userId: string; forUserId?: string; now?: number }): PendingUpload;
   /**
    * Starts a custom emoji upload (extension `ext:emoji`): `/emoji add
    * :name:` with one `upload` embed, by a holder of one of EMOJI_ROLES. The

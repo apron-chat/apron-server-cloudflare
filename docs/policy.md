@@ -117,8 +117,9 @@ within it:
   ways they sign in; `/passkeys` before, which still works), and
   with webhooks `/webhook [pause|resume|remove]` and `/webhook add <url>
   [mentions,replies,private,joined,reactions] [full|thin]` (their bot's webhooks),
-  and all registered users, bots included, have `/avatar` with uploads (all
-  below); anyone who may post has, with live text, `/embed-terminal
+  and all registered users, bots included, have `/avatar` with uploads,
+  and owners `/avatar override <bot_user_id>` for a bot they own (admins
+  for anyone) (all below); anyone who may post has, with live text, `/embed-terminal
   [<title>]` and `/embed-append [<markdown>]` (below); those with the role
   `admin`, `mod`, or `friend` also have `/emoji add :<name>:` (with uploads
   on) and `/emoji remove :<name>:` (custom emoji, below). Admins have their

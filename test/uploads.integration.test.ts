@@ -808,6 +808,48 @@ describe('uploads end to end', () => {
 		} finally { peer.close(); }
 	});
 
+	it('lets an admin set anyone\'s avatar, and an owner their bot\'s, with /avatar override', async () => {
+		const ownerId = unique('owner');
+		const owner = await signedIn(ownerId);
+		const otherId = unique('other');
+		const other = await signedIn(otherId);
+		const admin = await connect(null);
+		const override = (peer: Peer, id: string, text: string) => request(peer, id, 'command', { body: { text, embeds: [{ kind: 'upload' }] } });
+		try {
+			await admin.next();
+			expect((await request(admin, 'auth', 'auth', { scheme: 'token', token: ADMIN_TOKEN })).result.you.user_id).toBe('admin');
+			const invited = await exchange(owner, 'invite', 'command', { body: { text: '/invite-bot' } });
+			expect(invited.frame.result).toEqual({});
+			const botId = `bot_${ownerId}`;
+
+			// Owners see the form; their bot's avatar is theirs to set.
+			const help = await exchange(owner, 'help', 'command', { body: { text: '/help' } });
+			expect(help.skipped.find((frame) => frame.method === 'message')!.params.body.text).toContain('- `/avatar override @user`: Set the avatar of a bot you own, or as an admin anyone\'s, from one attached image');
+			const started = await override(owner, 'own-bot', `/avatar override @${botId}`);
+			expect((await put(started.result.embeds[0].write_url, png())).status).toBe(204);
+			const changed = (await until(owner, (frame) => frame.method === 'user' && frame.params.new?.user_id === botId)).frame.params.new;
+			expect(changed.avatar).toMatch(/^https:\/\/media\.test\/a\//);
+
+			// Not another user's, nor someone else's bot.
+			const refused = { code: -32001, message: 'Only an admin, or the owner of a bot, can set another user\'s avatar' };
+			expect((await override(owner, 'other', `/avatar override @${otherId}`)).error).toMatchObject(refused);
+			expect((await override(other, 'not-theirs', `/avatar override ${botId}`)).error).toMatchObject(refused);
+			// It names one user, and takes one image (each a policy violation, so spread over two connections).
+			for (const text of ['/avatar override', `/avatar override ${otherId} extra`]) {
+				expect((await override(owner, `bad-${text}`, text)).error, text).toMatchObject({ code: -32602, message: 'Usage: /avatar, or /avatar override @user' });
+			}
+			expect((await override(admin, 'nobody', '/avatar override nobody_at_all')).error).toMatchObject({ code: -32602, message: 'Unknown user nobody_at_all' });
+			expect((await request(admin, 'no-image', 'command', { body: { text: `/avatar override @${otherId}` } })).error).toMatchObject({ code: -32602, message: 'Attach one image to /avatar as an upload embed' });
+
+			// An admin may set anyone's.
+			const set = await override(admin, 'other', `/avatar override @${otherId}`);
+			expect((await put(set.result.embeds[0].write_url, png())).status).toBe(204);
+			const you = (await until(other, (frame) => frame.method === 'user' && frame.params.you?.avatar !== undefined)).frame.params.you;
+			expect(you).toMatchObject({ user_id: otherId, avatar: expect.stringMatching(/^https:\/\/media\.test\/a\//) });
+			expect((await request(other, 'me', 'me', {})).result.you.avatar).toBe(you.avatar);
+		} finally { owner.close(); other.close(); admin.close(); }
+	});
+
 	/** Signs an existing user in on a new connection. */
 	async function resume(userId: string): Promise<Peer> {
 		const token = await runInDurableObject(stub(), (instance) => (instance as unknown as { issueSession(userId: string, origin: string, now: number): Promise<string> }).issueSession(userId, 'http://localhost:5173', Date.now()));

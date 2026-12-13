@@ -159,14 +159,17 @@ export class UploadsModule {
 
   /**
    * Starts an avatar upload (protocol §4.8.7): `/avatar` with one `upload`
-   * embed. The avatar is set when the write finishes (finishUpload).
+   * embed. The avatar is set when the write finishes (finishUpload). With
+   * `forUserId` (`/avatar override`), it is that user's, charged to `userId`.
    */
-  startAvatarUpload(input: { userId: string; now?: number }): PendingUpload {
+  startAvatarUpload(input: { userId: string; forUserId?: string; now?: number }): PendingUpload {
     this.core.ensureReady();
     const now = input.now ?? this.core.clock.now();
     return this.core.reserved("startAvatarUpload", { reads: 32, writes: UPLOAD_WRITES + 8 }, false, now, (sql) => sql.transaction(() => {
       const effective = this.core.effectiveNow(now);
-      return this.startUpload(sql, "avatar", input.userId, effective, { embedId: `embed_${randomKey()}` });
+      const owner = input.forUserId ?? input.userId;
+      if (owner !== input.userId && !sql.identityRow(owner)) throw new StoreError("invalid_params", `Unknown user ${owner}`.slice(0, 200));
+      return this.startUpload(sql, "avatar", input.userId, effective, { embedId: `embed_${randomKey()}` }, owner);
     }));
   }
 
