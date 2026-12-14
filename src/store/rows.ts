@@ -287,6 +287,8 @@ export interface MemberCacheEntry {
   generation: number;
   perRoom: number;
   withStatus: boolean;
+  /** Whether dormant members were left out (roomMembers' `skipDormant`). */
+  skipDormant: boolean;
   rows: RawMemberRow[];
   /** Whether `count` was read for a full page (asked for with `counts`). */
   counted: boolean;

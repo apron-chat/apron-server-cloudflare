@@ -89,7 +89,6 @@ it("names each operation's reservations as before", async () => {
 		pin("lifecycle.cleanupDue", () => store.lifecycle.cleanupDue(now()));
 		clock.value += 60_000;
 		pin("lifecycle.runCleanup", () => store.lifecycle.runCleanup(now()));
-		pin("accounts.pruneIdle", () => store.accounts.pruneIdle(now()));
 		expect(names).toEqual({
 			"accounts.register": ["registerIdentity"],
 			"accounts.get": ["getIdentity"],
@@ -126,7 +125,6 @@ it("names each operation's reservations as before", async () => {
 			"meter.foreground": ["unknown"],
 			"lifecycle.cleanupDue": ["cleanupDue"],
 			"lifecycle.runCleanup": ["runCleanup", "roomFieldsTotalCheck"],
-			"accounts.pruneIdle": ["pruneIdleIdentities"],
 		});
 	});
 });

@@ -320,14 +320,13 @@ it('keeps remote users\' user_ids from being issued, renamed, or acted as by any
 	} finally { admin.close(); link.close(); }
 });
 
-it('never signs a link out as an idle bot, nor prunes a remote user as an idle account', async () => {
+it('never signs a link out as an idle bot, nor takes a remote user for dormant', async () => {
 	const day = 86_400_000;
 	await runInDurableObject(env.DEMO.getByName(`remote-idle-${crypto.randomUUID()}`), (_instance, state) => {
 		const clock = { now: Date.now() };
-		const store = openStore(state, { idleAccountMs: 30 * day, keptActiveAccounts: 1, remote: true }, () => clock.now);
+		const store = openStore(state, { dormantAccountMs: 30 * day, remote: true }, () => clock.now);
 		store.lifecycle.initialize();
 		const sql = state.storage.sql;
-		sql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('idle_activity_since', ?)", String(clock.now - 365 * day));
 		const { userId: linkId } = store.remote!.createLink({ server: 'ws://a.example/ws', name: 'Link bot', roomId: 'general', now: clock.now, ipKey: 'ip' });
 		expect(store.remote!.links()[linkId]).toEqual({ server: 'ws://a.example/ws' });
 		const candidate = (n: number) => (n === 1 ? 'carol@a.example' : `carol-${n}@a.example`);
@@ -354,7 +353,9 @@ it('never signs a link out as an idle bot, nor prunes a remote user as an idle a
 		sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES ('recent', '', 'recent', 'registered', ?, ?, '[]')", clock.now, clock.now);
 		sql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('bot_sweep_ms', '1')");
 		expect(store.accounts.idleBots({ now: clock.now, before: clock.now - 7 * day, limit: 10, intervalMs: day, graceMs: day })?.sort()).toEqual(['located_bot', 'plain_bot', 'stale_bot']);
-		expect(store.accounts.pruneIdle(clock.now).pruned).toEqual(['plain']);
+		for (const userId of [linkId, 'carol@a.example', 'carol-2@a.example', 'zed@z.example', 'plain', 'recent']) sql.exec("INSERT OR IGNORE INTO memberships (room_id, user_id) VALUES ('general', ?)", userId);
+		const listed = (store.rooms.members(['general'], 100, clock.now, undefined, false, true).get('general') ?? []).map((member) => member.user_id);
+		expect(listed).toEqual([linkId, 'carol-2@a.example', 'carol@a.example', 'recent', 'zed@z.example'].sort());
 	});
 });
 

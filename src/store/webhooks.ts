@@ -201,7 +201,7 @@ export class WebhooksModule {
   private readonly spentOn = new Map<string, string>();
 
   constructor(private readonly core: StoreCore) {
-    // /purge and the idle prune make the table inside their transaction: if that
+    // /purge makes the table inside its transaction: if that
     // rolls back, so does the table, and the next read probes for it again.
     let ready = false;
     core.journal({ begin: () => { ready = this.tableReady; }, commit: () => {}, rollback: () => { this.tableReady = ready; } });

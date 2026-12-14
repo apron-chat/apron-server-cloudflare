@@ -430,8 +430,8 @@ function envName(name: string): string {
 	return name.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase();
 }
 
-/** Limits where 0 turns the bound off (docs/configuration.md, History retention); every other limit is positive. */
-const OPTIONAL_LIMITS: ReadonlySet<string> = new Set<keyof Limits>(["historyHotRecords", "historyMaxAgeSeconds", "historyD1Records", "historyColdRecords", "roomCreationWindowSeconds"]);
+/** Limits where 0 turns the bound off (docs/configuration.md: History retention, Account upkeep); every other limit is positive. */
+const OPTIONAL_LIMITS: ReadonlySet<string> = new Set<keyof Limits>(["historyHotRecords", "historyMaxAgeSeconds", "historyD1Records", "historyColdRecords", "roomCreationWindowSeconds", "dormantAccountSeconds"]);
 
 function limitError(name: string): ConfigError {
 	return new ConfigError(`${name} must be a ${OPTIONAL_LIMITS.has(name) ? "non-negative" : "positive"} safe integer`);
@@ -566,7 +566,7 @@ function validateLimits(limits: Limits): void {
 	}
 
 	if (limits.idleAccountSeconds < 86_400) fail("idleAccountSeconds must be at least a day");
-	if (limits.keptActiveAccounts > limits.registeredAccounts) fail("keptActiveAccounts must be at most registeredAccounts");
+	if (limits.dormantAccountSeconds !== 0 && limits.dormantAccountSeconds < 86_400) fail("dormantAccountSeconds must be 0 (off) or at least a day");
 	if (limits.registeredAccounts > budget.MAX_REGISTERED_IDENTITIES || limits.limiterRecords > budget.MAX_LIMITER_RECORDS) {
 		fail("identity or limiter records exceed the calibrated bound");
 	}

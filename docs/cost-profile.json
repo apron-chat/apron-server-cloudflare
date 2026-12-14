@@ -1,6 +1,6 @@
 {
-	"version": "482a96e-dirty",
-	"commit": "482a96e77003b3abe864d2688a99b084b70e7250",
+	"version": "99a922f-dirty",
+	"commit": "99a922f8c521bf73029df497167b04281e6ab11a",
 	"heldAlarms": 0,
 	"steps": [
 		{
@@ -301,10 +301,10 @@
 		},
 		{
 			"step": "alarm (full: maintenance due)",
-			"reads": 65,
-			"writes": 29,
-			"reservedReads": 321870,
-			"reservedWrites": 6606
+			"reads": 62,
+			"writes": 27,
+			"reservedReads": 321854,
+			"reservedWrites": 6594
 		},
 		{
 			"step": "alarm (again: nothing due)",

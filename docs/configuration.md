@@ -855,8 +855,8 @@ shows without its file. A removed account's `user_id` is retired until history
 has expired past the log position where it was removed (account upkeep,
 below), not for a time, so it follows whichever limit moves the log. With the
 cold tier keeping everything, that is never: history that names the account
-(an idle-pruned account's own posts, which stay, and other people's mentions
-of it) stays readable in some tier, and a new account given the same ID would
+(an account an earlier version's idle prune removed: its own posts, which
+stay, and other people's mentions of it) stays readable in some tier, and a new account given the same ID would
 take it over. Registration picks another ID instead (registered IDs are
 `<name>_<digits>` or `u_…`, or a Bluesky handle or ENS name that no
 account has had), so a retired ID costs nothing but its name.
@@ -903,7 +903,7 @@ What grows with the rooms kept, and its bounds:
   delivered to the rooms its user's listing names, and carries them all in
   its attachment. A `/purge`, `/rename` or `/merge-accounts` of them
   reserves for at most that many memberships (a merge, both accounts').
-- `/purge`, `/rename`, `/merge-accounts` and idle-account pruning read every
+- `/purge`, `/rename` and `/merge-accounts` read every
   room row for its creator; their reservations count the rows the table holds.
 
 `/status` shows the rooms started within the window against each cap, and
@@ -1081,7 +1081,7 @@ the newest `BACKUP_KEEP` are deleted, and nothing else under `backups/`.
   `imported-<id>` where it cannot be an account here (a guest's, a bot's, a
   `~` notice's, or `admin`). An import that would make more placeholders
   than `registeredAccounts` has room for is refused, and a dry run
-  shows the accounts in use. Holding a role, placeholders are never removed as idle (account upkeep),
+  shows the accounts in use. Holding a role, placeholders are never dormant (account upkeep),
   and they count toward `registeredAccounts`. Kept log IDs may be at
   most five minutes past the clock; a file with later ones is refused:
   `renumber` gives every record a new log ID
@@ -1255,8 +1255,8 @@ defaults:
   `historyMaxAgeSeconds`, when set, is at least `cleanupIntervalSeconds`;
   `historyHotRecords` largest snapshots, twice over, fit under
   `databaseResumeLowWaterBytes`. `sessionTtlSeconds` is at most 30 days;
-  `idleAccountSeconds` is at least a day; `keptActiveAccounts` is at most
-  `registeredAccounts`.
+  `idleAccountSeconds` is at least a day; `dormantAccountSeconds` is 0 (off)
+  or at least a day.
 - `roomMetadataBytes` plus 1 KiB of envelope must fit `maxFrameBytes`;
   `roomMetadataMinBytes` is at most `roomMetadataBytes`; and
   `roomMetadataTotalBytes` is at least `roomMetadataBytes` less
@@ -1434,37 +1434,40 @@ newcomer that passes every other check: never for a status probe, never a
 guest who is reading, and never for an address whose own guest was evicted
 in the last 10 minutes, so evictions cannot cascade.
 
-**Account upkeep.** The alarm removes registered accounts inactive for
-`idleAccountSeconds` (30 days; `SqliteStore.pruneIdleIdentities`), least recently
-active first, 100 a run and at most 10 runs a UTC day, so a backlog spreads
-over days. It removes none until activity has been recorded for that long
-(`idle_activity_since` in `_meta`, set by its first run): sign-ins were not
-recorded before it, so an account active only by session resume or while
-invisible is never taken for idle. Activity is an account's creation, profile changes and sign-ins
-(a passkey, an external sign-in, a session resume or a token, recorded at most once a day, and
-hourly for those connected), its last departure (`seen`), a passkey's or
-external sign-in's last use, and its bot's activity, so it holds whether or not user status is on.
-Receiving pushes alone is not activity. It never removes one of the
-`keptActiveAccounts` (100) most recently active, one with a role, the admin
-user, a remote user (an `@` in its id, extension `ext:remote`), one
-connected now or whose bot is, one whose bot holds a role of its
-own, or one with a live upload (its avatar expires first, up to 61 days after its
-owner's last sign-in). Its bot goes with it, and its passkeys, memberships,
-read cursors, status, mutes, push subscriptions, tokens and limiter rows. Its
-content stays in history, under the name it was posted with, until it
-expires like anything else. Its `user_id` is retired, as `/purge` retires one,
-at the log head: once history has expired past that position (by an hour of
-log IDs), or the whole log has, it may be issued again, once every token of
+**Account upkeep.** Registered accounts are never removed for being idle.
+With `dormantAccountSeconds` set (`LIMIT_DORMANT_ACCOUNT_SECONDS`; 0, the
+plans' default, turns it off), an account inactive that long is *dormant*:
+`room_list` and `room_update` `joined` leave it out of rooms' `members` and
+`users`, as a truncated listing leaves members out (PROTOCOL.md §4.2.1), with
+`member_count` saying how many joined (`Store.roomMembers`). Nothing of it
+changes: it keeps its passkeys, sessions, tokens, memberships, read cursors,
+status, push registrations and `user_id`, and is listed again from its next
+sign-in, which wakes it at once. A listing that names a `user_id`
+(`room_list` `user_id`) still finds it, and pushes still reach it. Activity
+is an account's creation, profile changes and sign-ins (a passkey, an
+external sign-in, a session resume or a token, recorded at most once a day,
+and hourly by this upkeep for those connected), and its last departure
+(`seen`); receiving pushes alone, or its bot's activity, is not. An account
+with a role (admins, mods, bots, placeholders) or a remote user (an `@` in
+its id, extension `ext:remote`) is never dormant. Leaving dormant members
+out reads at most `DORMANT_SCAN_FACTOR` (4) memberships, in `user_id` order,
+per member a room may list (`roomListMembersPerRoom`), so a room whose first
+members are mostly dormant lists fewer of the others, and one more read a
+room for `member_count`. Since nothing is removed, `registeredAccounts` fills
+for good: past it, registration is refused. Earlier versions removed idle
+accounts and retired their `user_id`s, as `/purge` retires one, at the log
+head: once history has expired past that position (by an hour of log IDs),
+or the whole log has, such an id may be issued again, once every token of
 the old account and its bot is revoked. A move or an editor's save that logs
-the account's content again moves its position to that record. Nothing logged
-names it any more by then, and a session carries the user handle it
+the account's content again moves its position to that record. Nothing
+logged names it any more by then, and a session carries the user handle it
 was issued under, so a new account under the id never resumes an old one's
 (a session from before sessions carried handles resumes only for an account
 from before then). Once a day the same upkeep clears mutes that ran out.
 A device token unused for `idleAccountSeconds` stops working and is
 forgotten. Expired attached files and avatars are deleted from R2 by the
-server when cleanup forgets them, not only by the bucket's lifecycle rules.
-`/status` counts the accounts removed.
+server when cleanup forgets them, not only by the bucket's lifecycle rules,
+so a dormant account's avatar goes after `avatarRetentionSeconds`.
 
 **Storage overruns.** Every operation reserves the SQL rows it may read and
 write before it runs. One that uses more is an *overrun*: a wrong estimate,
@@ -1600,7 +1603,7 @@ The numeric rows are grouped by their unit and enforcement scope:
   retention](#history-retention)), `roomCreationWindowSeconds` ([Rooms and
   the caps](#rooms-and-the-caps)), `cleanupIntervalSeconds`, `challengeTtlSeconds`,
   `sessionTtlSeconds` (a passkey session token's lifetime, renewed on each
-  resume), `idleAccountSeconds` (account upkeep, above), `authTimeoutSeconds`, `dedupTtlSeconds`, and
+  resume), `idleAccountSeconds` and `dormantAccountSeconds` (account upkeep, above), `authTimeoutSeconds`, `dedupTtlSeconds`, and
   `statusCoalesceSeconds`, `offlineGraceSeconds`, `presenceAlarmSeconds` and
   `guestPresenceAlarmSeconds` (each at most 60, the last a multiple of the one
   before; see [User status](#user-status-presence)).
@@ -1666,7 +1669,7 @@ The numeric rows are grouped by their unit and enforcement scope:
 | `challengeTtlSeconds` | 120 |  |
 | `sessionTtlSeconds` | 2592000 |  |
 | `idleAccountSeconds` | 2592000 |  |
-| `keptActiveAccounts` | 100 |  |
+| `dormantAccountSeconds` | 0 (off) |  |
 | `maxFrameBytes` | 32768 | 16384 |
 | `maxTextBytes` | 16384 | 4096 |
 | `maxSnapshotBytes` | 24576 | 8192 |

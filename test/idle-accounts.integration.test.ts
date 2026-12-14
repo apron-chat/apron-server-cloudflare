@@ -2,15 +2,13 @@ import { env, runInDurableObject } from 'cloudflare:test';
 import { expect, it } from 'vitest';
 import { MUTE_FOREVER } from '../src/domain';
 import { RETIRED_SWEEP_BATCH, type Store, openStore } from '../src/store';
+import { DORMANT_SCAN_FACTOR } from '../src/store/limits';
 import { sqliteOf } from "../src/store/open";
 
 const day = 86_400_000;
 
-/**
- * A store with `config`, over its own object, on a fixed clock. Activity
- * has been recorded long enough for the idle prune to act, unless `fresh`.
- */
-async function withStore<T>(name: string, config: Record<string, number>, fn: (store: Store, sql: SqlStorage, clock: { now: number }, wake: () => Store) => T, fresh = false): Promise<T> {
+/** A store with `config`, over its own object, on a fixed clock. */
+async function withStore<T>(name: string, config: Record<string, number>, fn: (store: Store, sql: SqlStorage, clock: { now: number }, wake: () => Store) => T): Promise<T> {
 	return runInDurableObject(env.DEMO.getByName(name), (_instance, state) => {
 		const clock = { now: Date.now() };
 		// The store as a wake opens it again, reading what it keeps in memory anew.
@@ -20,7 +18,6 @@ async function withStore<T>(name: string, config: Record<string, number>, fn: (s
 			return woken;
 		};
 		const store = wake();
-		if (!fresh) state.storage.sql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('idle_activity_since', ?)", String(clock.now - 365 * day));
 		return fn(store, state.storage.sql, clock, wake);
 	});
 }
@@ -40,76 +37,72 @@ function seed(sql: SqlStorage, now: number) {
 	};
 }
 
-it('removes accounts idle past the cutoff, whatever their first day, with their bots, and keeps every active one', async () => {
-	await withStore('idle-prune', { idleAccountMs: 30 * day, keptActiveAccounts: 1 }, (store, sql, clock) => {
+/** The members `room_list` lists in `general`, leaving dormant ones out, and its count where it leaves some out. */
+function listed(store: Store, now: number, limit = 100): { members: string[]; count?: number } {
+	const counts = new Map<string, number>();
+	const members = (store.rooms.members(['general'], limit, now, counts, false, true).get('general') ?? []).map((member) => member.user_id);
+	return { members, ...(counts.has('general') ? { count: counts.get('general') } : {}) };
+}
+
+it('leaves dormant accounts out of member listings, keeping every account and what is theirs', async () => {
+	await withStore('dormant-listing', { dormantAccountMs: 30 * day }, (store, sql, clock) => {
 		const now = clock.now;
-		sql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('identity_count', '0')");
+		sql.exec("UPDATE rooms SET member_count = 0 WHERE room_id = 'general'");
 		const user = seed(sql, now);
-		// Idle: gone, however they used their first days, a status or mute included.
+		// Inactive past the cutoff: dormant, however they used their first days, a status or mute included.
 		user('idle', { created: 90 * day, seen: 40 * day });
 		user('muted', { created: 90 * day, seen: 60 * day });
 		sql.exec("INSERT INTO user_status (user_id, status, mute_until_ms) VALUES ('muted', 'dnd', ?)", now - 50 * day);
 		user('invited', { created: 60 * day, passkey: false });
-		user('owner', { created: 60 * day, seen: 50 * day });
-		sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json, seen_ms) VALUES ('bot_owner', '', 'bot', 'registered', ?, 0, '[\"bot\"]', 0)", now - 50 * day);
-		// Active, one way or another: kept.
-		user('seen', { created: 60 * day, seen: 2 * day });
-		user('passkey', { created: 60 * day, passkeyUsed: 3 * day });
-		user('resumed', { created: 60 * day, updated: day });
-		user('new', { created: 2 * day });
+		// Their bot's activity is not their own.
 		user('botter', { created: 60 * day, seen: 50 * day });
 		sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json, seen_ms) VALUES ('bot_botter', '', 'bot', 'registered', ?, ?, '[\"bot\"]', 0)", now - 50 * day, now - day);
-		// Idle but exempt: a role, a live upload, connected now.
+		sql.exec("INSERT INTO memberships (room_id, user_id) VALUES ('general', 'bot_botter')");
+		sql.exec("UPDATE rooms SET member_count = member_count + 1 WHERE room_id = 'general'");
+		// Active, by a departure, a sign-in or a creation: listed.
+		user('seen', { created: 60 * day, seen: 2 * day });
+		user('resumed', { created: 60 * day, updated: day });
+		user('new', { created: 2 * day });
+		// Inactive but never dormant: a role.
 		user('moderator', { created: 90 * day, seen: 80 * day, roles: '["mod"]' });
-		user('uploader', { created: 90 * day, seen: 80 * day });
-		sql.exec("INSERT INTO uploads (upload_key, owner_id, purpose, message_id, embed_id, state, bytes, write_expires_ms, expires_ms, created_ms) VALUES ('a/x', 'uploader', 'avatar', NULL, 'e', 'done', 1, 0, ?, ?)", now + day, now);
-		user('online', { created: 90 * day, seen: 80 * day });
-		// The most recently active is always kept: here `new`, which is active anyway.
-		const result = store.accounts.pruneIdle(now, new Set(['online']));
-		expect(new Set(result.pruned)).toEqual(new Set(['idle', 'muted', 'invited', 'owner', 'bot_owner']));
-		expect(result.more).toBe(false);
-		const left = sql.exec<{ user_id: string }>('SELECT user_id FROM identities').toArray().map((row) => row.user_id);
-		expect(new Set(left)).toEqual(new Set(['seen', 'passkey', 'resumed', 'new', 'botter', 'bot_botter', 'moderator', 'uploader', 'online']));
-		expect(sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM user_status WHERE user_id = 'muted'").one().count).toBe(0);
-		// Retired until history has expired past the log head.
-		expect(sql.exec<{ value: string }>("SELECT value FROM _meta WHERE key = 'purged:idle'").one().value).toBe(sqliteOf(store).logBounds().latest_log_id);
-		expect(store.accounts.idlePruned(now)).toEqual({ today: 5, total: 5 });
-		// Once a UTC day.
-		user('later', { created: 90 * day, seen: 80 * day });
-		expect(store.accounts.pruneIdle(now, new Set(['online'])).pruned).toEqual([]);
-		expect(store.accounts.pruneIdle(now + day, new Set(['online'])).pruned).toEqual(['later']);
+		expect(listed(store, now)).toEqual({ members: ['bot_botter', 'moderator', 'new', 'resumed', 'seen'], count: 9 });
+		// Nothing is removed: the accounts, their passkeys, memberships and status stay.
+		expect(sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM identities').one().count).toBe(9);
+		expect(sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM credentials WHERE user_id = 'idle'").one().count).toBe(1);
+		expect(sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM memberships WHERE room_id = 'general'").one().count).toBe(9);
+		expect(sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM user_status WHERE user_id = 'muted'").one().count).toBe(1);
+		// A sign-in wakes a dormant account at once.
+		store.accounts.noteActive('idle', now);
+		expect(listed(store, now).members).toContain('idle');
+		// The push candidates, read without skipDormant, still hold the dormant.
+		expect((store.rooms.members(['general'], 100, now).get('general') ?? []).map((member) => member.user_id)).toContain('muted');
 	});
 });
 
-it('removes nothing until activity has been recorded for the idle cutoff', async () => {
-	await withStore('idle-grace', { idleAccountMs: 30 * day, keptActiveAccounts: 1 }, (store, sql, clock) => {
-		const user = seed(sql, clock.now);
-		user('active-before', { created: 300 * day, seen: 200 * day });
-		user('recent', { created: day });
-		// The first prune after this version starts the record: sign-ins before it left none.
-		expect(store.accounts.pruneIdle(clock.now).pruned).toEqual([]);
-		expect(store.accounts.pruneIdle(clock.now + 29 * day).pruned).toEqual([]);
-		expect(store.accounts.pruneIdle(clock.now + 30 * day).pruned).toEqual(['active-before']);
-	}, true);
-});
-
-it('keeps an owner whose bot holds a role of its own', async () => {
-	await withStore('idle-bot-role', { idleAccountMs: 30 * day, keptActiveAccounts: 1 }, (store, sql, clock) => {
-		const user = seed(sql, clock.now);
-		user('owner', { created: 300 * day, seen: 200 * day });
-		sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json, seen_ms) VALUES ('bot_owner', '', 'bot', 'registered', ?, 0, '[\"bot\",\"mod\"]', 0)", clock.now - 200 * day);
-		user('recent', { created: day });
-		expect(store.accounts.pruneIdle(clock.now).pruned).toEqual([]);
+it('lists every member with dormancy off', async () => {
+	await withStore('dormant-off', {}, (store, sql, clock) => {
+		const now = clock.now;
+		sql.exec("UPDATE rooms SET member_count = 0 WHERE room_id = 'general'");
+		const user = seed(sql, now);
+		user('idle', { created: 900 * day, seen: 800 * day });
+		user('new', { created: day });
+		expect(listed(store, now)).toEqual({ members: ['idle', 'new'] });
 	});
 });
 
-it('always keeps the keptActiveAccounts most recently active, however idle', async () => {
-	await withStore('idle-keep', { idleAccountMs: 30 * day, keptActiveAccounts: 2 }, (store, sql, clock) => {
-		const user = seed(sql, clock.now);
-		user('oldest', { created: 300 * day, seen: 200 * day });
-		user('older', { created: 300 * day, seen: 100 * day });
-		user('old', { created: 300 * day, seen: 50 * day });
-		expect(store.accounts.pruneIdle(clock.now).pruned).toEqual(['oldest']);
+it('reads at most DORMANT_SCAN_FACTOR memberships a listed member, counting the room where it lists fewer', async () => {
+	await withStore('dormant-scan', { dormantAccountMs: 30 * day }, (store, sql, clock) => {
+		const now = clock.now;
+		sql.exec("UPDATE rooms SET member_count = 0 WHERE room_id = 'general'");
+		const user = seed(sql, now);
+		// 3 listed a room: the first 12 memberships, in user_id order, are read.
+		for (let index = 0; index < 20; index++) user(`a-${String(index).padStart(2, '0')}`, { created: 90 * day, seen: 60 * day });
+		user('a-05x', { created: day });
+		user('z-late', { created: day });
+		expect(DORMANT_SCAN_FACTOR).toBe(4);
+		expect(listed(store, now, 3)).toEqual({ members: ['a-05x'], count: 22 });
+		// Room for all: both are found.
+		expect(listed(store, now, 10)).toEqual({ members: ['a-05x', 'z-late'], count: 22 });
 	});
 });
 
@@ -187,22 +180,6 @@ it('frees a retired user id only once the user_id changes before its marker are 
 	});
 });
 
-it('prunes a batch past SQLite\'s 100 bound parameters, and keeps the owner of a connected bot', async () => {
-	await withStore('idle-many', { idleAccountMs: 30 * day, keptActiveAccounts: 1 }, (store, sql, clock) => {
-		const user = seed(sql, clock.now);
-		for (let index = 0; index < 80; index++) {
-			user(`many-${index}`, { created: 90 * day, seen: 60 * day });
-			sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json, seen_ms) VALUES (?, '', 'bot', 'registered', ?, 0, '[\"bot\"]', 0)", `bot_many-${index}`, clock.now - 60 * day);
-		}
-		user('recent', { created: day });
-		const result = store.accounts.pruneIdle(clock.now, new Set(['bot_many-0']));
-		// 79 owners and their bots; many-0's bot is connected, so many-0 stays.
-		expect(result.pruned).toHaveLength(158);
-		expect(result.pruned).not.toContain('many-0');
-		expect(sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM identities WHERE user_id LIKE '%many-%'").one().count).toBe(2);
-	});
-});
-
 it('clears mutes that ran out, keeping a chosen status and mutes still running', async () => {
 	await withStore('expired-mutes', {}, (store, sql, clock) => {
 		const now = clock.now;
@@ -236,7 +213,7 @@ it('records a sign-in as activity at most once a day, and never revives a signed
 
 it('revokes every token of a retired id, and of its bot, before freeing it', async () => {
 	await runInDurableObject(env.DEMO.getByName('retired-tokens'), async (instance, state) => {
-		const runtime = instance as unknown as { pruneIdle(now: number): Promise<void>; store: Store; upkeepDay: string };
+		const runtime = instance as unknown as { upkeepAccounts(now: number): Promise<void>; store: Store; upkeepDay: string };
 		const now = Date.now();
 		// Retired at a log position history has expired past, by more than the margin.
 		state.storage.sql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('purged:gone', '1000')");
@@ -247,22 +224,23 @@ it('revokes every token of a retired id, and of its bot, before freeing it', asy
 		await state.storage.put('bot:bot_gone', { v: 1, tokenKey: 'bot-token:def' });
 		await state.storage.put('bot-token:def', { v: 1, userId: 'bot_gone' });
 		runtime.upkeepDay = '';
-		await runtime.pruneIdle(now);
+		await runtime.upkeepAccounts(now);
 		for (const key of ['invite:gone', 'invite-token:abc', 'bot:bot_gone', 'bot-token:def']) expect(await state.storage.get(key)).toBeUndefined();
 		expect(runtime.store.accounts.idTaken('gone')).toBe(false);
 	});
 });
 
-it('marks removed what /purge removes, an idle-pruned id once purged, and frees the mark with the id', async () => {
-	await withStore('removed-marks', { idleAccountMs: 30 * day, keptActiveAccounts: 0 }, (store, sql, clock) => {
+it('marks removed what /purge removes, an id an earlier idle prune retired once purged, and frees the mark with the id', async () => {
+	await withStore('removed-marks', {}, (store, sql, clock) => {
 		const now = clock.now;
 		sql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('identity_count', '0')");
 		const user = seed(sql, now);
 		user('idler', { created: 90 * day, seen: 80 * day });
 		user('purgee', { created: 2 * day });
 		const head = () => Number(sqliteOf(store).logBounds().latest_log_id);
-		// The idle prune retires an id, keeping what it left: no removal.
-		expect(store.accounts.pruneIdle(now).pruned).toEqual(['idler']);
+		// An earlier version's idle prune retired an id at the log head, keeping what it left: no removal.
+		for (const table of ['memberships', 'credentials', 'identities']) sql.exec(`DELETE FROM ${table} WHERE user_id = 'idler'`);
+		sql.exec("INSERT INTO _meta (key, value) VALUES ('purged:idler', ?)", sqliteOf(store).logBounds().latest_log_id);
 		expect(store.accounts.purged('idler')).toBe(true);
 		expect(store.accounts.removed('idler')).toBe(false);
 		expect(store.accounts.removedSince(0, 10)).toEqual([]);
@@ -330,17 +308,3 @@ it('keeps every removal by position for a resume, newest first, leaving out ids 
 	});
 });
 
-it("leaves another bot a pruned owner made (/invite-bot <bot_user_id>) running, with no owner", async () => {
-	await withStore('idle-prune-owned-bot', { idleAccountMs: 30 * day, keptActiveAccounts: 1 }, (store, sql, clock) => {
-		const now = clock.now;
-		const user = seed(sql, now);
-		// A mod no longer, idle, and the named bot they made, active.
-		user('former_mod', { created: 90 * day, seen: 80 * day });
-		sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json, seen_ms) VALUES ('bot_helper', '', 'Helper bot', 'bot', ?, ?, '[\"bot\"]', 0)", now - 80 * day, now - day);
-		sql.exec("INSERT INTO bot_owners (bot_id, owner_id) VALUES ('bot_helper', 'former_mod')");
-		user('recent', { created: day });
-		expect(store.accounts.pruneIdle(now).pruned).toEqual(['former_mod']);
-		expect(store.accounts.botOwner('bot_helper')).toBe('');
-		expect(store.accounts.botOwner('bot_former_mod')).toBeUndefined();
-	});
-});

@@ -1420,8 +1420,7 @@ export function asStoreConfig(config: RuntimeConfig): Partial<StoreConfig> {
 		retentionMs: limits.historyMaxAgeSeconds * 1_000,
 		historyHotRecords: limits.historyHotRecords,
 		cleanupThresholdPercent: limits.cleanupThresholdPercent,
-		idleAccountMs: limits.idleAccountSeconds * 1_000,
-		keptActiveAccounts: limits.keptActiveAccounts,
+		dormantAccountMs: limits.dormantAccountSeconds * 1_000,
 		dedupTtlMs: limits.dedupTtlSeconds * 1_000,
 		cleanupIntervalMs: limits.cleanupIntervalSeconds * 1_000,
 		cleanupBatch: limits.cleanupBatch,
@@ -3369,9 +3368,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private attackPauseRecord?: AttackPause | null;
 	/** Addresses whose idle guest was evicted (closeIdleGuest), and when; in memory only. */
 	private readonly evicted = new Map<string, number>();
-	/** When the next idle-account prune may run (pruneIdle): hourly (the store runs it once a day), or soon while more remain. */
-	private idlePruneAt = 0;
-	/** The UTC day this instance last finished the daily part of the account upkeep (pruneIdle). */
+	/** When the account upkeep may next run (upkeepAccounts): hourly, or soon while more remain. */
+	private upkeepAt = 0;
+	/** The UTC day this instance last finished the daily part of the account upkeep (upkeepAccounts). */
 	private upkeepDay = "";
 	/**
 	 * When each kind of the server's own alarm work next falls due, in
@@ -4065,7 +4064,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 		} catch { /* a bot not yet signed out is found again by the next sweep */ }
 		if (this.deadlines.maintenance.passed(now)) this.deadlines.maintenance.clear();
-		if (now >= this.idlePruneAt) await this.pruneIdle(now);
+		if (now >= this.upkeepAt) await this.upkeepAccounts(now);
 		// Records about to leave this SQLite are copied to the tier below first.
 		if (this.history) await this.runHistory(now);
 		await this.runScheduledBackup(now);
@@ -5201,7 +5200,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (this.store.credentials.externalOwner(credentialId) !== code.userId) throw gone;
 			const identity = await repository.getIdentity!(code.userId);
 			if (!identity) throw gone;
-			// When it was last used, as a passkey's sign-in records (idle accounts are pruned by it).
+			// When it was last used, as a passkey's sign-in records.
 			this.store.credentials.updateCounter(credentialId, 0);
 			return { identity };
 		}
@@ -6286,9 +6285,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredDeviceToken>(key));
 			const invalid = { name: "denied", message: "This device token is not valid; get a new one with /invite-device add on a signed-in device" } satisfies ProtocolError;
 			if (!stored || stored.v !== 1 || typeof stored.userId !== "string" || typeof stored.device !== "string") throw invalid;
-			// A token unused as long as an account may idle is forgotten, as an
-			// idle account would be: from its last use, else when it was minted.
-			// One from before either was kept starts counting at its next use.
+			// A token unused for idleAccountSeconds is forgotten: from its last
+			// use, else when it was minted. One from before either was kept
+			// starts counting at its next use.
 			const now = nowMs();
 			const last = stored.usedMs ?? stored.createdMs;
 			if (last !== undefined && now - last > this.config.limits.idleAccountSeconds * 1_000) {
@@ -12185,39 +12184,23 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * The account upkeep, asked hourly: records that connected users are
-	 * active (a connection longer than idleAccountSeconds must not leave them
-	 * idle when it ends), removes idle accounts (Store.pruneIdleIdentities;
-	 * never one connected now, the store pacing its runs within a day) and
-	 * revokes their tokens. Once a UTC day per instance it frees retired
-	 * `user_id`s, only after revoking every token of each and its bot, so none
-	 * can sign in to a later account under the id (Store.dueRetiredUserIds),
-	 * and clears mutes that ran out (Store.clearExpiredMutes). It comes back
-	 * soon while a full batch left more.
+	 * active, so a connection longer than `dormantAccountSeconds` does not
+	 * leave them dormant (Store.roomMembers) while it lasts or when it ends.
+	 * Idle accounts are kept, never removed. Once a UTC day per instance it
+	 * frees retired `user_id`s, only after revoking every token of each and
+	 * its bot, so none can sign in to a later account under the id
+	 * (Store.dueRetiredUserIds), and clears mutes that ran out
+	 * (Store.clearExpiredMutes). It comes back soon while a full batch left
+	 * more.
 	 */
-	private async pruneIdle(now: number): Promise<void> {
-		const connected = new Set<string>();
+	private async upkeepAccounts(now: number): Promise<void> {
 		const signedIn = new Set<string>();
 		for (const peer of this.ctx.getWebSockets()) {
 			const state = connectionAttachment(peer);
-			if (!state?.userId) continue;
-			connected.add(state.userId);
-			if (state.tier === "registered") signedIn.add(state.userId);
+			if (state?.userId && state.tier === "registered") signedIn.add(state.userId);
 		}
-		this.idlePruneAt = now + 3_600_000;
+		this.upkeepAt = now + 3_600_000;
 		for (const userId of signedIn) this.store.accounts.noteActive(userId, now);
-		try {
-			// One synchronous transaction: nothing interleaves with it.
-			const result = this.store.accounts.pruneIdle(now, connected);
-			if (result.more) {
-				this.idlePruneAt = now;
-				this.maintenanceSoon(now);
-			}
-			if (result.pruned.length) {
-				// A token move owed into a pruned account finishes first, so the revoke reaches it.
-				await this.withSessionLock(() => this.settleTokenMovesLocked());
-				await this.tokens.forget(result.pruned, "maintenance");
-			}
-		} catch { /* retried in an hour; tokens are revoked again before an id is freed */ }
 		const day = utcDay(now);
 		if (this.upkeepDay === day) return;
 		let done = true;
@@ -12233,7 +12216,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// A full batch of either: more are due, freed in the next run rather than tomorrow's.
 			if (due.length >= RETIRED_SWEEP_BATCH || this.store.accounts.moreChangesDue()) {
 				done = false;
-				this.idlePruneAt = now;
+				this.upkeepAt = now;
 				this.maintenanceSoon(now);
 			}
 		} catch { done = false; }
@@ -13174,7 +13157,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const active = activeUsersConfigured(this.runtimeEnv) ? this.activeUsersStatus(now) : undefined;
 		await this.accountUsage.refresh(now, true);
 		const { budget, identities, databaseBytes, counts } = this.store.ops.status(now);
-		const pruned = this.store.accounts.idlePruned(now);
 		const limits = this.config.limits;
 		const count = (value: number) => Math.round(value).toLocaleString("en-US");
 		const share = (used: number, limit: number) => `${count(used)} / ${count(limit)} (${limit > 0 ? Math.round((100 * used) / limit) : 0}%)`;
@@ -13266,7 +13248,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			`- Posts: ${share(counts.posts, limits.globalPostsPerDay)}`,
 			`- Registrations: ${share(budget.registrations, limits.registrationsPerDay)}`,
 			...(this.store.push && PUSH_POLICY ? [`- Pushes: ${share(this.store.push.sentToday(now), PUSH_POLICY.pushesPerDay)}`] : []),
-			`- Registered users: ${share(identities, limits.registeredAccounts)}${pruned.total ? ` (idle accounts removed: ${count(pruned.today)} today, ${count(pruned.total)} in all)` : ""}`,
+			`- Registered users: ${share(identities, limits.registeredAccounts)}`,
 			...(active ? [await active] : []),
 			...this.roomCountLines(now),
 			`- Open connections: ${share(this.ctx.getWebSockets().length, limits.openConnections)}`,
@@ -13545,9 +13527,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/**
 	 * Each room's members as `room_list` and `room_update` `joined` carry them
 	 * (§4.2.1), in `user_id` order with their current objects: the registered
-	 * members stored with the room, at most `roomListMembersPerRoom` per room, and
-	 * every connected user who has joined it, guests included, whose
-	 * memberships live in their connections. `totals` gets each room's
+	 * members stored with the room, at most `roomListMembersPerRoom` per room,
+	 * less the dormant ones (`dormantAccountSeconds`), and every connected
+	 * user who has joined it, guests included, whose memberships live in
+	 * their connections. `totals` gets each room's
 	 * `member_count` (§4.2.1) where that leaves members out. Where capability
 	 * `status` is advertised, each carries its `status` (withStatus); with
 	 * presence on, the stored members are read with the status they chose. `lister`: the connection the listing
@@ -13556,7 +13539,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private membersOf(roomIds: readonly string[], totals?: Map<string, number>, lister?: WebSocketConnection): Map<string, PublicUser[]> {
 		const counts = new Map<string, number>();
 		const mode = this.presenceMode();
-		const stored = this.store.rooms.members(roomIds, this.config.limits.roomListMembersPerRoom, nowMs(), counts, mode);
+		const stored = this.store.rooms.members(roomIds, this.config.limits.roomListMembersPerRoom, nowMs(), counts, mode, true);
 		const connected = this.connectedMembers();
 		const members = new Map<string, PublicUser[]>();
 		const statuses = new Map<string, StoredStatus>();
@@ -13568,8 +13551,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			for (const member of connected.get(roomId) ?? []) if (!users.has(member.user_id)) users.set(member.user_id, member);
 			members.set(roomId, sortedUsers(users.values()));
-			// A room past `roomListMembersPerRoom` registered members lists only some of
-			// them: the total is every stored member and every connected guest.
+			// A room past `roomListMembersPerRoom` registered members, or with dormant
+			// ones, lists only some of them: the total is every stored member and
+			// every connected guest.
 			const registered = counts.get(roomId);
 			if (totals && registered !== undefined) {
 				const guests = (connected.get(roomId) ?? []).filter((member) => member.user_id.startsWith("guest_")).length;

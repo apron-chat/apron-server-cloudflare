@@ -1,6 +1,5 @@
 /** The SQLite schema: its version, DDL and upgrade tables, and the SQL fragments queries share. */
 
-import { BOT_PREFIX } from "./limits";
 import { META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN } from "./meta";
 import { WAKE_SCOPES } from "../domain";
 
@@ -88,15 +87,16 @@ export const ROOM_INDEX_DDL = [
 
 export const ROOM_COLUMNS = "room_id, parent_room_id, created_log_id, record_log_id, latest_log_id, fields_json, created_ms, updated_ms, member_count";
 /**
- * An account's last activity, as SQL over `identities` row `alias`: its
- * creation, profile changes and sign-ins (`updated_ms`, noteActive), its
- * last departure (`seen_ms`), a sign-in's last use (passkey or external), and its bot's last
- * activity (`updated_ms` of `bot_<user_id>`; a signed-out bot's is 0).
+ * Whether `identities` row `alias` (of a LEFT JOIN, so possibly none) is
+ * awake rather than dormant (Store.roomMembers), as SQL taking one
+ * parameter, the dormancy cutoff: active since then, by its creation,
+ * profile changes and sign-ins (`updated_ms`, noteActive, also hourly while
+ * connected) or its last departure (`seen_ms`); or holding a role (bots,
+ * admins, mods, placeholders); or a remote user (an `@` in its id). Its bot's
+ * activity is not its own: an owner away while their bot runs is dormant.
  */
-export function lastActiveSql(alias: string): string {
-  return `MAX(${alias}.created_ms, ${alias}.updated_ms, ${alias}.seen_ms,
-    COALESCE((SELECT MAX(c.updated_ms) FROM credentials c INDEXED BY credentials_user_idx WHERE c.user_id = ${alias}.user_id), 0),
-    COALESCE((SELECT b.updated_ms FROM identities b WHERE b.user_id = '${BOT_PREFIX}' || ${alias}.user_id), 0))`;
+export function awakeSql(alias: string): string {
+  return `(${alias}.user_id IS NULL OR MAX(${alias}.created_ms, ${alias}.updated_ms, ${alias}.seen_ms) >= ? OR ${alias}.roles_json != '[]' OR instr(${alias}.user_id, '@') > 0)`;
 }
 /** The tables a member listing reads (Store.roomMembers); a write to one invalidates reused listings. */
 export const MEMBER_TABLES = /\b(identities|memberships|user_status)\b/;

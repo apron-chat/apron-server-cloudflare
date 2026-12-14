@@ -274,31 +274,27 @@ it("makes a room from its listing alone, and refuses records below the hot floor
 	});
 });
 
-it("never lets the idle prune remove an unclaimed placeholder, until the claim takes the role away", async () => {
-	await withStore("restore-idle", { ...CONFIG, idleAccountMs: 30 * DAY_MS, keptActiveAccounts: 1 }, (store, clock, state) => {
+it("never takes an unclaimed placeholder for dormant, until the claim takes the role away", async () => {
+	await withStore("restore-idle", { ...CONFIG, dormantAccountMs: 30 * DAY_MS }, (store, clock, state) => {
 		const overruns = watched(store);
 		const sql = state.storage.sql;
-		sql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('idle_activity_since', ?)", String(clock.value - 365 * DAY_MS));
 		expect(sqliteOf(store).restoreUsers(ARCHIVED_USERS, clock.value)).toEqual(["ada", "bob", "carol"]);
 		store.accounts.createInvited({ userId: "modder", name: "Modder", now: clock.value, ipKey: "ip" });
 		store.accounts.setRole({ userId: "modder", role: "mod", on: true, now: clock.value });
 		store.accounts.createInvited({ userId: "plain", name: "Plain", now: clock.value, ipKey: "ip" });
+		for (const userId of ["ada", "bob", "carol", "modder", "plain"]) sql.exec("INSERT OR IGNORE INTO memberships (room_id, user_id) VALUES ('general', ?)", userId);
+		const listed = () => (store.rooms.members(["general"], 100, clock.value, undefined, false, true).get("general") ?? []).map((member) => member.user_id);
 
-		// Well past the idle cutoff: only the account with no role goes.
+		// Well past the cutoff: only the account with no role is dormant.
 		clock.value += 60 * DAY_MS;
-		store.accounts.createInvited({ userId: "recent", name: "Recent", now: clock.value, ipKey: "ip" });
-		expect(store.accounts.pruneIdle(clock.value).pruned).toEqual(["plain"]);
-		const retired = () => sql.exec<{ key: string }>("SELECT key FROM _meta WHERE key LIKE 'purged:%'").toArray().map((row) => row.key);
-		expect(retired()).toEqual(["purged:plain"]);
-		for (const userId of ["ada", "bob", "carol", "modder"]) expect(identity(state, userId)).toBeDefined();
+		expect(listed()).toEqual(["ada", "bob", "carol", "modder"]);
 
-		// The claim takes the role away: ada is an ordinary account again, idle once the cutoff passes.
+		// The claim takes the role away: ada is an ordinary account again, dormant once the cutoff passes.
 		expect(store.accounts.setRole({ userId: "ada", role: UNCLAIMED_ROLE, on: false, now: clock.value }).roles).toEqual([]);
+		expect(listed()).toEqual(["ada", "bob", "carol", "modder"]);
 		clock.value += 31 * DAY_MS;
-		store.accounts.createInvited({ userId: "newest", name: "Newest", now: clock.value, ipKey: "ip" });
-		expect(new Set(store.accounts.pruneIdle(clock.value).pruned)).toEqual(new Set(["ada", "recent"]));
-		expect(identity(state, "ada")).toBeUndefined();
-		for (const userId of ["bob", "carol", "modder", "newest"]) expect(identity(state, userId)).toBeDefined();
+		expect(listed()).toEqual(["bob", "carol", "modder"]);
+		for (const userId of ["ada", "bob", "carol", "modder", "plain"]) expect(identity(state, userId)).toBeDefined();
 		expect(overruns).toEqual([]);
 	});
 });

@@ -368,6 +368,15 @@ describe('configuration policy boundaries', () => {
 		expect(() => config({ GUEST_POSTING: '1' })).toThrow(ConfigError);
 	});
 
+	it('leaves dormancy off unless LIMIT_DORMANT_ACCOUNT_SECONDS sets it, to at least a day', () => {
+		expect(config().limits.dormantAccountSeconds).toBe(0);
+		expect(config({ LIMIT_DORMANT_ACCOUNT_SECONDS: '' }).limits.dormantAccountSeconds).toBe(0);
+		expect(config({ LIMIT_DORMANT_ACCOUNT_SECONDS: '0' }).limits.dormantAccountSeconds).toBe(0);
+		expect(config({ LIMIT_DORMANT_ACCOUNT_SECONDS: '2592000' }).limits.dormantAccountSeconds).toBe(2_592_000);
+		expect(() => config({ LIMIT_DORMANT_ACCOUNT_SECONDS: '3600' })).toThrow(ConfigError);
+		expect(() => config({ LIMIT_DORMANT_ACCOUNT_SECONDS: '-1' })).toThrow(ConfigError);
+	});
+
 	it('takes presence from the plan unless PRESENCE says otherwise, and bounds status delays', () => {
 		expect(config().presence).toBe(DEFAULT_FEATURES.presence);
 		expect(config({ PRESENCE: '' }).presence).toBe(DEFAULT_FEATURES.presence);
