@@ -3969,7 +3969,7 @@ export class SqliteStore {
     if (created !== undefined && created < floor) {
       return new StoreError("invalid_params", created >= this.publishedFloor()
         ? "This message has been archived and is now read-only"
-        : "This message is too old and is no longer kept");
+        : "This message is outside of the server's saved history and can no longer be changed");
     }
     return new StoreError("invalid_params", "message_id refers to a message that is unknown or no longer kept");
   }

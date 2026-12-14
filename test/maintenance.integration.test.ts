@@ -278,8 +278,8 @@ it("tells a save or reaction on a message past the hot floor that it is too old,
 			...messageInput(clock, requestId, ""), method: "reactions", params: { message_id: String(messageId), emojis: ["👍"] },
 		});
 		// No tiers below: what left SQLite is gone.
-		expect(() => edit(logs[0], "edit-old")).toThrow("This message is too old and is no longer kept");
-		expect(() => react(logs[0], "react-old")).toThrow("This message is too old and is no longer kept");
+		expect(() => edit(logs[0], "edit-old")).toThrow("This message is outside of the server's saved history and can no longer be changed");
+		expect(() => react(logs[0], "react-old")).toThrow("This message is outside of the server's saved history and can no longer be changed");
 		// One still kept saves as ever.
 		expect(oneLog(edit(logs[1], "edit-kept"))).toBeGreaterThan(logs[2]);
 		// An ID past the floor that no message has is unknown.
