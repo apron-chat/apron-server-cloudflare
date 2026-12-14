@@ -173,7 +173,7 @@ function userRecord(row: RawRemoteUserRow): RemoteUserRecord {
   };
 }
 
-/** The tables of ext:remote with a `user_id` column, which /purge clears of the users it removes. */
+/** The tables of ext:remote with a `user_id` column, which /purge and the dormant prune clear of the users they remove. */
 export const REMOTE_USER_TABLES = ["remote_users", "remote_left"] as const;
 
 /** Extension `ext:remote`'s storage over the store's core (the Remote part's implementation). */

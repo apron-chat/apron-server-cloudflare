@@ -87,17 +87,22 @@ export const ROOM_INDEX_DDL = [
 
 export const ROOM_COLUMNS = "room_id, parent_room_id, created_log_id, record_log_id, latest_log_id, fields_json, created_ms, updated_ms, member_count";
 /**
- * Whether `identities` row `alias` (of a LEFT JOIN, so possibly none) is
- * awake rather than dormant (Store.roomMembers), as SQL taking one
- * parameter, the dormancy cutoff: active since then, by its creation,
- * profile changes and sign-ins (`updated_ms`, noteActive, also hourly while
- * connected) or its last departure (`seen_ms`); or holding a role (bots,
- * admins, mods, placeholders); or a remote user (an `@` in its id). Its bot's
- * activity is not its own: an owner away while their bot runs is dormant.
+ * Dormant accounts (Store.markDormant): `identities.dormant_ms`, when the
+ * account was found dormant (0 while awake), and `memberships.dormant`, 1
+ * on each of a dormant account's memberships, so member listings read the
+ * awake ones alone from a partial index (MEMBERSHIPS_AWAKE_INDEX) whatever
+ * the dormant ones number. Additive, without a new schema version: in
+ * SCHEMA_DDL for a new object, and added by the first daily mark of an older
+ * one (DORMANT_DDL); until then the probe (reading no row) fails, and
+ * listings and sign-ins skip dormancy.
  */
-export function awakeSql(alias: string): string {
-  return `(${alias}.user_id IS NULL OR MAX(${alias}.created_ms, ${alias}.updated_ms, ${alias}.seen_ms) >= ? OR ${alias}.roles_json != '[]' OR instr(${alias}.user_id, '@') > 0)`;
-}
+export const MEMBERSHIPS_AWAKE_INDEX = "memberships_awake_idx";
+export const DORMANT_COLUMNS_PROBE = "SELECT m.dormant, i.dormant_ms FROM memberships m, identities i LIMIT 0";
+export const DORMANT_DDL = [
+  "ALTER TABLE identities ADD COLUMN dormant_ms INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE memberships ADD COLUMN dormant INTEGER NOT NULL DEFAULT 0",
+  `CREATE INDEX IF NOT EXISTS ${MEMBERSHIPS_AWAKE_INDEX} ON memberships (room_id, user_id) WHERE dormant = 0`,
+];
 /** The tables a member listing reads (Store.roomMembers); a write to one invalidates reused listings. */
 export const MEMBER_TABLES = /\b(identities|memberships|user_status)\b/;
 /** Store.ensureSeenColumn's probe: reads no row, and fails to compile where `seen_ms` is missing. */
@@ -301,7 +306,8 @@ export const SCHEMA_DDL = `
     avatar_expires_ms INTEGER NOT NULL DEFAULT 0,
     roles_json TEXT NOT NULL DEFAULT '[]',
     ext_json TEXT NOT NULL DEFAULT '',
-    seen_ms INTEGER NOT NULL DEFAULT 0
+    seen_ms INTEGER NOT NULL DEFAULT 0,
+    dormant_ms INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS uploads (
     upload_key TEXT PRIMARY KEY,
@@ -322,9 +328,11 @@ export const SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS memberships (
     room_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
+    dormant INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (room_id, user_id)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS memberships_user_idx ON memberships (user_id);
+  CREATE INDEX IF NOT EXISTS ${MEMBERSHIPS_AWAKE_INDEX} ON memberships (room_id, user_id) WHERE dormant = 0;
   CREATE TABLE IF NOT EXISTS read_cursors (
     user_id TEXT NOT NULL,
     room_id TEXT NOT NULL,

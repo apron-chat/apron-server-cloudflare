@@ -368,13 +368,15 @@ describe('configuration policy boundaries', () => {
 		expect(() => config({ GUEST_POSTING: '1' })).toThrow(ConfigError);
 	});
 
-	it('leaves dormancy off unless LIMIT_DORMANT_ACCOUNT_SECONDS sets it, to at least a day', () => {
-		expect(config().limits.dormantAccountSeconds).toBe(0);
-		expect(config({ LIMIT_DORMANT_ACCOUNT_SECONDS: '' }).limits.dormantAccountSeconds).toBe(0);
-		expect(config({ LIMIT_DORMANT_ACCOUNT_SECONDS: '0' }).limits.dormantAccountSeconds).toBe(0);
-		expect(config({ LIMIT_DORMANT_ACCOUNT_SECONDS: '2592000' }).limits.dormantAccountSeconds).toBe(2_592_000);
-		expect(() => config({ LIMIT_DORMANT_ACCOUNT_SECONDS: '3600' })).toThrow(ConfigError);
-		expect(() => config({ LIMIT_DORMANT_ACCOUNT_SECONDS: '-1' })).toThrow(ConfigError);
+	it('leaves dormancy and its deletes off unless DORMANT_ACCOUNT_DAYS and DELETE_AFTER_DORMANT_DAYS set them, in whole days', () => {
+		expect(config()).toMatchObject({ dormantAccountDays: 0, deleteAfterDormantDays: 0 });
+		expect(config({ DORMANT_ACCOUNT_DAYS: '', DELETE_AFTER_DORMANT_DAYS: '' })).toMatchObject({ dormantAccountDays: 0, deleteAfterDormantDays: 0 });
+		expect(config({ DORMANT_ACCOUNT_DAYS: '30' })).toMatchObject({ dormantAccountDays: 30, deleteAfterDormantDays: 0 });
+		expect(config({ DORMANT_ACCOUNT_DAYS: '30', DELETE_AFTER_DORMANT_DAYS: '0' }).deleteAfterDormantDays).toBe(0);
+		expect(config({ DORMANT_ACCOUNT_DAYS: '30', DELETE_AFTER_DORMANT_DAYS: '365' }).deleteAfterDormantDays).toBe(365);
+		for (const value of ['1.5', '-1', 'month', '3651']) expect(() => config({ DORMANT_ACCOUNT_DAYS: value })).toThrow(ConfigError);
+		// Only dormant accounts are deleted.
+		expect(() => config({ DELETE_AFTER_DORMANT_DAYS: '365' })).toThrow(/needs DORMANT_ACCOUNT_DAYS/);
 	});
 
 	it('takes presence from the plan unless PRESENCE says otherwise, and bounds status delays', () => {

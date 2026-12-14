@@ -18,8 +18,10 @@ export interface StoreConfig {
   tiered: boolean;
   /** The share of `historyHotRecords` that each cleanup keeps, in percent (keptHotRecords). */
   cleanupThresholdPercent: number;
-  /** Inactivity past which an account is dormant, left out of member listings (roomMembers); 0 for never. */
+  /** Inactivity past which an account is dormant (markDormant), left out of member listings (roomMembers); 0 for never. */
   dormantAccountMs: number;
+  /** How long an account may stay dormant before pruneDormantIdentities deletes it; 0 for never. */
+  deleteDormantMs: number;
   dedupTtlMs: number;
   cleanupIntervalMs: number;
   cleanupBatch: number;
@@ -167,7 +169,8 @@ const DEFAULT_CONFIG: StoreConfig = {
   historyHotRecords: DEFAULT_LIMITS.historyHotRecords,
   tiered: false,
   cleanupThresholdPercent: DEFAULT_LIMITS.cleanupThresholdPercent,
-  dormantAccountMs: DEFAULT_LIMITS.dormantAccountSeconds * 1000,
+  dormantAccountMs: 0,
+  deleteDormantMs: 0,
   dedupTtlMs: DEDUP_TTL_MS,
   cleanupIntervalMs: DEFAULT_LIMITS.cleanupIntervalSeconds * 1000,
   cleanupBatch: DEFAULT_LIMITS.cleanupBatch,

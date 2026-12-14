@@ -1420,7 +1420,8 @@ export function asStoreConfig(config: RuntimeConfig): Partial<StoreConfig> {
 		retentionMs: limits.historyMaxAgeSeconds * 1_000,
 		historyHotRecords: limits.historyHotRecords,
 		cleanupThresholdPercent: limits.cleanupThresholdPercent,
-		dormantAccountMs: limits.dormantAccountSeconds * 1_000,
+		dormantAccountMs: config.dormantAccountDays * 86_400_000,
+		deleteDormantMs: config.deleteAfterDormantDays * 86_400_000,
 		dedupTtlMs: limits.dedupTtlSeconds * 1_000,
 		cleanupIntervalMs: limits.cleanupIntervalSeconds * 1_000,
 		cleanupBatch: limits.cleanupBatch,
@@ -12184,26 +12185,52 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * The account upkeep, asked hourly: records that connected users are
-	 * active, so a connection longer than `dormantAccountSeconds` does not
-	 * leave them dormant (Store.roomMembers) while it lasts or when it ends.
-	 * Idle accounts are kept, never removed. Once a UTC day per instance it
-	 * frees retired `user_id`s, only after revoking every token of each and
-	 * its bot, so none can sign in to a later account under the id
-	 * (Store.dueRetiredUserIds), and clears mutes that ran out
+	 * active, so a connection longer than `DORMANT_ACCOUNT_DAYS` does not
+	 * leave them dormant, and removes accounts dormant for
+	 * `DELETE_AFTER_DORMANT_DAYS` (Store.pruneDormantIdentities; never one
+	 * connected now, the store pacing its runs within a day), revoking their
+	 * tokens. Once a UTC day per instance it marks accounts dormant
+	 * (Store.markDormant), frees retired `user_id`s, only after revoking
+	 * every token of each and its bot, so none can sign in to a later account
+	 * under the id (Store.dueRetiredUserIds), and clears mutes that ran out
 	 * (Store.clearExpiredMutes). It comes back soon while a full batch left
 	 * more.
 	 */
 	private async upkeepAccounts(now: number): Promise<void> {
+		const connected = new Set<string>();
 		const signedIn = new Set<string>();
 		for (const peer of this.ctx.getWebSockets()) {
 			const state = connectionAttachment(peer);
-			if (state?.userId && state.tier === "registered") signedIn.add(state.userId);
+			if (!state?.userId) continue;
+			connected.add(state.userId);
+			if (state.tier === "registered") signedIn.add(state.userId);
 		}
 		this.upkeepAt = now + 3_600_000;
 		for (const userId of signedIn) this.store.accounts.noteActive(userId, now);
+		try {
+			// One synchronous transaction: nothing interleaves with it.
+			const result = this.store.accounts.pruneDormant(now, connected);
+			if (result.more) {
+				this.upkeepAt = now;
+				this.maintenanceSoon(now);
+			}
+			if (result.pruned.length) {
+				// A token move owed into a pruned account finishes first, so the revoke reaches it.
+				await this.withSessionLock(() => this.settleTokenMovesLocked());
+				await this.tokens.forget(result.pruned, "maintenance");
+			}
+		} catch { /* retried in an hour; tokens are revoked again before an id is freed */ }
 		const day = utcDay(now);
 		if (this.upkeepDay === day) return;
 		let done = true;
+		try {
+			// A full batch: more may be due, marked in the next run rather than tomorrow's.
+			if (this.store.accounts.markDormant(now, connected).more) {
+				done = false;
+				this.upkeepAt = now;
+				this.maintenanceSoon(now);
+			}
+		} catch { done = false; }
 		try {
 			const due = this.store.accounts.dueRetiredIds(now);
 			if (due.length) {
@@ -13157,6 +13184,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const active = activeUsersConfigured(this.runtimeEnv) ? this.activeUsersStatus(now) : undefined;
 		await this.accountUsage.refresh(now, true);
 		const { budget, identities, databaseBytes, counts } = this.store.ops.status(now);
+		const pruned = this.store.accounts.dormantPruned(now);
 		const limits = this.config.limits;
 		const count = (value: number) => Math.round(value).toLocaleString("en-US");
 		const share = (used: number, limit: number) => `${count(used)} / ${count(limit)} (${limit > 0 ? Math.round((100 * used) / limit) : 0}%)`;
@@ -13248,7 +13276,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			`- Posts: ${share(counts.posts, limits.globalPostsPerDay)}`,
 			`- Registrations: ${share(budget.registrations, limits.registrationsPerDay)}`,
 			...(this.store.push && PUSH_POLICY ? [`- Pushes: ${share(this.store.push.sentToday(now), PUSH_POLICY.pushesPerDay)}`] : []),
-			`- Registered users: ${share(identities, limits.registeredAccounts)}`,
+			`- Registered users: ${share(identities, limits.registeredAccounts)}${pruned.total ? ` (dormant accounts removed: ${count(pruned.today)} today, ${count(pruned.total)} in all)` : ""}`,
 			...(active ? [await active] : []),
 			...this.roomCountLines(now),
 			`- Open connections: ${share(this.ctx.getWebSockets().length, limits.openConnections)}`,

@@ -46,14 +46,6 @@ export interface Limits {
 	sessionTtlSeconds: number;
 	/** A device token unused this long stops working and is forgotten. */
 	idleAccountSeconds: number;
-	/**
-	 * A registered account inactive this long (no sign-in, resume, profile
-	 * change or departure) is dormant: `room_list` leaves it out of rooms'
-	 * `members` until it signs in again, unless it has a role or is a remote
-	 * user (Store.roomMembers). Nothing of it is removed. 0, the plans'
-	 * default, turns dormancy off.
-	 */
-	dormantAccountSeconds: number;
 	maxFrameBytes: number;
 	maxTextBytes: number;
 	maxSnapshotBytes: number;

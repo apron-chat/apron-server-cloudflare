@@ -145,7 +145,7 @@ export class AccountAdmin {
 			host.reply(admin.socket, admin.request, {});
 			return;
 		}
-		// An earlier version's idle prune retired it, keeping what it left: that goes now, and the
+		// The dormant prune retired it, keeping what it left: that goes now, and the
 		// removal is announced as for any purge.
 		const known = (id: string) => present(id) || accounts.purged(id);
 		const retiredOnly = !present(userId);

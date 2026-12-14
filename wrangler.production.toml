@@ -47,8 +47,7 @@ new_sqlite_classes = ["ApronDemoServer"]
 [vars]
 # Every variable is documented in docs/configuration.md. Limits are set as
 # LIMIT_<NAME>; those written out here are the paid plan's own values
-# (src/plans/paid.ts), so this file says what they are, but for
-# LIMIT_DORMANT_ACCOUNT_SECONDS, which the plans leave off. npm run budget:check
+# (src/plans/paid.ts), so this file says what they are. npm run budget:check
 # loads this table as the Worker does, so a bad value fails before a deploy.
 
 # ---- Passkeys and origins ----
@@ -174,10 +173,12 @@ LIMIT_REGISTERED_CONNECTIONS_PER_USER = "8"
 
 # ---- Accounts ----
 # An account inactive for 30 days is dormant: left out of rooms' member
-# listings until it signs in again, and never removed, so a passkey made
-# during a burst of visitors still signs in months later. Unset, it is off
+# listings until it signs in again, so a passkey made during a burst of
+# visitors still signs in months later. DELETE_AFTER_DORMANT_DAYS would
+# delete accounts dormant that long; 0 never does. Unset, each is off
 # (docs/configuration.md, Account upkeep).
-LIMIT_DORMANT_ACCOUNT_SECONDS = "2592000"
+DORMANT_ACCOUNT_DAYS = "30"
+DELETE_AFTER_DORMANT_DAYS = "0"
 
 # The D1 history tier (src/history/d1.ts, docs/configuration.md, History
 # tiers). Records there stay in history but become read-only: once the
@@ -294,7 +295,8 @@ LIMIT_ROOM_METADATA_MIN_BYTES = "1024"
 LIMIT_ROOM_METADATA_TOTAL_BYTES = "262144"
 # ---- Accounts ----
 # As in production.
-LIMIT_DORMANT_ACCOUNT_SECONDS = "2592000"
+DORMANT_ACCOUNT_DAYS = "30"
+DELETE_AFTER_DORMANT_DAYS = "0"
 
 [previews.version_metadata]
 binding = "CF_VERSION_METADATA"

@@ -46,7 +46,7 @@ import {
 import {
   META_ACCOUNT_USAGE, META_ACCOUNTING_GUARD, META_ACCOUNTING_UNSAFE, META_ANNOUNCED_TIER, META_BOT_SWEEP, META_EFFECTIVE_NOW, META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN,
   META_GUEST_NUMBER_MARK, META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_PUBLISHED,
-  META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_PURGE_ROOMS,
+  META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_DORMANT_CURSOR, META_IDLE_PRUNE_DAY, META_IDLE_PRUNED, META_PURGE_ROOMS,
   META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_AT_PREFIX, META_RENAMED_NEWEST, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
 } from "./meta";
 import {
@@ -56,7 +56,7 @@ import {
 import { SettledMeta } from "../settled-meta";
 import { contentPolicy, type ContentPolicy } from "../content/policy";
 import {
-  awakeSql, BOT_OWNERS_DDL, MEMBER_TABLES, privateRange, PUBLIC_ROOMS, ROOM_COLUMNS, ROOM_FIELDS_BYTES, ROOM_FIELDS_TOTAL_DDL, ROOM_INDEX_DDL, roomKind, SCHEMA_10_COPIED_COLUMNS,
+  BOT_OWNERS_DDL, DORMANT_COLUMNS_PROBE, DORMANT_DDL, MEMBER_TABLES, MEMBERSHIPS_AWAKE_INDEX, privateRange, PUBLIC_ROOMS, ROOM_COLUMNS, ROOM_FIELDS_BYTES, ROOM_FIELDS_TOTAL_DDL, ROOM_INDEX_DDL, roomKind, SCHEMA_10_COPIED_COLUMNS,
   SCHEMA_10_DROPPED_INDEXES, SCHEMA_9_INDEXES, SCHEMA_DDL, SCHEMA_VERSION, SEEN_COLUMN_PROBE, UPGRADABLE_SCHEMA_VERSION,
 } from "./schema";
 import {
@@ -71,7 +71,7 @@ import {
 } from "../domain";
 import { ADMIN_USER_ID, restorableUserId } from "../user-ids";
 import {
-  ACTIVITY_GRANULARITY_MS, BOT_PREFIX, DEFAULT_ROOM_TITLE, DEFAULT_THREAD_TITLE, DORMANT_SCAN_FACTOR, EMPTY_ROOM_SCAN,
+  ACTIVITY_GRANULARITY_MS, BOT_PREFIX, DEFAULT_ROOM_TITLE, DEFAULT_THREAD_TITLE, DORMANT_MARK_BATCH, DORMANT_MEMBERSHIPS_ESTIMATE, EMPTY_ROOM_SCAN, IDLE_PRUNE_BATCH, IDLE_PRUNE_RUNS_PER_DAY,
   LIMITER_IDLE_MS, LISTED_PRIVATE_ROOMS, LIVE_KINDS, LIVE_WRITES, MAX_CARRIED_PASSKEYS, MAX_MEMBERSHIP_ROWS, MAX_PURGE_ROOMS,
   MAX_PUSH_SUBSCRIPTIONS_PER_USER, MAX_PUSH_WAKES_PER_USER, MAX_SAFE_ID, MEMBERSHIP_COUNT_READS, MEMBERSHIP_LIMIT_MESSAGE, MINUTE_MS,
   MOVE_REACTION_SETS_PER_POST, PRESSURE_CLEANUP_RETRY_MS, PRIVATE_ROOM_COUNT_READS, PRIVATE_ROOM_ROWS, publicRoomRows,
@@ -1917,7 +1917,7 @@ export class SqliteStore {
   /**
    * Whether `userId` is retired and may not be issued again:
    * `/rename` moved its account away (`renamed:`, for good), or `/purge` or
-   * an earlier version's idle prune removed it and it is not yet freed (`purged:`,
+   * the dormant prune removed it and it is not yet freed (`purged:`,
    * dueRetiredUserIds). An ID an identity holds now is not retired.
    */
   isRetiredUserId(userId: string, now = this.clock.now()): boolean {
@@ -1926,7 +1926,7 @@ export class SqliteStore {
   }
 
   /**
-   * Whether `/purge` or an earlier version's idle prune retired this `user_id` (`purged:`) and
+   * Whether `/purge` or the dormant prune retired this `user_id` (`purged:`) and
    * it is not yet freed: no identity has it, and what is still logged under
    * it is its own. One `_meta` read.
    */
@@ -2595,7 +2595,7 @@ export class SqliteStore {
 
   /**
    * Whether a `user_id` may not be issued: an identity has it, `/rename`
-   * retired it, or `/purge` or an earlier version's idle prune retired it and it is not yet
+   * retired it, or `/purge` or the dormant prune retired it and it is not yet
    * freed (dueRetiredUserIds); or, for a user's, its own bot's ID
    * (`bot_<user_id>`) is a bot already, one a mod named
    * (`/invite-bot <bot_user_id>`), which the user could never take as theirs.
@@ -2986,7 +2986,7 @@ export class SqliteStore {
       }
       for (const id of ids) this.limiters.dropPrincipal(`user:${id}`);
       // Removed for good, and announced as such: those with an identity, and
-      // ids a purge or an earlier version's idle prune retired before (what that prune kept is gone now).
+      // ids a purge or the dormant prune retired before (what that prune kept is gone now).
       const removed = ids.filter((id) => retired.includes(id) || this.metaValue(META_PURGED_PREFIX + id) !== "");
       for (const userId of retired) this.writeMeta(META_PURGED_PREFIX + userId, String(this.logState().last_log_id));
       const position = this.logState().last_log_id;
@@ -3005,21 +3005,284 @@ export class SqliteStore {
   /**
    * Records that a user signed in (a passkey, a session resume, a token),
    * at most once per ACTIVITY_GRANULARITY_MS: the identity's `updated_ms`,
-   * which dormancy (roomMembers) reads as activity whether or not user status
-   * keeps `seen`, so a dormant account's sign-in wakes it. One conditional row update; never throws.
+   * which dormancy (markDormant) reads as activity whether or not user status
+   * keeps `seen`; and wakes a dormant account (wakeDormant). One conditional row update; never throws.
    */
   noteActive(userId: string, now = this.clock.now()): void {
     try {
       this.ensureReady();
-      this.reserved("noteActive", { reads: 4, writes: 4 }, false, now, () => {
+      const dormant = this.reserved("noteActive", { reads: 4, writes: 4 }, false, now, () => {
         const effective = this.effectiveNow(now);
-        this.rawExec("UPDATE identities SET updated_ms = ? WHERE user_id = ? AND updated_ms < ? AND updated_ms > 0", effective, userId, effective - ACTIVITY_GRANULARITY_MS);
+        if (!this.dormantColumns()) {
+          this.rawExec("UPDATE identities SET updated_ms = ? WHERE user_id = ? AND updated_ms < ? AND updated_ms > 0", effective, userId, effective - ACTIVITY_GRANULARITY_MS);
+          return false;
+        }
+        // A dormant account was inactive far longer than a day, so this
+        // write always finds it, with no read of its own: its `dormant_ms`
+        // turns negative, waking, until wakeDormant clears its memberships
+        // (or the next daily mark does, should that fail).
+        const rows = cursorRows(this.rawExec<{ dormant_ms: number }>(
+          "UPDATE identities SET updated_ms = ?, dormant_ms = -dormant_ms WHERE user_id = ? AND updated_ms < ? AND updated_ms > 0 RETURNING dormant_ms",
+          effective, userId, effective - ACTIVITY_GRANULARITY_MS,
+        ));
+        return integerColumn(rows[0]?.dormant_ms) < 0;
       });
+      if (dormant) this.wakeDormant(userId, now);
     } catch { /* a refused or failed write only leaves the day unrecorded */ }
   }
 
   /**
-   * The `user_id`s retired (`purged:<id>`, by `/purge` or an earlier version's idle prune)
+   * Removes up to IDLE_PRUNE_BATCH registered accounts dormant (markDormant)
+   * for `deleteDormantMs`, longest dormant first, in at most
+   * IDLE_PRUNE_RUNS_PER_DAY runs a UTC day; none while `deleteDormantMs` or
+   * `dormantAccountMs` is 0. It never removes one with a role (admins, mods,
+   * friends), the admin user, a remote user, one `connected` now or whose
+   * bot is, one whose bot holds a role of its own, or one with a live upload
+   * (its avatar or files expire first). With each goes its bot. It removes their identity,
+   * passkeys, memberships (lowering their rooms' member counts), read
+   * cursors, status, mutes, push subscriptions and wakes, dedup and limiter
+   * rows, and their rooms' creator; each `user_id` is retired until history
+   * has expired past the log head (dueRetiredUserIds). What they posted
+   * stays in history, under the name it was posted with, until it expires
+   * like anything else. Maintenance work: it measures the rows first,
+   * then reserves them, and a refusal leaves the rest for a later run.
+   * Returns the removed ids (bots included), and whether more may remain.
+   */
+  pruneDormantIdentities(now = this.clock.now(), connected: ReadonlySet<string> = new Set()): { pruned: string[]; more: boolean } {
+    this.ensureReady();
+    if (!this.config.deleteDormantMs || !this.config.dormantAccountMs || !this.dormantColumns()) return { pruned: [], more: false };
+    const today = dayFor(now);
+    // Today's runs (one batch each) and whether the day is done: at most
+    // IDLE_PRUNE_RUNS_PER_DAY, so a backlog spreads over days rather than
+    // spending the day's maintenance reads on scans.
+    // Another day's record, or none readable, is a day afresh.
+    const progress = (): { day: string; runs: number; done: boolean } => this.metaJson(META_IDLE_PRUNE_DAY, (stored) => {
+      const value = stored as { day?: unknown; runs?: unknown; done?: unknown };
+      return value.day === today ? { day: today, runs: integerColumn(value.runs), done: value.done === true } : undefined;
+    }, { day: today, runs: 0, done: false });
+    const state = this.reserved("pruneDormantIdentities", { reads: 8 }, true, now, () => progress(), false);
+    if (state.done || state.runs >= IDLE_PRUNE_RUNS_PER_DAY) return { pruned: [], more: false };
+    const record = (done: boolean) => this.reserved("pruneDormantIdentities", { reads: 4, writes: 4 }, true, now, () => {
+      const current = progress();
+      this.writeMeta(META_IDLE_PRUNE_DAY,
+        JSON.stringify({ day: today, runs: current.runs + 1, done: done || current.runs + 1 >= IDLE_PRUNE_RUNS_PER_DAY }));
+    }, false);
+    const cutoff = now - this.config.deleteDormantMs;
+    // A scan of every identity row, each candidate's uploads and bot read;
+    // bots and the admin are identities beyond the cap.
+    const found = this.reserved("pruneDormantIdentities", { reads: 64 + 2 * (2 * this.config.registeredAccounts + 1) + 16 * IDLE_PRUNE_BATCH }, true, now, () => {
+      const candidates = this.rawRows<{ user_id: string }>(
+        `SELECT i.user_id FROM identities i
+         WHERE i.dormant_ms > 0 AND i.dormant_ms < ? AND i.roles_json = '[]' AND i.user_id != ?
+           AND instr(i.user_id, '@') = 0
+           AND NOT EXISTS (SELECT 1 FROM uploads u INDEXED BY uploads_owner_idx WHERE u.owner_id = i.user_id)
+           AND NOT EXISTS (SELECT 1 FROM identities b WHERE b.user_id = '${BOT_PREFIX}' || i.user_id AND b.roles_json != '["bot"]')
+         ORDER BY i.dormant_ms LIMIT ?`,
+        cutoff, ADMIN_USER_ID, IDLE_PRUNE_BATCH + connected.size,
+      ).map((row) => row.user_id)
+        // Never one connected now, nor the owner of a bot connected now.
+        .filter((id) => !connected.has(id) && !connected.has(BOT_PREFIX + id))
+        .slice(0, IDLE_PRUNE_BATCH);
+      if (!candidates.length) return { ids: [] as string[], rows: 0, full: false };
+      // Every list is bound as one JSON parameter: SQLite takes at most 100.
+      const bots = this.rawRows<{ user_id: string }>(
+        "SELECT user_id FROM identities WHERE user_id IN (SELECT value FROM json_each(?))",
+        JSON.stringify(candidates.map((id) => BOT_PREFIX + id)),
+      ).map((row) => row.user_id);
+      const ids = [...candidates, ...bots];
+      const list = JSON.stringify(ids);
+      let rows = 0;
+      this.webhooks.ensureTable(this.sqlHandle);
+      for (const table of ["memberships", "read_cursors", "credentials", "push_subscriptions", "push_wakes", "webhooks", "user_status", "room_mutes", "accepted_requests"]) {
+        rows += integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table} WHERE user_id IN (SELECT value FROM json_each(?))`, list)[0]?.count);
+      }
+      return { ids, rows, full: candidates.length === IDLE_PRUNE_BATCH };
+    }, false);
+    if (!found.ids.length) {
+      record(true);
+      return { pruned: [], more: false };
+    }
+    const ids = found.ids;
+    const list = JSON.stringify(ids);
+    // Each row deleted (and its index entries), the rooms rescanned for counts
+    // and creators, limiter rows, and the identity rows and their markers.
+    const limiterRows = ids.length * USER_LIMIT_SCOPES.length;
+    const roomRows = this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS;
+    const cost = {
+      reads: 64 + 2 * found.rows + 2 * roomRows + 2 * limiterRows + 4 * ids.length,
+      writes: 64 + 4 * found.rows + 2 * roomRows + 2 * limiterRows + 8 * ids.length,
+    };
+    try {
+      this.reserved("pruneDormantIdentities", cost, true, now, () => this.transaction(() => {
+        this.rawExec(
+          `UPDATE rooms SET member_count = MAX(0, member_count - (SELECT COUNT(*) FROM memberships m WHERE m.room_id = rooms.room_id AND m.user_id IN (SELECT value FROM json_each(?))))
+           WHERE room_id IN (SELECT room_id FROM memberships INDEXED BY memberships_user_idx WHERE user_id IN (SELECT value FROM json_each(?)))`,
+          list, list,
+        );
+        this.rawExec("UPDATE rooms SET fields_json = json_remove(fields_json, '$.creator_id') WHERE json_extract(fields_json, '$.creator_id') IN (SELECT value FROM json_each(?))", list);
+        for (const table of ["memberships", "read_cursors", "credentials", "push_subscriptions", "push_wakes", "webhooks", "user_status", "room_mutes", "accepted_requests", "identities"]) {
+          this.rawExec(`DELETE FROM ${table} WHERE user_id IN (SELECT value FROM json_each(?))`, list);
+        }
+        this.webhooks.invalidate();
+        // Another bot of theirs (a mod's) keeps running, an orphan.
+        this.orphanBots(list);
+        const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (SELECT value FROM json_each(?))`;
+        const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(ids.map((id) => `user:${id}`))];
+        const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
+        if (limiters) {
+          this.rawExec(`DELETE FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys);
+          this.adjustCount("principal_limit_count", -limiters);
+        }
+        for (const id of ids) this.limiters.dropPrincipal(`user:${id}`);
+        for (const id of ids) this.writeMeta(META_PURGED_PREFIX + id, String(this.logState().last_log_id));
+        this.adjustCount("identity_count", -ids.length);
+        const day = dayFor(now);
+        const previous = this.idlePrunedRaw();
+        const counts = { day, today: (previous.day === day ? previous.today : 0) + ids.length, total: previous.total + ids.length };
+        this.writeMeta(META_IDLE_PRUNED, JSON.stringify(counts));
+      }), false);
+    } catch (error) {
+      // A batch the day's budget refuses would be refused at every hourly
+      // retry, each rescanning every identity: the day is done instead.
+      if (error instanceof StoreError && error.code === "retry_after") {
+        try { record(true); } catch { /* retried in an hour */ }
+        return { pruned: [], more: false };
+      }
+      throw error;
+    }
+    console.log(JSON.stringify({ event: "dormant_accounts_pruned", count: ids.length }));
+    // Committed: a failure to record progress only means one more run.
+    try { record(!found.full); } catch { /* counted again next time */ }
+    return { pruned: ids, more: found.full };
+  }
+
+  private idlePrunedRaw(): { day: string; today: number; total: number } {
+    return this.metaJson(META_IDLE_PRUNED, (stored) => {
+      const value = stored as { day?: unknown; today?: unknown; total?: unknown };
+      return { day: typeof value.day === "string" ? value.day : "", today: integerColumn(value.today), total: integerColumn(value.total) };
+    }, { day: "", today: 0, total: 0 });
+  }
+
+  /** Dormant accounts pruned today and in all (pruneDormantIdentities, and the idle prune of earlier versions), for `/status`: charged, never refused. */
+  dormantPruned(now = this.clock.now()): { today: number; total: number } {
+    this.ensureReady();
+    return this.alert(() => this.reserved("dormantPruned", { reads: 4 }, false, now, () => {
+      const record = this.idlePrunedRaw();
+      return { today: record.day === dayFor(now) ? record.today : 0, total: record.total };
+    }, true));
+  }
+
+  /** Whether this object's tables have the dormant columns (DORMANT_COLUMNS_PROBE), probed once and then kept. */
+  private dormantReady?: boolean;
+
+  /** Whether the dormant columns exist: a probe that reads no row, once an instance. */
+  private dormantColumns(): boolean {
+    if (this.dormantReady !== undefined) return this.dormantReady;
+    try {
+      this.rawRows(DORMANT_COLUMNS_PROBE);
+      this.dormantReady = true;
+    } catch (error) {
+      if (!/no such column/i.test(error instanceof Error ? error.message : String(error))) throw error;
+      this.dormantReady = false;
+    }
+    return this.dormantReady;
+  }
+
+  /**
+   * Adds the dormant columns and the awake memberships' index to an object
+   * from before them (DORMANT_DDL), as maintenance: the index reads every
+   * membership, so it reserves twice the rooms' member counts, read first.
+   * Returns whether they exist now; a refusal leaves them for the next day.
+   */
+  private ensureDormantColumns(now: number): boolean {
+    if (this.dormantColumns()) return true;
+    const roomRows = this.caps.roomRowCount(this.sqlHandle);
+    const members = this.reserved("ensureDormantColumns", { reads: 16 + 2 * roomRows }, true, now, () =>
+      integerColumn(this.rawRows<{ total: number }>("SELECT COALESCE(SUM(member_count), 0) AS total FROM rooms")[0]?.total), false);
+    this.reserved("ensureDormantColumns", { reads: 64 + 2 * members, writes: 64 + 2 * members }, true, now, () => this.transaction(() => {
+      for (const statement of DORMANT_DDL) this.rawExec(statement);
+    }), false);
+    this.dormantReady = true;
+    console.warn(JSON.stringify({ event: "storage_column_added", table: "memberships", column: "dormant", members }));
+    return true;
+  }
+
+  /**
+   * The daily dormancy mark, run in windows of DORMANT_MARK_BATCH
+   * identities in `user_id` order, from where the last window stopped
+   * (META_DORMANT_CURSOR), so a day's pass reads each identity once however
+   * many runs it takes: marks dormant each registered account inactive for
+   * `dormantAccountMs` (activity: creation, profile changes and sign-ins,
+   * `updated_ms`, noteActive; the last departure, `seen_ms`), with
+   * `dormant_ms` on the identity and `dormant` on each membership, so member
+   * listings leave it out (roomMembers). Never one with a role, the admin, a
+   * remote user (an `@` in its id), or one `connected` now. It wakes any
+   * marked account that has a role since, or activity that noteActive did
+   * not wake (one waking, its `dormant_ms` negative, included). Nothing
+   * while `dormantAccountMs` is 0. Maintenance work: the window, then the
+   * changed accounts' memberships, measured before they are reserved.
+   * Returns how many changed, and whether the pass has more to read.
+   */
+  markDormant(now = this.clock.now(), connected: ReadonlySet<string> = new Set()): { slept: number; woke: number; more: boolean } {
+    this.ensureReady();
+    const none = { slept: 0, woke: 0, more: false };
+    if (!this.config.dormantAccountMs || !this.ensureDormantColumns(now)) return none;
+    const cutoff = now - this.config.dormantAccountMs;
+    // The window, and the changed accounts' memberships counted, two reads each,
+    // estimated at DORMANT_MEMBERSHIPS_ESTIMATE an account (more is an overrun, logged).
+    const found = this.reserved("markDormant", { reads: 64 + 2 * DORMANT_MARK_BATCH + 2 * DORMANT_MEMBERSHIPS_ESTIMATE * DORMANT_MARK_BATCH }, true, now, () => {
+      const cursor = this.metaValue(META_DORMANT_CURSOR);
+      const rows = this.rawRows<{ user_id: string; dormant_ms: number; roles_json: string; active_ms: number }>(
+        "SELECT user_id, dormant_ms, roles_json, MAX(created_ms, updated_ms, seen_ms) AS active_ms FROM identities WHERE user_id > ? ORDER BY user_id LIMIT ?",
+        cursor, DORMANT_MARK_BATCH,
+      );
+      const exempt = (row: { user_id: string; roles_json: string }) => row.roles_json !== "[]" || row.user_id === ADMIN_USER_ID || row.user_id.includes("@");
+      const sleep = rows.filter((row) => integerColumn(row.dormant_ms) === 0 && !exempt(row) && integerColumn(row.active_ms) < cutoff && !connected.has(row.user_id)).map((row) => row.user_id);
+      const wake = rows.filter((row) => integerColumn(row.dormant_ms) !== 0 && (exempt(row) || integerColumn(row.active_ms) >= cutoff)).map((row) => row.user_id);
+      const count = (ids: string[]) => ids.length ? integerColumn(this.rawRows<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM memberships INDEXED BY memberships_user_idx WHERE user_id IN (SELECT value FROM json_each(?))", JSON.stringify(ids),
+      )[0]?.count) : 0;
+      const full = rows.length >= DORMANT_MARK_BATCH;
+      return { sleep, wake, rows: count(sleep) + count(wake), next: full ? rows[rows.length - 1].user_id : "" };
+    }, false);
+    // Each membership row rewritten (three reads: its user index entry, the row,
+    // its awake index entry), each identity (four), and the cursor.
+    const changed = found.sleep.length + found.wake.length;
+    this.reserved("markDormant", { reads: 64 + 4 * found.rows + 4 * changed, writes: 64 + 2 * found.rows + 2 * changed }, true, now, () => this.transaction(() => {
+      if (found.sleep.length) {
+        const list = JSON.stringify(found.sleep);
+        this.rawExec("UPDATE identities SET dormant_ms = ? WHERE user_id IN (SELECT value FROM json_each(?))", now, list);
+        this.rawExec("UPDATE memberships SET dormant = 1 WHERE user_id IN (SELECT value FROM json_each(?)) AND dormant = 0", list);
+      }
+      if (found.wake.length) {
+        const list = JSON.stringify(found.wake);
+        this.rawExec("UPDATE identities SET dormant_ms = 0 WHERE user_id IN (SELECT value FROM json_each(?))", list);
+        this.rawExec("UPDATE memberships SET dormant = 0 WHERE user_id IN (SELECT value FROM json_each(?)) AND dormant = 1", list);
+      }
+      this.writeMeta(META_DORMANT_CURSOR, found.next);
+    }), false);
+    if (changed) console.log(JSON.stringify({ event: "dormant_accounts_marked", slept: found.sleep.length, woke: found.wake.length }));
+    return { slept: found.sleep.length, woke: found.wake.length, more: found.next !== "" };
+  }
+
+  /**
+   * Wakes a dormant account at its sign-in (noteActive, which made its
+   * `dormant_ms` negative): clears that and its memberships' `dormant`, at most
+   * MAX_MEMBERSHIP_ROWS of them, so it is listed again at once. Never throws:
+   * a refused or failed write leaves it for the next sign-in, or the next
+   * daily mark, which wakes an active account too.
+   */
+  private wakeDormant(userId: string, now: number): void {
+    try {
+      this.reserved("wakeDormant", { reads: 16 + 2 * MAX_MEMBERSHIP_ROWS, writes: 16 + 4 * MAX_MEMBERSHIP_ROWS }, false, now, () => this.transaction(() => {
+        this.rawExec("UPDATE identities SET dormant_ms = 0 WHERE user_id = ? AND dormant_ms < 0", userId);
+        this.rawExec("UPDATE memberships SET dormant = 0 WHERE user_id = ? AND dormant = 1", userId);
+      }));
+    } catch { /* woken by the next sign-in or daily mark */ }
+  }
+
+  /**
+   * The `user_id`s retired (`purged:<id>`, by `/purge` or the dormant prune)
    * whose marker the history floor has passed, by RETIRED_MARKER_MARGIN, or
    * every one once the whole log has expired, at most RETIRED_SWEEP_BATCH:
    * nothing retained names them, so they may be freed. The log is the
@@ -3155,12 +3418,12 @@ export class SqliteStore {
    * and its `seen`, from the identity row read anyway.
    * Guests' memberships are not stored; the caller adds connected ones.
    *
-   * With `skipDormant` and `dormantAccountMs` set, dormant members (awakeSql:
-   * inactive that long, without a role) are left out, as a truncated
-   * listing leaves members out (§4.2.1): it reads at most
-   * DORMANT_SCAN_FACTOR memberships per member it may list, and `counts`
-   * gets the room's count of registered members wherever that is more than
-   * it lists, which costs one more read a room.
+   * With `skipDormant` and `dormantAccountMs` set, dormant members (markDormant)
+   * are left out, as a truncated listing leaves members out (§4.2.1): the
+   * awake memberships are read from their partial index
+   * (MEMBERSHIPS_AWAKE_INDEX), so the dormant ones cost nothing, and
+   * `counts` gets the room's count of registered members wherever that is
+   * more than it lists, which costs one more read a room.
    *
    * With `memberCacheMs`, a room's rows are kept in memory that long and
    * reused, with no SQL and no reservation, until a write to `identities`,
@@ -3183,7 +3446,7 @@ export class SqliteStore {
     if (!ids.length || perRoom === 0) return members;
     const ttl = this.config.memberCacheMs ?? 0;
     const dormantMs = this.config.dormantAccountMs ?? 0;
-    const dormant = skipDormant && dormantMs > 0;
+    const dormant = skipDormant && dormantMs > 0 && this.dormantColumns();
     const cached = (roomId: string) => {
       const entry = this.memberCache.get(roomId);
       return entry && entry.generation === this.memberGeneration && entry.perRoom === perRoom && entry.withStatus === withStatus &&
@@ -3193,10 +3456,8 @@ export class SqliteStore {
     if (missing.length) {
       // Each member's status adds its `user_status` row, when it has one:
       // measured at one more read a member at worst. Leaving dormant members
-      // out reads up to DORMANT_SCAN_FACTOR memberships a listed member, and
-      // the room's count.
-      const scanned = dormant ? perRoom * DORMANT_SCAN_FACTOR : perRoom;
-      this.reserved("roomMembers", { reads: 8 + missing.length * (4 + (dormant ? 1 : 0) + (withStatus ? 3 : 2) * scanned) }, false, now, () => {
+      // out reads the room's count besides.
+      this.reserved("roomMembers", { reads: 8 + missing.length * (4 + (dormant ? 1 : 0) + (withStatus ? 3 : 2) * perRoom) }, false, now, () => {
         const generation = this.memberGeneration;
         if (this.memberCache.size > 2 * this.listedRoomBound) this.memberCache.clear();
         const columns = withStatus
@@ -3204,18 +3465,11 @@ export class SqliteStore {
           : "m.user_id, i.name, i.avatar_url, i.avatar_expires_ms, i.roles_json, i.ext_json";
         const status = withStatus ? " LEFT JOIN user_status s ON s.user_id = m.user_id" : "";
         for (const roomId of missing) {
-          // Dormant members are skipped among the first `scanned` memberships
-          // only, so a room of mostly dormant ones costs no more than that.
           const rows = this.rawRows<RawMemberRow>(
-            dormant
-              ? `SELECT ${columns}
-                 FROM (SELECT user_id FROM memberships WHERE room_id = ? ORDER BY user_id LIMIT ?) m
-                 LEFT JOIN identities i ON i.user_id = m.user_id${status}
-                 WHERE ${awakeSql("i")} ORDER BY m.user_id LIMIT ?`
-              : `SELECT ${columns}
-                 FROM memberships m LEFT JOIN identities i ON i.user_id = m.user_id${status}
-                 WHERE m.room_id = ? ORDER BY m.user_id LIMIT ?`,
-            ...(dormant ? [roomId, scanned, now - dormantMs, perRoom] : [roomId, perRoom]),
+            `SELECT ${columns}
+             FROM memberships m${dormant ? ` INDEXED BY ${MEMBERSHIPS_AWAKE_INDEX}` : ""} LEFT JOIN identities i ON i.user_id = m.user_id${status}
+             WHERE m.room_id = ?${dormant ? " AND m.dormant = 0" : ""} ORDER BY m.user_id LIMIT ?`,
+            roomId, perRoom,
           ).map((row) => (row.ext_json?.includes('"remote"') ? { ...row, ext_json: JSON.stringify(this.userExt(row.user_id, row.ext_json) ?? {}) } : row));
           // A full page may be truncated, and dormant members left out of
           // any: the room row's count, one read, says.

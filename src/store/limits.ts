@@ -138,13 +138,14 @@ export const PRIVATE_ROOM_COUNT_READS = 16 + 4 * PRIVATE_ROOM_ROWS + 2 * (MAX_US
  * what is found.
  */
 export const RETAINED_SCAN_CAP = 100_000;
-/**
- * How many memberships a member listing that leaves dormant members out
- * (roomMembers' `skipDormant`) reads at most, per member it may list: a
- * room whose first members, in `user_id` order, are mostly dormant lists
- * fewer, with its `member_count`, rather than reading every membership.
- */
-export const DORMANT_SCAN_FACTOR = 4;
+/** Accounts one dormant prune removes at most (pruneDormantIdentities); the next alarm continues. */
+export const IDLE_PRUNE_BATCH = 100;
+/** Dormant prune batches a UTC day at most: a backlog spreads over days. */
+export const IDLE_PRUNE_RUNS_PER_DAY = 10;
+/** Identities one dormancy mark reads (markDormant), in `user_id` order; the next run continues from there. */
+export const DORMANT_MARK_BATCH = 2_000;
+/** The memberships a dormancy mark's reservation counts on for each account it changes (markDormant): most belong to a few rooms. */
+export const DORMANT_MEMBERSHIPS_ESTIMATE = 8;
 /** A user's bot (`bot_<user_id>`, as the runtime names it): it goes with its owner, and its activity is theirs. */
 export const BOT_PREFIX = "bot_";
 /** A sign-in records an account's activity at most this often (noteActive). */

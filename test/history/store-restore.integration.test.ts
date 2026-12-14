@@ -287,12 +287,14 @@ it("never takes an unclaimed placeholder for dormant, until the claim takes the 
 
 		// Well past the cutoff: only the account with no role is dormant.
 		clock.value += 60 * DAY_MS;
+		expect(store.accounts.markDormant(clock.value)).toEqual({ slept: 1, woke: 0, more: false });
 		expect(listed()).toEqual(["ada", "bob", "carol", "modder"]);
 
 		// The claim takes the role away: ada is an ordinary account again, dormant once the cutoff passes.
 		expect(store.accounts.setRole({ userId: "ada", role: UNCLAIMED_ROLE, on: false, now: clock.value }).roles).toEqual([]);
 		expect(listed()).toEqual(["ada", "bob", "carol", "modder"]);
 		clock.value += 31 * DAY_MS;
+		expect(store.accounts.markDormant(clock.value)).toEqual({ slept: 1, woke: 0, more: false });
 		expect(listed()).toEqual(["bob", "carol", "modder"]);
 		for (const userId of ["ada", "bob", "carol", "modder", "plain"]) expect(identity(state, userId)).toBeDefined();
 		expect(overruns).toEqual([]);

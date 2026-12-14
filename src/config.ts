@@ -187,6 +187,19 @@ export interface RuntimeConfig {
 	 */
 	pushDelaySeconds: number;
 	/**
+	 * Days without activity after which a registered account is dormant
+	 * (`DORMANT_ACCOUNT_DAYS`): left out of rooms' member listings until it
+	 * signs in again (Store.markDormant, Store.roomMembers). 0, the default,
+	 * turns dormancy off.
+	 */
+	dormantAccountDays: number;
+	/**
+	 * Days an account may stay dormant before the daily upkeep deletes it
+	 * (`DELETE_AFTER_DORMANT_DAYS`; Store.pruneDormantIdentities). 0, the
+	 * default, never deletes. Needs `DORMANT_ACCOUNT_DAYS`.
+	 */
+	deleteAfterDormantDays: number;
+	/**
 	 * Push kind `webhook` (protocol §4.9.4), on when the deployment sets the
 	 * `WEBHOOK_SIGNING_KEY` secret: its `whsk_` Ed25519 keys, current first,
 	 * which sign every call (src/webhook.ts). Bots only (SPEC section 4.4).
@@ -382,6 +395,8 @@ type EnvLike = {
 	PUSH_HOSTS?: string;
 	PUSH_HOSTS_EXTRA?: string;
 	PUSH_DELAY_SECONDS?: string;
+	DORMANT_ACCOUNT_DAYS?: string;
+	DELETE_AFTER_DORMANT_DAYS?: string;
 	WEBHOOK_SIGNING_KEY?: string;
 	WEBHOOK_DEV_URLS?: string;
 	OG_MEDIA_HOSTS?: string;
@@ -430,8 +445,8 @@ function envName(name: string): string {
 	return name.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase();
 }
 
-/** Limits where 0 turns the bound off (docs/configuration.md: History retention, Account upkeep); every other limit is positive. */
-const OPTIONAL_LIMITS: ReadonlySet<string> = new Set<keyof Limits>(["historyHotRecords", "historyMaxAgeSeconds", "historyD1Records", "historyColdRecords", "roomCreationWindowSeconds", "dormantAccountSeconds"]);
+/** Limits where 0 turns the bound off (docs/configuration.md, History retention); every other limit is positive. */
+const OPTIONAL_LIMITS: ReadonlySet<string> = new Set<keyof Limits>(["historyHotRecords", "historyMaxAgeSeconds", "historyD1Records", "historyColdRecords", "roomCreationWindowSeconds"]);
 
 function limitError(name: string): ConfigError {
 	return new ConfigError(`${name} must be a ${OPTIONAL_LIMITS.has(name) ? "non-negative" : "positive"} safe integer`);
@@ -566,7 +581,6 @@ function validateLimits(limits: Limits): void {
 	}
 
 	if (limits.idleAccountSeconds < 86_400) fail("idleAccountSeconds must be at least a day");
-	if (limits.dormantAccountSeconds !== 0 && limits.dormantAccountSeconds < 86_400) fail("dormantAccountSeconds must be 0 (off) or at least a day");
 	if (limits.registeredAccounts > budget.MAX_REGISTERED_IDENTITIES || limits.limiterRecords > budget.MAX_LIMITER_RECORDS) {
 		fail("identity or limiter records exceed the calibrated bound");
 	}
@@ -804,6 +818,9 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	const push = loadPush(env);
 	const pushHosts = withExtraHosts(loadPushHosts(env.PUSH_HOSTS), env.PUSH_HOSTS_EXTRA, "PUSH_HOSTS_EXTRA");
 	const pushDelaySeconds = loadPushDelay(env.PUSH_DELAY_SECONDS);
+	const dormantAccountDays = loadDays(env.DORMANT_ACCOUNT_DAYS, "DORMANT_ACCOUNT_DAYS");
+	const deleteAfterDormantDays = loadDays(env.DELETE_AFTER_DORMANT_DAYS, "DELETE_AFTER_DORMANT_DAYS");
+	if (deleteAfterDormantDays > 0 && dormantAccountDays === 0) throw new ConfigError("DELETE_AFTER_DORMANT_DAYS needs DORMANT_ACCOUNT_DAYS: only dormant accounts are deleted");
 	const webhook = loadWebhook(env.WEBHOOK_SIGNING_KEY);
 	const webhookDevUrls = loadWebhookDevUrls(env.WEBHOOK_DEV_URLS);
 	const ogMediaHosts = withExtraHosts(loadOgMediaHosts(env.OG_MEDIA_HOSTS), env.OG_MEDIA_HOSTS_EXTRA, "OG_MEDIA_HOSTS_EXTRA");
@@ -851,6 +868,8 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 		...(push ? { push } : {}),
 		pushHosts,
 		pushDelaySeconds,
+		dormantAccountDays,
+		deleteAfterDormantDays,
 		...(webhook ? { webhook } : {}),
 		webhookDevUrls,
 		ogMediaHosts,
@@ -1169,6 +1188,17 @@ function loadWebhookDevUrls(raw: string | undefined): readonly string[] {
 		return url.href;
 	});
 }
+
+/** A whole number of days, at most MAX_ACCOUNT_DAYS (ten years); unset or empty, 0 (off). */
+function loadDays(raw: string | undefined, name: string): number {
+	const value = String(raw ?? "").trim();
+	if (value === "") return 0;
+	if (!/^\d+$/.test(value) || Number(value) > MAX_ACCOUNT_DAYS) throw new ConfigError(`${name} must be a whole number of days from 0 (off) to ${MAX_ACCOUNT_DAYS}`);
+	return Number(value);
+}
+
+/** The most days DORMANT_ACCOUNT_DAYS and DELETE_AFTER_DORMANT_DAYS take. */
+const MAX_ACCOUNT_DAYS = 3_650;
 
 /** `PUSH_DELAY_SECONDS`: whole seconds from 0 to MAX_STATUS_DELAY_SECONDS; unset or empty, the plan's `push.delaySeconds`. */
 function loadPushDelay(raw: string | undefined): number {

@@ -32,7 +32,7 @@ export interface Accounts {
   get(userId: string): StoredIdentity | null;
   /** Whether an identity has this `user_id` now, one indexed read. */
   exists(userId: string): boolean;
-  /** Whether `/purge` or an earlier version's idle prune retired this `user_id`, not yet freed: one `_meta` read. */
+  /** Whether `/purge` or the dormant prune retired this `user_id`, not yet freed: one `_meta` read. */
   purged(userId: string): boolean;
   /** Whether `/purge` removed this `user_id` and what it left, not yet freed: one `_meta` read. */
   removed(userId: string): boolean;
@@ -63,7 +63,7 @@ export interface Accounts {
   changesSince(after: number, removals: number, renames: number): { removed: string[]; renamed: Array<{ from: string; to: string | null }> };
   /**
    * Whether a `user_id` may not be issued: an identity has it, `/rename`
-   * retired it, or `/purge` or an earlier version's idle prune retired it and it is not yet
+   * retired it, or `/purge` or the dormant prune retired it and it is not yet
    * freed (dueRetiredUserIds). Registration picks ids with it.
    */
   idTaken(userId: string): boolean;
@@ -139,7 +139,23 @@ export interface Accounts {
    */
   noteActive(userId: string, now?: number): void;
   /**
-   * The `user_id`s retired (`purged:<id>`, by `/purge` or an earlier version's idle prune)
+   * The daily dormancy mark (Store.markDormant): marks accounts inactive for
+   * `dormantAccountMs` dormant, so member listings leave them out, and wakes
+   * marked ones that have a role or activity since. Never one `connected`.
+   */
+  markDormant(now?: number, connected?: ReadonlySet<string>): { slept: number; woke: number; more: boolean };
+  /**
+   * Removes accounts dormant for `deleteDormantMs` (Store.pruneDormantIdentities),
+   * as the idle prune of earlier versions removed idle ones: their identity,
+   * passkeys, memberships, cursors, status, mutes, push and limiter rows,
+   * retiring each `user_id` until history has expired past the log head.
+   * What they posted stays. Returns the removed ids (bots included).
+   */
+  pruneDormant(now?: number, connected?: ReadonlySet<string>): { pruned: string[]; more: boolean };
+  /** Dormant (and, by earlier versions, idle) accounts pruned today and in all, for `/status`. */
+  dormantPruned(now?: number): { today: number; total: number };
+  /**
+   * The `user_id`s retired (`purged:<id>`, by `/purge` or the dormant prune)
    * whose marker the history floor has passed, by RETIRED_MARKER_MARGIN, or
    * every one once the whole log has expired, at most RETIRED_SWEEP_BATCH:
    * nothing retained names them, so they may be freed. The log is the

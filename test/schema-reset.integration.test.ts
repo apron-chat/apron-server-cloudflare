@@ -171,7 +171,7 @@ it('adds seen to a schema 9 store from code before it, charged, as it rebuilds t
 		expect(store.lifecycle.requiresReset()).toBe(false);
 		expect(sql.exec<{ value: string }>("SELECT value FROM _meta WHERE key = 'schema_version'").one().value).toBe(String(SCHEMA_VERSION));
 		expect(sql.exec<{ schema_version: number }>('SELECT schema_version FROM maintenance WHERE id = 1').one().schema_version).toBe(SCHEMA_VERSION);
-		expect(identityColumns(sql).slice(-2)).toEqual(['ext_json', 'seen_ms']);
+		expect(identityColumns(sql).slice(-3)).toEqual(['ext_json', 'seen_ms', 'dormant_ms']);
 		// A few rows charged on top of the day's, however many identities there
 		// are: the column is added, with no row rewritten or backfilled, and the
 		// rebuild that copies all 10,000 rows into schema 10 is not charged.

@@ -63,6 +63,12 @@ export const META_STORAGE_PRESSURE = "storage_pressure";
 export const META_THROTTLE_TRIPS = "throttle_trips";
 /** The server tier the runtime last announced to the admins (announcedTier). */
 export const META_ANNOUNCED_TIER = "announced_tier";
+/** Dormant accounts pruned (and idle ones, by earlier versions): today's count and the total (dormantPruned). */
+export const META_IDLE_PRUNED = "idle_pruned";
+/** Where the dormancy mark's pass over identities stopped (markDormant): the last `user_id` read, `""` to start over. */
+export const META_DORMANT_CURSOR = "dormant_mark_cursor";
+/** Today's dormant prune runs, and whether the day's prune is done (pruneDormantIdentities). */
+export const META_IDLE_PRUNE_DAY = "idle_prune_day";
 /** The runtime's attack pause: its UTC day, count that day, hold end, and why (attackPause). */
 export const META_ATTACK_PAUSE = "attack_pause";
 /** "1" while the admins have been told the database passed half its high-water mark (ApronDemoServer.maybeAlertStorage). */
@@ -102,7 +108,7 @@ export const META_RENAMED_NEWEST = "renamed_newest";
  */
 export const META_TOKEN_MOVES = "token_moves";
 /**
- * `_meta` key prefix recording a `/purge` or an earlier version's idle prune: `purged:<user_id>`
+ * `_meta` key prefix recording a `/purge` or the dormant prune: `purged:<user_id>`
  * retires the id, so a passkey session still held for it (sessions are
  * found by token, not by user) can never sign in as a later user given it.
  * Its value is the log head when it was retired, raised when a move or an

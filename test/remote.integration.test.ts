@@ -354,6 +354,7 @@ it('never signs a link out as an idle bot, nor takes a remote user for dormant',
 		sql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('bot_sweep_ms', '1')");
 		expect(store.accounts.idleBots({ now: clock.now, before: clock.now - 7 * day, limit: 10, intervalMs: day, graceMs: day })?.sort()).toEqual(['located_bot', 'plain_bot', 'stale_bot']);
 		for (const userId of [linkId, 'carol@a.example', 'carol-2@a.example', 'zed@z.example', 'plain', 'recent']) sql.exec("INSERT OR IGNORE INTO memberships (room_id, user_id) VALUES ('general', ?)", userId);
+		expect(store.accounts.markDormant(clock.now)).toMatchObject({ slept: 1 });
 		const listed = (store.rooms.members(['general'], 100, clock.now, undefined, false, true).get('general') ?? []).map((member) => member.user_id);
 		expect(listed).toEqual([linkId, 'carol-2@a.example', 'carol@a.example', 'recent', 'zed@z.example'].sort());
 	});
