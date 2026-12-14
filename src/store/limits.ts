@@ -206,3 +206,6 @@ export const GUEST_NUMBER_BLOCK_COST = { reads: 8, writes: 8 } as const;
  * before it reads each room's slice instead (Store.historyPageInternal).
  */
 export const HISTORY_SCAN_PAGES = 4;
+
+/** The schema's rows (sqlite_master) estimated before they are counted, for ensureDormantColumns' sizing read. */
+export const DORMANT_SCHEMA_ROWS_ESTIMATE = 128;

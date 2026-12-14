@@ -71,7 +71,7 @@ import {
 } from "../domain";
 import { ADMIN_USER_ID, restorableUserId } from "../user-ids";
 import {
-  ACTIVITY_GRANULARITY_MS, BOT_PREFIX, DEFAULT_ROOM_TITLE, DEFAULT_THREAD_TITLE, DORMANT_MARK_BATCH, DORMANT_MEMBERSHIPS_ESTIMATE, EMPTY_ROOM_SCAN, IDLE_PRUNE_BATCH, IDLE_PRUNE_RUNS_PER_DAY,
+  ACTIVITY_GRANULARITY_MS, BOT_PREFIX, DEFAULT_ROOM_TITLE, DEFAULT_THREAD_TITLE, DORMANT_MARK_BATCH, DORMANT_MEMBERSHIPS_ESTIMATE, DORMANT_SCHEMA_ROWS_ESTIMATE, EMPTY_ROOM_SCAN, IDLE_PRUNE_BATCH, IDLE_PRUNE_RUNS_PER_DAY,
   LIMITER_IDLE_MS, LISTED_PRIVATE_ROOMS, LIVE_KINDS, LIVE_WRITES, MAX_CARRIED_PASSKEYS, MAX_MEMBERSHIP_ROWS, MAX_PURGE_ROOMS,
   MAX_PUSH_SUBSCRIPTIONS_PER_USER, MAX_PUSH_WAKES_PER_USER, MAX_SAFE_ID, MEMBERSHIP_COUNT_READS, MEMBERSHIP_LIMIT_MESSAGE, MINUTE_MS,
   MOVE_REACTION_SETS_PER_POST, PRESSURE_CLEANUP_RETRY_MS, PRIVATE_ROOM_COUNT_READS, PRIVATE_ROOM_ROWS, publicRoomRows,
@@ -3116,10 +3116,12 @@ export class SqliteStore {
     const list = JSON.stringify(ids);
     // Each row deleted (and its index entries), the rooms rescanned for counts
     // and creators, limiter rows, and the identity rows and their markers.
+    // Measured: each of the eleven deletes reads two rows an id however few
+    // it finds, the member counts six, the identities four more.
     const limiterRows = ids.length * USER_LIMIT_SCOPES.length;
     const roomRows = this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS;
     const cost = {
-      reads: 64 + 2 * found.rows + 2 * roomRows + 2 * limiterRows + 4 * ids.length,
+      reads: 64 + 3 * found.rows + 2 * roomRows + 2 * limiterRows + 36 * ids.length,
       writes: 64 + 4 * found.rows + 2 * roomRows + 2 * limiterRows + 8 * ids.length,
     };
     try {
@@ -3207,9 +3209,20 @@ export class SqliteStore {
   private ensureDormantColumns(now: number): boolean {
     if (this.dormantColumns()) return true;
     const roomRows = this.caps.roomRowCount(this.sqlHandle);
-    const members = this.reserved("ensureDormantColumns", { reads: 16 + 2 * roomRows }, true, now, () =>
-      integerColumn(this.rawRows<{ total: number }>("SELECT COALESCE(SUM(member_count), 0) AS total FROM rooms")[0]?.total), false);
-    this.reserved("ensureDormantColumns", { reads: 64 + 2 * members, writes: 64 + 2 * members }, true, now, () => this.transaction(() => {
+    // The memberships the index will hold, and the schema's rows, which each ALTER reads in full.
+    const sized = this.reserved("ensureDormantColumns", { reads: 16 + 2 * roomRows + 2 * DORMANT_SCHEMA_ROWS_ESTIMATE }, true, now, () => {
+      const row = this.rawRows<{ total: number; schema: number }>(
+        "SELECT (SELECT COALESCE(SUM(member_count), 0) FROM rooms) AS total, (SELECT COUNT(*) FROM sqlite_master) AS schema",
+      )[0];
+      return { members: integerColumn(row?.total), schema: integerColumn(row?.schema) };
+    }, false);
+    const { members, schema } = sized;
+    // Measured: each ALTER reads the schema's rows and two more; the index
+    // build two per membership and its pages (one per 64 or so), and writes one each.
+    this.reserved("ensureDormantColumns", {
+      reads: 64 + 2 * (schema + 2) + 2 * members + Math.ceil(members / 32),
+      writes: 64 + 2 * members,
+    }, true, now, () => this.transaction(() => {
       for (const statement of DORMANT_DDL) this.rawExec(statement);
     }), false);
     this.dormantReady = true;
@@ -3260,10 +3273,10 @@ export class SqliteStore {
       const full = rows.length >= DORMANT_MARK_BATCH;
       return { sleep, wake, rows: count(sleep) + count(wake), next: full ? rows[rows.length - 1].user_id : "" };
     }, false);
-    // Each membership row rewritten (three reads: its user index entry, the row,
-    // its awake index entry), each identity (four), and the cursor.
+    // Measured: each identity rewritten reads four rows; each account's
+    // memberships three for the account and two a membership; and the cursor.
     const changed = found.sleep.length + found.wake.length;
-    this.reserved("markDormant", { reads: 64 + 4 * found.rows + 4 * changed, writes: 64 + 2 * found.rows + 2 * changed }, true, now, () => this.transaction(() => {
+    this.reserved("markDormant", { reads: 64 + 3 * found.rows + 8 * changed, writes: 64 + 2 * found.rows + 2 * changed }, true, now, () => this.transaction(() => {
       if (found.sleep.length) {
         const list = JSON.stringify(found.sleep);
         this.rawExec("UPDATE identities SET dormant_ms = ? WHERE user_id IN (SELECT value FROM json_each(?))", now, list);

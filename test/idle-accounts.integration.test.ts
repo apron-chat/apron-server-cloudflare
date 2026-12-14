@@ -17,7 +17,10 @@ async function withStore<T>(name: string, config: Record<string, number>, fn: (s
 			return woken;
 		};
 		const store = wake();
-		return fn(store, state.storage.sql, clock, wake);
+		const result = fn(store, state.storage.sql, clock, wake);
+		// Every reservation held what it measured: no overrun, read anew as a wake would.
+		expect(wake().ops.accountingGuard(clock.now).overruns).toBe(0);
+		return result;
 	});
 }
 
@@ -167,11 +170,14 @@ it('adds the dormant columns and index to an object from before them at the firs
 		const user = seed(sql, now);
 		user('idle', { created: 90 * day, seen: 40 * day });
 		user('new', { created: day });
+		// Enough members that the index build outweighs the fixed cost (the
+		// production overrun: 285 members, 657 rows read against 634 reserved).
+		for (let index = 0; index < 300; index += 1) user(`old-${String(index).padStart(3, '0')}`, { created: 90 * day, seen: 40 * day, passkey: false });
 		const store = wake();
 		store.accounts.noteActive('new', now);
-		expect(listed(store, now).members).toEqual(['idle', 'new']);
-		expect(store.accounts.markDormant(now)).toEqual({ slept: 1, woke: 0, more: false });
-		expect(listed(store, now)).toEqual({ members: ['new'], count: 2 });
+		expect(listed(store, now, 400).members).toHaveLength(302);
+		expect(store.accounts.markDormant(now)).toEqual({ slept: 301, woke: 0, more: false });
+		expect(listed(store, now)).toEqual({ members: ['new'], count: 302 });
 		expect(count(sql, "SELECT COUNT(*) AS count FROM sqlite_master WHERE name = 'memberships_awake_idx'")).toBe(1);
 	});
 });
