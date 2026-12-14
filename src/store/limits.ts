@@ -146,7 +146,7 @@ export const IDLE_PRUNE_RUNS_PER_DAY = 10;
 export const DORMANT_MARK_BATCH = 2_000;
 /** The memberships a dormancy mark's reservation counts on for each account it changes (markDormant): most belong to a few rooms. */
 export const DORMANT_MEMBERSHIPS_ESTIMATE = 8;
-/** A user's bot (`bot_<user_id>`, as the runtime names it): it goes with its owner, and its activity is theirs. */
+/** A user's bot (`bot_<user_id>`, as the runtime names it): it goes with its owner (dormancy does not count its activity as theirs). */
 export const BOT_PREFIX = "bot_";
 /** A sign-in records an account's activity at most this often (noteActive). */
 export const ACTIVITY_GRANULARITY_MS = 86_400_000;

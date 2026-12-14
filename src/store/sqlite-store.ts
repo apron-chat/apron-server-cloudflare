@@ -46,7 +46,7 @@ import {
 import {
   META_ACCOUNT_USAGE, META_ACCOUNTING_GUARD, META_ACCOUNTING_UNSAFE, META_ANNOUNCED_TIER, META_BOT_SWEEP, META_EFFECTIVE_NOW, META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN,
   META_GUEST_NUMBER_MARK, META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_PUBLISHED,
-  META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_DORMANT_CURSOR, META_IDLE_PRUNE_DAY, META_IDLE_PRUNED, META_PURGE_ROOMS,
+  META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_DORMANT_CURSOR, META_DORMANT_DAY, META_IDLE_PRUNE_DAY, META_IDLE_PRUNED, META_PURGE_ROOMS,
   META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_AT_PREFIX, META_RENAMED_NEWEST, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
 } from "./meta";
 import {
@@ -932,6 +932,7 @@ export class SqliteStore {
     this.live.liveCache = undefined;
     this.uploads.serverCache = null;
     this.initialized = false;
+    this.dormantReady = undefined;
     this.logCache = null;
     this.publishedCache = undefined;
     this.accountingUncertain = false;
@@ -2807,6 +2808,12 @@ export class SqliteStore {
         this.rawExec("UPDATE memberships SET user_id = ? WHERE room_id = ? AND user_id = ?", to, roomId, from);
       }
     }
+    // A rename or merge is activity (`updated_ms` above): the account wakes,
+    // memberships moved from a dormant `from` included, so none stays hidden.
+    if (this.dormantColumns()) {
+      this.rawExec("UPDATE identities SET dormant_ms = 0 WHERE user_id = ? AND dormant_ms != 0", to);
+      this.rawExec("UPDATE memberships SET dormant = 0 WHERE user_id = ? AND dormant = 1", to);
+    }
     this.rawExec(
       `UPDATE read_cursors SET message_id = MAX(message_id, (SELECT f.message_id FROM read_cursors f WHERE f.user_id = ? AND f.room_id = read_cursors.room_id))
        WHERE user_id = ? AND room_id IN (SELECT room_id FROM read_cursors WHERE user_id = ?)`, from, to, from,
@@ -3019,10 +3026,11 @@ export class SqliteStore {
         }
         // A dormant account was inactive far longer than a day, so this
         // write always finds it, with no read of its own: its `dormant_ms`
-        // turns negative, waking, until wakeDormant clears its memberships
-        // (or the next daily mark does, should that fail).
+        // turns negative, waking (and stays so, should it be waking already),
+        // until wakeDormant clears its memberships (or the next daily mark
+        // does, should that fail). The prune never takes a waking account.
         const rows = cursorRows(this.rawExec<{ dormant_ms: number }>(
-          "UPDATE identities SET updated_ms = ?, dormant_ms = -dormant_ms WHERE user_id = ? AND updated_ms < ? AND updated_ms > 0 RETURNING dormant_ms",
+          "UPDATE identities SET updated_ms = ?, dormant_ms = -ABS(dormant_ms) WHERE user_id = ? AND updated_ms < ? AND updated_ms > 0 RETURNING dormant_ms",
           effective, userId, effective - ACTIVITY_GRANULARITY_MS,
         ));
         return integerColumn(rows[0]?.dormant_ms) < 0;
@@ -3035,8 +3043,9 @@ export class SqliteStore {
    * Removes up to IDLE_PRUNE_BATCH registered accounts dormant (markDormant)
    * for `deleteDormantMs`, longest dormant first, in at most
    * IDLE_PRUNE_RUNS_PER_DAY runs a UTC day; none while `deleteDormantMs` or
-   * `dormantAccountMs` is 0. It never removes one with a role (admins, mods,
-   * friends), the admin user, a remote user, one `connected` now or whose
+   * `dormantAccountMs` is 0. It never removes one active since it was
+   * marked (by any way that does not wake it at once, such as a rename), one
+   * with a role (admins, mods, friends), the admin user, a remote user, one `connected` now or whose
    * bot is, one whose bot holds a role of its own, or one with a live upload
    * (its avatar or files expire first). With each goes its bot. It removes their identity,
    * passkeys, memberships (lowering their rooms' member counts), read
@@ -3074,11 +3083,12 @@ export class SqliteStore {
       const candidates = this.rawRows<{ user_id: string }>(
         `SELECT i.user_id FROM identities i
          WHERE i.dormant_ms > 0 AND i.dormant_ms < ? AND i.roles_json = '[]' AND i.user_id != ?
+           AND MAX(i.created_ms, i.updated_ms, i.seen_ms) < ?
            AND instr(i.user_id, '@') = 0
            AND NOT EXISTS (SELECT 1 FROM uploads u INDEXED BY uploads_owner_idx WHERE u.owner_id = i.user_id)
            AND NOT EXISTS (SELECT 1 FROM identities b WHERE b.user_id = '${BOT_PREFIX}' || i.user_id AND b.roles_json != '["bot"]')
          ORDER BY i.dormant_ms LIMIT ?`,
-        cutoff, ADMIN_USER_ID, IDLE_PRUNE_BATCH + connected.size,
+        cutoff, ADMIN_USER_ID, now - this.config.dormantAccountMs, IDLE_PRUNE_BATCH + connected.size,
       ).map((row) => row.user_id)
         // Never one connected now, nor the owner of a bot connected now.
         .filter((id) => !connected.has(id) && !connected.has(BOT_PREFIX + id))
@@ -3211,7 +3221,7 @@ export class SqliteStore {
    * The daily dormancy mark, run in windows of DORMANT_MARK_BATCH
    * identities in `user_id` order, from where the last window stopped
    * (META_DORMANT_CURSOR), so a day's pass reads each identity once however
-   * many runs it takes: marks dormant each registered account inactive for
+   * many runs it takes, and none once the day's pass is done (META_DORMANT_DAY): marks dormant each registered account inactive for
    * `dormantAccountMs` (activity: creation, profile changes and sign-ins,
    * `updated_ms`, noteActive; the last departure, `seen_ms`), with
    * `dormant_ms` on the identity and `dormant` on each membership, so member
@@ -3228,6 +3238,11 @@ export class SqliteStore {
     const none = { slept: 0, woke: 0, more: false };
     if (!this.config.dormantAccountMs || !this.ensureDormantColumns(now)) return none;
     const cutoff = now - this.config.dormantAccountMs;
+    const today = dayFor(now);
+    // A pass finished today is not started again (a restart or a rerun of the upkeep's daily part).
+    const doneToday = this.reserved("markDormant", { reads: 8 }, true, now, () =>
+      this.metaValue(META_DORMANT_CURSOR) === "" && this.metaValue(META_DORMANT_DAY) === today, false);
+    if (doneToday) return none;
     // The window, and the changed accounts' memberships counted, two reads each,
     // estimated at DORMANT_MEMBERSHIPS_ESTIMATE an account (more is an overrun, logged).
     const found = this.reserved("markDormant", { reads: 64 + 2 * DORMANT_MARK_BATCH + 2 * DORMANT_MEMBERSHIPS_ESTIMATE * DORMANT_MARK_BATCH }, true, now, () => {
@@ -3260,6 +3275,7 @@ export class SqliteStore {
         this.rawExec("UPDATE memberships SET dormant = 0 WHERE user_id IN (SELECT value FROM json_each(?)) AND dormant = 1", list);
       }
       this.writeMeta(META_DORMANT_CURSOR, found.next);
+      if (found.next === "") this.writeMeta(META_DORMANT_DAY, today);
     }), false);
     if (changed) console.log(JSON.stringify({ event: "dormant_accounts_marked", slept: found.sleep.length, woke: found.wake.length }));
     return { slept: found.sleep.length, woke: found.wake.length, more: found.next !== "" };

@@ -496,6 +496,7 @@ function assertCurrentNames(env: EnvLike): void {
 			if (set(name)) throw new ConfigError(`${name} was renamed to LIMIT_${envName(renamed)} (docs/configuration.md)`);
 		}
 	}
+	if (set("LIMIT_KEPT_ACTIVE_ACCOUNTS")) throw new ConfigError("LIMIT_KEPT_ACTIVE_ACCOUNTS was removed: idle accounts are no longer deleted, only dormant ones, with DELETE_AFTER_DORMANT_DAYS (docs/configuration.md)");
 	if (set("ADMISSION_OFF")) throw new ConfigError("ADMISSION_OFF was renamed to ADMISSION, which is true unless set to false: ADMISSION_OFF=true is now ADMISSION=false");
 	for (const key of Object.keys(DEFAULT_LIMITS)) {
 		for (const name of [envName(key), key]) {

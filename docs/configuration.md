@@ -1457,17 +1457,20 @@ dormant: `identities.dormant_ms` (when it was marked) and
 (`memberships_awake_idx`) that listings read. Once a UTC day the upkeep
 marks (`SqliteStore.markDormant`): it reads every identity once, 2,000 a run
 in `user_id` order, running again soon from where it stopped
-(`dormant_mark_cursor` in `_meta`) until the pass is done, and rewrites the
-changed accounts' memberships. The same scan wakes a marked account that has a role or
-activity since; a sign-in wakes its own at once, rewriting its memberships.
+(`dormant_mark_cursor` in `_meta`) until the pass is done, and starts no
+other that day (`dormant_mark_day`); it rewrites the changed accounts'
+memberships. The same scan wakes a marked account that has a role or
+activity since; a sign-in wakes its own at once, rewriting its memberships,
+and so do a `/rename` and a `/merge-accounts` (into the account that remains,
+the memberships moved from a dormant one included).
 An object from before the columns gains them, and the index, at its first
 mark (charged as maintenance, reserving twice the rooms' member counts);
 until then listings and sign-ins skip dormancy. A user an admin adds to a
 room while dormant is listed there until they next go dormant.
 
 With `DELETE_AFTER_DORMANT_DAYS` also set (whole days; unset or 0, never),
-the upkeep removes accounts dormant that long (`SqliteStore.pruneDormantIdentities`),
-longest dormant first, 100 a run and at most 10 runs a UTC day, so a backlog
+the upkeep removes accounts dormant that long and inactive since
+(`SqliteStore.pruneDormantIdentities`), longest dormant first, 100 a run and at most 10 runs a UTC day, so a backlog
 spreads over days. It never removes one with a role, the admin user, a
 remote user, one connected now or whose bot is, one whose bot holds a role
 of its own, or one with a live upload (its avatar expires first, up to 61

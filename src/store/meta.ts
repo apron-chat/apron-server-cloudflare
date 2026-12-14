@@ -67,6 +67,8 @@ export const META_ANNOUNCED_TIER = "announced_tier";
 export const META_IDLE_PRUNED = "idle_pruned";
 /** Where the dormancy mark's pass over identities stopped (markDormant): the last `user_id` read, `""` to start over. */
 export const META_DORMANT_CURSOR = "dormant_mark_cursor";
+/** The UTC day the dormancy mark last finished a pass over every identity (markDormant): it starts no other that day. */
+export const META_DORMANT_DAY = "dormant_mark_day";
 /** Today's dormant prune runs, and whether the day's prune is done (pruneDormantIdentities). */
 export const META_IDLE_PRUNE_DAY = "idle_prune_day";
 /** The runtime's attack pause: its UTC day, count that day, hold end, and why (attackPause). */
