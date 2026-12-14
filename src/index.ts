@@ -7059,7 +7059,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const roomId = this.store.remote?.message(messageId)?.roomId;
 			if (roomId !== undefined) {
 				// A message in a private room the link is not in is unknown, as it is to anyone else (§5.3).
-				if (!this.sees(connectionAttachment(socket) ?? attachment, roomId)) throw { name: "invalid_params", message: "message_id refers to a message that is unknown or no longer kept" } satisfies ProtocolError;
+				if (!this.sees(connectionAttachment(socket) ?? attachment, roomId)) throw this.store.messages.unknownMessage(messageId);
 				await this.remoteJoins(socket, attachment, actor, roomId);
 			}
 		}

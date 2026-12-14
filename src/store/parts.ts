@@ -7,6 +7,7 @@
  * The SQLite-backed parts delegate to SqliteStore (sqlite-parts.ts).
  */
 
+import type { StoreError } from "../store-error";
 import type { AccountUsageSnapshot } from "../account-usage";
 import type { BudgetSnapshot, CostEstimate } from "../budget-ledger";
 import type { StoredCredential, StoredIdentity } from "../domain";
@@ -459,6 +460,13 @@ export interface Messages {
    * and while the degraded tier turns older history off.
    */
   needsOlderReference(query: OlderReferenceQuery): boolean;
+  /**
+   * The error for a save or reaction naming a message the caller can't
+   * change here: unknown, or, by its ID alone, older than the hot floor
+   * (archived below, or outside the history kept). The same for a message
+   * the caller may not see as for one that never was (§5.3).
+   */
+  unknownMessage(messageId: string): StoreError;
   /**
    * history, for a runtime with tiers below: a page that reaches below the
    * hot floor is a PendingHistory, which the runtime completes with the

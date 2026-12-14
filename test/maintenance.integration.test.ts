@@ -261,6 +261,59 @@ it("keeps the latest historyHotRecords records however old, expiring older ones 
 	});
 });
 
+it("tells a save or reaction on a message past the hot floor that it is too old, and one never created that it is unknown", async () => {
+	const byCount: Partial<StoreConfig> = { historyHotRecords: 2, retentionMs: 0, cleanupThresholdPercent: 100 };
+	await withStore("expired-edit", byCount, (store, clock, state) => {
+		const logs = ["one", "two", "three"].map((text) => {
+			clock.value += 1_000;
+			return oneLog(store.messages.mutate(messageInput(clock, `expired-${text}`, text)));
+		});
+		// Created first, saved last: its latest record stays, so it stays editable.
+		clock.value += 1_000;
+		const resaved = { ...messageInput(clock, "resave-first", "first again"), params: { message_id: String(logs[0]), room_id: "general", body: { format: "plain", text: "first again" } } };
+		const firstSaved = oneLog(store.messages.mutate(resaved));
+		logs.push(firstSaved);
+		clock.value += 60 * 60 * 1000;
+		state.storage.sql.exec("UPDATE maintenance SET next_cleanup_ms = ? WHERE id = 1", clock.value);
+		expect(store.lifecycle.runCleanup(clock.value).history_floor).toBe(String(logs[1] + 1n));
+		const edit = (messageId: bigint | string, requestId: string) => store.messages.mutate({
+			...messageInput(clock, requestId, "edited"), params: { message_id: String(messageId), room_id: "general", body: { format: "plain", text: "edited" } },
+		});
+		const react = (messageId: bigint, requestId: string) => store.messages.mutate({
+			...messageInput(clock, requestId, ""), method: "reactions", params: { message_id: String(messageId), emojis: ["👍"] },
+		});
+		// No tiers below: what left SQLite is gone.
+		expect(() => edit(logs[1], "edit-old")).toThrow("This message is outside of the server's saved history");
+		expect(() => react(logs[1], "react-old")).toThrow("This message is outside of the server's saved history");
+		// One still kept saves as ever, and so does one created below the floor but saved since.
+		expect(oneLog(edit(logs[2], "edit-kept"))).toBeGreaterThan(firstSaved);
+		expect(oneLog(edit(logs[0], "edit-resaved"))).toBeGreaterThan(firstSaved);
+		// An ID past the floor that no message has is unknown.
+		expect(() => edit(BigInt(clock.value) * 1000n, "edit-unknown")).toThrow("message_id refers to a message that is unknown or no longer kept");
+	});
+});
+
+it("tells a save on a message that left SQLite for the tiers below that it is archived and read-only", async () => {
+	const tiered: Partial<StoreConfig> = { tiered: true, historyHotRecords: 2, retentionMs: 0, cleanupThresholdPercent: 100 };
+	await withStore("archived-edit", tiered, async (store, clock, state) => {
+		const logs = ["one", "two", "three", "four"].map((text) => {
+			clock.value += 1_000;
+			return oneLog(store.messages.mutate(messageInput(clock, `archived-${text}`, text)));
+		});
+		clock.value += 2 * DAY_MS;
+		await chainStateStore(sqliteOf(store).historyLog.historyStatePort(), "hot").saveLink("hot", { through: Number(logs[1]) });
+		state.storage.sql.exec("UPDATE maintenance SET next_cleanup_ms = 0 WHERE id = 1");
+		sqliteOf(store).forgetCleanupDue();
+		store.lifecycle.runCleanup(clock.value);
+		expect(sqliteOf(store).historyLog.historyFloors(clock.value).hot).toBe(Number(logs[1] + 1n));
+		const edit = (messageId: bigint, requestId: string) => store.messages.mutate({
+			...messageInput(clock, requestId, "edited"), params: { message_id: String(messageId), room_id: "general", body: { format: "plain", text: "edited" } },
+		});
+		expect(() => edit(logs[0], "edit-archived")).toThrow("This message has been archived and is now read-only");
+		expect(oneLog(edit(logs[2], "edit-hot"))).toBeGreaterThan(logs[3]);
+	});
+});
+
 it("expires records past historyMaxAgeSeconds whatever the count", async () => {
 	await withStore("retention-ceiling", { historyHotRecords: 100, retentionMs: 7 * DAY_MS }, (store, clock) => {
 		const last = ["old", "older"].map((text) => oneLog(store.messages.mutate(messageInput(clock, `ceiling-${text}`, text)))).at(-1)!;

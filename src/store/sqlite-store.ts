@@ -3954,6 +3954,31 @@ export class SqliteStore {
   }
 
   /**
+   * The error for a save or a reaction naming a message this SQLite does not
+   * hold for the caller (visibleMessage). A `message_id` is the log ID it was
+   * created at (protocol §2), so one created below the hot `floor` and not
+   * saved since is past the window where messages can change: archived to
+   * the tiers below, where history still serves it read-only, or, past the
+   * published floor or without tiers, outside the history kept. The choice
+   * reads only the ID and the floors, never the message, so a message in a
+   * private room the caller is not in reads as any other ID would (§5.3);
+   * an ID below the floor that was never a message, or one in a thread
+   * removed since, reads as old too. It goes by creation, not the latest
+   * save, which SQLite no longer holds: one created below the published
+   * floor but saved since, whose last save the tiers still serve, reads as
+   * outside the history kept.
+   */
+  unknownMessage(messageId: string, floor = this.logState().history_floor): StoreError {
+    const created = parseLogId(messageId);
+    if (created !== undefined && created < floor) {
+      return new StoreError("invalid_params", created >= this.publishedFloor()
+        ? "This message has been archived and is now read-only"
+        : "This message is outside of the server's saved history");
+    }
+    return new StoreError("invalid_params", "message_id refers to a message that is unknown or no longer kept");
+  }
+
+  /**
    * Whether a user may move others' messages, from the identity row: a
    * registered user with a moderator role (MODERATOR_ROLES), or an owner's
    * bot with one it acts on (BOT_MODERATOR_ROLES).
@@ -4762,7 +4787,7 @@ export class SqliteStore {
     const current = messageIdParam === undefined ? null : copy
       ? this.currentMessage(ensureText(messageIdParam, "message_id", 256), floor)
       : this.visibleMessage(ensureText(messageIdParam, "message_id", 256), input.userId, floor);
-    if (messageIdParam !== undefined && !current) throw new StoreError("invalid_params", "message_id refers to a message that is unknown or no longer kept");
+    if (messageIdParam !== undefined && !current) throw this.unknownMessage(messageIdParam, floor);
     const previous = current ? parseJson<MessageSnapshot>(current.snapshot_json) : null;
     // A save of someone else's message in its own room may change only the
     // text that its sender shares with the users it mentions (ext:editors).
@@ -5207,7 +5232,7 @@ export class SqliteStore {
     // A mirror's copy of an owner's set (ext:remote) is the server's to write wherever the message is.
     const copy = input.system && input.remote?.copy !== undefined;
     const message = copy ? this.currentMessage(ensureText(messageIdParam, "message_id", 256), floor) : this.visibleMessage(ensureText(messageIdParam, "message_id", 256), input.userId, floor);
-    if (!message) throw new StoreError("invalid_params", "message_id refers to a message that is unknown or no longer kept");
+    if (!message) throw this.unknownMessage(messageIdParam, floor);
     const snapshot = parseJson<MessageSnapshot>(message.snapshot_json);
     // Clients hide a tombstone's reactions; the demo stores no new ones.
     if (snapshot.deleted === true && emojis.length) throw new StoreError("denied", "You cannot react to a deleted message");
