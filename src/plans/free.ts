@@ -17,7 +17,6 @@ export const FREE_PLAN: Plan = Object.freeze({
 		challengeTtlSeconds: 120,
 		sessionTtlSeconds: 30 * 24 * 60 * 60,
 		idleAccountSeconds: 30 * 24 * 60 * 60,
-		keptActiveAccounts: 100,
 		maxFrameBytes: 16_384,
 		maxTextBytes: 4_096,
 		maxSnapshotBytes: 8_192,

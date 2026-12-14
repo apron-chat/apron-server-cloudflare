@@ -1,12 +1,12 @@
 {
-	"version": "482a96e-dirty",
-	"commit": "482a96e77003b3abe864d2688a99b084b70e7250",
+	"version": "81c5b3c-dirty",
+	"commit": "81c5b3c9fa651521689be04e63e604df49b3490e",
 	"heldAlarms": 0,
 	"steps": [
 		{
 			"step": "object.wake (construct, schema ready)",
-			"reads": 60,
-			"writes": 81,
+			"reads": 62,
+			"writes": 82,
 			"reservedReads": 512,
 			"reservedWrites": 512
 		},
@@ -33,28 +33,28 @@
 		},
 		{
 			"step": "passkey.register (guest becomes an account)",
-			"reads": 50,
-			"writes": 30,
+			"reads": 52,
+			"writes": 31,
 			"reservedReads": 1970,
 			"reservedWrites": 208
 		},
 		{
 			"step": "passkey.register (new connection)",
-			"reads": 70,
-			"writes": 47,
+			"reads": 71,
+			"writes": 48,
 			"reservedReads": 2142,
 			"reservedWrites": 280
 		},
 		{
 			"step": "passkey.login (new connection)",
-			"reads": 51,
+			"reads": 52,
 			"writes": 34,
 			"reservedReads": 2028,
 			"reservedWrites": 222
 		},
 		{
 			"step": "token.resume (new connection)",
-			"reads": 44,
+			"reads": 45,
 			"writes": 29,
 			"reservedReads": 1941,
 			"reservedWrites": 164
@@ -126,7 +126,7 @@
 		{
 			"step": "room_set (create thread)",
 			"reads": 18,
-			"writes": 19,
+			"writes": 20,
 			"reservedReads": 4472,
 			"reservedWrites": 120
 		},
@@ -140,7 +140,7 @@
 		{
 			"step": "room_join (thread)",
 			"reads": 27,
-			"writes": 14,
+			"writes": 15,
 			"reservedReads": 3244,
 			"reservedWrites": 88
 		},
@@ -154,7 +154,7 @@
 		{
 			"step": "room_join (thread, again)",
 			"reads": 25,
-			"writes": 10,
+			"writes": 11,
 			"reservedReads": 3244,
 			"reservedWrites": 88
 		},
@@ -267,14 +267,14 @@
 		{
 			"step": "room_set (create private room)",
 			"reads": 19,
-			"writes": 23,
+			"writes": 24,
 			"reservedReads": 5340,
 			"reservedWrites": 120
 		},
 		{
 			"step": "room_join (add a member to the private room)",
 			"reads": 32,
-			"writes": 11,
+			"writes": 12,
 			"reservedReads": 4676,
 			"reservedWrites": 96
 		},
@@ -301,10 +301,10 @@
 		},
 		{
 			"step": "alarm (full: maintenance due)",
-			"reads": 65,
-			"writes": 29,
-			"reservedReads": 321870,
-			"reservedWrites": 6606
+			"reads": 64,
+			"writes": 27,
+			"reservedReads": 321854,
+			"reservedWrites": 6594
 		},
 		{
 			"step": "alarm (again: nothing due)",

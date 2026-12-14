@@ -125,8 +125,9 @@ export const PAID_PLAN: Plan = Object.freeze({
 		registrationsPerIpDay: 20,
 		// A front-page day: up to 10% of 40,000 visitors register.
 		registrationsPerDay: 5_000,
-		// About 2 KB an identity with its passkey: 100 MB at the cap. Dormant
-		// accounts are pruned (cleanup), so the cap is not spent for good.
+		// About 2 KB an identity with its passkey: 100 MB at the cap. Idle
+		// accounts are kept (dormant, not removed), so the cap fills for good:
+		// past it, registration is refused.
 		registeredAccounts: 50_000,
 		// Every slot is room for one limiter's counters. A new address takes
 		// four (admission, frames, auth, history), so this is about 125,000
@@ -319,9 +320,8 @@ export const PAID_PLAN: Plan = Object.freeze({
 		// avatarRefreshSeconds of its expiry writes it again (refreshAvatar).
 		// The refresh window covers a few days of one connection staying open
 		// (refresh runs at sign-in); one nobody signs in to for 60 days goes,
-		// though history may keep what its owner posted for longer. An idle account is not pruned
-		// while its avatar lives, so one with an avatar goes after up to 61
-		// days (with the lifecycle lag) rather than idleAccountSeconds' 30. The bucket's
+		// though history may keep what its owner posted for longer, and the
+		// account stays (a dormant one too) without it. The bucket's
 		// lifecycle rule for a/ must be at least this: 61 days or more leaves
 		// R2's asynchronous deletes a margin.
 		avatarRetentionSeconds: 60 * 24 * 60 * 60,

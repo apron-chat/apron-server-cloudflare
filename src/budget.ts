@@ -44,15 +44,8 @@ export interface Limits {
 	challengeTtlSeconds: number;
 	/** Lifetime of a passkey session token, renewed on every successful resume. */
 	sessionTtlSeconds: number;
-	/**
-	 * A registered account inactive this long (no sign-in, resume, profile
-	 * change, connection or its bot's activity) is removed, unless it is
-	 * among the `keptActiveAccounts` most recently active, has a role, or has
-	 * a live upload (Store.pruneIdleIdentities).
-	 */
+	/** A device token unused this long stops working and is forgotten. */
 	idleAccountSeconds: number;
-	/** The most recently active accounts the idle prune always keeps, however idle. */
-	keptActiveAccounts: number;
 	maxFrameBytes: number;
 	maxTextBytes: number;
 	maxSnapshotBytes: number;

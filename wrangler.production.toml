@@ -171,6 +171,15 @@ LIMIT_IP_POSTS_PER_DAY = "5000"
 # account's oldest connection.
 LIMIT_REGISTERED_CONNECTIONS_PER_USER = "8"
 
+# ---- Accounts ----
+# An account inactive for 30 days is dormant: left out of rooms' member
+# listings until it signs in again, so a passkey made during a burst of
+# visitors still signs in months later. DELETE_AFTER_DORMANT_DAYS would
+# delete accounts dormant that long; 0 never does. Unset, each is off
+# (docs/configuration.md, Account upkeep).
+DORMANT_ACCOUNT_DAYS = "30"
+DELETE_AFTER_DORMANT_DAYS = "0"
+
 # The D1 history tier (src/history/d1.ts, docs/configuration.md, History
 # tiers). Records there stay in history but become read-only: once the
 # object's own SQLite holds more than LIMIT_HISTORY_HOT_RECORDS, the oldest
@@ -284,6 +293,10 @@ PUSH_HOSTS_EXTRA = "push.stupidtech.net"
 LIMIT_ROOM_METADATA_BYTES = "8192"
 LIMIT_ROOM_METADATA_MIN_BYTES = "1024"
 LIMIT_ROOM_METADATA_TOTAL_BYTES = "262144"
+# ---- Accounts ----
+# As in production.
+DORMANT_ACCOUNT_DAYS = "30"
+DELETE_AFTER_DORMANT_DAYS = "0"
 
 [previews.version_metadata]
 binding = "CF_VERSION_METADATA"

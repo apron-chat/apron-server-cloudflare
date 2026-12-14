@@ -126,7 +126,7 @@ export const LIVE_TEXT_LONG_ROLES: readonly string[] = ["admin", "mod"];
 /**
  * The role of an imported placeholder account: it reserves the
  * archive's user ID, holds no credential, and, holding a role, is never
- * removed by the idle prune (pruneIdleIdentities).
+ * dormant (Store.roomMembers).
  */
 export const UNCLAIMED_ROLE = "unclaimed";
 /**

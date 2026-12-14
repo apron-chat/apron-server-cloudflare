@@ -1,6 +1,5 @@
 /** The SQLite schema: its version, DDL and upgrade tables, and the SQL fragments queries share. */
 
-import { BOT_PREFIX } from "./limits";
 import { META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN } from "./meta";
 import { WAKE_SCOPES } from "../domain";
 
@@ -88,16 +87,22 @@ export const ROOM_INDEX_DDL = [
 
 export const ROOM_COLUMNS = "room_id, parent_room_id, created_log_id, record_log_id, latest_log_id, fields_json, created_ms, updated_ms, member_count";
 /**
- * An account's last activity, as SQL over `identities` row `alias`: its
- * creation, profile changes and sign-ins (`updated_ms`, noteActive), its
- * last departure (`seen_ms`), a sign-in's last use (passkey or external), and its bot's last
- * activity (`updated_ms` of `bot_<user_id>`; a signed-out bot's is 0).
+ * Dormant accounts (Store.markDormant): `identities.dormant_ms`, when the
+ * account was found dormant (0 while awake), and `memberships.dormant`, 1
+ * on each of a dormant account's memberships, so member listings read the
+ * awake ones alone from a partial index (MEMBERSHIPS_AWAKE_INDEX) whatever
+ * the dormant ones number. Additive, without a new schema version: in
+ * SCHEMA_DDL for a new object, and added by the first daily mark of an older
+ * one (DORMANT_DDL); until then the probe (reading no row) fails, and
+ * listings and sign-ins skip dormancy.
  */
-export function lastActiveSql(alias: string): string {
-  return `MAX(${alias}.created_ms, ${alias}.updated_ms, ${alias}.seen_ms,
-    COALESCE((SELECT MAX(c.updated_ms) FROM credentials c INDEXED BY credentials_user_idx WHERE c.user_id = ${alias}.user_id), 0),
-    COALESCE((SELECT b.updated_ms FROM identities b WHERE b.user_id = '${BOT_PREFIX}' || ${alias}.user_id), 0))`;
-}
+export const MEMBERSHIPS_AWAKE_INDEX = "memberships_awake_idx";
+export const DORMANT_COLUMNS_PROBE = "SELECT m.dormant, i.dormant_ms FROM memberships m, identities i LIMIT 0";
+export const DORMANT_DDL = [
+  "ALTER TABLE identities ADD COLUMN dormant_ms INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE memberships ADD COLUMN dormant INTEGER NOT NULL DEFAULT 0",
+  `CREATE INDEX IF NOT EXISTS ${MEMBERSHIPS_AWAKE_INDEX} ON memberships (room_id, user_id) WHERE dormant = 0`,
+];
 /** The tables a member listing reads (Store.roomMembers); a write to one invalidates reused listings. */
 export const MEMBER_TABLES = /\b(identities|memberships|user_status)\b/;
 /** Store.ensureSeenColumn's probe: reads no row, and fails to compile where `seen_ms` is missing. */
@@ -301,7 +306,8 @@ export const SCHEMA_DDL = `
     avatar_expires_ms INTEGER NOT NULL DEFAULT 0,
     roles_json TEXT NOT NULL DEFAULT '[]',
     ext_json TEXT NOT NULL DEFAULT '',
-    seen_ms INTEGER NOT NULL DEFAULT 0
+    seen_ms INTEGER NOT NULL DEFAULT 0,
+    dormant_ms INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS uploads (
     upload_key TEXT PRIMARY KEY,
@@ -322,9 +328,11 @@ export const SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS memberships (
     room_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
+    dormant INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (room_id, user_id)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS memberships_user_idx ON memberships (user_id);
+  CREATE INDEX IF NOT EXISTS ${MEMBERSHIPS_AWAKE_INDEX} ON memberships (room_id, user_id) WHERE dormant = 0;
   CREATE TABLE IF NOT EXISTS read_cursors (
     user_id TEXT NOT NULL,
     room_id TEXT NOT NULL,

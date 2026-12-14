@@ -63,17 +63,13 @@ export const META_STORAGE_PRESSURE = "storage_pressure";
 export const META_THROTTLE_TRIPS = "throttle_trips";
 /** The server tier the runtime last announced to the admins (announcedTier). */
 export const META_ANNOUNCED_TIER = "announced_tier";
-/** Idle accounts pruned: today's count and the total (idlePruned). */
+/** Dormant accounts pruned (and idle ones, by earlier versions): today's count and the total (dormantPruned). */
 export const META_IDLE_PRUNED = "idle_pruned";
-/**
- * Since when every kind of activity the idle prune reads has been recorded
- * (sign-ins, by noteActive, came with it): nothing is pruned until that is
- * `idleAccountMs` ago, so an account active before then by a way that left
- * no record (a session resume, a token, while invisible) is never taken for
- * idle. Absent before the first prune asks.
- */
-export const META_IDLE_ACTIVITY_SINCE = "idle_activity_since";
-/** Today's idle prune runs, and whether the day's prune is done (pruneIdleIdentities). */
+/** Where the dormancy mark's pass over identities stopped (markDormant): the last `user_id` read, `""` to start over. */
+export const META_DORMANT_CURSOR = "dormant_mark_cursor";
+/** The UTC day the dormancy mark last finished a pass over every identity (markDormant): it starts no other that day. */
+export const META_DORMANT_DAY = "dormant_mark_day";
+/** Today's dormant prune runs, and whether the day's prune is done (pruneDormantIdentities). */
 export const META_IDLE_PRUNE_DAY = "idle_prune_day";
 /** The runtime's attack pause: its UTC day, count that day, hold end, and why (attackPause). */
 export const META_ATTACK_PAUSE = "attack_pause";
@@ -114,7 +110,7 @@ export const META_RENAMED_NEWEST = "renamed_newest";
  */
 export const META_TOKEN_MOVES = "token_moves";
 /**
- * `_meta` key prefix recording a `/purge` or an idle prune: `purged:<user_id>`
+ * `_meta` key prefix recording a `/purge` or the dormant prune: `purged:<user_id>`
  * retires the id, so a passkey session still held for it (sessions are
  * found by token, not by user) can never sign in as a later user given it.
  * Its value is the log head when it was retired, raised when a move or an

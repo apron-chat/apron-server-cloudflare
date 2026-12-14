@@ -32,7 +32,7 @@ export interface Accounts {
   get(userId: string): StoredIdentity | null;
   /** Whether an identity has this `user_id` now, one indexed read. */
   exists(userId: string): boolean;
-  /** Whether `/purge` or the idle prune retired this `user_id`, not yet freed: one `_meta` read. */
+  /** Whether `/purge` or the dormant prune retired this `user_id`, not yet freed: one `_meta` read. */
   purged(userId: string): boolean;
   /** Whether `/purge` removed this `user_id` and what it left, not yet freed: one `_meta` read. */
   removed(userId: string): boolean;
@@ -63,7 +63,7 @@ export interface Accounts {
   changesSince(after: number, removals: number, renames: number): { removed: string[]; renamed: Array<{ from: string; to: string | null }> };
   /**
    * Whether a `user_id` may not be issued: an identity has it, `/rename`
-   * retired it, or `/purge` or the idle prune retired it and it is not yet
+   * retired it, or `/purge` or the dormant prune retired it and it is not yet
    * freed (dueRetiredUserIds). Registration picks ids with it.
    */
   idTaken(userId: string): boolean;
@@ -134,34 +134,28 @@ export interface Accounts {
   /**
    * Records that a user signed in (a passkey, a session resume, a token),
    * at most once per ACTIVITY_GRANULARITY_MS: the identity's `updated_ms`,
-   * which the idle prune reads as activity whether or not user status keeps
-   * `seen`. One conditional row update; never throws.
+   * which dormancy (roomMembers) reads as activity whether or not user status
+   * keeps `seen`, so a dormant account's sign-in wakes it. One conditional row update; never throws.
    */
   noteActive(userId: string, now?: number): void;
   /**
-   * Removes up to IDLE_PRUNE_BATCH registered accounts inactive for
-   * `idleAccountMs` (lastActiveSql: created, profile change or sign-in,
-   * departure, passkey use, or their bot's activity), least recently active
-   * first, in at most IDLE_PRUNE_RUNS_PER_DAY runs a UTC day, and none until
-   * activity has been recorded for `idleAccountMs` (META_IDLE_ACTIVITY_SINCE). It never removes one of the `keptActiveAccounts`
-   * most recently active, one with a role (admins, mods, friends), the admin
-   * user, one `connected` now or whose bot is, one whose bot holds a role
-   * of its own, or one with a live upload (its avatar or
-   * files expire first). With each goes its bot. It removes their identity,
-   * passkeys, memberships (lowering their rooms' member counts), read
-   * cursors, status, mutes, push subscriptions and wakes, dedup and limiter
-   * rows, and their rooms' creator; each `user_id` is retired until history
-   * has expired past the log head (dueRetiredUserIds). What they posted
-   * stays in history, under the name it was posted with, until it expires
-   * like anything else. Maintenance work: it measures the rows first,
-   * then reserves them, and a refusal leaves the rest for a later run.
-   * Returns the removed ids (bots included), and whether more may remain.
+   * The daily dormancy mark (Store.markDormant): marks accounts inactive for
+   * `dormantAccountMs` dormant, so member listings leave them out, and wakes
+   * marked ones that have a role or activity since. Never one `connected`.
    */
-  pruneIdle(now?: number, connected?: ReadonlySet<string>): { pruned: string[]; more: boolean };
-  /** Idle accounts pruned today and in all (pruneIdleIdentities), for `/status`: charged, never refused. */
-  idlePruned(now?: number): { today: number; total: number };
+  markDormant(now?: number, connected?: ReadonlySet<string>): { slept: number; woke: number; more: boolean };
   /**
-   * The `user_id`s retired (`purged:<id>`, by `/purge` or the idle prune)
+   * Removes accounts dormant for `deleteDormantMs` (Store.pruneDormantIdentities),
+   * as the idle prune of earlier versions removed idle ones: their identity,
+   * passkeys, memberships, cursors, status, mutes, push and limiter rows,
+   * retiring each `user_id` until history has expired past the log head.
+   * What they posted stays. Returns the removed ids (bots included).
+   */
+  pruneDormant(now?: number, connected?: ReadonlySet<string>): { pruned: string[]; more: boolean };
+  /** Dormant (and, by earlier versions, idle) accounts pruned today and in all, for `/status`. */
+  dormantPruned(now?: number): { today: number; total: number };
+  /**
+   * The `user_id`s retired (`purged:<id>`, by `/purge` or the dormant prune)
    * whose marker the history floor has passed, by RETIRED_MARKER_MARGIN, or
    * every one once the whole log has expired, at most RETIRED_SWEEP_BATCH:
    * nothing retained names them, so they may be freed. The log is the
@@ -349,8 +343,12 @@ export interface Rooms {
    * `memberships` or `user_status` (see rawExec). Avatars are judged against
    * `now` on every call, so a reused row is never more out of date than a
    * fresh read.
+   *
+   * With `skipDormant` and `dormantAccountMs` set, dormant members are left
+   * out, as a truncated listing leaves members out (§4.2.1), and `counts`
+   * gets the room's count wherever that is more than it lists.
    */
-  members(roomIds: readonly string[], limit: number, now?: number, counts?: Map<string, number>, withStatus?: boolean): Map<string, RoomMember[]>;
+  members(roomIds: readonly string[], limit: number, now?: number, counts?: Map<string, number>, withStatus?: boolean, skipDormant?: boolean): Map<string, RoomMember[]>;
   /** One registered member of a room, for `room_list` with `user_id` (§4.2.1), or null when they aren't one. */
   member(roomId: string, userId: string, now?: number, withStatus?: boolean): RoomMember | null;
   /**

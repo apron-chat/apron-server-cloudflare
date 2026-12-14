@@ -138,16 +138,20 @@ export const PRIVATE_ROOM_COUNT_READS = 16 + 4 * PRIVATE_ROOM_ROWS + 2 * (MAX_US
  * what is found.
  */
 export const RETAINED_SCAN_CAP = 100_000;
-/** Accounts one idle prune removes at most (pruneIdleIdentities); the next alarm continues. */
+/** Accounts one dormant prune removes at most (pruneDormantIdentities); the next alarm continues. */
 export const IDLE_PRUNE_BATCH = 100;
-/** A user's bot (`bot_<user_id>`, as the runtime names it): it goes with its owner, and its activity is theirs. */
+/** Dormant prune batches a UTC day at most: a backlog spreads over days. */
+export const IDLE_PRUNE_RUNS_PER_DAY = 10;
+/** Identities one dormancy mark reads (markDormant), in `user_id` order; the next run continues from there. */
+export const DORMANT_MARK_BATCH = 2_000;
+/** The memberships a dormancy mark's reservation counts on for each account it changes (markDormant): most belong to a few rooms. */
+export const DORMANT_MEMBERSHIPS_ESTIMATE = 8;
+/** A user's bot (`bot_<user_id>`, as the runtime names it): it goes with its owner (dormancy does not count its activity as theirs). */
 export const BOT_PREFIX = "bot_";
 /** A sign-in records an account's activity at most this often (noteActive). */
 export const ACTIVITY_GRANULARITY_MS = 86_400_000;
 /** Retired user ids freed at most per call (dueRetiredUserIds). */
 export const RETIRED_SWEEP_BATCH = 500;
-/** Idle prune batches a UTC day at most: a backlog spreads over days. */
-export const IDLE_PRUNE_RUNS_PER_DAY = 10;
 /** Rooms a full room notes total names to the admins, the largest first. */
 export const ROOM_NOTES_NAMED = 3;
 /**
