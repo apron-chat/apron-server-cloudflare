@@ -3959,17 +3959,21 @@ export class SqliteStore {
    * created at (protocol §2), so one created below the hot `floor` and not
    * saved since is past the window where messages can change: archived to
    * the tiers below, where history still serves it read-only, or, past the
-   * published floor or without tiers, no longer kept at all. The choice
+   * published floor or without tiers, outside the history kept. The choice
    * reads only the ID and the floors, never the message, so a message in a
-   * private room the caller is not in still reads as any other ID would
-   * (§5.3).
+   * private room the caller is not in reads as any other ID would (§5.3);
+   * an ID below the floor that was never a message, or one in a thread
+   * removed since, reads as old too. It goes by creation, not the latest
+   * save, which SQLite no longer holds: one created below the published
+   * floor but saved since, whose last save the tiers still serve, reads as
+   * outside the history kept.
    */
-  private unknownMessage(messageId: string, floor: number): StoreError {
+  unknownMessage(messageId: string, floor = this.logState().history_floor): StoreError {
     const created = parseLogId(messageId);
     if (created !== undefined && created < floor) {
       return new StoreError("invalid_params", created >= this.publishedFloor()
         ? "This message has been archived and is now read-only"
-        : "This message is outside of the server's saved history and can no longer be changed");
+        : "This message is outside of the server's saved history");
     }
     return new StoreError("invalid_params", "message_id refers to a message that is unknown or no longer kept");
   }

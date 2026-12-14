@@ -268,9 +268,14 @@ it("tells a save or reaction on a message past the hot floor that it is too old,
 			clock.value += 1_000;
 			return oneLog(store.messages.mutate(messageInput(clock, `expired-${text}`, text)));
 		});
+		// Created first, saved last: its latest record stays, so it stays editable.
+		clock.value += 1_000;
+		const resaved = { ...messageInput(clock, "resave-first", "first again"), params: { message_id: String(logs[0]), room_id: "general", body: { format: "plain", text: "first again" } } };
+		const firstSaved = oneLog(store.messages.mutate(resaved));
+		logs.push(firstSaved);
 		clock.value += 60 * 60 * 1000;
 		state.storage.sql.exec("UPDATE maintenance SET next_cleanup_ms = ? WHERE id = 1", clock.value);
-		expect(store.lifecycle.runCleanup(clock.value).history_floor).toBe(String(logs[0] + 1n));
+		expect(store.lifecycle.runCleanup(clock.value).history_floor).toBe(String(logs[1] + 1n));
 		const edit = (messageId: bigint | string, requestId: string) => store.messages.mutate({
 			...messageInput(clock, requestId, "edited"), params: { message_id: String(messageId), room_id: "general", body: { format: "plain", text: "edited" } },
 		});
@@ -278,12 +283,13 @@ it("tells a save or reaction on a message past the hot floor that it is too old,
 			...messageInput(clock, requestId, ""), method: "reactions", params: { message_id: String(messageId), emojis: ["👍"] },
 		});
 		// No tiers below: what left SQLite is gone.
-		expect(() => edit(logs[0], "edit-old")).toThrow("This message is outside of the server's saved history and can no longer be changed");
-		expect(() => react(logs[0], "react-old")).toThrow("This message is outside of the server's saved history and can no longer be changed");
-		// One still kept saves as ever.
-		expect(oneLog(edit(logs[1], "edit-kept"))).toBeGreaterThan(logs[2]);
+		expect(() => edit(logs[1], "edit-old")).toThrow("This message is outside of the server's saved history");
+		expect(() => react(logs[1], "react-old")).toThrow("This message is outside of the server's saved history");
+		// One still kept saves as ever, and so does one created below the floor but saved since.
+		expect(oneLog(edit(logs[2], "edit-kept"))).toBeGreaterThan(firstSaved);
+		expect(oneLog(edit(logs[0], "edit-resaved"))).toBeGreaterThan(firstSaved);
 		// An ID past the floor that no message has is unknown.
-		expect(() => edit(logs[2] + 1n, "edit-unknown")).toThrow("message_id refers to a message that is unknown or no longer kept");
+		expect(() => edit(BigInt(clock.value) * 1000n, "edit-unknown")).toThrow("message_id refers to a message that is unknown or no longer kept");
 	});
 });
 

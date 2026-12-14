@@ -96,6 +96,7 @@ export function sqliteMessages(sqlite: SqliteStore): Messages {
     commit: (input) => sqlite.commitMutation(input),
     author: (messageId, now) => sqlite.messageAuthor(messageId, now),
     needsOlderReference: (query) => sqlite.needsOlderReference(query),
+    unknownMessage: (messageId) => sqlite.unknownMessage(messageId),
     historyAcrossTiers: (query) => sqlite.historyLog.historyAcrossTiers(query),
   };
 }
