@@ -71,7 +71,7 @@ import {
 } from "../domain";
 import { ADMIN_USER_ID, restorableUserId } from "../user-ids";
 import {
-  ACTIVITY_GRANULARITY_MS, BOT_PREFIX, DEFAULT_ROOM_TITLE, DEFAULT_THREAD_TITLE, DORMANT_MARK_BATCH, DORMANT_MEMBERSHIPS_ESTIMATE, DORMANT_SCHEMA_ROWS_ESTIMATE, EMPTY_ROOM_SCAN, IDLE_PRUNE_BATCH, IDLE_PRUNE_RUNS_PER_DAY,
+  ACTIVITY_GRANULARITY_MS, BOT_PREFIX, DEFAULT_ROOM_TITLE, DEFAULT_THREAD_TITLE, DORMANT_MARK_BATCH, DORMANT_MEMBERSHIPS_ESTIMATE, DORMANT_SCHEMA_ROWS_ESTIMATE, PRUNE_COUNT_ALLOWANCE, EMPTY_ROOM_SCAN, IDLE_PRUNE_BATCH, IDLE_PRUNE_RUNS_PER_DAY,
   LIMITER_IDLE_MS, LISTED_PRIVATE_ROOMS, LIVE_KINDS, LIVE_WRITES, MAX_CARRIED_PASSKEYS, MAX_MEMBERSHIP_ROWS, MAX_PURGE_ROOMS,
   MAX_PUSH_SUBSCRIPTIONS_PER_USER, MAX_PUSH_WAKES_PER_USER, MAX_SAFE_ID, MEMBERSHIP_COUNT_READS, MEMBERSHIP_LIMIT_MESSAGE, MINUTE_MS,
   MOVE_REACTION_SETS_PER_POST, PRESSURE_CLEANUP_RETRY_MS, PRIVATE_ROOM_COUNT_READS, PRIVATE_ROOM_ROWS, publicRoomRows,
@@ -3024,13 +3024,14 @@ export class SqliteStore {
           this.rawExec("UPDATE identities SET updated_ms = ? WHERE user_id = ? AND updated_ms < ? AND updated_ms > 0", effective, userId, effective - ACTIVITY_GRANULARITY_MS);
           return false;
         }
-        // A dormant account was inactive far longer than a day, so this
-        // write always finds it, with no read of its own: its `dormant_ms`
-        // turns negative, waking (and stays so, should it be waking already),
-        // until wakeDormant clears its memberships (or the next daily mark
-        // does, should that fail). The prune never takes a waking account.
+        // This write finds a dormant or waking account whenever its activity
+        // was last noted (a role granted since, a wake refused within the
+        // day), with no read of its own: its `dormant_ms` turns negative,
+        // waking (and stays so, should it be waking already), until
+        // wakeDormant clears its memberships (or the next daily mark does,
+        // should that fail). The prune never takes a waking account.
         const rows = cursorRows(this.rawExec<{ dormant_ms: number }>(
-          "UPDATE identities SET updated_ms = ?, dormant_ms = -ABS(dormant_ms) WHERE user_id = ? AND updated_ms < ? AND updated_ms > 0 RETURNING dormant_ms",
+          "UPDATE identities SET updated_ms = ?, dormant_ms = -ABS(dormant_ms) WHERE user_id = ? AND (updated_ms < ? OR dormant_ms != 0) AND updated_ms > 0 RETURNING dormant_ms",
           effective, userId, effective - ACTIVITY_GRANULARITY_MS,
         ));
         return integerColumn(rows[0]?.dormant_ms) < 0;
@@ -3079,7 +3080,7 @@ export class SqliteStore {
     const cutoff = now - this.config.deleteDormantMs;
     // A scan of every identity row, each candidate's uploads and bot read;
     // bots and the admin are identities beyond the cap.
-    const found = this.reserved("pruneDormantIdentities", { reads: 64 + 2 * (2 * this.config.registeredAccounts + 1) + 16 * IDLE_PRUNE_BATCH }, true, now, () => {
+    const scanned = this.reserved("pruneDormantIdentities", { reads: 64 + 2 * (2 * this.config.registeredAccounts + 1) + 16 * IDLE_PRUNE_BATCH }, true, now, () => {
       const candidates = this.rawRows<{ user_id: string }>(
         `SELECT i.user_id FROM identities i
          WHERE i.dormant_ms > 0 AND i.dormant_ms < ? AND i.roles_json = '[]' AND i.user_id != ?
@@ -3093,21 +3094,38 @@ export class SqliteStore {
         // Never one connected now, nor the owner of a bot connected now.
         .filter((id) => !connected.has(id) && !connected.has(BOT_PREFIX + id))
         .slice(0, IDLE_PRUNE_BATCH);
-      if (!candidates.length) return { ids: [] as string[], rows: 0, full: false };
+      if (!candidates.length) return { candidates, bots: [] as string[], full: false };
       // Every list is bound as one JSON parameter: SQLite takes at most 100.
       const bots = this.rawRows<{ user_id: string }>(
         "SELECT user_id FROM identities WHERE user_id IN (SELECT value FROM json_each(?))",
         JSON.stringify(candidates.map((id) => BOT_PREFIX + id)),
       ).map((row) => row.user_id);
-      const ids = [...candidates, ...bots];
-      const list = JSON.stringify(ids);
-      let rows = 0;
       this.webhooks.ensureTable(this.sqlHandle);
-      for (const table of ["memberships", "read_cursors", "credentials", "push_subscriptions", "push_wakes", "webhooks", "user_status", "room_mutes", "accepted_requests"]) {
-        rows += integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table} WHERE user_id IN (SELECT value FROM json_each(?))`, list)[0]?.count);
-      }
-      return { ids, rows, full: candidates.length === IDLE_PRUNE_BATCH };
+      return { candidates, bots, full: candidates.length === IDLE_PRUNE_BATCH };
     }, false);
+    // Their rows counted, table by table, at most PRUNE_COUNT_ALLOWANCE a
+    // table (two reads each): where one holds more, the first half of the
+    // accounts is counted again, and so on; the rest wait for the next run.
+    let candidates = scanned.candidates;
+    let full = scanned.full;
+    let rows = 0;
+    const tables = ["memberships", "read_cursors", "credentials", "push_subscriptions", "push_wakes", "webhooks", "user_status", "room_mutes", "accepted_requests"];
+    const allowance = Math.max(PRUNE_COUNT_ALLOWANCE, MAX_MEMBERSHIP_ROWS * 2);
+    const idsOf = (owners: string[]) => {
+      const kept = new Set(owners.map((id) => BOT_PREFIX + id));
+      return [...owners, ...scanned.bots.filter((bot) => kept.has(bot))];
+    };
+    while (candidates.length) {
+      const list = JSON.stringify(idsOf(candidates));
+      const counts = this.reserved("pruneDormantIdentities", { reads: 16 + tables.length * 2 * (allowance + 1) }, true, now, () => tables.map((table) => integerColumn(this.rawRows<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM (SELECT 1 FROM ${table} WHERE user_id IN (SELECT value FROM json_each(?)) LIMIT ?)`, list, allowance + 1,
+      )[0]?.count)), false);
+      rows = counts.reduce((total, count) => total + count, 0);
+      if (counts.every((count) => count <= allowance) || candidates.length === 1) break;
+      candidates = candidates.slice(0, Math.ceil(candidates.length / 2));
+      full = true;
+    }
+    const found = { ids: idsOf(candidates), rows, full };
     if (!found.ids.length) {
       record(true);
       return { pruned: [], more: false };
@@ -3218,9 +3236,9 @@ export class SqliteStore {
     }, false);
     const { members, schema } = sized;
     // Measured: each ALTER reads the schema's rows and two more; the index
-    // build two per membership and its pages (one per 64 or so), and writes one each.
+    // build two per membership and its pages (one per 26 or so, with long ids), and writes one each.
     this.reserved("ensureDormantColumns", {
-      reads: 64 + 2 * (schema + 2) + 2 * members + Math.ceil(members / 32),
+      reads: 64 + 2 * (schema + 2) + 2 * members + Math.ceil(members / 8),
       writes: 64 + 2 * members,
     }, true, now, () => this.transaction(() => {
       for (const statement of DORMANT_DDL) this.rawExec(statement);
@@ -3256,23 +3274,45 @@ export class SqliteStore {
     const doneToday = this.reserved("markDormant", { reads: 8 }, true, now, () =>
       this.metaValue(META_DORMANT_CURSOR) === "" && this.metaValue(META_DORMANT_DAY) === today, false);
     if (doneToday) return none;
-    // The window, and the changed accounts' memberships counted, two reads each,
-    // estimated at DORMANT_MEMBERSHIPS_ESTIMATE an account (more is an overrun, logged).
-    const found = this.reserved("markDormant", { reads: 64 + 2 * DORMANT_MARK_BATCH + 2 * DORMANT_MEMBERSHIPS_ESTIMATE * DORMANT_MARK_BATCH }, true, now, () => {
+    // The window: the accounts to sleep and to wake, in `user_id` order.
+    const window = this.reserved("markDormant", { reads: 64 + 2 * DORMANT_MARK_BATCH }, true, now, () => {
       const cursor = this.metaValue(META_DORMANT_CURSOR);
       const rows = this.rawRows<{ user_id: string; dormant_ms: number; roles_json: string; active_ms: number }>(
         "SELECT user_id, dormant_ms, roles_json, MAX(created_ms, updated_ms, seen_ms) AS active_ms FROM identities WHERE user_id > ? ORDER BY user_id LIMIT ?",
         cursor, DORMANT_MARK_BATCH,
       );
       const exempt = (row: { user_id: string; roles_json: string }) => row.roles_json !== "[]" || row.user_id === ADMIN_USER_ID || row.user_id.includes("@");
-      const sleep = rows.filter((row) => integerColumn(row.dormant_ms) === 0 && !exempt(row) && integerColumn(row.active_ms) < cutoff && !connected.has(row.user_id)).map((row) => row.user_id);
-      const wake = rows.filter((row) => integerColumn(row.dormant_ms) !== 0 && (exempt(row) || integerColumn(row.active_ms) >= cutoff)).map((row) => row.user_id);
-      const count = (ids: string[]) => ids.length ? integerColumn(this.rawRows<{ count: number }>(
-        "SELECT COUNT(*) AS count FROM memberships INDEXED BY memberships_user_idx WHERE user_id IN (SELECT value FROM json_each(?))", JSON.stringify(ids),
-      )[0]?.count) : 0;
-      const full = rows.length >= DORMANT_MARK_BATCH;
-      return { sleep, wake, rows: count(sleep) + count(wake), next: full ? rows[rows.length - 1].user_id : "" };
+      const changes = rows.flatMap((row) => {
+        const dormant = integerColumn(row.dormant_ms) !== 0;
+        const active = exempt(row) || integerColumn(row.active_ms) >= cutoff;
+        if (!dormant && !active && !connected.has(row.user_id)) return [{ id: row.user_id, sleep: true }];
+        if (dormant && active) return [{ id: row.user_id, sleep: false }];
+        return [];
+      });
+      return { changes, next: rows.length >= DORMANT_MARK_BATCH ? rows[rows.length - 1].user_id : "" };
     }, false);
+    // The changed accounts' memberships counted, two reads each, at most
+    // DORMANT_MEMBERSHIPS_ESTIMATE an account in all: where they hold more, the
+    // first half of them is counted again, and so on, and the pass resumes
+    // after the last one kept. One account alone holds at most MAX_MEMBERSHIP_ROWS.
+    let changes = window.changes;
+    let next = window.next;
+    let rows = 0;
+    const allowance = Math.max(DORMANT_MEMBERSHIPS_ESTIMATE * DORMANT_MARK_BATCH, MAX_MEMBERSHIP_ROWS);
+    while (changes.length) {
+      const ids = JSON.stringify(changes.map((change) => change.id));
+      rows = this.reserved("markDormant", { reads: 16 + 2 * (allowance + 1) }, true, now, () => integerColumn(this.rawRows<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM (SELECT 1 FROM memberships INDEXED BY memberships_user_idx WHERE user_id IN (SELECT value FROM json_each(?)) LIMIT ?)", ids, allowance + 1,
+      )[0]?.count), false);
+      if (rows <= allowance || changes.length === 1) break;
+      changes = changes.slice(0, Math.ceil(changes.length / 2));
+      next = changes[changes.length - 1].id;
+    }
+    const found = {
+      sleep: changes.filter((change) => change.sleep).map((change) => change.id),
+      wake: changes.filter((change) => !change.sleep).map((change) => change.id),
+      rows, next,
+    };
     // Measured: each identity rewritten reads four rows; each account's
     // memberships three for the account and two a membership; and the cursor.
     const changed = found.sleep.length + found.wake.length;
