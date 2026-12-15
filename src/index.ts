@@ -12230,7 +12230,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 				this.upkeepAt = now;
 				this.maintenanceSoon(now);
 			}
-		} catch { done = false; }
+		} catch (error) {
+			// Refused by the day's maintenance budget: tomorrow's pass resumes from its
+			// cursor, rather than every hour reading a window it cannot write.
+			if (!(error instanceof StoreError && error.code === "retry_after")) done = false;
+		}
 		try {
 			const due = this.store.accounts.dueRetiredIds(now);
 			if (due.length) {

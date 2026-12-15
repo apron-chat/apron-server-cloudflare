@@ -206,3 +206,10 @@ export const GUEST_NUMBER_BLOCK_COST = { reads: 8, writes: 8 } as const;
  * before it reads each room's slice instead (Store.historyPageInternal).
  */
 export const HISTORY_SCAN_PAGES = 4;
+
+/** The schema's rows (sqlite_master) estimated before they are counted, for ensureDormantColumns' sizing read. */
+export const DORMANT_SCHEMA_ROWS_ESTIMATE = 128;
+/** The rows of one table pruneDormantIdentities counts for a batch before it halves the batch. */
+export const PRUNE_COUNT_ALLOWANCE = 5_000;
+/** One run of the dormancy mark or prune spends at most this share (1/N) of the day's maintenance budget, so a heavy backlog spreads over runs and days. */
+export const DORMANT_RUN_SHARE = 8;

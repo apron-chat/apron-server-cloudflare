@@ -17,7 +17,10 @@ async function withStore<T>(name: string, config: Record<string, number>, fn: (s
 			return woken;
 		};
 		const store = wake();
-		return fn(store, state.storage.sql, clock, wake);
+		const result = fn(store, state.storage.sql, clock, wake);
+		// Every reservation held what it measured: no overrun, read anew as a wake would.
+		expect(wake().ops.accountingGuard(clock.now).overruns).toBe(0);
+		return result;
 	});
 }
 
@@ -100,7 +103,8 @@ it('wakes an account whose wake failed at its next sign-in, and keeps it from th
 		user('sleeper', { created: 200 * day, seen: 150 * day });
 		expect(store.accounts.markDormant(now - 60 * day)).toMatchObject({ slept: 1 });
 		// A wake left half done: dormant_ms negative, memberships still dormant.
-		sql.exec("UPDATE identities SET dormant_ms = -dormant_ms, updated_ms = ? WHERE user_id = 'sleeper'", now - 2 * day);
+		// Its sign-in noted within the hour, so the activity it records is not due again.
+		sql.exec("UPDATE identities SET dormant_ms = -dormant_ms, updated_ms = ? WHERE user_id = 'sleeper'", now - 3_600_000);
 		expect(store.accounts.pruneDormant(now).pruned).toEqual([]);
 		store.accounts.noteActive('sleeper', now);
 		expect(sql.exec<{ dormant_ms: number }>("SELECT dormant_ms FROM identities WHERE user_id = 'sleeper'").one().dormant_ms).toBe(0);
@@ -167,11 +171,14 @@ it('adds the dormant columns and index to an object from before them at the firs
 		const user = seed(sql, now);
 		user('idle', { created: 90 * day, seen: 40 * day });
 		user('new', { created: day });
+		// Enough members that the index build outweighs the fixed cost (the
+		// production overrun: 285 members, 657 rows read against 634 reserved).
+		for (let index = 0; index < 300; index += 1) user(`old-${String(index).padStart(3, '0')}`, { created: 90 * day, seen: 40 * day, passkey: false });
 		const store = wake();
 		store.accounts.noteActive('new', now);
-		expect(listed(store, now).members).toEqual(['idle', 'new']);
-		expect(store.accounts.markDormant(now)).toEqual({ slept: 1, woke: 0, more: false });
-		expect(listed(store, now)).toEqual({ members: ['new'], count: 2 });
+		expect(listed(store, now, 400).members).toHaveLength(302);
+		expect(store.accounts.markDormant(now)).toEqual({ slept: 301, woke: 0, more: false });
+		expect(listed(store, now)).toEqual({ members: ['new'], count: 302 });
 		expect(count(sql, "SELECT COUNT(*) AS count FROM sqlite_master WHERE name = 'memberships_awake_idx'")).toBe(1);
 	});
 });
@@ -459,3 +466,101 @@ it('keeps every removal by position for a resume, newest first, leaving out ids 
 	});
 });
 
+
+it('wakes a dormant account at its sign-in after a change that noted its activity, a role granted', async () => {
+	await withStore('dormant-role', { dormantAccountMs: 30 * day }, (store, sql, clock) => {
+		const now = clock.now;
+		const user = seed(sql, now);
+		user('returning', { created: 200 * day, seen: 150 * day });
+		expect(store.accounts.markDormant(now)).toMatchObject({ slept: 1 });
+		// Marked dormant still, its last activity this hour (a role since taken back, a profile edit).
+		sql.exec("UPDATE identities SET updated_ms = ? WHERE user_id = 'returning'", now - 3_600_000);
+		expect(listed(store, now).members).toEqual([]);
+		store.accounts.noteActive('returning', now);
+		expect(listed(store, now).members).toEqual(['returning']);
+	});
+});
+
+it('marks accounts in many rooms in shorter windows, within its reservations', async () => {
+	await withStore('dormant-many-rooms', { dormantAccountMs: 30 * day }, (store, sql, clock) => {
+		const now = clock.now;
+		const user = seed(sql, now);
+		// 1,000 inactive accounts in 40 rooms each: 40,000 memberships, past the 16,000 a window counts.
+		for (let index = 0; index < 1000; index += 1) user(`heavy-${String(index).padStart(4, '0')}`, { created: 90 * day, seen: 40 * day, passkey: false });
+		for (let room = 1; room < 40; room += 1) sql.exec("INSERT INTO memberships (room_id, user_id) SELECT ?, user_id FROM identities WHERE user_id LIKE 'heavy-%'", `room-${room}`);
+		let slept = 0;
+		let runs = 0;
+		for (let more = true; more; runs += 1) {
+			const result = store.accounts.markDormant(now);
+			slept += result.slept;
+			more = result.more;
+		}
+		expect(slept).toBe(1000);
+		expect(runs).toBeGreaterThan(1);
+		expect(count(sql, 'SELECT COUNT(*) AS count FROM memberships WHERE dormant = 0')).toBe(0);
+	});
+});
+
+it('prunes heavy accounts in shorter batches, within its reservations', async () => {
+	await withStore('dormant-prune-heavy', { dormantAccountMs: 30 * day, deleteDormantMs: 30 * day }, (store, sql, clock) => {
+		const now = clock.now;
+		const user = seed(sql, now);
+		// 100 long-dormant accounts in 60 rooms each: 6,000 memberships, past the 5,000 a table counts.
+		for (let index = 0; index < 100; index += 1) user(`heavy-${String(index).padStart(3, '0')}`, { created: 90 * day, seen: 60 * day });
+		for (let room = 1; room < 60; room += 1) sql.exec("INSERT INTO memberships (room_id, user_id) SELECT ?, user_id FROM identities WHERE user_id LIKE 'heavy-%'", `room-${room}`);
+		sql.exec("UPDATE identities SET dormant_ms = ? WHERE user_id LIKE 'heavy-%'", now - 40 * day);
+		const first = store.accounts.pruneDormant(now);
+		expect(first.pruned).toHaveLength(50);
+		expect(first.more).toBe(true);
+		expect(store.accounts.pruneDormant(now).pruned).toHaveLength(50);
+		expect(count(sql, "SELECT COUNT(*) AS count FROM identities WHERE user_id LIKE 'heavy-%'")).toBe(0);
+	});
+});
+
+// The Free plan's maintenance budget: 500,000 reads and 20,000 writes a day.
+const freeMaintenance = { maintenanceReadsPerDay: 500_000, maintenanceWritesPerDay: 20_000 };
+
+it('marks a backlog too big for a day\'s maintenance writes over days, in runs that fit', async () => {
+	await withStore('dormant-free-mark', { dormantAccountMs: 30 * day, ...freeMaintenance }, (store, sql, clock) => {
+		const now = clock.now;
+		const user = seed(sql, now);
+		// 2,000 inactive accounts in 10 rooms each: about 22,000 rows to write, past a day's 20,000.
+		for (let index = 0; index < 2000; index += 1) user(`idle-${String(index).padStart(4, '0')}`, { created: 90 * day, seen: 40 * day, passkey: false });
+		for (let room = 1; room < 10; room += 1) sql.exec("INSERT INTO memberships (room_id, user_id) SELECT ?, user_id FROM identities WHERE user_id LIKE 'idle-%'", `room-${room}`);
+		let slept = 0;
+		const markDay = (at: number) => {
+			for (let runs = 0; runs < 100; runs += 1) {
+				let result;
+				try { result = store.accounts.markDormant(at); } catch { return; }
+				slept += result.slept;
+				if (!result.more) return;
+			}
+		};
+		markDay(now);
+		expect(slept).toBeGreaterThan(0);
+		expect(slept).toBeLessThan(2000);
+		markDay(now + day);
+		markDay(now + 2 * day);
+		expect(slept).toBe(2000);
+	});
+});
+
+it('prunes a batch too heavy for a run of the day\'s maintenance writes in smaller ones', async () => {
+	await withStore('dormant-free-prune', { dormantAccountMs: 30 * day, deleteDormantMs: 30 * day, ...freeMaintenance }, (store, sql, clock) => {
+		const now = clock.now;
+		const user = seed(sql, now);
+		// 100 long-dormant accounts in 45 rooms each: 4,500 memberships, 18,000 writes to delete in one batch.
+		for (let index = 0; index < 100; index += 1) user(`heavy-${String(index).padStart(3, '0')}`, { created: 90 * day, seen: 60 * day });
+		for (let room = 1; room < 45; room += 1) sql.exec("INSERT INTO memberships (room_id, user_id) SELECT ?, user_id FROM identities WHERE user_id LIKE 'heavy-%'", `room-${room}`);
+		sql.exec("UPDATE identities SET dormant_ms = ? WHERE user_id LIKE 'heavy-%'", now - 40 * day);
+		let pruned = 0;
+		for (let dayIndex = 0; dayIndex < 3 && pruned < 100; dayIndex += 1) {
+			for (let runs = 0; runs < 10; runs += 1) {
+				const result = store.accounts.pruneDormant(now + dayIndex * day);
+				pruned += result.pruned.length;
+				if (!result.more) break;
+			}
+		}
+		expect(pruned).toBe(100);
+	});
+});
