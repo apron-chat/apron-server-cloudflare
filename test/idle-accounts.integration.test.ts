@@ -516,3 +516,51 @@ it('prunes heavy accounts in shorter batches, within its reservations', async ()
 		expect(count(sql, "SELECT COUNT(*) AS count FROM identities WHERE user_id LIKE 'heavy-%'")).toBe(0);
 	});
 });
+
+// The Free plan's maintenance budget: 500,000 reads and 20,000 writes a day.
+const freeMaintenance = { maintenanceReadsPerDay: 500_000, maintenanceWritesPerDay: 20_000 };
+
+it('marks a backlog too big for a day\'s maintenance writes over days, in runs that fit', async () => {
+	await withStore('dormant-free-mark', { dormantAccountMs: 30 * day, ...freeMaintenance }, (store, sql, clock) => {
+		const now = clock.now;
+		const user = seed(sql, now);
+		// 2,000 inactive accounts in 10 rooms each: about 22,000 rows to write, past a day's 20,000.
+		for (let index = 0; index < 2000; index += 1) user(`idle-${String(index).padStart(4, '0')}`, { created: 90 * day, seen: 40 * day, passkey: false });
+		for (let room = 1; room < 10; room += 1) sql.exec("INSERT INTO memberships (room_id, user_id) SELECT ?, user_id FROM identities WHERE user_id LIKE 'idle-%'", `room-${room}`);
+		let slept = 0;
+		const markDay = (at: number) => {
+			for (let runs = 0; runs < 100; runs += 1) {
+				let result;
+				try { result = store.accounts.markDormant(at); } catch { return; }
+				slept += result.slept;
+				if (!result.more) return;
+			}
+		};
+		markDay(now);
+		expect(slept).toBeGreaterThan(0);
+		expect(slept).toBeLessThan(2000);
+		markDay(now + day);
+		markDay(now + 2 * day);
+		expect(slept).toBe(2000);
+	});
+});
+
+it('prunes a batch too heavy for a run of the day\'s maintenance writes in smaller ones', async () => {
+	await withStore('dormant-free-prune', { dormantAccountMs: 30 * day, deleteDormantMs: 30 * day, ...freeMaintenance }, (store, sql, clock) => {
+		const now = clock.now;
+		const user = seed(sql, now);
+		// 100 long-dormant accounts in 45 rooms each: 4,500 memberships, 18,000 writes to delete in one batch.
+		for (let index = 0; index < 100; index += 1) user(`heavy-${String(index).padStart(3, '0')}`, { created: 90 * day, seen: 60 * day });
+		for (let room = 1; room < 45; room += 1) sql.exec("INSERT INTO memberships (room_id, user_id) SELECT ?, user_id FROM identities WHERE user_id LIKE 'heavy-%'", `room-${room}`);
+		sql.exec("UPDATE identities SET dormant_ms = ? WHERE user_id LIKE 'heavy-%'", now - 40 * day);
+		let pruned = 0;
+		for (let dayIndex = 0; dayIndex < 3 && pruned < 100; dayIndex += 1) {
+			for (let runs = 0; runs < 10; runs += 1) {
+				const result = store.accounts.pruneDormant(now + dayIndex * day);
+				pruned += result.pruned.length;
+				if (!result.more) break;
+			}
+		}
+		expect(pruned).toBe(100);
+	});
+});
