@@ -193,7 +193,8 @@ export const FREE_PLAN: Plan = Object.freeze({
 		delaySeconds: 30,
 		subscriptionsPerUser: 5,
 		// Clients register on every connection, refreshing at most daily; a
-		// browser unused for a week is not pushed to.
+		// browser unused for a week is not pushed to. DORMANT_ACCOUNT_DAYS
+		// replaces it when set (pushExpiryDays in config.ts).
 		pushExpiryDays: 7,
 		registersPerUserMinute: 10,
 		ttlSeconds: 24 * 60 * 60,

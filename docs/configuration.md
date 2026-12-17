@@ -646,7 +646,7 @@ The configuration check fails unless:
   per-type throttle bound;
 - `delaySeconds` and `unreadCoalesceSeconds` are each at most 60, since
   their waits keep the object awake;
-- `pushExpiryDays` is 2 to 90, and `ttlSeconds` at most four weeks.
+- the plan's `pushExpiryDays` is 2 to 90 (`DORMANT_ACCOUNT_DAYS`, which replaces it when set, is bounded by its own check), and `ttlSeconds` at most four weeks.
 
 **Allowed push services.** `PUSH_HOSTS` lists the hosts a registration's
 endpoint may name, comma-separated: an exact host such as
@@ -1441,7 +1441,7 @@ is *dormant*: `room_list` and `room_update` `joined` leave it out of rooms'
 `members` and `users`, as a truncated listing leaves members out
 (PROTOCOL.md §4.2.1), with `member_count` saying how many joined. Nothing of
 it changes: it keeps its passkeys, sessions, tokens, memberships, read
-cursors, status, push registrations and `user_id`, and its next sign-in
+cursors, status and `user_id`, and its next sign-in
 wakes it at once. A listing that names a `user_id` (`room_list` `user_id`)
 still finds it. Push registrations last as long as an account takes to go
 dormant (`DORMANT_ACCOUNT_DAYS` replaces the plan's `pushExpiryDays`, at

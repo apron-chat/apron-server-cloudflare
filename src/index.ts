@@ -13109,7 +13109,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const days = Math.round(botIdleMs(this.config.dormantAccountDays) / 86_400_000);
 		for (const peer of this.connectionsOf(userId)) {
 			const state = connectionAttachment(peer);
-			if (state) this.closePolicy(peer, state, 1008, `Signed out after ${days} days without signing in or posting`);
+			if (state) this.closePolicy(peer, state, 1008, `Signed out after ${days} ${days === 1 ? "day" : "days"} without signing in or posting`);
 		}
 		for (const roomId of this.store.accounts.get(userId)?.rooms ?? []) await this.removeMember({ ipKey: BOT_SWEEP_KEY }, roomId, userId);
 		// A token a move still owes this bot is revoked with its own.
