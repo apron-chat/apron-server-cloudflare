@@ -740,12 +740,14 @@ const MAX_JOIN_USES = 50;
 const LIST_DORMANT_MAX = 500;
 const LIST_DORMANT_NOTICE_BYTES = 16 * 1024;
 /**
- * Text shown on one line of a markdown notice as written: control and line
- * separator characters become spaces, and markdown's punctuation is escaped,
- * so a user's name can't start a line or a link, or change the emphasis.
+ * Text shown on one line of a markdown notice as written: control, line
+ * separator and bidirectional override characters become spaces, and
+ * markdown's punctuation (`&` included, so no entity decodes to a newline)
+ * is escaped, so a user's name can't start a line, a markdown link or
+ * emphasis. A client that links bare URLs still may.
  */
 function plainMarkdown(text: string): string {
-	return text.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/[\\`*_[\]<>#~|]/g, (char) => `\\${char}`);
+	return text.replace(/[\u0000-\u001f\u007f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/[\\`*_[\]<>#~|&]/g, (char) => `\\${char}`);
 }
 
 /** Keys one key-value storage `get` takes at most. */
@@ -13488,7 +13490,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * each has been dormant, when last seen (what dormancy reads), and how
 	 * each signs in: passkeys and external accounts, an `/invite-token`
 	 * token (an expired one-time reset token is not one), and `/invite-device`
-	 * tokens (two key-value reads each). Names are flattened to one line and
+	 * tokens (two key-value reads each, and with idleAccountSeconds set one
+	 * each device token, to leave out those unused too long to sign in). Names are flattened to one line and
 	 * their markdown escaped, so no name adds or disguises a line. Read-only;
 	 * reads every membership of the room, so admins only.
 	 */
@@ -13514,6 +13517,22 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const found = await this.store.meter.foreground({ reads: batch.length }, () => this.ctx.storage.get(batch));
 			for (const [key, value] of found) tokens.set(key, value);
 		}
+		// With idleAccountSeconds set, a device token unused that long no longer
+		// signs in (handleDeviceToken): read each one's last use to leave it out.
+		const idleDevices = new Set<string>();
+		const idleMs = this.config.limits.idleAccountSeconds * 1_000;
+		if (idleMs > 0) {
+			const deviceKeys = members.flatMap((member) => storedDevices(tokens.get(DEVICES_KEY_PREFIX + member.user_id) as StoredDevices | undefined).map((device) => device.tokenKey));
+			for (let start = 0; start < deviceKeys.length; start += KV_GET_BATCH) {
+				const batch = deviceKeys.slice(start, start + KV_GET_BATCH);
+				const found = await this.store.meter.foreground({ reads: batch.length }, () => this.ctx.storage.get<StoredDeviceToken>(batch));
+				for (const key of batch) {
+					const token = found.get(key);
+					const last = token?.usedMs ?? token?.createdMs;
+					if (!token || (last !== undefined && now - last > idleMs)) idleDevices.add(key);
+				}
+			}
+		}
 		const days = (ms: number) => {
 			const count = Math.max(0, Math.floor((now - ms) / 86_400_000));
 			return `${count} day${count === 1 ? "" : "s"}`;
@@ -13526,21 +13545,26 @@ export class ApronDemoServer extends DurableObject<Env> {
 					return kind ? `external (${kind})` : "external";
 				}),
 				...(inviteSignsIn(tokens.get(INVITE_KEY_PREFIX + member.user_id) as StoredInvitePointer | undefined, now) ? ["token"] : []),
-				...storedDevices(tokens.get(DEVICES_KEY_PREFIX + member.user_id) as StoredDevices | undefined).map(() => "device"),
+				...storedDevices(tokens.get(DEVICES_KEY_PREFIX + member.user_id) as StoredDevices | undefined).filter((device) => !idleDevices.has(device.tokenKey)).map(() => "device"),
 			];
-			return `- ${plainMarkdown(member.name || member.user_id)} (@${member.user_id}): dormant ${days(member.dormant_ms)}, seen ${days(member.active_ms)} ago, auth: ${auth.length ? auth.join(", ") : "none"}`;
+			return `- ${plainMarkdown(member.name || member.user_id)} (\`@${member.user_id}\`): dormant ${days(member.dormant_ms)}, seen ${days(member.active_ms)} ago, auth: ${auth.length ? auth.join(", ") : "none"}`;
 		});
 		const header = `**${total} dormant member${total === 1 ? "" : "s"} in this room**, longest dormant first:`;
-		const more = total > members.length ? [`…and ${total - members.length} more not listed.`] : [];
-		let notice = "";
+		// A paragraph of its own, not a continuation of the last member's line.
+		const more = total > members.length ? ["", `…and ${total - members.length} more not listed.`] : [];
+		let notice: string[] = [];
+		let bytes = 0;
 		for (const line of [header, ...lines, ...more]) {
-			if (notice && utf8Bytes(notice) + 1 + utf8Bytes(line) > LIST_DORMANT_NOTICE_BYTES) {
-				this.sendNotice(socket, roomId, notice);
-				notice = "";
+			const size = utf8Bytes(line);
+			if (notice.length && bytes + 1 + size > LIST_DORMANT_NOTICE_BYTES) {
+				this.sendNotice(socket, roomId, notice.join("\n"));
+				notice = [];
+				bytes = 0;
 			}
-			notice = notice ? `${notice}\n${line}` : line;
+			bytes += (notice.length ? 1 : 0) + size;
+			notice.push(line);
 		}
-		this.sendNotice(socket, roomId, notice);
+		this.sendNotice(socket, roomId, notice.join("\n"));
 		this.reply(socket, request, {});
 	}
 

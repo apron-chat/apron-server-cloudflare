@@ -177,8 +177,9 @@ function invitePointer(stored: StoredInvitePointer | undefined): StoredInvitePoi
 
 /** Whether a user's invite pointer, as stored, names a token that still signs in: well formed, and not a one-time token that has expired. */
 export function inviteSignsIn(stored: StoredInvitePointer | undefined, now: number): boolean {
+	// As its sign-in judges it: any `expiresMs` makes it a one-time token, live only before then.
 	const pointer = invitePointer(stored);
-	return pointer !== undefined && !expired(pointer, now);
+	return pointer !== undefined && (pointer.expiresMs === undefined || pointer.expiresMs > now);
 }
 
 /** A bot's pointer to its token, if well formed. */

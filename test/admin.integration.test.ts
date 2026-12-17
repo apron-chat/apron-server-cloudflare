@@ -373,7 +373,7 @@ it('/list-dormant lists the room\'s dormant members for admins: how long, when l
 			// Long also signs in with Bluesky, an invite token and two device tokens.
 			sql.exec("INSERT INTO credentials (credential_id, user_id, public_key_json, sign_count, transports_json, created_ms, updated_ms) VALUES (?, ?, '{}', 0, '[]', ?, ?)", `ext:did:plc:${longId}`, longId, now, now);
 			// Short's name tries to add a line and a link; its reset token has expired, so it signs in with none.
-			sql.exec("UPDATE identities SET name = ? WHERE user_id = ?", 'Evil\n- [x](https://e.example) *b*', shortId);
+			sql.exec("UPDATE identities SET name = ? WHERE user_id = ?", 'Evil\n- [x](https://e.example) *b*&NewLine;', shortId);
 			await state.storage.put({
 				[`invite:${shortId}`]: { v: 1, tokenKey: 'invite-token:y', expiresMs: now - 1 },
 				[`invite:${longId}`]: { v: 1, tokenKey: 'invite-token:x' },
@@ -388,9 +388,29 @@ it('/list-dormant lists the room\'s dormant members for admins: how long, when l
 		expect(listed.frame.result).toEqual({});
 		expect(listed.notice!.params.body.text).toBe([
 			'**2 dormant members in this room**, longest dormant first:',
-			`- Name of ${longId.replace('_', '\\_')} (@${longId}): dormant 37 days, seen 43 days ago, auth: passkey, external (bluesky), token, device, device`,
-			`- Evil - \\[x\\](https://e.example) \\*b\\* (@${shortId}): dormant 3 days, seen 63 days ago, auth: passkey`,
+			`- Name of ${longId.replace('_', '\\_')} (\`@${longId}\`): dormant 37 days, seen 43 days ago, auth: passkey, external (bluesky), token, device, device`,
+			`- Evil - \\[x\\](https://e.example) \\*b\\*\\&NewLine; (\`@${shortId}\`): dormant 3 days, seen 63 days ago, auth: passkey`,
 		].join('\n'));
+		// With idleAccountSeconds set, a device token unused that long no longer signs in, so it is left out.
+		const savedIdle = await runInDurableObject(stub(), async (instance, state) => {
+			const server = instance as unknown as { config: { limits: Record<string, number> } };
+			const idle = server.config.limits.idleAccountSeconds;
+			server.config = { ...server.config, limits: { ...server.config.limits, idleAccountSeconds: 30 * 86_400 } };
+			await state.storage.put({
+				'device-token:a': { v: 1, userId: longId, device: 'laptop', createdMs: Date.now() - 90 * DAY, usedMs: Date.now() - DAY },
+				'device-token:b': { v: 1, userId: longId, device: 'phone', createdMs: Date.now() - 90 * DAY, usedMs: Date.now() - 40 * DAY },
+			});
+			return idle;
+		});
+		try {
+			expect((await command(admin, 'list-idle', '/list-dormant', roomId)).notice!.params.body.text).toContain('auth: passkey, external (bluesky), token, device\n');
+		} finally {
+			await runInDurableObject(stub(), async (instance, state) => {
+				const server = instance as unknown as { config: { limits: Record<string, number> } };
+				server.config = { ...server.config, limits: { ...server.config.limits, idleAccountSeconds: savedIdle } };
+				await state.storage.delete(['device-token:a', 'device-token:b']);
+			});
+		}
 		// It takes no words.
 		expect((await command(admin, 'list-words', '/list-dormant 2', roomId)).frame.error.message).toBe('Usage: /list-dormant');
 
