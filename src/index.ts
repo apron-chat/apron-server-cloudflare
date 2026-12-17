@@ -138,6 +138,7 @@ import {
 	WAKE_SCOPES,
 	externalCredentialId,
 	externalSubject,
+	isExternalCredentialId,
 	type EthereumSigner,
 	type ExternalKind,
 } from "./domain";
@@ -735,6 +736,11 @@ const JOIN_TOKEN_KEY_PREFIX = "join-token:";
 const JOIN_INVITE_KEY = "join-invite";
 /** Sign-ups one `/invite-code` may allow, and how long it lasts. */
 const MAX_JOIN_USES = 50;
+/** Dormant members `/list-dormant` lists at most, and the lines of each of its notices: about 16 KB a notice. */
+const LIST_DORMANT_MAX = 500;
+const LIST_DORMANT_PER_NOTICE = 100;
+/** Keys one key-value storage `get` takes at most. */
+const KV_GET_BATCH = 128;
 /** The name of a user who signs up with an invite and asks for none: not "Guest", which names guests. */
 const JOIN_DEFAULT_NAME = MEMBER_NAME;
 const JOIN_INVITE_TTL_MS = 7 * 86_400_000;
@@ -11127,6 +11133,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			audit: (userId) => ({ target: userId }),
 			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.kick(cap, socket, attachment, request, roomId, userId),
 		}),
+		adminCommand({
+			name: "list-dormant", usageErrors: "reply",
+			forms: [{ description: `List this room's dormant members (inactive for DORMANT_ACCOUNT_DAYS), longest dormant first, at most ${LIST_DORMANT_MAX}: how long, when last seen, and how each signs in`, uses: ["room_id"], requires: ["room_id"] }],
+			parse: ({ words, usage }) => arity(words, 0, usage),
+			audit: () => ({}),
+			run: ({ cap, runtime, socket, request, roomId }) => runtime.listDormant(cap, socket, request, roomId),
+		}),
 		ownerCommand({
 			name: "logins", usageErrors: "reply",
 			forms: [
@@ -13458,6 +13471,61 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.reply(socket, request, {});
 		const state = connectionAttachment(socket);
 		if (state?.credential === removed) this.closePolicy(socket, state, 1008, "Device token revoked");
+	}
+
+	/**
+	 * `/list-dormant`: the room's dormant members (Store.dormantMembers), one
+	 * a line, in `~private` notices of LIST_DORMANT_PER_NOTICE lines: how long
+	 * each has been dormant, when last seen (what dormancy reads), and how
+	 * each signs in: passkeys and external accounts, an `/invite-token`
+	 * token, and `/invite-device` tokens (two key-value reads each). Read-only;
+	 * reads every membership of the room, so admins only.
+	 */
+	private async listDormant(cap: AdminCapability, socket: WebSocketConnection, request: RequestFrame, roomId: string): Promise<void> {
+		assertAdmin(cap);
+		if (this.config.dormantAccountDays <= 0) {
+			this.sendNotice(socket, roomId, "Dormancy is off on this server: set DORMANT_ACCOUNT_DAYS to turn it on.");
+			this.reply(socket, request, {});
+			return;
+		}
+		const now = nowMs();
+		const { members, total } = this.store.rooms.dormantMembers(roomId, LIST_DORMANT_MAX, now);
+		if (!members.length) {
+			this.sendNotice(socket, roomId, "No one in this room is dormant.");
+			this.reply(socket, request, {});
+			return;
+		}
+		// Token sign-ins live in key-value storage: each member's invite pointer and device list.
+		const tokens = new Map<string, unknown>();
+		const keys = members.flatMap((member) => [INVITE_KEY_PREFIX + member.user_id, DEVICES_KEY_PREFIX + member.user_id]);
+		for (let start = 0; start < keys.length; start += KV_GET_BATCH) {
+			const batch = keys.slice(start, start + KV_GET_BATCH);
+			const found = await this.store.meter.foreground({ reads: batch.length }, () => this.ctx.storage.get(batch));
+			for (const [key, value] of found) tokens.set(key, value);
+		}
+		const days = (ms: number) => {
+			const count = Math.max(0, Math.floor((now - ms) / 86_400_000));
+			return `${count} day${count === 1 ? "" : "s"}`;
+		};
+		const lines = members.map((member) => {
+			const auth = [
+				...member.credential_ids.map((id) => {
+					if (!isExternalCredentialId(id)) return "passkey";
+					const kind = externalSubject(id)?.kind;
+					return kind ? `external (${kind})` : "external";
+				}),
+				...(tokens.has(INVITE_KEY_PREFIX + member.user_id) ? ["token"] : []),
+				...storedDevices(tokens.get(DEVICES_KEY_PREFIX + member.user_id) as StoredDevices | undefined).map(() => "device"),
+			];
+			return `- ${member.name || member.user_id} (@${member.user_id}): dormant ${days(member.dormant_ms)}, seen ${days(member.active_ms)} ago, auth: ${auth.length ? auth.join(", ") : "none"}`;
+		});
+		const header = `**${total} dormant member${total === 1 ? "" : "s"} in this room**, longest dormant first:`;
+		const more = total > members.length ? [`…and ${total - members.length} more not listed.`] : [];
+		const all = [header, ...lines, ...more];
+		for (let start = 0; start < all.length; start += LIST_DORMANT_PER_NOTICE) {
+			this.sendNotice(socket, roomId, all.slice(start, start + LIST_DORMANT_PER_NOTICE).join("\n"));
+		}
+		this.reply(socket, request, {});
 	}
 
 	/**

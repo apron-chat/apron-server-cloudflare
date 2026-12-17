@@ -105,6 +105,7 @@ const LINES: Record<string, { run?: (users: Users) => string; target?: (users: U
 	'invite-reset': { run: (u) => `/invite-reset ${u.resetting}`, target: (u) => u.resetting, usage: '/invite-reset' },
 	'invite-token': { run: (u) => `/invite-token ${u.invited}`, target: (u) => u.invited, usage: '/invite-token' },
 	'kick': { run: (u) => `/kick ${u.kicked}`, target: (u) => u.kicked, usage: '/kick' },
+	'list-dormant': { run: () => '/list-dormant', target: () => undefined, usage: '/list-dormant x' },
 	'logins': { usage: '/logins remove' },
 	'merge-accounts': { run: (u) => `/merge-accounts @${u.merged} @${u.mergedInto}`, target: (u) => `${u.merged} -> ${u.mergedInto}`, usage: '/merge-accounts x' },
 	'passkeys': { usage: '/passkeys remove' },
@@ -392,7 +393,7 @@ describe('the source', () => {
 		}
 		// The privileged methods all take one.
 		const index = files.find(([path]) => path === 'src/index.ts')![1];
-		for (const method of ['grantAdmin', 'role', 'changeRole', 'kick', 'toggle', 'invite', 'serverCommand', 'sendStatus', 'historyCommand', 'historyJob']) {
+		for (const method of ['grantAdmin', 'role', 'changeRole', 'kick', 'listDormant', 'toggle', 'invite', 'serverCommand', 'sendStatus', 'historyCommand', 'historyJob']) {
 			expect(index, method).toMatch(new RegExp(`^\\t(?:private )?(?:async )?${method}\\(cap: AdminCapability, `, 'm'));
 		}
 		const accounts = files.find(([path]) => path === 'src/admin/accounts.ts')![1];

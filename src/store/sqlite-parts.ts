@@ -87,6 +87,7 @@ export function sqliteRooms(sqlite: SqliteStore): Rooms {
     chargeGuestMembership: (input) => sqlite.chargeGuestMembership(input),
     removeEmptyThread: (roomId, now) => sqlite.removeEmptyThread(roomId, now),
     memberCount: (roomId, now) => sqlite.roomMemberCount(roomId, now),
+    dormantMembers: (roomId, limit, now) => sqlite.dormantMembers(roomId, limit, now),
   };
 }
 

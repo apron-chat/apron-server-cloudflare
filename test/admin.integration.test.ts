@@ -340,6 +340,65 @@ it('/kick removes a registered user or a guest from the room of the command', as
 	} finally { admin.close(); bob.close(); guest.close(); }
 });
 
+it('/list-dormant lists the room\'s dormant members for admins: how long, when last seen, and how each signs in', async () => {
+	const DAY = 86_400_000;
+	const admin = await signedInAdmin();
+	const bobId = unique('bob');
+	const bob = await signedIn(bobId);
+	const longId = unique('long');
+	const shortId = unique('short');
+	const awakeId = unique('awake');
+	for (const id of [longId, shortId, awakeId]) await registered(id);
+	const setDormancy = (days: number) => runInDurableObject(stub(), (instance) => {
+		const server = instance as unknown as { config: { dormantAccountDays: number } };
+		const saved = server.config.dormantAccountDays;
+		server.config = { ...server.config, dormantAccountDays: days };
+		const store = sqliteIn(instance) as unknown as { config: { dormantAccountMs: number } };
+		store.config.dormantAccountMs = days * DAY;
+		return saved;
+	});
+	const saved = await setDormancy(60);
+	try {
+		const roomId = (await request(admin, unique('thread'), 'room_set', { parent_room_id: 'general', title: 'Sleepers' })).result.room_id;
+		for (const id of [longId, shortId, awakeId, bobId]) expect((await request(admin, unique('add'), 'room_join', { room_id: roomId, user_id: id })).result).toEqual({});
+		await runInDurableObject(stub(), async (instance, state) => {
+			const now = Date.now();
+			const sql = state.storage.sql;
+			const sleep = (id: string, dormantDays: number, seenDays: number) => {
+				sql.exec('UPDATE identities SET dormant_ms = ?, created_ms = ?, updated_ms = ?, seen_ms = 0 WHERE user_id = ?', now - dormantDays * DAY, now - 90 * DAY, now - seenDays * DAY, id);
+				sql.exec('UPDATE memberships SET dormant = 1 WHERE user_id = ?', id);
+			};
+			sleep(longId, 37, 43);
+			sleep(shortId, 3, 63);
+			// Long also signs in with Bluesky, an invite token and two device tokens.
+			sql.exec("INSERT INTO credentials (credential_id, user_id, public_key_json, sign_count, transports_json, created_ms, updated_ms) VALUES (?, ?, '{}', 0, '[]', ?, ?)", `ext:did:plc:${longId}`, longId, now, now);
+			await state.storage.put({
+				[`invite:${longId}`]: { v: 1, tokenKey: 'invite-token:x' },
+				[`devices:${longId}`]: { v: 1, devices: [{ name: 'laptop', tokenKey: 'device-token:a' }, { name: 'phone', tokenKey: 'device-token:b' }] },
+			});
+			void instance;
+		});
+
+		// Admins only.
+		expect((await command(bob, 'list-bob', '/list-dormant', roomId)).frame.error.code).toBe(-32001);
+		const listed = await command(admin, 'list', '/list-dormant', roomId);
+		expect(listed.frame.result).toEqual({});
+		expect(listed.notice!.params.body.text).toBe([
+			'**2 dormant members in this room**, longest dormant first:',
+			`- Name of ${longId} (@${longId}): dormant 37 days, seen 43 days ago, auth: passkey, external (bluesky), token, device, device`,
+			`- Name of ${shortId} (@${shortId}): dormant 3 days, seen 63 days ago, auth: passkey`,
+		].join('\n'));
+		// It takes no words.
+		expect((await command(admin, 'list-words', '/list-dormant 2', roomId)).frame.error.message).toBe('Usage: /list-dormant');
+
+		await setDormancy(0);
+		expect((await command(admin, 'list-off', '/list-dormant', roomId)).notice!.params.body.text).toBe('Dormancy is off on this server: set DORMANT_ACCOUNT_DAYS to turn it on.');
+	} finally {
+		await setDormancy(saved);
+		admin.close(); bob.close();
+	}
+});
+
 it('/status leads with the server state, then the Cloudflare usage and the demo budgets', async () => {
 	const admin = await signedInAdmin();
 	try {
