@@ -1899,31 +1899,48 @@ it('an admin creates a top-level room that others find with room_list and join, 
 	} finally { admin.close(); guest.close(); }
 });
 
-it('forgets a device token unused as long as an account may idle', async () => {
+it('keeps a device token however long it goes unused, as a passkey, and forgets one past idleAccountSeconds when that is set', async () => {
+	expect(DEFAULT_LIMITS.idleAccountSeconds).toBe(0);
 	const userId = unique('forgetful');
 	const owner = await signedIn(userId);
+	type Limited = { config: { limits: { idleAccountSeconds: number } } };
+	const setIdle = (seconds: number) => runInDurableObject(stub(), (instance) => {
+		const server = instance as unknown as Limited;
+		server.config = { ...server.config, limits: { ...server.config.limits, idleAccountSeconds: seconds } };
+	});
 	try {
 		const minted = await command(owner, 'device-old', '/invite-device add old');
 		const token = minted.notice!.params.body.text.match(/apron_device_[A-Za-z0-9_-]{43}/)![0] as string;
 		const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))), (byte) => byte.toString(16).padStart(2, '0')).join('');
 		const key = `device-token:${digest}`;
-		await runInDurableObject(stub(), async (_instance, state) => {
+		const unused = (days: number) => runInDurableObject(stub(), async (_instance, state) => {
 			const stored = await state.storage.get<Record<string, unknown>>(key);
 			expect(stored).toBeTruthy();
-			const long = DEFAULT_LIMITS.idleAccountSeconds * 1_000 + 60_000;
+			const long = days * 86_400_000;
 			await state.storage.put(key, { ...stored, createdMs: Date.now() - long, usedMs: Date.now() - long });
 		});
-		const peer = await connect(null);
-		try {
-			await peer.next();
-			const refused = await request(peer, 'auth', 'auth', { scheme: 'token', token });
-			expect(refused.error.message).toBe('This device token expired after going unused; get a new one with /invite-device add on a signed-in device');
-		} finally { peer.close(); }
+		const signIn = async () => {
+			const peer = await connect(null);
+			try {
+				await peer.next();
+				return await request(peer, 'auth', 'auth', { scheme: 'token', token });
+			} finally { peer.close(); }
+		};
+		// Unused for a year: it still signs in.
+		await unused(365);
+		expect((await signIn()).result.you.user_id).toBe(userId);
+		// With idleAccountSeconds set, one unused past it is refused and forgotten.
+		await setIdle(30 * 86_400);
+		await unused(31);
+		expect((await signIn()).error.message).toBe('This device token expired after going unused; get a new one with /invite-device add on a signed-in device');
 		await runInDurableObject(stub(), async (_instance, state) => {
 			expect(await state.storage.get(key)).toBeUndefined();
 			expect(await state.storage.get(`devices:${userId}`)).toBeUndefined();
 		});
-	} finally { owner.close(); }
+	} finally {
+		await setIdle(DEFAULT_LIMITS.idleAccountSeconds);
+		owner.close();
+	}
 });
 
 // Last in the file: the top-level room it creates is permanent, and would show in

@@ -1255,7 +1255,7 @@ defaults:
   `historyMaxAgeSeconds`, when set, is at least `cleanupIntervalSeconds`;
   `historyHotRecords` largest snapshots, twice over, fit under
   `databaseResumeLowWaterBytes`. `sessionTtlSeconds` is at most 30 days;
-  `idleAccountSeconds` is at least a day.
+  `idleAccountSeconds` is 0 (never, the default) or at least a day.
 - `roomMetadataBytes` plus 1 KiB of envelope must fit `maxFrameBytes`;
   `roomMetadataMinBytes` is at most `roomMetadataBytes`; and
   `roomMetadataTotalBytes` is at least `roomMetadataBytes` less
@@ -1493,8 +1493,10 @@ handles resumes only for an account from before then). Without deletes,
 `registeredAccounts` fills for good: past it, registration is refused.
 `/status` counts the accounts removed (with those the idle prune of earlier
 versions removed). Once a day the same upkeep clears mutes that ran out.
-A device token unused for `idleAccountSeconds` stops working and is
-forgotten. Expired attached files and avatars are deleted from R2 by the
+Device tokens never expire for going unused, as passkeys don't, unless
+`idleAccountSeconds` is set: one unused that long then stops working and is
+forgotten. A bot whose only role is `bot` that neither signs in nor posts for
+`DORMANT_ACCOUNT_DAYS` (a week with dormancy off) is signed out. Expired attached files and avatars are deleted from R2 by the
 server when cleanup forgets them, not only by the bucket's lifecycle rules,
 so a dormant account's avatar goes after `avatarRetentionSeconds`.
 
@@ -1632,7 +1634,7 @@ The numeric rows are grouped by their unit and enforcement scope:
   retention](#history-retention)), `roomCreationWindowSeconds` ([Rooms and
   the caps](#rooms-and-the-caps)), `cleanupIntervalSeconds`, `challengeTtlSeconds`,
   `sessionTtlSeconds` (a passkey session token's lifetime, renewed on each
-  resume), `idleAccountSeconds` (device tokens, account upkeep, above), `authTimeoutSeconds`, `dedupTtlSeconds`, and
+  resume), `idleAccountSeconds` (unused device tokens, 0 for never, account upkeep, above), `authTimeoutSeconds`, `dedupTtlSeconds`, and
   `statusCoalesceSeconds`, `offlineGraceSeconds`, `presenceAlarmSeconds` and
   `guestPresenceAlarmSeconds` (each at most 60, the last a multiple of the one
   before; see [User status](#user-status-presence)).
@@ -1697,7 +1699,7 @@ The numeric rows are grouped by their unit and enforcement scope:
 | `cleanupIntervalSeconds` | 86400 | 3600 |
 | `challengeTtlSeconds` | 120 |  |
 | `sessionTtlSeconds` | 2592000 |  |
-| `idleAccountSeconds` | 2592000 |  |
+| `idleAccountSeconds` | 0 |  |
 | `maxFrameBytes` | 32768 | 16384 |
 | `maxTextBytes` | 16384 | 4096 |
 | `maxSnapshotBytes` | 24576 | 8192 |

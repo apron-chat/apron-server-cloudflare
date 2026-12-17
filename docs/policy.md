@@ -569,7 +569,7 @@ owner, and only the owner may replace its token. A purge of the owner revokes
 those bots' tokens and leaves them with no owner, until an admin or mod takes
 one over with `/invite-bot <bot_user_id>`. A bot posts under the registered quotas, keeps its rooms, renames itself
 with `me` only to a name with "bot" in it (any case), and cannot invite bots. An account whose only role is
-`bot` that neither signs in nor posts for 7 days is signed out: its tokens
+`bot` that neither signs in nor posts for `DORMANT_ACCOUNT_DAYS` (7 days with dormancy off) is signed out: its tokens
 are revoked and it leaves its rooms, while its account and posts stay. An
 admin's `/rename` of the owner renames the bot with them, and
 `/merge-accounts` merges it into the other owner's bot (or renames it, when

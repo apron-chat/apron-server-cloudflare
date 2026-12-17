@@ -283,9 +283,19 @@ const SESSION_SWEEP_INTERVAL_MS = 60 * 60_000;
 /**
  * An account whose only role is `bot` that neither signs in nor posts for
  * this long is signed out for good (expireBot), by a sweep run on the alarm
- * at most daily (Store.idleBots).
+ * at most daily (Store.idleBots), when DORMANT_ACCOUNT_DAYS is off
+ * (botIdleMs). A bot with another role is never signed out.
  */
 const BOT_IDLE_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * How long a bot may go without signing in or posting before it is signed
+ * out (BOT_IDLE_MS): as long as an account takes to go dormant
+ * (`DORMANT_ACCOUNT_DAYS`), or BOT_IDLE_MS with dormancy off.
+ */
+export function botIdleMs(dormantAccountDays: number): number {
+	return dormantAccountDays > 0 ? dormantAccountDays * 86_400_000 : BOT_IDLE_MS;
+}
 const BOT_SWEEP_INTERVAL_MS = 24 * 60 * 60_000;
 /** A bot's activity is written at most this often (noteBotActive). */
 const BOT_ACTIVE_WRITE_MS = 60 * 60_000;
@@ -4053,7 +4063,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			} catch { /* retried on the next alarm */ }
 		}
 		try {
-			for (const userId of this.store.accounts.idleBots({ now, before: now - BOT_IDLE_MS, limit: 4, intervalMs: BOT_SWEEP_INTERVAL_MS, graceMs: BOT_IDLE_MS }) ?? []) {
+			const idleMs = botIdleMs(this.config.dormantAccountDays);
+			for (const userId of this.store.accounts.idleBots({ now, before: now - idleMs, limit: 4, intervalMs: BOT_SWEEP_INTERVAL_MS, graceMs: idleMs }) ?? []) {
 				// A bot its webhook calls, or will once verified, stays signed in however rarely it is called
 				// (recipes/bot.md): it counts as active instead. Not one paused, stopped after its calls failed,
 				// or failing its verification.
@@ -6286,12 +6297,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredDeviceToken>(key));
 			const invalid = { name: "denied", message: "This device token is not valid; get a new one with /invite-device add on a signed-in device" } satisfies ProtocolError;
 			if (!stored || stored.v !== 1 || typeof stored.userId !== "string" || typeof stored.device !== "string") throw invalid;
-			// A token unused for idleAccountSeconds is forgotten: from its last
-			// use, else when it was minted. One from before either was kept
-			// starts counting at its next use.
+			// With idleAccountSeconds set (0, the default, never), a token unused
+			// that long is forgotten: from its last use, else when it was minted.
+			// One from before either was kept starts counting at its next use.
 			const now = nowMs();
 			const last = stored.usedMs ?? stored.createdMs;
-			if (last !== undefined && now - last > this.config.limits.idleAccountSeconds * 1_000) {
+			const idleMs = this.config.limits.idleAccountSeconds * 1_000;
+			if (idleMs > 0 && last !== undefined && now - last > idleMs) {
 				await this.tokens.forgetDevice(stored.userId, key);
 				throw { name: "denied", message: "This device token expired after going unused; get a new one with /invite-device add on a signed-in device" } satisfies ProtocolError;
 			}
@@ -13094,9 +13106,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * signed out last, so a failure part way is finished by the next sweep.
 	 */
 	private async expireBot(userId: string): Promise<void> {
+		const days = Math.round(botIdleMs(this.config.dormantAccountDays) / 86_400_000);
 		for (const peer of this.connectionsOf(userId)) {
 			const state = connectionAttachment(peer);
-			if (state) this.closePolicy(peer, state, 1008, "Signed out after a week without signing in or posting");
+			if (state) this.closePolicy(peer, state, 1008, `Signed out after ${days} days without signing in or posting`);
 		}
 		for (const roomId of this.store.accounts.get(userId)?.rooms ?? []) await this.removeMember({ ipKey: BOT_SWEEP_KEY }, roomId, userId);
 		// A token a move still owes this bot is revoked with its own.

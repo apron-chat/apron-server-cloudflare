@@ -16,7 +16,8 @@ export const FREE_PLAN: Plan = Object.freeze({
 		cleanupIntervalSeconds: 3_600,
 		challengeTtlSeconds: 120,
 		sessionTtlSeconds: 30 * 24 * 60 * 60,
-		idleAccountSeconds: 30 * 24 * 60 * 60,
+		// Device tokens never expire for going unused, as passkeys don't.
+		idleAccountSeconds: 0,
 		maxFrameBytes: 16_384,
 		maxTextBytes: 4_096,
 		maxSnapshotBytes: 8_192,

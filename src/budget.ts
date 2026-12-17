@@ -44,7 +44,7 @@ export interface Limits {
 	challengeTtlSeconds: number;
 	/** Lifetime of a passkey session token, renewed on every successful resume. */
 	sessionTtlSeconds: number;
-	/** A device token unused this long stops working and is forgotten. */
+	/** A device token unused this long stops working and is forgotten; 0, never (as a passkey). */
 	idleAccountSeconds: number;
 	maxFrameBytes: number;
 	maxTextBytes: number;
