@@ -379,6 +379,13 @@ describe('configuration policy boundaries', () => {
 		expect(() => config({ DELETE_AFTER_DORMANT_DAYS: '365' })).toThrow(/needs DORMANT_ACCOUNT_DAYS/);
 	});
 
+	it('never expires unused device tokens unless LIMIT_IDLE_ACCOUNT_SECONDS sets a day or more', () => {
+		expect(config().limits.idleAccountSeconds).toBe(0);
+		expect(config({ LIMIT_IDLE_ACCOUNT_SECONDS: '0' }).limits.idleAccountSeconds).toBe(0);
+		expect(config({ LIMIT_IDLE_ACCOUNT_SECONDS: '86400' }).limits.idleAccountSeconds).toBe(86_400);
+		expect(() => config({ LIMIT_IDLE_ACCOUNT_SECONDS: '3600' })).toThrow(/0 \(never\) or at least a day/);
+	});
+
 	it('takes presence from the plan unless PRESENCE says otherwise, and bounds status delays', () => {
 		expect(config().presence).toBe(DEFAULT_FEATURES.presence);
 		expect(config({ PRESENCE: '' }).presence).toBe(DEFAULT_FEATURES.presence);

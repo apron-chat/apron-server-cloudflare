@@ -258,7 +258,8 @@ user_id> threader`): it may then move anyone's messages into a thread or back
 out, and add anyone to a thread with `room_join` and their `user_id`. The token does not expire. Running `/invite-bot` again replaces it,
 signs out connections that used the old one, and renames the bot after your
 current name. The first invite counts as a registration. A bot that neither
-signs in nor posts for a week is signed out and taken out of its rooms (what
+signs in nor posts for as long as an account takes to go dormant
+(`DORMANT_ACCOUNT_DAYS`, or a week with dormancy off) is signed out and taken out of its rooms (what
 it posted stays); run `/invite-bot` again for a new token.
 
 An admin or mod may run more than one bot: `/invite-bot bot_publicist` makes

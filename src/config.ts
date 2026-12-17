@@ -190,7 +190,7 @@ export interface RuntimeConfig {
 	 * Days without activity after which a registered account is dormant
 	 * (`DORMANT_ACCOUNT_DAYS`): left out of rooms' member listings until it
 	 * signs in again (Store.markDormant, Store.roomMembers). 0, the default,
-	 * turns dormancy off.
+	 * turns dormancy off. Push registrations last as long (pushExpiryDays).
 	 */
 	dormantAccountDays: number;
 	/**
@@ -445,8 +445,8 @@ function envName(name: string): string {
 	return name.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase();
 }
 
-/** Limits where 0 turns the bound off (docs/configuration.md, History retention); every other limit is positive. */
-const OPTIONAL_LIMITS: ReadonlySet<string> = new Set<keyof Limits>(["historyHotRecords", "historyMaxAgeSeconds", "historyD1Records", "historyColdRecords", "roomCreationWindowSeconds"]);
+/** Limits where 0 turns the bound off (docs/configuration.md, History retention; idleAccountSeconds, device tokens); every other limit is positive. */
+const OPTIONAL_LIMITS: ReadonlySet<string> = new Set<keyof Limits>(["historyHotRecords", "historyMaxAgeSeconds", "historyD1Records", "historyColdRecords", "roomCreationWindowSeconds", "idleAccountSeconds"]);
 
 function limitError(name: string): ConfigError {
 	return new ConfigError(`${name} must be a ${OPTIONAL_LIMITS.has(name) ? "non-negative" : "positive"} safe integer`);
@@ -581,7 +581,7 @@ function validateLimits(limits: Limits): void {
 		fail("socket queues exceed the demo memory allocation");
 	}
 
-	if (limits.idleAccountSeconds < 86_400) fail("idleAccountSeconds must be at least a day");
+	if (limits.idleAccountSeconds !== 0 && limits.idleAccountSeconds < 86_400) fail("idleAccountSeconds must be 0 (never) or at least a day");
 	if (limits.registeredAccounts > budget.MAX_REGISTERED_IDENTITIES || limits.limiterRecords > budget.MAX_LIMITER_RECORDS) {
 		fail("identity or limiter records exceed the calibrated bound");
 	}
@@ -1200,6 +1200,19 @@ function loadDays(raw: string | undefined, name: string): number {
 
 /** The most days DORMANT_ACCOUNT_DAYS and DELETE_AFTER_DORMANT_DAYS take. */
 const MAX_ACCOUNT_DAYS = 3_650;
+
+/**
+ * How many days a Web Push registration lasts unless the client registers
+ * it again (on each connection, protocol §4.9.3): as long as an account
+ * takes to go dormant (`DORMANT_ACCOUNT_DAYS`), so an account that gets
+ * mention pushes stays reachable by them until it is left out of member
+ * listings, where it would be hard to mention, and no longer. At least 2,
+ * as registrations renew at most daily. With dormancy off, the plan's
+ * `push.pushExpiryDays`.
+ */
+export function pushExpiryDays(dormantAccountDays: number, policy: Pick<PushPolicy, "pushExpiryDays">): number {
+	return dormantAccountDays > 0 ? Math.max(2, dormantAccountDays) : policy.pushExpiryDays;
+}
 
 /** `PUSH_DELAY_SECONDS`: whole seconds from 0 to MAX_STATUS_DELAY_SECONDS; unset or empty, the plan's `push.delaySeconds`. */
 function loadPushDelay(raw: string | undefined): number {

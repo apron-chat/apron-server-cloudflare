@@ -626,7 +626,7 @@ in `src/plans/free.ts` with Paid's daily and per-sender caps raised in
 | `unreadCoalesceSeconds` (after such a push, the user's next waits this long, with the latest count and each room's latest read cursor) | 60 | 60 |
 | `delaySeconds` (how long a message's wake waits before it pushes, so a user who comes back meanwhile is not pushed; `PUSH_DELAY_SECONDS` overrides it) | 30 | 30 |
 | `subscriptionsPerUser` | 5 | 5 |
-| `pushExpiryDays` (a registration not renewed this long is skipped, then deleted) | 7 | 7 |
+| `pushExpiryDays` (a registration not renewed this long is skipped, then deleted; `DORMANT_ACCOUNT_DAYS` replaces it when set, at least 2) | 7 | 7 |
 | `registersPerUserMinute` (`push_register` requests per user, across reconnects) | 10 | 10 |
 | `mutesPerUserMinute` (`status` `mute` and `me` `status` changes per user, together) | 6 | 6 |
 | `ttlSeconds` (how long a push service keeps an undelivered push) | 1 day | 1 day |
@@ -646,7 +646,7 @@ The configuration check fails unless:
   per-type throttle bound;
 - `delaySeconds` and `unreadCoalesceSeconds` are each at most 60, since
   their waits keep the object awake;
-- `pushExpiryDays` is 2 to 90, and `ttlSeconds` at most four weeks.
+- the plan's `pushExpiryDays` is 2 to 90 (`DORMANT_ACCOUNT_DAYS`, which replaces it when set, is bounded by its own check), and `ttlSeconds` at most four weeks.
 
 **Allowed push services.** `PUSH_HOSTS` lists the hosts a registration's
 endpoint may name, comma-separated: an exact host such as
@@ -1255,7 +1255,7 @@ defaults:
   `historyMaxAgeSeconds`, when set, is at least `cleanupIntervalSeconds`;
   `historyHotRecords` largest snapshots, twice over, fit under
   `databaseResumeLowWaterBytes`. `sessionTtlSeconds` is at most 30 days;
-  `idleAccountSeconds` is at least a day.
+  `idleAccountSeconds` is 0 (never, the default) or at least a day.
 - `roomMetadataBytes` plus 1 KiB of envelope must fit `maxFrameBytes`;
   `roomMetadataMinBytes` is at most `roomMetadataBytes`; and
   `roomMetadataTotalBytes` is at least `roomMetadataBytes` less
@@ -1332,7 +1332,7 @@ implementation and recalibrating its resource model.
 | `OG_MEDIA_HOSTS` | Comma-separated hosts whose `og` media (`image`, `video`, `audio`) a link embed keeps, `*.host` for a host's subdomains, a standalone `*` for any host, or empty for none; unset, big platforms' image CDNs (see [Link preview media](#link-preview-media)) |
 | `OG_MEDIA_HOSTS_EXTRA` | Hosts added to `OG_MEDIA_HOSTS` (or its defaults), written the same way; unset, none |
 | `PUSH_DELAY_SECONDS` | Whole seconds, 0 to 60, a message's wake waits before it pushes; unset, the plan's `push.delaySeconds`; `0` pushes at once |
-| `DORMANT_ACCOUNT_DAYS` | Whole days, 0 to 3,650, without activity after which an account is dormant: left out of rooms' member listings until it signs in ([Account upkeep](#server-tiers)); unset or `0`, off |
+| `DORMANT_ACCOUNT_DAYS` | Whole days, 0 to 3,650, without activity after which an account is dormant: left out of rooms' member listings until it signs in ([Account upkeep](#server-tiers)); push registrations last as long, at least 2 days; unset or `0`, off, and they last the plan's `pushExpiryDays` |
 | `DELETE_AFTER_DORMANT_DAYS` | Whole days, 0 to 3,650, an account may stay dormant before the daily upkeep deletes it; unset or `0`, never; needs `DORMANT_ACCOUNT_DAYS` |
 | `ACCOUNT_ID` | The Cloudflare account whose analytics the account-usage stop and the budget guard read; a Wrangler var (see [Editing the deployment budget](#editing-the-deployment-budget)) |
 | `ACCOUNT_ANALYTICS_TOKEN` | Secret: a read-only account analytics token; with `ACCOUNT_ID`, turns the account-usage stop on, and with `METRICS_DATASET` too, `/status`'s active users |
@@ -1441,9 +1441,13 @@ is *dormant*: `room_list` and `room_update` `joined` leave it out of rooms'
 `members` and `users`, as a truncated listing leaves members out
 (PROTOCOL.md §4.2.1), with `member_count` saying how many joined. Nothing of
 it changes: it keeps its passkeys, sessions, tokens, memberships, read
-cursors, status, push registrations and `user_id`, and its next sign-in
+cursors, status and `user_id`, and its next sign-in
 wakes it at once. A listing that names a `user_id` (`room_list` `user_id`)
-still finds it, and pushes still reach it. Activity is an account's
+still finds it. Push registrations last as long as an account takes to go
+dormant (`DORMANT_ACCOUNT_DAYS` replaces the plan's `pushExpiryDays`, at
+least 2 days): clients renew them at each connection, so an account that
+only receives mention pushes stays reachable by them until the day it goes
+dormant and is hard to mention, and its registrations expire with it. Activity is an account's
 creation, profile changes and sign-ins (a passkey, an external sign-in, a
 session resume or a token, recorded at most once a day, and hourly by this
 upkeep for those connected), and its last departure (`seen`); receiving
@@ -1489,8 +1493,10 @@ handles resumes only for an account from before then). Without deletes,
 `registeredAccounts` fills for good: past it, registration is refused.
 `/status` counts the accounts removed (with those the idle prune of earlier
 versions removed). Once a day the same upkeep clears mutes that ran out.
-A device token unused for `idleAccountSeconds` stops working and is
-forgotten. Expired attached files and avatars are deleted from R2 by the
+Device tokens never expire for going unused, as passkeys don't, unless
+`idleAccountSeconds` is set: one unused that long then stops working and is
+forgotten. A bot whose only role is `bot` that neither signs in nor posts for
+`DORMANT_ACCOUNT_DAYS` (a week with dormancy off) is signed out. Expired attached files and avatars are deleted from R2 by the
 server when cleanup forgets them, not only by the bucket's lifecycle rules,
 so a dormant account's avatar goes after `avatarRetentionSeconds`.
 
@@ -1628,7 +1634,7 @@ The numeric rows are grouped by their unit and enforcement scope:
   retention](#history-retention)), `roomCreationWindowSeconds` ([Rooms and
   the caps](#rooms-and-the-caps)), `cleanupIntervalSeconds`, `challengeTtlSeconds`,
   `sessionTtlSeconds` (a passkey session token's lifetime, renewed on each
-  resume), `idleAccountSeconds` (device tokens, account upkeep, above), `authTimeoutSeconds`, `dedupTtlSeconds`, and
+  resume), `idleAccountSeconds` (unused device tokens, 0 for never, account upkeep, above), `authTimeoutSeconds`, `dedupTtlSeconds`, and
   `statusCoalesceSeconds`, `offlineGraceSeconds`, `presenceAlarmSeconds` and
   `guestPresenceAlarmSeconds` (each at most 60, the last a multiple of the one
   before; see [User status](#user-status-presence)).
@@ -1693,7 +1699,7 @@ The numeric rows are grouped by their unit and enforcement scope:
 | `cleanupIntervalSeconds` | 86400 | 3600 |
 | `challengeTtlSeconds` | 120 |  |
 | `sessionTtlSeconds` | 2592000 |  |
-| `idleAccountSeconds` | 2592000 |  |
+| `idleAccountSeconds` | 0 |  |
 | `maxFrameBytes` | 32768 | 16384 |
 | `maxTextBytes` | 16384 | 4096 |
 | `maxSnapshotBytes` | 24576 | 8192 |

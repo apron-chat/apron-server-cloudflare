@@ -88,7 +88,7 @@ still holds a slot until it goes stale; see
 | 1008 | Frame rate limit reached | More than 120 frames in a minute on this connection (the exact ping bytes do not count) | Batch or throttle. Typing and read cursors count as frames. |
 | 1008 | Too many pending frames | More than 8 frames (or 64 KiB, two of the largest) sent and not yet processed | Wait for responses; do not pipeline bursts. |
 | 1008 | Repeated policy violations | Three malformed or oversized requests within 60 seconds | Fix the request; do not retry it unchanged. |
-| 1008 | Removed by an admin; Device token replaced…; Bot token replaced…; Signed out after a week without signing in or posting | Account changes | Do not reconnect with the same credentials in a loop. |
+| 1008 | Removed by an admin; Device token replaced…; Bot token replaced…; Signed out after N days without signing in or posting (`DORMANT_ACCOUNT_DAYS`, or 7) | Account changes | Do not reconnect with the same credentials in a loop. |
 | 1009 | Frame exceeds the maximum size | A frame over 32,768 UTF-8 bytes | Check sizes before sending. Text counts as it is escaped in JSON: a quote, backslash or newline takes two bytes, so a 16 KiB text of mostly those can exceed the frame. |
 | 1011 | Delivery failed / Delivery interrupted; reconnect to recover | The server could not deliver to the socket | Reconnect with backoff, then fetch history to catch up. |
 | 1011 | Connection state too large; reconnect | This connection's state (its rooms, unwritten read cursors, waiting status changes) outgrew what a connection may hold; only this connection is closed | Reconnect with backoff, then fetch history to catch up. |
@@ -313,7 +313,7 @@ first.
 | Emoji in one user's reaction set on one message | 8 |
 | Room mutes per user | 100 |
 | Webhooks per bot / on the server | 2 / 32 |
-| Registered accounts on the server | 50,000 (an account inactive for 30 days is removed, or up to 61 if it has an avatar, unless among the 100 most recently active or holding a role; a device token unused for 30 days stops working) |
+| Registered accounts on the server | 50,000 (an account inactive for `DORMANT_ACCOUNT_DAYS` is dormant, left out of member listings, and removed only with `DELETE_AFTER_DORMANT_DAYS`; device tokens do not expire) |
 
 The thread and private-room caps count the rooms started in the last 30 days: they limit how fast rooms are started, not how many exist. A room stops counting 30 days after it was started, or as soon as everyone has left it; posting in, joining or leaving a room never needs a slot, however old. Rooms are kept as long as their history. A room list names every top-level room and the most recently active threads, twice the server's thread limit (200); an older one is still there by its `room_id`. A user may be in at most 1,000 rooms; leave one to join another.
 

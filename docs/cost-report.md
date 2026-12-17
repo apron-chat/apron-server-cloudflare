@@ -687,7 +687,7 @@ passes the newest of held wakes released together does the next one left
 cost its lookup (one metered read).
 
 **Cleanup and bounds.** Cleanup deletes expired registrations
-(`pushExpiryDays`, 7) and wake times past `coalesceSeconds` within its
+(`pushExpiryDays`, 7, or `DORMANT_ACCOUNT_DAYS` when set) and wake times past `coalesceSeconds` within its
 existing batch, by their time indexes. Wake times number at most one per
 woken user and room a day, so at most `pushesPerDay` rows. The pushes
 themselves are outbound requests from the Durable Object: no Worker or

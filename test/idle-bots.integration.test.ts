@@ -1,5 +1,6 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { botIdleMs } from '../src/index';
 import { type Store } from '../src/store';
 import { connect as open, exchange, request, type Frame, type Peer } from './helpers/socket';
 import { sqliteOf } from "../src/store/open";
@@ -11,7 +12,7 @@ const DAY = 24 * 60 * 60_000;
 const connect = (origin: string | null = 'http://localhost:5173') => open({ ip: `198.51.102.${nextIp++}`, origin });
 const unique = (prefix: string) => `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
 
-type Runtime = { store: Store; alarm(): Promise<void>; config: { adminToken?: string }; botActiveAt: Map<string, number> };
+type Runtime = { store: Store; alarm(): Promise<void>; config: { adminToken?: string; dormantAccountDays: number }; botActiveAt: Map<string, number> };
 
 async function setAdminToken(value: string | undefined): Promise<void> {
 	await runInDurableObject(stub(), (instance) => {
@@ -192,4 +193,35 @@ it('waits a week before the first sweep, and a day between sweeps', async () => 
 		await sweep(0);
 		expect(await roomsOf(botId)).toEqual([]);
 	} finally { peer.close(); }
+});
+
+it('waits as long as an account takes to go dormant before signing out a bot, with DORMANT_ACCOUNT_DAYS set', async () => {
+	expect(botIdleMs(0)).toBe(7 * DAY);
+	expect(botIdleMs(60)).toBe(60 * DAY);
+	const owner = unique('dormancy');
+	const peer = await signedIn(owner);
+	const saved = await runInDurableObject(stub(), (instance) => {
+		const server = instance as unknown as Runtime;
+		const days = server.config.dormantAccountDays;
+		server.config = { ...server.config, dormantAccountDays: 60 };
+		return days;
+	});
+	try {
+		expect((await command(peer, 'bot', '/invite-bot')).frame.result).toEqual({});
+		const botId = `bot_${owner}`;
+		// Ten days idle, past the week of dormancy off: kept.
+		await setActive([botId], Date.now() - 10 * DAY);
+		await sweep(0);
+		expect(await roomsOf(botId)).toEqual(['general']);
+		// Past the 60 days: signed out.
+		await setActive([botId], Date.now() - 61 * DAY);
+		await sweep(0);
+		expect(await roomsOf(botId)).toEqual([]);
+	} finally {
+		peer.close();
+		await runInDurableObject(stub(), (instance) => {
+			const server = instance as unknown as Runtime;
+			server.config = { ...server.config, dormantAccountDays: saved };
+		});
+	}
 });
