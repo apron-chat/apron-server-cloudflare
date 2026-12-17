@@ -527,6 +527,20 @@ export interface RoomMember {
   seen?: number;
 }
 
+/**
+ * A dormant member of a room as `/list-dormant` lists it (Store.dormantMembers):
+ * since when it is dormant, its last activity (creation, a sign-in or
+ * profile change, or its last departure: what dormancy reads), and the
+ * credentials it signs in with, by id, oldest first.
+ */
+export interface DormantMember {
+  user_id: string;
+  name: string;
+  dormant_ms: number;
+  active_ms: number;
+  credential_ids: string[];
+}
+
 /** What a message's wake claimed (Store.claimPushes). */
 export interface PushClaim {
   subscriptions: ClaimedPush[];

@@ -21,7 +21,7 @@ import type { LiveKind } from "../live-text";
 import type { StatusChoice } from "../presence";
 import type { StoreConfig } from "./config";
 import type {
-  Broadcast, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, MovedIdentity, OlderReferenceQuery, OverrunNotice, PendingHistory, PendingUpload,
+  Broadcast, DormantMember, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, MovedIdentity, OlderReferenceQuery, OverrunNotice, PendingHistory, PendingUpload,
   PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
   StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored, UploadFinish, UploadWrite,
 } from "./types";
@@ -429,6 +429,12 @@ export interface Rooms {
    * only to rooms of at most MAX_READ_RECEIPT_MEMBERS (roomReadCursors).
    */
   memberCount(roomId: string, now?: number): number | undefined;
+  /**
+   * `/list-dormant`: a room's dormant members (Store.markDormant), longest
+   * dormant first, at most `limit`, and how many there are in all. Reads
+   * every membership of the room, so only an admin's command calls it.
+   */
+  dormantMembers(roomId: string, limit: number, now?: number): { members: DormantMember[]; total: number };
 }
 
 /** The log: mutations (posts, edits, reactions, room saves, `me`) and history pages. */

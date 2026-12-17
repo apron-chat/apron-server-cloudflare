@@ -161,6 +161,79 @@ it('lists the awake members of a room of mostly dormant ones, reading none of th
 	});
 });
 
+it('lists a room\'s dormant members for /list-dormant, longest dormant first, with their credentials, and counts past the limit', async () => {
+	await withStore('dormant-list', { dormantAccountMs: 30 * day }, (store, sql, clock) => {
+		const now = clock.now;
+		sql.exec("UPDATE rooms SET member_count = 0 WHERE room_id = 'general'");
+		const user = seed(sql, now);
+		user('early', { created: 90 * day, seen: 80 * day });
+		user('late', { created: 90 * day, seen: 32 * day, passkey: false });
+		user('later', { created: 90 * day, seen: 32 * day });
+		user('awake', { created: 2 * day });
+		sql.exec("INSERT INTO credentials (credential_id, user_id, public_key_json, sign_count, transports_json, created_ms, updated_ms) VALUES ('ext:did:plc:late', 'late', '{}', 0, '[]', ?, ?)", now - 50 * day, now - 50 * day);
+		// Nothing is dormant before the first mark.
+		expect(store.rooms.dormantMembers('general', 10, now)).toEqual({ members: [], total: 0 });
+		expect(store.accounts.markDormant(now - 5 * day)).toMatchObject({ slept: 1 });
+		expect(store.accounts.markDormant(now)).toMatchObject({ slept: 2 });
+		const listed = store.rooms.dormantMembers('general', 10, now);
+		expect(listed.total).toBe(3);
+		expect(listed.members).toEqual([
+			{ user_id: 'early', name: 'early', dormant_ms: now - 5 * day, active_ms: now - 80 * day, credential_ids: ['c-early'] },
+			{ user_id: 'late', name: 'late', dormant_ms: now, active_ms: now - 32 * day, credential_ids: ['ext:did:plc:late'] },
+			{ user_id: 'later', name: 'later', dormant_ms: now, active_ms: now - 32 * day, credential_ids: ['c-later'] },
+		]);
+		// Past the limit: the first ones, and all of them counted.
+		expect(store.rooms.dormantMembers('general', 1, now)).toMatchObject({ members: [{ user_id: 'early' }], total: 3 });
+		// An account waking (signed in, its memberships not yet cleared) is not listed.
+		sql.exec("UPDATE identities SET dormant_ms = -dormant_ms WHERE user_id = 'early'");
+		sql.exec("UPDATE memberships SET dormant = 1 WHERE user_id = 'early'");
+		expect(store.rooms.dormantMembers('general', 10, now).members.map((member) => member.user_id)).toEqual(['late', 'later']);
+		// A member added while dormant (its membership not marked) is listed too; the longest unseen first among those dormant as long.
+		sql.exec("UPDATE identities SET dormant_ms = ABS(dormant_ms) WHERE user_id = 'early'");
+		sql.exec("UPDATE memberships SET dormant = 0 WHERE user_id = 'later'");
+		sql.exec("UPDATE identities SET seen_ms = ? WHERE user_id = 'later'", now - 35 * day);
+		expect(store.rooms.dormantMembers('general', 10, now).members.map((member) => member.user_id)).toEqual(['early', 'later', 'late']);
+		// An unknown room has none.
+		expect(store.rooms.dormantMembers('nowhere', 10, now)).toEqual({ members: [], total: 0 });
+	});
+});
+
+it('lists no dormant member with dormancy off', async () => {
+	await withStore('dormant-list-off', {}, (store, sql, clock) => {
+		const now = clock.now;
+		const user = seed(sql, now);
+		user('idle', { created: 90 * day, seen: 80 * day });
+		sql.exec("UPDATE identities SET dormant_ms = ? WHERE user_id = 'idle'", now);
+		sql.exec("UPDATE memberships SET dormant = 1 WHERE user_id = 'idle'");
+		expect(store.rooms.dormantMembers('general', 10, now)).toEqual({ members: [], total: 0 });
+	});
+});
+
+it('lists the dormant members of a big room within its reservations, walking memberships and not every identity', async () => {
+	await withStore('dormant-list-big', { dormantAccountMs: 30 * day }, (store, sql, clock) => {
+		const now = clock.now;
+		sql.exec("UPDATE rooms SET member_count = 0 WHERE room_id = 'general'");
+		const user = seed(sql, now);
+		for (let index = 0; index < 1_200; index++) user(`d-${String(index).padStart(4, '0')}`, { created: 90 * day, seen: 60 * day });
+		for (let index = 0; index < 800; index++) user(`w-${String(index).padStart(4, '0')}`, { created: day });
+		// Identities in no room of this one: never read.
+		for (let index = 0; index < 3_000; index++) {
+			sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, dormant_ms) VALUES (?, ?, ?, 'registered', ?, ?, ?)", `o-${index}`, `h-o-${index}`, `o-${index}`, now - 90 * day, now - 90 * day, now);
+		}
+		while (store.accounts.markDormant(now).more) { /* the whole pass */ }
+		const before = sqliteOf(store).storageAccounting().reads;
+		const listed = store.rooms.dormantMembers('general', 500, now);
+		expect(listed.members).toHaveLength(500);
+		expect(listed.total).toBe(1_200);
+		expect(listed.members.every((member) => member.credential_ids.length === 1)).toBe(true);
+		// One walk of the room's 2,000 memberships with their identities, and the 500 listed ones' credentials.
+		expect(sqliteOf(store).storageAccounting().reads - before).toBeLessThan(2 * 2_000 + 500 * 5 + 20);
+		// A room count lower than its memberships bounds the walk (no overrun, checked on leaving): fewer are listed, never more read.
+		sql.exec("UPDATE rooms SET member_count = 100 WHERE room_id = 'general'");
+		expect(store.rooms.dormantMembers('general', 500, now).total).toBeLessThanOrEqual(100);
+	});
+});
+
 it('adds the dormant columns and index to an object from before them at the first mark, listing everyone until then', async () => {
 	await withStore('dormant-upgrade', { dormantAccountMs: 30 * day }, (_store, sql, clock, wake) => {
 		const now = clock.now;

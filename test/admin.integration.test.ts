@@ -340,6 +340,130 @@ it('/kick removes a registered user or a guest from the room of the command', as
 	} finally { admin.close(); bob.close(); guest.close(); }
 });
 
+it('/list-dormant lists the room\'s dormant members for admins: how long, when last seen, and how each signs in', async () => {
+	const DAY = 86_400_000;
+	const admin = await signedInAdmin();
+	const bobId = unique('bob');
+	const bob = await signedIn(bobId);
+	const longId = unique('long');
+	const shortId = unique('short');
+	const awakeId = unique('awake');
+	for (const id of [longId, shortId, awakeId]) await registered(id);
+	const setDormancy = (days: number) => runInDurableObject(stub(), (instance) => {
+		const server = instance as unknown as { config: { dormantAccountDays: number } };
+		const saved = server.config.dormantAccountDays;
+		server.config = { ...server.config, dormantAccountDays: days };
+		const store = sqliteIn(instance) as unknown as { config: { dormantAccountMs: number } };
+		store.config.dormantAccountMs = days * DAY;
+		return saved;
+	});
+	const saved = await setDormancy(60);
+	try {
+		const roomId = (await request(admin, unique('thread'), 'room_set', { parent_room_id: 'general', title: 'Sleepers' })).result.room_id;
+		for (const id of [longId, shortId, awakeId, bobId]) expect((await request(admin, unique('add'), 'room_join', { room_id: roomId, user_id: id })).result).toEqual({});
+		await runInDurableObject(stub(), async (instance, state) => {
+			const now = Date.now();
+			const sql = state.storage.sql;
+			const sleep = (id: string, dormantDays: number, seenDays: number) => {
+				sql.exec('UPDATE identities SET dormant_ms = ?, created_ms = ?, updated_ms = ?, seen_ms = 0 WHERE user_id = ?', now - dormantDays * DAY, now - 90 * DAY, now - seenDays * DAY, id);
+				sql.exec('UPDATE memberships SET dormant = 1 WHERE user_id = ?', id);
+			};
+			sleep(longId, 37, 43);
+			sleep(shortId, 3, 63);
+			// Long also signs in with Bluesky, an invite token and two device tokens.
+			sql.exec("INSERT INTO credentials (credential_id, user_id, public_key_json, sign_count, transports_json, created_ms, updated_ms) VALUES (?, ?, '{}', 0, '[]', ?, ?)", `ext:did:plc:${longId}`, longId, now, now);
+			// Short's name tries to add a line and a link; its reset token has expired, so it signs in with none.
+			sql.exec("UPDATE identities SET name = ? WHERE user_id = ?", 'Evil\n- [x](https://e.example) *b*&NewLine;', shortId);
+			await state.storage.put({
+				[`invite:${shortId}`]: { v: 1, tokenKey: 'invite-token:y', expiresMs: now - 1 },
+				[`invite:${longId}`]: { v: 1, tokenKey: 'invite-token:x' },
+				[`devices:${longId}`]: { v: 1, devices: [{ name: 'laptop', tokenKey: 'device-token:a' }, { name: 'phone', tokenKey: 'device-token:b' }] },
+			});
+			void instance;
+		});
+
+		// Admins only.
+		expect((await command(bob, 'list-bob', '/list-dormant', roomId)).frame.error.code).toBe(-32001);
+		const listed = await command(admin, 'list', '/list-dormant', roomId);
+		expect(listed.frame.result).toEqual({});
+		expect(listed.notice!.params.body.text).toBe([
+			'**2 dormant members in this room**, longest dormant first:',
+			`- Name of ${longId.replace('_', '\\_')} (\`@${longId}\`): dormant 37 days, seen 43 days ago, auth: passkey, external (bluesky), token, device, device`,
+			`- Evil - \\[x\\](https://e.example) \\*b\\*\\&NewLine; (\`@${shortId}\`): dormant 3 days, seen 63 days ago, auth: passkey`,
+		].join('\n'));
+		// With idleAccountSeconds set, a device token unused that long no longer signs in, so it is left out.
+		const savedIdle = await runInDurableObject(stub(), async (instance, state) => {
+			const server = instance as unknown as { config: { limits: Record<string, number> } };
+			const idle = server.config.limits.idleAccountSeconds;
+			server.config = { ...server.config, limits: { ...server.config.limits, idleAccountSeconds: 30 * 86_400 } };
+			await state.storage.put({
+				'device-token:a': { v: 1, userId: longId, device: 'laptop', createdMs: Date.now() - 90 * DAY, usedMs: Date.now() - DAY },
+				'device-token:b': { v: 1, userId: longId, device: 'phone', createdMs: Date.now() - 90 * DAY, usedMs: Date.now() - 40 * DAY },
+			});
+			return idle;
+		});
+		try {
+			expect((await command(admin, 'list-idle', '/list-dormant', roomId)).notice!.params.body.text).toContain('auth: passkey, external (bluesky), token, device\n');
+		} finally {
+			await runInDurableObject(stub(), async (instance, state) => {
+				const server = instance as unknown as { config: { limits: Record<string, number> } };
+				server.config = { ...server.config, limits: { ...server.config.limits, idleAccountSeconds: savedIdle } };
+				await state.storage.delete(['device-token:a', 'device-token:b']);
+			});
+		}
+		// It takes no words.
+		expect((await command(admin, 'list-words', '/list-dormant 2', roomId)).frame.error.message).toBe('Usage: /list-dormant');
+
+		await setDormancy(0);
+		expect((await command(admin, 'list-off', '/list-dormant', roomId)).notice!.params.body.text).toBe('Dormancy is off on this server: set DORMANT_ACCOUNT_DAYS to turn it on.');
+	} finally {
+		await setDormancy(saved);
+		admin.close(); bob.close();
+	}
+});
+
+it('/list-dormant splits a long list into notices of at most 16 KiB, and says how many more past 500', async () => {
+	const DAY = 86_400_000;
+	const admin = await signedInAdmin();
+	const saved = await runInDurableObject(stub(), (instance) => {
+		const server = instance as unknown as { config: { dormantAccountDays: number } };
+		const days = server.config.dormantAccountDays;
+		server.config = { ...server.config, dormantAccountDays: 60 };
+		(sqliteIn(instance) as unknown as { config: { dormantAccountMs: number } }).config.dormantAccountMs = 60 * DAY;
+		return days;
+	});
+	try {
+		const roomId = (await request(admin, unique('thread'), 'room_set', { parent_room_id: 'general', title: 'Many sleepers' })).result.room_id;
+		const prefix = unique('many');
+		await runInDurableObject(stub(), (_instance, state) => {
+			const now = Date.now();
+			const sql = state.storage.sql;
+			for (let index = 0; index < 520; index++) {
+				const id = `${prefix}_${String(index).padStart(3, '0')}`;
+				sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, dormant_ms) VALUES (?, ?, ?, 'registered', ?, ?, ?)", id, `h-${id}`, 'N'.repeat(100), now - 90 * DAY, now - 90 * DAY, now - DAY);
+				sql.exec('INSERT INTO memberships (room_id, user_id, dormant) VALUES (?, ?, 1)', roomId, id);
+			}
+			sql.exec('UPDATE rooms SET member_count = member_count + 520 WHERE room_id = ?', roomId);
+		});
+		const listed = await command(admin, 'list-many', '/list-dormant', roomId);
+		expect(listed.frame.result).toEqual({});
+		const notices = listed.skipped.filter((frame) => frame.method === 'message' && frame.params.from.user_id === '~private').map((frame) => frame.params.body.text as string);
+		expect(notices.length).toBeGreaterThan(3);
+		for (const text of notices) expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(16 * 1024);
+		const lines = notices.join('\n').split('\n');
+		expect(lines[0]).toBe('**520 dormant members in this room**, longest dormant first:');
+		expect(lines.filter((line) => line.startsWith('- '))).toHaveLength(500);
+		expect(lines.at(-1)).toBe('…and 20 more not listed.');
+	} finally {
+		await runInDurableObject(stub(), (instance) => {
+			const server = instance as unknown as { config: { dormantAccountDays: number } };
+			server.config = { ...server.config, dormantAccountDays: saved };
+			(sqliteIn(instance) as unknown as { config: { dormantAccountMs: number } }).config.dormantAccountMs = saved * DAY;
+		});
+		admin.close();
+	}
+});
+
 it('/status leads with the server state, then the Cloudflare usage and the demo budgets', async () => {
 	const admin = await signedInAdmin();
 	try {

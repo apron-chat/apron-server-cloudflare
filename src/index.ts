@@ -138,6 +138,7 @@ import {
 	WAKE_SCOPES,
 	externalCredentialId,
 	externalSubject,
+	isExternalCredentialId,
 	type EthereumSigner,
 	type ExternalKind,
 } from "./domain";
@@ -189,7 +190,7 @@ import {
 import { pageHeaders, renderErrorPage, renderSignInPage, type NewAccountView, type SignInPageView } from "./sign-in-page";
 import { Deadline } from "./deadline";
 import { AccountAdmin, type AccountAdminHost, type AdminRequest } from "./admin/accounts";
-import { AUTH_RESET_KEY_PREFIX, BOT_KEY_PREFIX, BOT_TOKEN_KEY_PREFIX, BOT_TOKEN_PREFIX, CREDENTIAL_KEY_PATTERN, DEVICES_KEY_PREFIX, DEVICE_ID_PATTERN, DEVICE_TOKEN_KEY_PREFIX, DEVICE_TOKEN_PREFIX, INVITE_KEY_PREFIX, INVITE_TOKEN_KEY_PREFIX, INVITE_TOKEN_PREFIX, MAX_DEVICE_TOKENS, type TokenMoveReport, TokenStore, storedDevices, type StoredAuthReset, type StoredBot, type StoredBotToken, type StoredDeviceToken, type StoredDevices, type StoredInvitePointer, type StoredInviteToken, bytesToBase64Url, sha256Hex } from "./tokens";
+import { AUTH_RESET_KEY_PREFIX, BOT_KEY_PREFIX, BOT_TOKEN_KEY_PREFIX, BOT_TOKEN_PREFIX, CREDENTIAL_KEY_PATTERN, DEVICES_KEY_PREFIX, DEVICE_ID_PATTERN, DEVICE_TOKEN_KEY_PREFIX, DEVICE_TOKEN_PREFIX, INVITE_KEY_PREFIX, INVITE_TOKEN_KEY_PREFIX, INVITE_TOKEN_PREFIX, MAX_DEVICE_TOKENS, type TokenMoveReport, TokenStore, inviteSignsIn, storedDevices, type StoredAuthReset, type StoredBot, type StoredBotToken, type StoredDeviceToken, type StoredDevices, type StoredInvitePointer, type StoredInviteToken, bytesToBase64Url, sha256Hex } from "./tokens";
 
 const OBJECT_NAME = "public-demo-v1";
 /** Characters of finished terminals' outputs the object keeps in memory (Store.finishLiveText, withOutputs): about 8 MB. */
@@ -735,6 +736,22 @@ const JOIN_TOKEN_KEY_PREFIX = "join-token:";
 const JOIN_INVITE_KEY = "join-invite";
 /** Sign-ups one `/invite-code` may allow, and how long it lasts. */
 const MAX_JOIN_USES = 50;
+/** Dormant members `/list-dormant` lists at most, and the most UTF-8 bytes of text each of its notices holds (whole lines). */
+const LIST_DORMANT_MAX = 500;
+const LIST_DORMANT_NOTICE_BYTES = 16 * 1024;
+/**
+ * Text shown on one line of a markdown notice as written: control, line
+ * separator and bidirectional override characters become spaces, and
+ * markdown's punctuation (`&` included, so no entity decodes to a newline)
+ * is escaped, so a user's name can't start a line, a markdown link or
+ * emphasis. A client that links bare URLs still may.
+ */
+function plainMarkdown(text: string): string {
+	return text.replace(/[\u0000-\u001f\u007f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/[\\`*_[\]<>#~|&]/g, (char) => `\\${char}`);
+}
+
+/** Keys one key-value storage `get` takes at most. */
+const KV_GET_BATCH = 128;
 /** The name of a user who signs up with an invite and asks for none: not "Guest", which names guests. */
 const JOIN_DEFAULT_NAME = MEMBER_NAME;
 const JOIN_INVITE_TTL_MS = 7 * 86_400_000;
@@ -11127,6 +11144,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			audit: (userId) => ({ target: userId }),
 			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.kick(cap, socket, attachment, request, roomId, userId),
 		}),
+		adminCommand({
+			name: "list-dormant", usageErrors: "reply",
+			forms: [{ description: `List this room's dormant members (inactive for DORMANT_ACCOUNT_DAYS), longest dormant first, at most ${LIST_DORMANT_MAX}: how long, when last seen, and how each signs in`, uses: ["room_id"], requires: ["room_id"] }],
+			parse: ({ words, usage }) => arity(words, 0, usage),
+			audit: () => ({}),
+			run: ({ cap, runtime, socket, request, roomId }) => runtime.listDormant(cap, socket, request, roomId),
+		}),
 		ownerCommand({
 			name: "logins", usageErrors: "reply",
 			forms: [
@@ -13458,6 +13482,90 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.reply(socket, request, {});
 		const state = connectionAttachment(socket);
 		if (state?.credential === removed) this.closePolicy(socket, state, 1008, "Device token revoked");
+	}
+
+	/**
+	 * `/list-dormant`: the room's dormant members (Store.dormantMembers), one
+	 * a line, in `~private` notices of at most LIST_DORMANT_NOTICE_BYTES: how long
+	 * each has been dormant, when last seen (what dormancy reads), and how
+	 * each signs in: passkeys and external accounts, an `/invite-token`
+	 * token (an expired one-time reset token is not one), and `/invite-device`
+	 * tokens (two key-value reads each, and with idleAccountSeconds set one
+	 * each device token, to leave out those unused too long to sign in). Names are flattened to one line and
+	 * their markdown escaped, so no name adds or disguises a line. Read-only;
+	 * reads every membership of the room, so admins only.
+	 */
+	private async listDormant(cap: AdminCapability, socket: WebSocketConnection, request: RequestFrame, roomId: string): Promise<void> {
+		assertAdmin(cap);
+		if (this.config.dormantAccountDays <= 0) {
+			this.sendNotice(socket, roomId, "Dormancy is off on this server: set DORMANT_ACCOUNT_DAYS to turn it on.");
+			this.reply(socket, request, {});
+			return;
+		}
+		const now = nowMs();
+		const { members, total } = this.store.rooms.dormantMembers(roomId, LIST_DORMANT_MAX, now);
+		if (!members.length) {
+			this.sendNotice(socket, roomId, "No one in this room is dormant.");
+			this.reply(socket, request, {});
+			return;
+		}
+		// Token sign-ins live in key-value storage: each member's invite pointer and device list.
+		const tokens = new Map<string, unknown>();
+		const keys = members.flatMap((member) => [INVITE_KEY_PREFIX + member.user_id, DEVICES_KEY_PREFIX + member.user_id]);
+		for (let start = 0; start < keys.length; start += KV_GET_BATCH) {
+			const batch = keys.slice(start, start + KV_GET_BATCH);
+			const found = await this.store.meter.foreground({ reads: batch.length }, () => this.ctx.storage.get(batch));
+			for (const [key, value] of found) tokens.set(key, value);
+		}
+		// With idleAccountSeconds set, a device token unused that long no longer
+		// signs in (handleDeviceToken): read each one's last use to leave it out.
+		const idleDevices = new Set<string>();
+		const idleMs = this.config.limits.idleAccountSeconds * 1_000;
+		if (idleMs > 0) {
+			const deviceKeys = members.flatMap((member) => storedDevices(tokens.get(DEVICES_KEY_PREFIX + member.user_id) as StoredDevices | undefined).map((device) => device.tokenKey));
+			for (let start = 0; start < deviceKeys.length; start += KV_GET_BATCH) {
+				const batch = deviceKeys.slice(start, start + KV_GET_BATCH);
+				const found = await this.store.meter.foreground({ reads: batch.length }, () => this.ctx.storage.get<StoredDeviceToken>(batch));
+				for (const key of batch) {
+					const token = found.get(key);
+					const last = token?.usedMs ?? token?.createdMs;
+					if (!token || (last !== undefined && now - last > idleMs)) idleDevices.add(key);
+				}
+			}
+		}
+		const days = (ms: number) => {
+			const count = Math.max(0, Math.floor((now - ms) / 86_400_000));
+			return `${count} day${count === 1 ? "" : "s"}`;
+		};
+		const lines = members.map((member) => {
+			const auth = [
+				...member.credential_ids.map((id) => {
+					if (!isExternalCredentialId(id)) return "passkey";
+					const kind = externalSubject(id)?.kind;
+					return kind ? `external (${kind})` : "external";
+				}),
+				...(inviteSignsIn(tokens.get(INVITE_KEY_PREFIX + member.user_id) as StoredInvitePointer | undefined, now) ? ["token"] : []),
+				...storedDevices(tokens.get(DEVICES_KEY_PREFIX + member.user_id) as StoredDevices | undefined).filter((device) => !idleDevices.has(device.tokenKey)).map(() => "device"),
+			];
+			return `- ${plainMarkdown(member.name || member.user_id)} (\`@${member.user_id}\`): dormant ${days(member.dormant_ms)}, seen ${days(member.active_ms)} ago, auth: ${auth.length ? auth.join(", ") : "none"}`;
+		});
+		const header = `**${total} dormant member${total === 1 ? "" : "s"} in this room**, longest dormant first:`;
+		// A paragraph of its own, not a continuation of the last member's line.
+		const more = total > members.length ? ["", `…and ${total - members.length} more not listed.`] : [];
+		let notice: string[] = [];
+		let bytes = 0;
+		for (const line of [header, ...lines, ...more]) {
+			const size = utf8Bytes(line);
+			if (notice.length && bytes + 1 + size > LIST_DORMANT_NOTICE_BYTES) {
+				this.sendNotice(socket, roomId, notice.join("\n"));
+				notice = [];
+				bytes = 0;
+			}
+			bytes += (notice.length ? 1 : 0) + size;
+			notice.push(line);
+		}
+		this.sendNotice(socket, roomId, notice.join("\n"));
+		this.reply(socket, request, {});
 	}
 
 	/**
