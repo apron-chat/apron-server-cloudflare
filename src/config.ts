@@ -190,7 +190,7 @@ export interface RuntimeConfig {
 	 * Days without activity after which a registered account is dormant
 	 * (`DORMANT_ACCOUNT_DAYS`): left out of rooms' member listings until it
 	 * signs in again (Store.markDormant, Store.roomMembers). 0, the default,
-	 * turns dormancy off.
+	 * turns dormancy off. Push registrations last as long (pushExpiryDays).
 	 */
 	dormantAccountDays: number;
 	/**
@@ -1200,6 +1200,19 @@ function loadDays(raw: string | undefined, name: string): number {
 
 /** The most days DORMANT_ACCOUNT_DAYS and DELETE_AFTER_DORMANT_DAYS take. */
 const MAX_ACCOUNT_DAYS = 3_650;
+
+/**
+ * How many days a Web Push registration lasts unless the client registers
+ * it again (on each connection, protocol §4.9.3): as long as an account
+ * takes to go dormant (`DORMANT_ACCOUNT_DAYS`), so an account that gets
+ * mention pushes stays reachable by them until it is left out of member
+ * listings, where it would be hard to mention, and no longer. At least 2,
+ * as registrations renew at most daily. With dormancy off, the plan's
+ * `push.pushExpiryDays`.
+ */
+export function pushExpiryDays(dormantAccountDays: number, policy: Pick<PushPolicy, "pushExpiryDays">): number {
+	return dormantAccountDays > 0 ? Math.max(2, dormantAccountDays) : policy.pushExpiryDays;
+}
 
 /** `PUSH_DELAY_SECONDS`: whole seconds from 0 to MAX_STATUS_DELAY_SECONDS; unset or empty, the plan's `push.delaySeconds`. */
 function loadPushDelay(raw: string | undefined): number {

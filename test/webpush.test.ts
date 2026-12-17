@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { PUSH_POLICY } from '../src/budget';
-import { ConfigError, DEFAULT_OG_MEDIA_HOSTS, DEFAULT_PUSH_HOSTS, hostListAllowed, loadConfig, pushHostAllowed, validatePushPolicy } from '../src/config';
+import { ConfigError, DEFAULT_OG_MEDIA_HOSTS, DEFAULT_PUSH_HOSTS, hostListAllowed, loadConfig, pushExpiryDays, pushHostAllowed, validatePushPolicy } from '../src/config';
 import { asStoreConfig } from '../src/index';
 import { FREE_PLAN } from '../src/plans/free';
 import { PAID_PLAN } from '../src/plans/paid';
@@ -194,6 +194,16 @@ describe('push configuration', () => {
 			expect(() => loadConfig({ ...base, OG_MEDIA_HOSTS_EXTRA: bad }), bad).toThrow(/OG_MEDIA_HOSTS_EXTRA/);
 		}
 		expect(asStoreConfig(loadConfig({ ...base, OG_MEDIA_HOSTS_EXTRA: 'cdn.example' })).ogMediaHosts).toContain('cdn.example');
+	});
+
+	it('keeps push registrations as long as an account takes to go dormant, or the plan\'s pushExpiryDays with dormancy off', () => {
+		const expiry = (env: Record<string, string>) => asStoreConfig(loadConfig({ ...base, ...vapid, ...env })).push?.pushExpiryDays;
+		expect(expiry({ DORMANT_ACCOUNT_DAYS: '30' })).toBe(30);
+		expect(expiry({ DORMANT_ACCOUNT_DAYS: '365' })).toBe(365);
+		// Registrations renew at most daily.
+		expect(expiry({ DORMANT_ACCOUNT_DAYS: '1' })).toBe(2);
+		expect(expiry({})).toBe(PUSH_POLICY!.pushExpiryDays);
+		expect(pushExpiryDays(0, { pushExpiryDays: 7 })).toBe(7);
 	});
 
 	it('waits the plan\'s push.delaySeconds before a wake pushes, or PUSH_DELAY_SECONDS from 0 to 60', () => {

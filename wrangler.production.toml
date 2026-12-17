@@ -176,7 +176,8 @@ LIMIT_REGISTERED_CONNECTIONS_PER_USER = "8"
 # listings until it signs in again, so a passkey made during a burst of
 # visitors still signs in months later. DELETE_AFTER_DORMANT_DAYS would
 # delete accounts dormant that long; 0 never does. Unset, each is off
-# (docs/configuration.md, Account upkeep).
+# (docs/configuration.md, Account upkeep). Push registrations last as long
+# as DORMANT_ACCOUNT_DAYS.
 DORMANT_ACCOUNT_DAYS = "30"
 DELETE_AFTER_DORMANT_DAYS = "0"
 

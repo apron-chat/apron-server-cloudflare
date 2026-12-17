@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { beginUpgrade, finishUpgrade, firstKind, legacyBegin, offerUpgrade, passkeysForRpId, SINCE_KEY, skipUpgrade, type LegacyPort, type StoredUpgrade } from "./legacy-passkeys";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { AuthError, AuthTooLargeError, candidateUserIdFor, MEMBER_NAME, UnknownCredentialError, WebAuthnService, type ChallengeRecord, type CredentialRepository } from "./auth";
-import { isAllowedOrigin, loadConfig, MAX_SERVER_DESCRIPTION_BYTES, pushHostAllowed, validServerDescription, validServerTitle, type RuntimeConfig, type ServerMetadata } from "./config";
+import { isAllowedOrigin, loadConfig, MAX_SERVER_DESCRIPTION_BYTES, pushExpiryDays, pushHostAllowed, validServerDescription, validServerTitle, type RuntimeConfig, type ServerMetadata } from "./config";
 import { ACCOUNT_USAGE_POLICY, ADMISSION_BUDGET, PLAN, MAX_REACTION_EMOJIS_PER_USER, IDLE_CHANGES_PER_CONNECTION_MINUTE, MAX_FRAME_LEASE, MAX_PENDING_WAKES, MAX_PUSH_CANDIDATES, MAX_ROOM_METADATA_TOTAL_LIMIT, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, thresholdRecords, DEGRADE_SHARE, EXHAUSTED_SHARE } from "./budget";
 import { MAX_LISTING_MEMBERS } from "@apron/archive";
 import { type ImportReport, importArchive } from "./history/archive/import";
@@ -1479,7 +1479,7 @@ export function asStoreConfig(config: RuntimeConfig): Partial<StoreConfig> {
 		admissionEnabled: config.admission,
 		ogMediaHosts: config.ogMediaHosts,
 		uploads: config.uploads && UPLOAD_POLICY ? { ...UPLOAD_POLICY, mediaOrigin: config.uploads.mediaOrigin } : null,
-		push: config.push && PUSH_POLICY ? { ...PUSH_POLICY } : null,
+		push: config.push && PUSH_POLICY ? { ...PUSH_POLICY, pushExpiryDays: pushExpiryDays(config.dormantAccountDays, PUSH_POLICY) } : null,
 		webhooks: !!config.webhook,
 		// ext:remote: on with REMOTE_SELF (src/remote/).
 		remote: config.remoteSelf !== undefined,
