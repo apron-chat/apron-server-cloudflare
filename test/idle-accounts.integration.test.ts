@@ -188,7 +188,12 @@ it('lists a room\'s dormant members for /list-dormant, longest dormant first, wi
 		sql.exec("UPDATE identities SET dormant_ms = -dormant_ms WHERE user_id = 'early'");
 		sql.exec("UPDATE memberships SET dormant = 1 WHERE user_id = 'early'");
 		expect(store.rooms.dormantMembers('general', 10, now).members.map((member) => member.user_id)).toEqual(['late', 'later']);
-		// An unknown room, or another room, has none.
+		// A member added while dormant (its membership not marked) is listed too; the longest unseen first among those dormant as long.
+		sql.exec("UPDATE identities SET dormant_ms = ABS(dormant_ms) WHERE user_id = 'early'");
+		sql.exec("UPDATE memberships SET dormant = 0 WHERE user_id = 'later'");
+		sql.exec("UPDATE identities SET seen_ms = ? WHERE user_id = 'later'", now - 35 * day);
+		expect(store.rooms.dormantMembers('general', 10, now).members.map((member) => member.user_id)).toEqual(['early', 'later', 'late']);
+		// An unknown room has none.
 		expect(store.rooms.dormantMembers('nowhere', 10, now)).toEqual({ members: [], total: 0 });
 	});
 });
@@ -221,8 +226,11 @@ it('lists the dormant members of a big room within its reservations, walking mem
 		expect(listed.members).toHaveLength(500);
 		expect(listed.total).toBe(1_200);
 		expect(listed.members.every((member) => member.credential_ids.length === 1)).toBe(true);
-		// One walk of the room's 2,000 memberships with their 1,200 dormant identities, and the 500 listed ones' credentials.
-		expect(sqliteOf(store).storageAccounting().reads - before).toBeLessThan(2_000 + 1_200 + 500 * 5 + 20);
+		// One walk of the room's 2,000 memberships with their identities, and the 500 listed ones' credentials.
+		expect(sqliteOf(store).storageAccounting().reads - before).toBeLessThan(2 * 2_000 + 500 * 5 + 20);
+		// A room count lower than its memberships bounds the walk (no overrun, checked on leaving): fewer are listed, never more read.
+		sql.exec("UPDATE rooms SET member_count = 100 WHERE room_id = 'general'");
+		expect(store.rooms.dormantMembers('general', 500, now).total).toBeLessThanOrEqual(100);
 	});
 });
 

@@ -367,7 +367,8 @@ within it:
   included; see
   [SPEC section 4.4](../SPEC.md#webhooks) and [limits](limits.md#webhooks).
 - Messages: a request without `room_id` is in `general`, except a command
-  that requires one (`/kick`, `/embed-terminal`, `/embed-append`), which is
+  that requires one (`/kick`, `/list-dormant`, `/embed-terminal`,
+  `/embed-append`), which is
   refused without it. A new message with
   empty text and no embeds is not logged and returns `{}`; an empty save is
   `invalid_params` (delete instead). `body.mentions` is stored as sent, and
@@ -637,7 +638,8 @@ Every extension the frame advertises is defined in
   `/help` lists, after auth: each form's `name`, `group` (who may use it:
   `all`, `member`, `role` for `/emoji`, or `admin`), `description`, and its
   `hint` (the text after the name), `uses` (`room_id`, `reply_to` or
-  `body.embeds`) and `requires` (`room_id` for `/kick` and live text, which
+  `body.embeds`) and `requires` (`room_id` for `/kick`, `/list-dormant` and
+  live text, which
   are refused without it, or `body.embeds`) where it has them.
 - `ext:emoji`, once a custom emoji has been added, carries
   `server.params.ext.emoji.catalog_url`, the catalog's URL on the media

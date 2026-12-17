@@ -1471,6 +1471,9 @@ An object from before the columns gains them, and the index, at its first
 mark (charged as maintenance, reserving twice the rooms' member counts);
 until then listings and sign-ins skip dormancy. A user an admin adds to a
 room while dormant is listed there until they next go dormant.
+`/list-dormant` shows admins a room's dormant members, those included, with
+how they sign in; it reads the room's memberships only when run, so dormancy
+costs nothing more day to day for it.
 
 With `DELETE_AFTER_DORMANT_DAYS` also set (whole days; unset or 0, never),
 the upkeep removes accounts dormant that long and inactive since

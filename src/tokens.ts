@@ -175,6 +175,12 @@ function invitePointer(stored: StoredInvitePointer | undefined): StoredInvitePoi
 	return stored?.v === 1 && typeof stored.tokenKey === "string" ? stored : undefined;
 }
 
+/** Whether a user's invite pointer, as stored, names a token that still signs in: well formed, and not a one-time token that has expired. */
+export function inviteSignsIn(stored: StoredInvitePointer | undefined, now: number): boolean {
+	const pointer = invitePointer(stored);
+	return pointer !== undefined && !expired(pointer, now);
+}
+
 /** A bot's pointer to its token, if well formed. */
 function botPointer(stored: StoredBot | undefined): StoredBot | undefined {
 	return stored?.v === 1 && typeof stored.tokenKey === "string" ? stored : undefined;

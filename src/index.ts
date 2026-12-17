@@ -190,7 +190,7 @@ import {
 import { pageHeaders, renderErrorPage, renderSignInPage, type NewAccountView, type SignInPageView } from "./sign-in-page";
 import { Deadline } from "./deadline";
 import { AccountAdmin, type AccountAdminHost, type AdminRequest } from "./admin/accounts";
-import { AUTH_RESET_KEY_PREFIX, BOT_KEY_PREFIX, BOT_TOKEN_KEY_PREFIX, BOT_TOKEN_PREFIX, CREDENTIAL_KEY_PATTERN, DEVICES_KEY_PREFIX, DEVICE_ID_PATTERN, DEVICE_TOKEN_KEY_PREFIX, DEVICE_TOKEN_PREFIX, INVITE_KEY_PREFIX, INVITE_TOKEN_KEY_PREFIX, INVITE_TOKEN_PREFIX, MAX_DEVICE_TOKENS, type TokenMoveReport, TokenStore, storedDevices, type StoredAuthReset, type StoredBot, type StoredBotToken, type StoredDeviceToken, type StoredDevices, type StoredInvitePointer, type StoredInviteToken, bytesToBase64Url, sha256Hex } from "./tokens";
+import { AUTH_RESET_KEY_PREFIX, BOT_KEY_PREFIX, BOT_TOKEN_KEY_PREFIX, BOT_TOKEN_PREFIX, CREDENTIAL_KEY_PATTERN, DEVICES_KEY_PREFIX, DEVICE_ID_PATTERN, DEVICE_TOKEN_KEY_PREFIX, DEVICE_TOKEN_PREFIX, INVITE_KEY_PREFIX, INVITE_TOKEN_KEY_PREFIX, INVITE_TOKEN_PREFIX, MAX_DEVICE_TOKENS, type TokenMoveReport, TokenStore, inviteSignsIn, storedDevices, type StoredAuthReset, type StoredBot, type StoredBotToken, type StoredDeviceToken, type StoredDevices, type StoredInvitePointer, type StoredInviteToken, bytesToBase64Url, sha256Hex } from "./tokens";
 
 const OBJECT_NAME = "public-demo-v1";
 /** Characters of finished terminals' outputs the object keeps in memory (Store.finishLiveText, withOutputs): about 8 MB. */
@@ -736,9 +736,18 @@ const JOIN_TOKEN_KEY_PREFIX = "join-token:";
 const JOIN_INVITE_KEY = "join-invite";
 /** Sign-ups one `/invite-code` may allow, and how long it lasts. */
 const MAX_JOIN_USES = 50;
-/** Dormant members `/list-dormant` lists at most, and the lines of each of its notices: about 16 KB a notice. */
+/** Dormant members `/list-dormant` lists at most, and the most UTF-8 bytes of text each of its notices holds (whole lines). */
 const LIST_DORMANT_MAX = 500;
-const LIST_DORMANT_PER_NOTICE = 100;
+const LIST_DORMANT_NOTICE_BYTES = 16 * 1024;
+/**
+ * Text shown on one line of a markdown notice as written: control and line
+ * separator characters become spaces, and markdown's punctuation is escaped,
+ * so a user's name can't start a line or a link, or change the emphasis.
+ */
+function plainMarkdown(text: string): string {
+	return text.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/[\\`*_[\]<>#~|]/g, (char) => `\\${char}`);
+}
+
 /** Keys one key-value storage `get` takes at most. */
 const KV_GET_BATCH = 128;
 /** The name of a user who signs up with an invite and asks for none: not "Guest", which names guests. */
@@ -13475,10 +13484,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * `/list-dormant`: the room's dormant members (Store.dormantMembers), one
-	 * a line, in `~private` notices of LIST_DORMANT_PER_NOTICE lines: how long
+	 * a line, in `~private` notices of at most LIST_DORMANT_NOTICE_BYTES: how long
 	 * each has been dormant, when last seen (what dormancy reads), and how
 	 * each signs in: passkeys and external accounts, an `/invite-token`
-	 * token, and `/invite-device` tokens (two key-value reads each). Read-only;
+	 * token (an expired one-time reset token is not one), and `/invite-device`
+	 * tokens (two key-value reads each). Names are flattened to one line and
+	 * their markdown escaped, so no name adds or disguises a line. Read-only;
 	 * reads every membership of the room, so admins only.
 	 */
 	private async listDormant(cap: AdminCapability, socket: WebSocketConnection, request: RequestFrame, roomId: string): Promise<void> {
@@ -13514,17 +13525,22 @@ export class ApronDemoServer extends DurableObject<Env> {
 					const kind = externalSubject(id)?.kind;
 					return kind ? `external (${kind})` : "external";
 				}),
-				...(tokens.has(INVITE_KEY_PREFIX + member.user_id) ? ["token"] : []),
+				...(inviteSignsIn(tokens.get(INVITE_KEY_PREFIX + member.user_id) as StoredInvitePointer | undefined, now) ? ["token"] : []),
 				...storedDevices(tokens.get(DEVICES_KEY_PREFIX + member.user_id) as StoredDevices | undefined).map(() => "device"),
 			];
-			return `- ${member.name || member.user_id} (@${member.user_id}): dormant ${days(member.dormant_ms)}, seen ${days(member.active_ms)} ago, auth: ${auth.length ? auth.join(", ") : "none"}`;
+			return `- ${plainMarkdown(member.name || member.user_id)} (@${member.user_id}): dormant ${days(member.dormant_ms)}, seen ${days(member.active_ms)} ago, auth: ${auth.length ? auth.join(", ") : "none"}`;
 		});
 		const header = `**${total} dormant member${total === 1 ? "" : "s"} in this room**, longest dormant first:`;
 		const more = total > members.length ? [`…and ${total - members.length} more not listed.`] : [];
-		const all = [header, ...lines, ...more];
-		for (let start = 0; start < all.length; start += LIST_DORMANT_PER_NOTICE) {
-			this.sendNotice(socket, roomId, all.slice(start, start + LIST_DORMANT_PER_NOTICE).join("\n"));
+		let notice = "";
+		for (const line of [header, ...lines, ...more]) {
+			if (notice && utf8Bytes(notice) + 1 + utf8Bytes(line) > LIST_DORMANT_NOTICE_BYTES) {
+				this.sendNotice(socket, roomId, notice);
+				notice = "";
+			}
+			notice = notice ? `${notice}\n${line}` : line;
 		}
+		this.sendNotice(socket, roomId, notice);
 		this.reply(socket, request, {});
 	}
 

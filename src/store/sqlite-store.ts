@@ -5414,30 +5414,34 @@ export class SqliteStore {
 
   /**
    * `/list-dormant`: a room's dormant members (markDormant), longest dormant
-   * first, at most `limit`, each with its credentials' ids, and how many there
-   * are in all. One walk of every membership of the room, as no index holds
-   * the dormant ones (one would add a write to each mark and wake), sorted
-   * here rather than in SQL, whose sort reads each row again: sized from the
-   * room's `member_count`, and only an admin's command calls it. An account
-   * waking (its `dormant_ms` negative) has signed in, so it is not listed.
-   * None while dormancy is off or its columns are not there yet.
+   * first (then longest unseen), at most `limit`, each with its credentials'
+   * ids, and how many there are in all. Dormant by the identity, so a member
+   * added while dormant, whose membership is not marked until the account
+   * sleeps again, is listed too. One walk of the room's memberships with
+   * each member's identity, at most the room's `member_count` of them, so
+   * its reservation holds whatever the table holds; sorted here rather than
+   * in SQL, whose sort reads each row again. No index holds the dormant
+   * ones (one would add a write to each mark and wake), so only an admin's
+   * command calls it. An account waking (its `dormant_ms` negative) has
+   * signed in, so it is not listed. None while dormancy is off or its
+   * columns are not there yet.
    */
   dormantMembers(roomId: string, limit: number, now = this.clock.now()): { members: DormantMember[]; total: number } {
     this.ensureReady();
     if (!this.config.dormantAccountMs || !this.dormantColumns()) return { members: [], total: 0 };
     const members = this.roomMemberCount(roomId, now) ?? 0;
     if (!members) return { members: [], total: 0 };
-    // Measured: a read each membership of the room, and one each dormant one's identity.
+    // Measured: a read each membership walked, and one each member's identity.
     const dormant = this.reserved("dormantMembers", { reads: 16 + 2 * (members + 1) }, false, now, () => this.rawRows<{ user_id: string; name: string; dormant_ms: number; active_ms: number }>(
       // Memberships first (CROSS JOIN keeps that order), so it never walks every identity.
       `SELECT m.user_id, i.name, i.dormant_ms, MAX(i.created_ms, i.updated_ms, i.seen_ms) AS active_ms
-       FROM memberships m CROSS JOIN identities i ON i.user_id = m.user_id
-       WHERE m.room_id = ? AND m.dormant = 1 AND i.dormant_ms > 0`,
-      roomId,
+       FROM (SELECT user_id FROM memberships WHERE room_id = ? LIMIT ?) m CROSS JOIN identities i ON i.user_id = m.user_id
+       WHERE i.dormant_ms > 0`,
+      roomId, members,
     ));
     const rows = dormant
       .map((row) => ({ user_id: row.user_id, name: row.name, dormant_ms: integerColumn(row.dormant_ms), active_ms: integerColumn(row.active_ms) }))
-      .sort((a, b) => a.dormant_ms - b.dormant_ms || (a.user_id < b.user_id ? -1 : a.user_id > b.user_id ? 1 : 0))
+      .sort((a, b) => a.dormant_ms - b.dormant_ms || a.active_ms - b.active_ms || (a.user_id < b.user_id ? -1 : a.user_id > b.user_id ? 1 : 0))
       .slice(0, Math.max(0, Math.floor(limit)));
     // Their credentials, by the user index, at most MAX_PASSKEYS_PER_USER each.
     // Measured: a read each listed id, and four each credential (index, row, sort).
