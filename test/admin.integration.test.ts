@@ -4,6 +4,7 @@ import { ACCOUNT_USAGE_POLICY, DEFAULT_LIMITS } from '../src/budget';
 import { type Store } from '../src/store';
 import { connect as open, exchange, request, until, type Frame, type Peer } from './helpers/socket';
 import { softPasskey } from './helpers/webauthn';
+import { testBrowser } from './helpers/webpush';
 import { sqliteIn } from './helpers/store';
 
 let nextIp = 1;
@@ -464,14 +465,14 @@ it('/users dormant splits a long list into notices of at most 16 KiB, and says h
 	}
 });
 
-it('/users online lists the room\'s connected members for admins: each connection\'s agent, user agent, origin, sign-in and age', async () => {
+it('/users online lists the room\'s connected members for admins: each connection\'s agent, origin, sign-in and age', async () => {
 	const admin = await signedInAdmin();
 	const bobId = unique('bob');
 	const bob = await signedIn(bobId);
-	// A guest whose client names itself, in its auth request and its User-Agent header, with markdown and a line break in each.
-	const guest = await open({ ip: `198.51.100.${nextIp++}`, origin: 'http://localhost:5173', headers: { 'User-Agent': 'Mozilla/5.0 *bold* [link](x)' } });
+	// A guest whose client names itself in its auth request, with markdown and a line break; its User-Agent header is not shown.
+	const guest = await open({ ip: `198.51.100.${nextIp++}`, origin: 'http://localhost:5173', headers: { 'User-Agent': 'Mozilla/5.0 hidden' } });
 	await guest.next();
-	const guestId = (await request(guest, 'auth', 'auth', { scheme: 'guest', agent: 'bottomless-web/0.3\n- fake' })).result.you.user_id as string;
+	const guestId = (await request(guest, 'auth', 'auth', { scheme: 'guest', agent: 'bottomless-web/0.3 *b* [x](y)\n- fake' })).result.you.user_id as string;
 	// And a connection that has not signed in, which no room lists.
 	const pending = await connect();
 	await pending.next();
@@ -488,16 +489,35 @@ it('/users online lists the room\'s connected members for admins: each connectio
 		const after = (line: string) => lines[lines.indexOf(line) + 1];
 		const guestLine = `- Guest ${guestId.slice('guest_'.length)} (\`@${guestId}\`), guest`;
 		const bobLine = `- Name of ${bobId.replace('_', '\\_')} (\`@${bobId}\`)`;
-		expect(after(guestLine)).toMatch(/^  - agent: bottomless-web\/0\.3 - fake, user agent: Mozilla\/5\.0 \\\*bold\\\* \\\[link\\\]\(x\), from http:\/\/localhost:5173, via guest, connected \d+s ago$/);
-		expect(after(bobLine)).toMatch(/^  - no agent, from http:\/\/localhost:5173, via session token, connected \d+s ago$/);
+		expect(after(guestLine)).toMatch(/^  - agent: bottomless-web\/0\.3 \\\*b\\\* \\\[x\\\]\(y\) - fake, from http:\/\/localhost:5173, via guest, connected \d+s ago, last request \d+s ago$/);
+		expect(after(bobLine)).toMatch(/^  - no agent, from http:\/\/localhost:5173, via session token, connected \d+s ago, last request \d+s ago$/);
 		expect(text).toContain('(`@admin`), admin\n  - no agent, via admin token, connected ');
 		expect(text).not.toContain('not signed in');
+		expect(text).not.toContain('Mozilla');
+
+		// Bob's device tokens and push registrations, and the device a connection signed in with.
+		const minted = await command(bob, 'device', '/invite-device add laptop');
+		const deviceToken = minted.notice!.params.body.text.match(/```\n(apron_device_[A-Za-z0-9_-]{43})\n```/)![1] as string;
+		expect((await command(bob, 'device-2', '/invite-device add phone')).frame.result).toEqual({});
+		const laptop = await connect(null);
+		await laptop.next();
+		expect((await request(laptop, 'auth', 'auth', { scheme: 'token', token: deviceToken, agent: 'apron-ios/1.2' })).result.you.user_id).toBe(bobId);
+		const browser = await testBrowser();
+		expect((await request(bob, 'push', 'push_register', { kind: 'webpush', url: `https://push.example.net/send/${bobId}`, subscription_keys: { p256dh: browser.p256dh, auth: browser.auth } })).result).toEqual({ state: 'on' });
+		try {
+			const devices = (await command(admin, 'list-devices', '/users online')).notice!.params.body.text as string;
+			const bobLines = devices.split('\n');
+			const at = bobLines.indexOf(`${bobLine}, devices: laptop, phone, push: 1`);
+			expect(at, devices).toBeGreaterThan(0);
+			expect(bobLines[at + 1]).toMatch(/^  - no agent, from http:\/\/localhost:5173, via session token, /);
+			expect(bobLines[at + 2]).toMatch(/^  - agent: apron-ios\/1\.2, via device token \(laptop\), connected \d+s ago, last request \d+s ago$/);
+		} finally { laptop.close(); }
 
 		// Another room lists only its own members.
 		const roomId = (await request(admin, unique('thread'), 'room_set', { parent_room_id: 'general', title: 'Few' })).result.room_id;
 		expect((await request(admin, unique('add'), 'room_join', { room_id: roomId, user_id: bobId })).result).toEqual({});
 		const few = (await command(admin, 'list-few', '/users online', roomId)).notice!.params.body.text as string;
-		expect(few.split('\n').filter((line) => line.startsWith('- '))).toEqual([expect.stringContaining('(`@admin`)'), bobLine]);
+		expect(few.split('\n').filter((line) => line.startsWith('- '))).toEqual([expect.stringContaining('(`@admin`)'), `${bobLine}, devices: laptop, phone, push: 1`]);
 		expect(few.startsWith('**2 members of this room online**, 2 connections:\n')).toBe(true);
 
 		// An idle connection says so.

@@ -335,8 +335,6 @@ interface ConnectionAttachment {
 	origin?: string;
 	/** The WebSocket URL this connection reached, for instructions that name the server (`/invite-bot`). */
 	endpoint?: string;
-	/** The `User-Agent` header of the connection's upgrade request (clientString, MAX_USER_AGENT_BYTES), for `/users online`. */
-	userAgent?: string;
 	/**
 	 * The `agent` of the auth request that signed the connection in (§3.2;
 	 * clientString, MAX_AGENT_BYTES), and its `scheme`, for `/users online`.
@@ -748,12 +746,11 @@ const MAX_JOIN_USES = 50;
 const USERS_LIST_MAX = 500;
 const USERS_NOTICE_BYTES = 16 * 1024;
 /**
- * The most UTF-8 bytes a connection keeps of its auth request's `agent` and
- * of its `User-Agent` header (`/users online`): bytes, not characters, so
- * that they bound what they add to the attachment (ATTACHMENT_SAFETY_BYTES).
+ * The most UTF-8 bytes a connection keeps of its auth request's `agent`
+ * (`/users online`): bytes, not characters, so that they bound what it adds
+ * to the attachment (ATTACHMENT_SAFETY_BYTES).
  */
 const MAX_AGENT_BYTES = 128;
-const MAX_USER_AGENT_BYTES = 256;
 /**
  * A string a client chose, as a connection keeps it for `/users online`: one
  * line (control, line separator and bidirectional override characters
@@ -1622,7 +1619,6 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 			...(isObject(attachment.ext) && userExtFits(attachment.ext) ? { ext: attachment.ext } : {}),
 			...(typeof attachment.origin === "string" ? { origin: attachment.origin } : {}),
 			...(typeof attachment.endpoint === "string" && attachment.endpoint.length <= MAX_ENDPOINT_CHARS ? { endpoint: attachment.endpoint } : {}),
-			...(typeof attachment.userAgent === "string" && attachment.userAgent.length <= MAX_USER_AGENT_BYTES ? { userAgent: attachment.userAgent } : {}),
 			...(typeof attachment.agent === "string" && attachment.agent.length <= MAX_AGENT_BYTES ? { agent: attachment.agent } : {}),
 			...(typeof attachment.authScheme === "string" && DEFINED_AUTH_SCHEMES.has(attachment.authScheme) ? { authScheme: attachment.authScheme } : {}),
 			...(typeof attachment.credential === "string" && CREDENTIAL_KEY_PATTERN.test(attachment.credential) ? { credential: attachment.credential } : {}),
@@ -3773,7 +3769,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const pair = new WebSocketPair();
 		const server = pair[1] as WebSocketConnection;
 		const endpoint = endpointOf(request);
-		const userAgent = clientString(request.headers.get("User-Agent"), MAX_USER_AGENT_BYTES);
 		const attachment: ConnectionAttachment = {
 			v: 1,
 			connId: randomId("c"),
@@ -3781,7 +3776,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 			tier: "pending",
 			...(origin ? { origin } : {}),
 			...(endpoint ? { endpoint } : {}),
-			...(userAgent ? { userAgent } : {}),
 			openedAt: nowMs(),
 			authDeadline: nowMs() + this.config.limits.authTimeoutSeconds * 1_000,
 			pendingFrames: 0,
@@ -11319,7 +11313,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			name: "users", usageErrors: "reply",
 			forms: [
 				{ words: "dormant", description: `List this room's dormant members (inactive for DORMANT_ACCOUNT_DAYS), longest dormant first, at most ${USERS_LIST_MAX}: how long, when last seen, and how each signs in`, uses: ["room_id"], requires: ["room_id"] },
-				{ words: "online", description: `List this room's members connected now, at most ${USERS_LIST_MAX}: each connection's client, user agent, origin, sign-in and age`, uses: ["room_id"], requires: ["room_id"] },
+				{ words: "online", description: `List this room's members connected now, at most ${USERS_LIST_MAX}: each connection's client, origin, sign-in and age`, uses: ["room_id"], requires: ["room_id"] },
 			],
 			parse: ({ words, usage }) => {
 				arity(words, 1, usage);
@@ -13641,14 +13635,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `/users online`: the room's members connected now (each connection's
 	 * joined rooms, as delivery reads them), by user_id, at most
 	 * USERS_LIST_MAX, each with their kind and roles, and a line for each of
-	 * their connections, oldest first: the `agent` its sign-in named, its
-	 * `User-Agent` header, its `Origin`, how it signed in (signInLabel), how
-	 * long ago it opened, and `idle` while unattended (§4.5). In `~private`
+	 * their device tokens' names and how many live push registrations and
+	 * webhooks they hold, and a line for each of their connections, oldest
+	 * first: the `agent` its sign-in named, its `Origin`, how it signed in
+	 * (signInLabel, naming its device token), how long ago it opened and
+	 * last sent a request (lastFrameAt), and `idle` while unattended (§4.5). In `~private`
 	 * notices of at most USERS_NOTICE_BYTES; client strings and names are
-	 * flattened and their markdown escaped. Reads only the connections'
-	 * attachments: no storage.
+	 * flattened and their markdown escaped. Reads the connections'
+	 * attachments, and for the registered users listed one key-value entry
+	 * each (their devices) and their push registrations, as the command's
+	 * (foreground) reads; writes nothing.
 	 */
-	private listOnline(cap: AdminCapability, socket: WebSocketConnection, request: RequestFrame, roomId: string): void {
+	private async listOnline(cap: AdminCapability, socket: WebSocketConnection, request: RequestFrame, roomId: string): Promise<void> {
 		assertAdmin(cap);
 		const now = nowMs();
 		const byUser = new Map<string, ConnectionAttachment[]>();
@@ -13674,20 +13672,40 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.reply(socket, request, {});
 			return;
 		}
+		const listed = userIds.slice(0, USERS_LIST_MAX);
+		// Guests have no devices or push registrations: only registered users are read.
+		const registered = listed.filter((userId) => byUser.get(userId)![0].tier === "registered");
+		const devices = new Map<string, StoredDevices["devices"]>();
+		const keys = registered.map((userId) => DEVICES_KEY_PREFIX + userId);
+		for (let start = 0; start < keys.length; start += KV_GET_BATCH) {
+			const batch = keys.slice(start, start + KV_GET_BATCH);
+			const found = await this.store.meter.foreground({ reads: batch.length }, () => this.ctx.storage.get<StoredDevices>(batch));
+			for (const [key, value] of found) devices.set(key.slice(DEVICES_KEY_PREFIX.length), storedDevices(value));
+		}
+		const pushes = this.store.push?.counts(registered, nowMs()) ?? new Map<string, number>();
 		const lines = [`**${plural(userIds.length, "member")} of this room online**, ${plural(connections, "connection")}:`];
-		for (const userId of userIds.slice(0, USERS_LIST_MAX)) {
+		for (const userId of listed) {
 			const states = byUser.get(userId)!.sort((a, b) => (a.openedAt ?? 0) - (b.openedAt ?? 0));
 			const first = states[0];
-			const kind = [...(first.tier === "anonymous" ? ["guest"] : []), ...(first.roles ?? [])];
-			lines.push(`- ${plainMarkdown(first.name || userId)} (\`@${userId}\`)${kind.length ? `, ${plainMarkdown(kind.join(", "))}` : ""}`);
+			const held = devices.get(userId) ?? [];
+			const webhooks = this.store.webhooks?.of(userId).length ?? 0;
+			const about = [
+				...(first.tier === "anonymous" ? ["guest"] : []),
+				...(first.roles ?? []).map(plainMarkdown),
+				...(held.length ? [`devices: ${held.map((device) => plainMarkdown(device.name)).join(", ")}`] : []),
+				...(pushes.get(userId) ? [`push: ${pushes.get(userId)}`] : []),
+				...(webhooks ? [`webhooks: ${webhooks}`] : []),
+			];
+			lines.push(`- ${plainMarkdown(first.name || userId)} (\`@${userId}\`)${about.length ? `, ${about.join(", ")}` : ""}`);
 			for (const state of states) {
+				const device = state.credential?.startsWith("device-token:") ? held.find((entry) => entry.tokenKey === state.credential)?.name : undefined;
 				const method = signInLabel(state);
 				const parts = [
 					state.agent ? `agent: ${plainMarkdown(state.agent)}` : "no agent",
-					...(state.userAgent ? [`user agent: ${plainMarkdown(state.userAgent)}`] : []),
 					...(state.origin ? [`from ${plainMarkdown(state.origin)}`] : []),
-					...(method ? [`via ${method}`] : []),
+					...(method ? [`via ${method}${device ? ` (${plainMarkdown(device)})` : ""}`] : []),
 					...(state.openedAt ? [`connected ${ago(state.openedAt)} ago`] : []),
+					...(state.lastFrameAt ? [`last request ${ago(state.lastFrameAt)} ago`] : []),
 					...(state.idle ? ["idle"] : []),
 				];
 				lines.push(`  - ${parts.join(", ")}`);

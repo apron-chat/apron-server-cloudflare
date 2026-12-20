@@ -990,6 +990,12 @@ export interface Push {
   message(messageId: string, now?: number): MessageSnapshot | null;
   /** Pushes sent today, for `/status`. */
   sentToday(now?: number): number;
+  /**
+   * `/users online`: how many live registrations (not past
+   * `pushExpiryDays`) each of `userIds` holds, by user_id; a user with none
+   * is absent. One primary-key range each.
+   */
+  counts(userIds: readonly string[], now?: number): Map<string, number>;
 }
 
 /** Uploads held in R2: pending writes, their completion and expiry, and avatars (protocol §4.8.3, §4.8.7). Present only where uploads are configured. */

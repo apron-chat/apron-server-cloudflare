@@ -267,4 +267,14 @@ export class MemoryPush implements Push {
 	sentToday(now = this.clock.now()): number {
 		return dayCount(this.sent.get("global"), dayFor(now), "posts");
 	}
+
+	counts(userIds: readonly string[], now = this.clock.now()): Map<string, number> {
+		const live = now - this.policy.pushExpiryDays * DAY_MS;
+		const counts = new Map<string, number>();
+		for (const userId of userIds) {
+			const count = [...(this.registrations.get(userId)?.values() ?? [])].filter((row) => row.updatedMs >= live).length;
+			if (count) counts.set(userId, count);
+		}
+		return counts;
+	}
 }

@@ -73,6 +73,7 @@ it("names each operation's reservations as before", async () => {
 		pin("push.register", () => store.push!.register({ userId: "bob", url: "https://push.example.net/b", p256dh: "p".repeat(87), auth: "a".repeat(22), now: now() }));
 		pin("push.claim", () => store.push!.claim({ senderId: "ada", roomId: "general", candidates: [{ userId: "bob", reasons: WAKE_SCOPES.mentions }], now: now() }));
 		pin("push.sentToday", () => store.push!.sentToday(now()));
+		pin("push.counts", () => store.push!.counts(["bob"], now()));
 		pin("uploads.startAvatar", () => store.uploads!.startAvatar({ userId: "ada", now: now() }));
 		pin("server.metadata", () => store.server.metadata(now()));
 		pin("server.emojiCatalog", () => store.server.emojiCatalog(now()));
@@ -109,6 +110,7 @@ it("names each operation's reservations as before", async () => {
 			"push.register": ["registerPushSubscription"],
 			"push.claim": ["claimPushes"],
 			"push.sentToday": ["pushesToday"],
+			"push.counts": ["pushCounts"],
 			"uploads.startAvatar": ["startAvatarUpload"],
 			"server.metadata": ["serverMetadata"],
 			"server.emojiCatalog": ["emojiCatalog"],
