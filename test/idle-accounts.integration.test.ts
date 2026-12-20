@@ -161,7 +161,7 @@ it('lists the awake members of a room of mostly dormant ones, reading none of th
 	});
 });
 
-it('lists a room\'s dormant members for /list-dormant, longest dormant first, with their credentials, and counts past the limit', async () => {
+it('lists a room\'s dormant members for /users dormant, longest dormant first, with their credentials, and counts past the limit', async () => {
 	await withStore('dormant-list', { dormantAccountMs: 30 * day }, (store, sql, clock) => {
 		const now = clock.now;
 		sql.exec("UPDATE rooms SET member_count = 0 WHERE room_id = 'general'");

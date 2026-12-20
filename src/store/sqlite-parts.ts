@@ -316,6 +316,7 @@ export function sqlitePush(sqlite: SqliteStore): Push {
     noteDeliveries: (input, now) => sqlite.pushes.notePushDeliveries(input, now),
     message: (messageId, now) => sqlite.pushes.pushedMessage(messageId, now),
     sentToday: (now) => sqlite.pushes.pushesToday(now),
+    counts: (userIds, now) => sqlite.pushes.pushCounts(userIds, now),
   };
 }
 

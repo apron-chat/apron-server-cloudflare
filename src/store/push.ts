@@ -496,6 +496,32 @@ export class PushModule {
     });
   }
 
+  /**
+   * `/users online`: how many live registrations (not past
+   * `pushExpiryDays`) each of `userIds` holds; a user with none is absent.
+   * One range of the primary key each, of at most `subscriptionsPerUser`
+   * rows.
+   */
+  pushCounts(userIds: readonly string[], now = this.core.clock.now()): Map<string, number> {
+    this.core.ensureReady();
+    const policy = this.core.config.push;
+    const counts = new Map<string, number>();
+    if (!policy || !userIds.length) return counts;
+    return this.core.reserved("pushCounts", { reads: 8 + userIds.length * (1 + policy.subscriptionsPerUser) }, false, now, (sql) => {
+      const live = this.core.effectiveNow(now) - policy.pushExpiryDays * 86_400_000;
+      for (const userId of userIds) {
+        // At most subscriptionsPerUser, as pushes reach: a user may hold more
+        // for a while after the setting is lowered, until they register again.
+        const count = sql.rows<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM (SELECT 1 FROM push_subscriptions WHERE user_id = ? AND updated_ms >= ? LIMIT ?)",
+          userId, live, policy.subscriptionsPerUser,
+        )[0]?.count ?? 0;
+        if (count) counts.set(userId, count);
+      }
+      return counts;
+    });
+  }
+
   /** Pushes sent today, for `/status`. */
   pushesToday(now = this.core.clock.now()): number {
     this.core.ensureReady();

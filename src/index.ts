@@ -336,6 +336,12 @@ interface ConnectionAttachment {
 	/** The WebSocket URL this connection reached, for instructions that name the server (`/invite-bot`). */
 	endpoint?: string;
 	/**
+	 * The `agent` of the auth request that signed the connection in (§3.2;
+	 * clientString, MAX_AGENT_BYTES), and its `scheme`, for `/users online`.
+	 */
+	agent?: string;
+	authScheme?: string;
+	/**
 	 * The storage key of the credential this connection signed in with (a
 	 * passkey session, or a bot, invite or device token), so revoking it
 	 * closes the connection (closeRevoked). None for `APRON_ADMIN_TOKEN`.
@@ -736,9 +742,62 @@ const JOIN_TOKEN_KEY_PREFIX = "join-token:";
 const JOIN_INVITE_KEY = "join-invite";
 /** Sign-ups one `/invite-code` may allow, and how long it lasts. */
 const MAX_JOIN_USES = 50;
-/** Dormant members `/list-dormant` lists at most, and the most UTF-8 bytes of text each of its notices holds (whole lines). */
-const LIST_DORMANT_MAX = 500;
-const LIST_DORMANT_NOTICE_BYTES = 16 * 1024;
+/** Users `/users dormant` and `/users online` list at most, and the most UTF-8 bytes of text each of their notices holds (whole lines). */
+const USERS_LIST_MAX = 500;
+const USERS_NOTICE_BYTES = 16 * 1024;
+/**
+ * The most UTF-8 bytes a connection keeps of its auth request's `agent`
+ * (`/users online`): bytes, not characters, so that they bound what it adds
+ * to the attachment (ATTACHMENT_SAFETY_BYTES).
+ */
+const MAX_AGENT_BYTES = 128;
+/**
+ * A string a client chose, as a connection keeps it for `/users online`: one
+ * line (control, line separator and bidirectional override characters
+ * become spaces), whole code points within `maxBytes` of UTF-8, trimmed;
+ * undefined for none.
+ */
+function clientString(value: unknown, maxBytes: number): string | undefined {
+	if (typeof value !== "string") return undefined;
+	let text = "";
+	let bytes = 0;
+	for (const char of value.slice(0, maxBytes).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ").replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "")) {
+		bytes += utf8Bytes(char);
+		if (bytes > maxBytes) break;
+		text += char;
+	}
+	return text.trim() || undefined;
+}
+/**
+ * How a connection signed in, as `/users online` says it: a webhook call's
+ * token, the kind of token it presented (by its credential's key), or else
+ * the scheme that proved it.
+ */
+function signInLabel(state: ConnectionAttachment): string | undefined {
+	if (state.webhookUntil !== undefined) return "webhook token";
+	if (state.authScheme !== "token") return state.authScheme;
+	switch (state.credential?.split(":")[0]) {
+		case "session": return "session token";
+		case "bot-token": return "bot token";
+		case "invite-token": return "invite token";
+		case "device-token": return "device token";
+	}
+	return state.userId === ADMIN_USER_ID ? "admin token" : "token";
+}
+/** A client's string as a markdown code span, so no markdown in it renders and no URL in it links: a backtick in it, which would end it, becomes `'`. */
+function codeSpan(text: string): string {
+	return `\`${text.replaceAll("`", "'")}\``;
+}
+/** The most UTF-8 bytes of a connection's `Origin` that `/users online` shows: the origin check reads only its scheme and host. */
+const MAX_SHOWN_ORIGIN_BYTES = 256;
+/** Keeps the `agent` and `scheme` of the auth request that signs a connection in, for `/users online`. */
+function setSignInClient(attachment: ConnectionAttachment, params: Record<string, unknown>): void {
+	const agent = clientString(params.agent, MAX_AGENT_BYTES);
+	if (agent) attachment.agent = agent;
+	else delete attachment.agent;
+	if (typeof params.scheme === "string" && DEFINED_AUTH_SCHEMES.has(params.scheme)) attachment.authScheme = params.scheme;
+	else delete attachment.authScheme;
+}
 /**
  * Text shown on one line of a markdown notice as written: control, line
  * separator and bidirectional override characters become spaces, and
@@ -1566,6 +1625,8 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 			...(isObject(attachment.ext) && userExtFits(attachment.ext) ? { ext: attachment.ext } : {}),
 			...(typeof attachment.origin === "string" ? { origin: attachment.origin } : {}),
 			...(typeof attachment.endpoint === "string" && attachment.endpoint.length <= MAX_ENDPOINT_CHARS ? { endpoint: attachment.endpoint } : {}),
+			...(typeof attachment.agent === "string" && attachment.agent.length <= MAX_AGENT_BYTES ? { agent: attachment.agent } : {}),
+			...(typeof attachment.authScheme === "string" && DEFINED_AUTH_SCHEMES.has(attachment.authScheme) ? { authScheme: attachment.authScheme } : {}),
 			...(typeof attachment.credential === "string" && CREDENTIAL_KEY_PATTERN.test(attachment.credential) ? { credential: attachment.credential } : {}),
 			...(challenge ? { challenge } : {}),
 			...(Number.isSafeInteger(attachment.webhookUntil) ? { webhookUntil: attachment.webhookUntil } : {}),
@@ -1783,7 +1844,7 @@ function connectionDeadlines(attachment: ConnectionAttachment): Array<[Connectio
  * connection now is, its rooms and credential, and the read cursors it
  * wrote for the user before.
  */
-const SIGN_IN_FIELDS = ["tier", "userId", "name", "avatar", "roles", "ext", "rooms", "listedJoined", "credential", "reads", "readsAt", "webhookUntil", "webhookRooms"] as const satisfies ReadonlyArray<keyof ConnectionAttachment>;
+const SIGN_IN_FIELDS = ["tier", "userId", "name", "avatar", "roles", "ext", "rooms", "listedJoined", "credential", "agent", "authScheme", "reads", "readsAt", "webhookUntil", "webhookRooms"] as const satisfies ReadonlyArray<keyof ConnectionAttachment>;
 
 /**
  * Writes the fields `owned` of a copy of a connection's attachment read
@@ -4833,6 +4894,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (attachment.reads) this.flushReads(attachment, nowMs());
 			attachment.tier = "anonymous";
 			attachment.userId = `guest_${number}`;
+			setSignInClient(attachment, params);
 			attachment.name = `Guest ${number}`.slice(0, Math.min(this.config.limits.maxNameCodePoints, this.config.limits.maxNameBytes));
 			delete attachment.ext;
 			// A new guest has joined the default room (§3.4).
@@ -5057,7 +5119,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			throw { name: "denied", message: "This passkey is no longer on the account" } satisfies ProtocolError;
 		}
 		const previous = this.guestBefore(socket, attachment);
-		this.becomeRegistered(socket, attachment, { userId: finished.identity.user_id, name: finished.identity.name, avatar: signIn.avatar, roles: signIn.roles, ext: signIn.ext },
+		this.becomeRegistered(socket, attachment, request, { userId: finished.identity.user_id, name: finished.identity.name, avatar: signIn.avatar, roles: signIn.roles, ext: signIn.ext },
 			this.registeredRooms(socket, finished.identity.user_id), sessionCredential);
 		this.prepareStatus(socket, stored);
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), token });
@@ -6177,7 +6239,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Read before the connection changes, with no await after, so a failure leaves it as it was.
 		const stored = this.readStatusInputs(identity.userId, identity.seen);
 		const previous = this.guestBefore(socket, attachment);
-		this.becomeRegistered(socket, attachment, identity, this.liveRoomsOf(identity.userId, socket) ?? identity.rooms, key);
+		this.becomeRegistered(socket, attachment, request, identity, this.liveRoomsOf(identity.userId, socket) ?? identity.rooms, key);
 		this.prepareStatus(socket, stored);
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), token });
 		this.guestLeaves(socket, attachment, previous, false);
@@ -6364,7 +6426,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * are written first; then its identity, rooms and `credential` (none for
 	 * APRON_ADMIN_TOKEN) are stored, and nothing else (SIGN_IN_FIELDS).
 	 */
-	private becomeRegistered(socket: WebSocketConnection, attachment: ConnectionAttachment,
+	private becomeRegistered(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame,
 		identity: { userId: string; name?: string; avatar?: string; roles: string[]; ext?: Record<string, unknown> }, rooms: string[], credential: string | undefined): void {
 		// The identity was read before the sign-in awaited storage; a `/purge` or
 		// `/rename` meanwhile must not leave this connection signed in as it.
@@ -6381,6 +6443,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		delete attachment.listedJoined;
 		if (credential !== undefined) attachment.credential = credential;
 		else delete attachment.credential;
+		setSignInClient(attachment, request.params);
 		writeSessionAttachment(socket, attachment);
 	}
 
@@ -6396,7 +6459,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// `status` when the caller read them before spending something.
 		const stored = status ? status.stored : this.readStatusInputs(identity.userId, identity.seen);
 		const previous = this.guestBefore(socket, attachment);
-		this.becomeRegistered(socket, attachment, identity, this.liveRoomsOf(identity.userId, socket) ?? identity.rooms, credential);
+		this.becomeRegistered(socket, attachment, request, identity, this.liveRoomsOf(identity.userId, socket) ?? identity.rooms, credential);
 		this.prepareStatus(socket, stored);
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), ...(token ? { token } : {}) });
 		this.releaseDeliveries(socket);
@@ -11144,13 +11207,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 			audit: (userId) => ({ target: userId }),
 			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.kick(cap, socket, attachment, request, roomId, userId),
 		}),
-		adminCommand({
-			name: "list-dormant", usageErrors: "reply",
-			forms: [{ description: `List this room's dormant members (inactive for DORMANT_ACCOUNT_DAYS), longest dormant first, at most ${LIST_DORMANT_MAX}: how long, when last seen, and how each signs in`, uses: ["room_id"], requires: ["room_id"] }],
-			parse: ({ words, usage }) => arity(words, 0, usage),
-			audit: () => ({}),
-			run: ({ cap, runtime, socket, request, roomId }) => runtime.listDormant(cap, socket, request, roomId),
-		}),
 		ownerCommand({
 			name: "logins", usageErrors: "reply",
 			forms: [
@@ -11258,6 +11314,19 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			audit: (feature) => ({ target: feature }),
 			run: ({ cap, runtime, socket, request, roomId }, feature) => runtime.toggle(cap, socket, request, roomId, feature),
+		}),
+		adminCommand({
+			name: "users", usageErrors: "reply",
+			forms: [
+				{ words: "dormant", description: `List this room's dormant members (inactive for DORMANT_ACCOUNT_DAYS), longest dormant first, at most ${USERS_LIST_MAX}: how long, when last seen, and how each signs in`, uses: ["room_id"], requires: ["room_id"] },
+				{ words: "online", description: `List this room's members connected now, at most ${USERS_LIST_MAX}: each connection's client, origin, sign-in and age`, uses: ["room_id"], requires: ["room_id"] },
+			],
+			parse: ({ words, usage }) => {
+				arity(words, 1, usage);
+				return oneOf(requiredArg(words[1], usage), ["dormant", "online"] as const, `Usage: ${usage}`);
+			},
+			audit: (action) => ({ action }),
+			run: ({ cap, runtime, socket, request, roomId }, action) => action === "dormant" ? runtime.listDormant(cap, socket, request, roomId) : runtime.listOnline(cap, socket, request, roomId),
 		}),
 		ownerCommand({
 			name: "webhook", usageErrors: "reply",
@@ -13485,8 +13554,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * `/list-dormant`: the room's dormant members (Store.dormantMembers), one
-	 * a line, in `~private` notices of at most LIST_DORMANT_NOTICE_BYTES: how long
+	 * `/users dormant`: the room's dormant members (Store.dormantMembers), one
+	 * a line, in `~private` notices of at most USERS_NOTICE_BYTES: how long
 	 * each has been dormant, when last seen (what dormancy reads), and how
 	 * each signs in: passkeys and external accounts, an `/invite-token`
 	 * token (an expired one-time reset token is not one), and `/invite-device`
@@ -13503,7 +13572,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return;
 		}
 		const now = nowMs();
-		const { members, total } = this.store.rooms.dormantMembers(roomId, LIST_DORMANT_MAX, now);
+		const { members, total } = this.store.rooms.dormantMembers(roomId, USERS_LIST_MAX, now);
 		if (!members.length) {
 			this.sendNotice(socket, roomId, "No one in this room is dormant.");
 			this.reply(socket, request, {});
@@ -13556,7 +13625,106 @@ export class ApronDemoServer extends DurableObject<Env> {
 		let bytes = 0;
 		for (const line of [header, ...lines, ...more]) {
 			const size = utf8Bytes(line);
-			if (notice.length && bytes + 1 + size > LIST_DORMANT_NOTICE_BYTES) {
+			if (notice.length && bytes + 1 + size > USERS_NOTICE_BYTES) {
+				this.sendNotice(socket, roomId, notice.join("\n"));
+				notice = [];
+				bytes = 0;
+			}
+			bytes += (notice.length ? 1 : 0) + size;
+			notice.push(line);
+		}
+		this.sendNotice(socket, roomId, notice.join("\n"));
+		this.reply(socket, request, {});
+	}
+
+	/**
+	 * `/users online`: the room's members connected now (each connection's
+	 * joined rooms, as delivery reads them), by user_id, at most
+	 * USERS_LIST_MAX, each with their kind and roles, and a line for each of
+	 * their device tokens' names and how many live push registrations and
+	 * webhooks they hold, and a line for each of their connections, oldest
+	 * first: the `agent` its sign-in named, its `Origin`, how it signed in
+	 * (signInLabel, naming its device token), how long ago it opened and
+	 * last sent a request (lastFrameAt), and `idle` while unattended (§4.5). In `~private`
+	 * notices of at most USERS_NOTICE_BYTES; client strings and names are
+	 * flattened and their markdown escaped. Reads the connections'
+	 * attachments, and for the registered users listed one key-value entry
+	 * each (their devices) and their push registrations, as the command's
+	 * (foreground) reads; writes nothing.
+	 */
+	private async listOnline(cap: AdminCapability, socket: WebSocketConnection, request: RequestFrame, roomId: string): Promise<void> {
+		assertAdmin(cap);
+		const now = nowMs();
+		const byUser = new Map<string, ConnectionAttachment[]>();
+		for (const peer of this.ctx.getWebSockets()) {
+			const state = connectionAttachment(peer as WebSocketConnection);
+			if (!state || state.closing || this.isStale(peer as WebSocketConnection, now)) continue;
+			if (state.tier === "pending" || !state.userId || !state.rooms?.includes(roomId)) continue;
+			const held = byUser.get(state.userId);
+			if (held) held.push(state);
+			else byUser.set(state.userId, [state]);
+		}
+		const userIds = [...byUser.keys()].sort();
+		let connections = 0;
+		for (const states of byUser.values()) connections += states.length;
+		const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+		const ago = (ms: number) => {
+			const seconds = Math.max(0, Math.floor((now - ms) / 1_000));
+			const [days, hours, minutes] = [Math.floor(seconds / 86_400), Math.floor(seconds / 3_600) % 24, Math.floor(seconds / 60) % 60];
+			return days ? `${days}d ${hours}h` : hours ? `${hours}h ${minutes}m` : minutes ? `${minutes}m` : `${seconds}s`;
+		};
+		if (!userIds.length) {
+			this.sendNotice(socket, roomId, "No one in this room is online.");
+			this.reply(socket, request, {});
+			return;
+		}
+		const listed = userIds.slice(0, USERS_LIST_MAX);
+		// Guests have no devices or push registrations: only registered users are read.
+		const registered = listed.filter((userId) => byUser.get(userId)![0].tier === "registered");
+		const devices = new Map<string, StoredDevices["devices"]>();
+		const keys = registered.map((userId) => DEVICES_KEY_PREFIX + userId);
+		for (let start = 0; start < keys.length; start += KV_GET_BATCH) {
+			const batch = keys.slice(start, start + KV_GET_BATCH);
+			const found = await this.store.meter.foreground({ reads: batch.length }, () => this.ctx.storage.get<StoredDevices>(batch));
+			for (const [key, value] of found) devices.set(key.slice(DEVICES_KEY_PREFIX.length), storedDevices(value));
+		}
+		const pushes = this.store.push?.counts(registered, nowMs()) ?? new Map<string, number>();
+		const lines = [`**${plural(userIds.length, "member")} of this room online**, ${plural(connections, "connection")}:`];
+		for (const userId of listed) {
+			const states = byUser.get(userId)!.sort((a, b) => (a.openedAt ?? 0) - (b.openedAt ?? 0));
+			const first = states[0];
+			const held = devices.get(userId) ?? [];
+			const webhooks = this.store.webhooks?.of(userId).length ?? 0;
+			const about = [
+				...(first.tier === "anonymous" ? ["guest"] : []),
+				...(first.roles ?? []).map(plainMarkdown),
+				...(held.length ? [`devices: ${held.map((device) => plainMarkdown(device.name)).join(", ")}`] : []),
+				...(pushes.get(userId) ? [`push: ${pushes.get(userId)}`] : []),
+				...(webhooks ? [`webhooks: ${webhooks}`] : []),
+			];
+			lines.push(`- ${plainMarkdown(first.name || userId)} (\`@${userId}\`)${about.length ? `, ${about.join(", ")}` : ""}`);
+			for (const state of states) {
+				const device = state.credential?.startsWith("device-token:") ? held.find((entry) => entry.tokenKey === state.credential)?.name : undefined;
+				const method = signInLabel(state);
+				const origin = clientString(state.origin, MAX_SHOWN_ORIGIN_BYTES);
+				const parts = [
+					state.agent ? `agent: ${codeSpan(state.agent)}` : "no agent",
+					...(origin ? [`from ${codeSpan(origin)}`] : []),
+					...(method ? [`via ${method}${device ? ` (${plainMarkdown(device)})` : ""}`] : []),
+					...(state.openedAt ? [`connected ${ago(state.openedAt)} ago`] : []),
+					...(state.lastFrameAt ? [`last request ${ago(state.lastFrameAt)} ago`] : []),
+					...(state.idle ? ["idle"] : []),
+				];
+				lines.push(`  - ${parts.join(", ")}`);
+			}
+		}
+		// A paragraph of its own, not a continuation of the last connection's line.
+		if (userIds.length > USERS_LIST_MAX) lines.push("", `…and ${userIds.length - USERS_LIST_MAX} more not listed.`);
+		let notice: string[] = [];
+		let bytes = 0;
+		for (const line of lines) {
+			const size = utf8Bytes(line);
+			if (notice.length && bytes + 1 + size > USERS_NOTICE_BYTES) {
 				this.sendNotice(socket, roomId, notice.join("\n"));
 				notice = [];
 				bytes = 0;

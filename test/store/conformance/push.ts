@@ -106,6 +106,19 @@ export function describePush(name: string, base: PushPolicy, withFixture: WithPu
 			});
 		});
 
+		it("counts each user's live registrations, leaving out users with none and those past expiry", async () => {
+			await withFixture(policy({ pushExpiryDays: 7 }), (fixture) => {
+				fixture.user("ada");
+				fixture.user("bob");
+				fixture.user("cy");
+				fixture.push.register({ userId: "bob", url: "https://push.example.net/bob/old", ...KEYS, now: fixture.now() });
+				fixture.advance(8 * 86_400_000);
+				for (const name of ["a", "b"]) fixture.push.register({ userId: "ada", url: `https://push.example.net/ada/${name}`, ...KEYS, now: fixture.now() });
+				expect([...fixture.push.counts(["ada", "bob", "cy"], fixture.now())]).toEqual([["ada", 2]]);
+				expect(fixture.push.counts([], fixture.now()).size).toBe(0);
+			});
+		});
+
 		it("removes a registration, all of a user's, and a gone one only with the keys pushed to", async () => {
 			await withFixture(policy(), (fixture) => {
 				fixture.user("ada");
