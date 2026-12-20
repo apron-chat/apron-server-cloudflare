@@ -784,6 +784,12 @@ function signInLabel(state: ConnectionAttachment): string | undefined {
 	}
 	return state.userId === ADMIN_USER_ID ? "admin token" : "token";
 }
+/** A client's string as a markdown code span, so no markdown in it renders and no URL in it links: a backtick in it, which would end it, becomes `'`. */
+function codeSpan(text: string): string {
+	return `\`${text.replaceAll("`", "'")}\``;
+}
+/** The most UTF-8 bytes of a connection's `Origin` that `/users online` shows: the origin check reads only its scheme and host. */
+const MAX_SHOWN_ORIGIN_BYTES = 256;
 /** Keeps the `agent` and `scheme` of the auth request that signs a connection in, for `/users online`. */
 function setSignInClient(attachment: ConnectionAttachment, params: Record<string, unknown>): void {
 	const agent = clientString(params.agent, MAX_AGENT_BYTES);
@@ -13700,9 +13706,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			for (const state of states) {
 				const device = state.credential?.startsWith("device-token:") ? held.find((entry) => entry.tokenKey === state.credential)?.name : undefined;
 				const method = signInLabel(state);
+				const origin = clientString(state.origin, MAX_SHOWN_ORIGIN_BYTES);
 				const parts = [
-					state.agent ? `agent: ${plainMarkdown(state.agent)}` : "no agent",
-					...(state.origin ? [`from ${plainMarkdown(state.origin)}`] : []),
+					state.agent ? `agent: ${codeSpan(state.agent)}` : "no agent",
+					...(origin ? [`from ${codeSpan(origin)}`] : []),
 					...(method ? [`via ${method}${device ? ` (${plainMarkdown(device)})` : ""}`] : []),
 					...(state.openedAt ? [`connected ${ago(state.openedAt)} ago`] : []),
 					...(state.lastFrameAt ? [`last request ${ago(state.lastFrameAt)} ago`] : []),

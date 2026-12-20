@@ -510,9 +510,11 @@ export class PushModule {
     return this.core.reserved("pushCounts", { reads: 8 + userIds.length * (1 + policy.subscriptionsPerUser) }, false, now, (sql) => {
       const live = this.core.effectiveNow(now) - policy.pushExpiryDays * 86_400_000;
       for (const userId of userIds) {
+        // At most subscriptionsPerUser, as pushes reach: a user may hold more
+        // for a while after the setting is lowered, until they register again.
         const count = sql.rows<{ count: number }>(
-          "SELECT COUNT(*) AS count FROM push_subscriptions WHERE user_id = ? AND updated_ms >= ?",
-          userId, live,
+          "SELECT COUNT(*) AS count FROM (SELECT 1 FROM push_subscriptions WHERE user_id = ? AND updated_ms >= ? LIMIT ?)",
+          userId, live, policy.subscriptionsPerUser,
         )[0]?.count ?? 0;
         if (count) counts.set(userId, count);
       }

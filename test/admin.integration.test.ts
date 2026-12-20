@@ -489,8 +489,8 @@ it('/users online lists the room\'s connected members for admins: each connectio
 		const after = (line: string) => lines[lines.indexOf(line) + 1];
 		const guestLine = `- Guest ${guestId.slice('guest_'.length)} (\`@${guestId}\`), guest`;
 		const bobLine = `- Name of ${bobId.replace('_', '\\_')} (\`@${bobId}\`)`;
-		expect(after(guestLine)).toMatch(/^  - agent: bottomless-web\/0\.3 \\\*b\\\* \\\[x\\\]\(y\) - fake, from http:\/\/localhost:5173, via guest, connected \d+s ago, last request \d+s ago$/);
-		expect(after(bobLine)).toMatch(/^  - no agent, from http:\/\/localhost:5173, via session token, connected \d+s ago, last request \d+s ago$/);
+		expect(after(guestLine)).toMatch(/^  - agent: `bottomless-web\/0\.3 \*b\* \[x\]\(y\) - fake`, from `http:\/\/localhost:5173`, via guest, connected \d+s ago, last request \d+s ago$/);
+		expect(after(bobLine)).toMatch(/^  - no agent, from `http:\/\/localhost:5173`, via session token, connected \d+s ago, last request \d+s ago$/);
 		expect(text).toContain('(`@admin`), admin\n  - no agent, via admin token, connected ');
 		expect(text).not.toContain('not signed in');
 		expect(text).not.toContain('Mozilla');
@@ -509,8 +509,8 @@ it('/users online lists the room\'s connected members for admins: each connectio
 			const bobLines = devices.split('\n');
 			const at = bobLines.indexOf(`${bobLine}, devices: laptop, phone, push: 1`);
 			expect(at, devices).toBeGreaterThan(0);
-			expect(bobLines[at + 1]).toMatch(/^  - no agent, from http:\/\/localhost:5173, via session token, /);
-			expect(bobLines[at + 2]).toMatch(/^  - agent: apron-ios\/1\.2, via device token \(laptop\), connected \d+s ago, last request \d+s ago$/);
+			expect(bobLines[at + 1]).toMatch(/^  - no agent, from `http:\/\/localhost:5173`, via session token, /);
+			expect(bobLines[at + 2]).toMatch(/^  - agent: `apron-ios\/1\.2`, via device token \(laptop\), connected \d+s ago, last request \d+s ago$/);
 		} finally { laptop.close(); }
 
 		// Another room lists only its own members.
