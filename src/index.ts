@@ -335,11 +335,11 @@ interface ConnectionAttachment {
 	origin?: string;
 	/** The WebSocket URL this connection reached, for instructions that name the server (`/invite-bot`). */
 	endpoint?: string;
-	/** The `User-Agent` header of the connection's upgrade request (clientString, MAX_USER_AGENT_CHARS), for `/list-online`. */
+	/** The `User-Agent` header of the connection's upgrade request (clientString, MAX_USER_AGENT_BYTES), for `/users online`. */
 	userAgent?: string;
 	/**
 	 * The `agent` of the auth request that signed the connection in (§3.2;
-	 * clientString, MAX_AGENT_CHARS), and its `scheme`, for `/list-online`.
+	 * clientString, MAX_AGENT_BYTES), and its `scheme`, for `/users online`.
 	 */
 	agent?: string;
 	authScheme?: string;
@@ -744,27 +744,35 @@ const JOIN_TOKEN_KEY_PREFIX = "join-token:";
 const JOIN_INVITE_KEY = "join-invite";
 /** Sign-ups one `/invite-code` may allow, and how long it lasts. */
 const MAX_JOIN_USES = 50;
-/** Dormant members `/list-dormant` lists at most, and the most UTF-8 bytes of text each of its notices holds (whole lines). */
-const LIST_DORMANT_MAX = 500;
-const LIST_DORMANT_NOTICE_BYTES = 16 * 1024;
-/** The most characters a connection keeps of its auth request's `agent` and of its `User-Agent` header (`/list-online`). */
-const MAX_AGENT_CHARS = 128;
-const MAX_USER_AGENT_CHARS = 256;
-/** Users `/list-online` lists at most, and the most UTF-8 bytes of text each of its notices holds (whole lines). */
-const LIST_ONLINE_MAX = 500;
-const LIST_ONLINE_NOTICE_BYTES = 16 * 1024;
+/** Users `/users dormant` and `/users online` list at most, and the most UTF-8 bytes of text each of their notices holds (whole lines). */
+const USERS_LIST_MAX = 500;
+const USERS_NOTICE_BYTES = 16 * 1024;
 /**
- * A string a client chose, as a connection keeps it for `/list-online`: one
- * line (control, line separator and bidirectional override characters
- * become spaces), at most `max` code points, trimmed; undefined for none.
+ * The most UTF-8 bytes a connection keeps of its auth request's `agent` and
+ * of its `User-Agent` header (`/users online`): bytes, not characters, so
+ * that they bound what they add to the attachment (ATTACHMENT_SAFETY_BYTES).
  */
-function clientString(value: unknown, max: number): string | undefined {
+const MAX_AGENT_BYTES = 128;
+const MAX_USER_AGENT_BYTES = 256;
+/**
+ * A string a client chose, as a connection keeps it for `/users online`: one
+ * line (control, line separator and bidirectional override characters
+ * become spaces), whole code points within `maxBytes` of UTF-8, trimmed;
+ * undefined for none.
+ */
+function clientString(value: unknown, maxBytes: number): string | undefined {
 	if (typeof value !== "string") return undefined;
-	const text = Array.from(value.slice(0, 4 * max).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ")).slice(0, max).join("").trim();
-	return text || undefined;
+	let text = "";
+	let bytes = 0;
+	for (const char of value.slice(0, maxBytes).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ").replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "")) {
+		bytes += utf8Bytes(char);
+		if (bytes > maxBytes) break;
+		text += char;
+	}
+	return text.trim() || undefined;
 }
 /**
- * How a connection signed in, as `/list-online` says it: a webhook call's
+ * How a connection signed in, as `/users online` says it: a webhook call's
  * token, the kind of token it presented (by its credential's key), or else
  * the scheme that proved it.
  */
@@ -779,9 +787,9 @@ function signInLabel(state: ConnectionAttachment): string | undefined {
 	}
 	return state.userId === ADMIN_USER_ID ? "admin token" : "token";
 }
-/** Keeps the `agent` and `scheme` of the auth request that signs a connection in, for `/list-online`. */
+/** Keeps the `agent` and `scheme` of the auth request that signs a connection in, for `/users online`. */
 function setSignInClient(attachment: ConnectionAttachment, params: Record<string, unknown>): void {
-	const agent = clientString(params.agent, MAX_AGENT_CHARS);
+	const agent = clientString(params.agent, MAX_AGENT_BYTES);
 	if (agent) attachment.agent = agent;
 	else delete attachment.agent;
 	if (typeof params.scheme === "string" && DEFINED_AUTH_SCHEMES.has(params.scheme)) attachment.authScheme = params.scheme;
@@ -1614,8 +1622,8 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 			...(isObject(attachment.ext) && userExtFits(attachment.ext) ? { ext: attachment.ext } : {}),
 			...(typeof attachment.origin === "string" ? { origin: attachment.origin } : {}),
 			...(typeof attachment.endpoint === "string" && attachment.endpoint.length <= MAX_ENDPOINT_CHARS ? { endpoint: attachment.endpoint } : {}),
-			...(typeof attachment.userAgent === "string" && attachment.userAgent.length <= 2 * MAX_USER_AGENT_CHARS ? { userAgent: attachment.userAgent } : {}),
-			...(typeof attachment.agent === "string" && attachment.agent.length <= 2 * MAX_AGENT_CHARS ? { agent: attachment.agent } : {}),
+			...(typeof attachment.userAgent === "string" && attachment.userAgent.length <= MAX_USER_AGENT_BYTES ? { userAgent: attachment.userAgent } : {}),
+			...(typeof attachment.agent === "string" && attachment.agent.length <= MAX_AGENT_BYTES ? { agent: attachment.agent } : {}),
 			...(typeof attachment.authScheme === "string" && DEFINED_AUTH_SCHEMES.has(attachment.authScheme) ? { authScheme: attachment.authScheme } : {}),
 			...(typeof attachment.credential === "string" && CREDENTIAL_KEY_PATTERN.test(attachment.credential) ? { credential: attachment.credential } : {}),
 			...(challenge ? { challenge } : {}),
@@ -3765,7 +3773,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const pair = new WebSocketPair();
 		const server = pair[1] as WebSocketConnection;
 		const endpoint = endpointOf(request);
-		const userAgent = clientString(request.headers.get("User-Agent"), MAX_USER_AGENT_CHARS);
+		const userAgent = clientString(request.headers.get("User-Agent"), MAX_USER_AGENT_BYTES);
 		const attachment: ConnectionAttachment = {
 			v: 1,
 			connId: randomId("c"),
@@ -11199,20 +11207,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 			audit: (userId) => ({ target: userId }),
 			run: ({ cap, runtime, socket, attachment, request, roomId }, userId) => runtime.kick(cap, socket, attachment, request, roomId, userId),
 		}),
-		adminCommand({
-			name: "list-dormant", usageErrors: "reply",
-			forms: [{ description: `List this room's dormant members (inactive for DORMANT_ACCOUNT_DAYS), longest dormant first, at most ${LIST_DORMANT_MAX}: how long, when last seen, and how each signs in`, uses: ["room_id"], requires: ["room_id"] }],
-			parse: ({ words, usage }) => arity(words, 0, usage),
-			audit: () => ({}),
-			run: ({ cap, runtime, socket, request, roomId }) => runtime.listDormant(cap, socket, request, roomId),
-		}),
-		adminCommand({
-			name: "list-online", usageErrors: "reply",
-			forms: [{ description: `List who is connected now, at most ${LIST_ONLINE_MAX} users: each connection's client, user agent, origin, sign-in and age` }],
-			parse: ({ words, usage }) => arity(words, 0, usage),
-			audit: () => ({}),
-			run: ({ cap, runtime, socket, request, roomId }) => runtime.listOnline(cap, socket, request, roomId),
-		}),
 		ownerCommand({
 			name: "logins", usageErrors: "reply",
 			forms: [
@@ -11320,6 +11314,19 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			audit: (feature) => ({ target: feature }),
 			run: ({ cap, runtime, socket, request, roomId }, feature) => runtime.toggle(cap, socket, request, roomId, feature),
+		}),
+		adminCommand({
+			name: "users", usageErrors: "reply",
+			forms: [
+				{ words: "dormant", description: `List this room's dormant members (inactive for DORMANT_ACCOUNT_DAYS), longest dormant first, at most ${USERS_LIST_MAX}: how long, when last seen, and how each signs in`, uses: ["room_id"], requires: ["room_id"] },
+				{ words: "online", description: `List this room's members connected now, at most ${USERS_LIST_MAX}: each connection's client, user agent, origin, sign-in and age`, uses: ["room_id"], requires: ["room_id"] },
+			],
+			parse: ({ words, usage }) => {
+				arity(words, 1, usage);
+				return oneOf(requiredArg(words[1], usage), ["dormant", "online"] as const, `Usage: ${usage}`);
+			},
+			audit: (action) => ({ action }),
+			run: ({ cap, runtime, socket, request, roomId }, action) => action === "dormant" ? runtime.listDormant(cap, socket, request, roomId) : runtime.listOnline(cap, socket, request, roomId),
 		}),
 		ownerCommand({
 			name: "webhook", usageErrors: "reply",
@@ -13547,8 +13554,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * `/list-dormant`: the room's dormant members (Store.dormantMembers), one
-	 * a line, in `~private` notices of at most LIST_DORMANT_NOTICE_BYTES: how long
+	 * `/users dormant`: the room's dormant members (Store.dormantMembers), one
+	 * a line, in `~private` notices of at most USERS_NOTICE_BYTES: how long
 	 * each has been dormant, when last seen (what dormancy reads), and how
 	 * each signs in: passkeys and external accounts, an `/invite-token`
 	 * token (an expired one-time reset token is not one), and `/invite-device`
@@ -13565,7 +13572,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return;
 		}
 		const now = nowMs();
-		const { members, total } = this.store.rooms.dormantMembers(roomId, LIST_DORMANT_MAX, now);
+		const { members, total } = this.store.rooms.dormantMembers(roomId, USERS_LIST_MAX, now);
 		if (!members.length) {
 			this.sendNotice(socket, roomId, "No one in this room is dormant.");
 			this.reply(socket, request, {});
@@ -13618,7 +13625,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		let bytes = 0;
 		for (const line of [header, ...lines, ...more]) {
 			const size = utf8Bytes(line);
-			if (notice.length && bytes + 1 + size > LIST_DORMANT_NOTICE_BYTES) {
+			if (notice.length && bytes + 1 + size > USERS_NOTICE_BYTES) {
 				this.sendNotice(socket, roomId, notice.join("\n"));
 				notice = [];
 				bytes = 0;
@@ -13631,13 +13638,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * `/list-online`: the users connected now, by user_id, at most
-	 * LIST_ONLINE_MAX, each with their kind and roles, and a line for each
-	 * of their connections, oldest first: the `agent` its sign-in named,
-	 * its `User-Agent` header, its `Origin`, how it signed in
-	 * (signInLabel), how long ago it opened, and `idle` while unattended
-	 * (§4.5). Connections not signed in are counted. In `~private` notices
-	 * of at most LIST_ONLINE_NOTICE_BYTES; client strings and names are
+	 * `/users online`: the room's members connected now (each connection's
+	 * joined rooms, as delivery reads them), by user_id, at most
+	 * USERS_LIST_MAX, each with their kind and roles, and a line for each of
+	 * their connections, oldest first: the `agent` its sign-in named, its
+	 * `User-Agent` header, its `Origin`, how it signed in (signInLabel), how
+	 * long ago it opened, and `idle` while unattended (§4.5). In `~private`
+	 * notices of at most USERS_NOTICE_BYTES; client strings and names are
 	 * flattened and their markdown escaped. Reads only the connections'
 	 * attachments: no storage.
 	 */
@@ -13645,14 +13652,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		assertAdmin(cap);
 		const now = nowMs();
 		const byUser = new Map<string, ConnectionAttachment[]>();
-		let pending = 0;
 		for (const peer of this.ctx.getWebSockets()) {
 			const state = connectionAttachment(peer as WebSocketConnection);
 			if (!state || state.closing || this.isStale(peer as WebSocketConnection, now)) continue;
-			if (state.tier === "pending" || !state.userId) {
-				pending++;
-				continue;
-			}
+			if (state.tier === "pending" || !state.userId || !state.rooms?.includes(roomId)) continue;
 			const held = byUser.get(state.userId);
 			if (held) held.push(state);
 			else byUser.set(state.userId, [state]);
@@ -13666,8 +13669,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const [days, hours, minutes] = [Math.floor(seconds / 86_400), Math.floor(seconds / 3_600) % 24, Math.floor(seconds / 60) % 60];
 			return days ? `${days}d ${hours}h` : hours ? `${hours}h ${minutes}m` : minutes ? `${minutes}m` : `${seconds}s`;
 		};
-		const lines = [`**${plural(userIds.length, "user")} online**, ${plural(connections, "connection")}:`];
-		for (const userId of userIds.slice(0, LIST_ONLINE_MAX)) {
+		if (!userIds.length) {
+			this.sendNotice(socket, roomId, "No one in this room is online.");
+			this.reply(socket, request, {});
+			return;
+		}
+		const lines = [`**${plural(userIds.length, "member")} of this room online**, ${plural(connections, "connection")}:`];
+		for (const userId of userIds.slice(0, USERS_LIST_MAX)) {
 			const states = byUser.get(userId)!.sort((a, b) => (a.openedAt ?? 0) - (b.openedAt ?? 0));
 			const first = states[0];
 			const kind = [...(first.tier === "anonymous" ? ["guest"] : []), ...(first.roles ?? [])];
@@ -13685,14 +13693,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 				lines.push(`  - ${parts.join(", ")}`);
 			}
 		}
-		// Paragraphs of their own, not a continuation of the last connection's line.
-		if (userIds.length > LIST_ONLINE_MAX) lines.push("", `…and ${userIds.length - LIST_ONLINE_MAX} more users not listed.`);
-		if (pending) lines.push("", `${plural(pending, "connection")} not signed in.`);
+		// A paragraph of its own, not a continuation of the last connection's line.
+		if (userIds.length > USERS_LIST_MAX) lines.push("", `…and ${userIds.length - USERS_LIST_MAX} more not listed.`);
 		let notice: string[] = [];
 		let bytes = 0;
 		for (const line of lines) {
 			const size = utf8Bytes(line);
-			if (notice.length && bytes + 1 + size > LIST_ONLINE_NOTICE_BYTES) {
+			if (notice.length && bytes + 1 + size > USERS_NOTICE_BYTES) {
 				this.sendNotice(socket, roomId, notice.join("\n"));
 				notice = [];
 				bytes = 0;

@@ -340,7 +340,7 @@ it('/kick removes a registered user or a guest from the room of the command', as
 	} finally { admin.close(); bob.close(); guest.close(); }
 });
 
-it('/list-dormant lists the room\'s dormant members for admins: how long, when last seen, and how each signs in', async () => {
+it('/users dormant lists the room\'s dormant members for admins: how long, when last seen, and how each signs in', async () => {
 	const DAY = 86_400_000;
 	const admin = await signedInAdmin();
 	const bobId = unique('bob');
@@ -383,8 +383,8 @@ it('/list-dormant lists the room\'s dormant members for admins: how long, when l
 		});
 
 		// Admins only.
-		expect((await command(bob, 'list-bob', '/list-dormant', roomId)).frame.error.code).toBe(-32001);
-		const listed = await command(admin, 'list', '/list-dormant', roomId);
+		expect((await command(bob, 'list-bob', '/users dormant', roomId)).frame.error.code).toBe(-32001);
+		const listed = await command(admin, 'list', '/users dormant', roomId);
 		expect(listed.frame.result).toEqual({});
 		expect(listed.notice!.params.body.text).toBe([
 			'**2 dormant members in this room**, longest dormant first:',
@@ -403,7 +403,7 @@ it('/list-dormant lists the room\'s dormant members for admins: how long, when l
 			return idle;
 		});
 		try {
-			expect((await command(admin, 'list-idle', '/list-dormant', roomId)).notice!.params.body.text).toContain('auth: passkey, external (bluesky), token, device\n');
+			expect((await command(admin, 'list-idle', '/users dormant', roomId)).notice!.params.body.text).toContain('auth: passkey, external (bluesky), token, device\n');
 		} finally {
 			await runInDurableObject(stub(), async (instance, state) => {
 				const server = instance as unknown as { config: { limits: Record<string, number> } };
@@ -412,17 +412,17 @@ it('/list-dormant lists the room\'s dormant members for admins: how long, when l
 			});
 		}
 		// It takes no words.
-		expect((await command(admin, 'list-words', '/list-dormant 2', roomId)).frame.error.message).toBe('Usage: /list-dormant');
+		expect((await command(admin, 'list-words', '/users dormant 2', roomId)).frame.error.message).toBe('Usage: /users dormant, or /users online');
 
 		await setDormancy(0);
-		expect((await command(admin, 'list-off', '/list-dormant', roomId)).notice!.params.body.text).toBe('Dormancy is off on this server: set DORMANT_ACCOUNT_DAYS to turn it on.');
+		expect((await command(admin, 'list-off', '/users dormant', roomId)).notice!.params.body.text).toBe('Dormancy is off on this server: set DORMANT_ACCOUNT_DAYS to turn it on.');
 	} finally {
 		await setDormancy(saved);
 		admin.close(); bob.close();
 	}
 });
 
-it('/list-dormant splits a long list into notices of at most 16 KiB, and says how many more past 500', async () => {
+it('/users dormant splits a long list into notices of at most 16 KiB, and says how many more past 500', async () => {
 	const DAY = 86_400_000;
 	const admin = await signedInAdmin();
 	const saved = await runInDurableObject(stub(), (instance) => {
@@ -445,7 +445,7 @@ it('/list-dormant splits a long list into notices of at most 16 KiB, and says ho
 			}
 			sql.exec('UPDATE rooms SET member_count = member_count + 520 WHERE room_id = ?', roomId);
 		});
-		const listed = await command(admin, 'list-many', '/list-dormant', roomId);
+		const listed = await command(admin, 'list-many', '/users dormant', roomId);
 		expect(listed.frame.result).toEqual({});
 		const notices = listed.skipped.filter((frame) => frame.method === 'message' && frame.params.from.user_id === '~private').map((frame) => frame.params.body.text as string);
 		expect(notices.length).toBeGreaterThan(3);
@@ -464,7 +464,7 @@ it('/list-dormant splits a long list into notices of at most 16 KiB, and says ho
 	}
 });
 
-it('/list-online lists connected users for admins: each connection\'s agent, user agent, origin, sign-in and age', async () => {
+it('/users online lists the room\'s connected members for admins: each connection\'s agent, user agent, origin, sign-in and age', async () => {
 	const admin = await signedInAdmin();
 	const bobId = unique('bob');
 	const bob = await signedIn(bobId);
@@ -472,28 +472,37 @@ it('/list-online lists connected users for admins: each connection\'s agent, use
 	const guest = await open({ ip: `198.51.100.${nextIp++}`, origin: 'http://localhost:5173', headers: { 'User-Agent': 'Mozilla/5.0 *bold* [link](x)' } });
 	await guest.next();
 	const guestId = (await request(guest, 'auth', 'auth', { scheme: 'guest', agent: 'bottomless-web/0.3\n- fake' })).result.you.user_id as string;
-	// And a connection that has not signed in.
+	// And a connection that has not signed in, which no room lists.
 	const pending = await connect();
 	await pending.next();
 	try {
-		expect((await command(bob, 'list-bob', '/list-online')).frame.error.code).toBe(-32001);
-		expect((await command(admin, 'list-words', '/list-online everyone')).frame.error.message).toBe('Usage: /list-online');
+		expect((await command(bob, 'list-bob', '/users online')).frame.error.code).toBe(-32001);
+		expect((await command(admin, 'list-words', '/users everyone')).frame.error.message).toBe('Usage: /users dormant, or /users online');
+		expect((await command(admin, 'list-more', '/users online now')).frame.error.message).toBe('Usage: /users dormant, or /users online');
 
-		const listed = await command(admin, 'list', '/list-online');
+		const listed = await command(admin, 'list', '/users online');
 		expect(listed.frame.result).toEqual({});
 		const text = listed.notice!.params.body.text as string;
 		const lines = text.split('\n');
-		expect(lines[0]).toMatch(/^\*\*\d+ users online\*\*, \d+ connections:$/);
+		expect(lines[0]).toMatch(/^\*\*\d+ members of this room online\*\*, \d+ connections:$/);
 		const after = (line: string) => lines[lines.indexOf(line) + 1];
 		const guestLine = `- Guest ${guestId.slice('guest_'.length)} (\`@${guestId}\`), guest`;
+		const bobLine = `- Name of ${bobId.replace('_', '\\_')} (\`@${bobId}\`)`;
 		expect(after(guestLine)).toMatch(/^  - agent: bottomless-web\/0\.3 - fake, user agent: Mozilla\/5\.0 \\\*bold\\\* \\\[link\\\]\(x\), from http:\/\/localhost:5173, via guest, connected \d+s ago$/);
-		expect(after(`- Name of ${bobId.replace('_', '\\_')} (\`@${bobId}\`)`)).toMatch(/^  - no agent, from http:\/\/localhost:5173, via session token, connected \d+s ago$/);
+		expect(after(bobLine)).toMatch(/^  - no agent, from http:\/\/localhost:5173, via session token, connected \d+s ago$/);
 		expect(text).toContain('(`@admin`), admin\n  - no agent, via admin token, connected ');
-		expect(text).toMatch(/\n\n\d+ connections? not signed in\.$/);
+		expect(text).not.toContain('not signed in');
+
+		// Another room lists only its own members.
+		const roomId = (await request(admin, unique('thread'), 'room_set', { parent_room_id: 'general', title: 'Few' })).result.room_id;
+		expect((await request(admin, unique('add'), 'room_join', { room_id: roomId, user_id: bobId })).result).toEqual({});
+		const few = (await command(admin, 'list-few', '/users online', roomId)).notice!.params.body.text as string;
+		expect(few.split('\n').filter((line) => line.startsWith('- '))).toEqual([expect.stringContaining('(`@admin`)'), bobLine]);
+		expect(few.startsWith('**2 members of this room online**, 2 connections:\n')).toBe(true);
 
 		// An idle connection says so.
 		expect((await request(guest, 'idle', 'status', { idle: 0 })).result).toEqual({});
-		const again = (await command(admin, 'list-again', '/list-online')).notice!.params.body.text as string;
+		const again = (await command(admin, 'list-again', '/users online')).notice!.params.body.text as string;
 		const againLines = again.split('\n');
 		expect(againLines[againLines.indexOf(guestLine) + 1]).toMatch(/ ago, idle$/);
 	} finally { admin.close(); bob.close(); guest.close(); pending.close(); }

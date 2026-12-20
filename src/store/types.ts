@@ -528,7 +528,7 @@ export interface RoomMember {
 }
 
 /**
- * A dormant member of a room as `/list-dormant` lists it (Store.dormantMembers):
+ * A dormant member of a room as `/users dormant` lists it (Store.dormantMembers):
  * since when it is dormant, its last activity (creation, a sign-in or
  * profile change, or its last departure: what dormancy reads), and the
  * credentials it signs in with, by id, oldest first.

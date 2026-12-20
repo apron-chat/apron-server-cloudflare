@@ -430,7 +430,7 @@ export interface Rooms {
    */
   memberCount(roomId: string, now?: number): number | undefined;
   /**
-   * `/list-dormant`: a room's dormant members (Store.markDormant), longest
+   * `/users dormant`: a room's dormant members (Store.markDormant), longest
    * dormant first, at most `limit`, and how many there are in all. Reads
    * every membership of the room, so only an admin's command calls it.
    */

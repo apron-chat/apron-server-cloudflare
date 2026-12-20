@@ -5413,7 +5413,7 @@ export class SqliteStore {
   }
 
   /**
-   * `/list-dormant`: a room's dormant members (markDormant), longest dormant
+   * `/users dormant`: a room's dormant members (markDormant), longest dormant
    * first (then longest unseen), at most `limit`, each with its credentials'
    * ids, and how many there are in all. Dormant by the identity, so a member
    * added while dormant, whose membership is not marked until the account
