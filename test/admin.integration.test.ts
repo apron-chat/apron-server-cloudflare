@@ -464,6 +464,41 @@ it('/list-dormant splits a long list into notices of at most 16 KiB, and says ho
 	}
 });
 
+it('/list-online lists connected users for admins: each connection\'s agent, user agent, origin, sign-in and age', async () => {
+	const admin = await signedInAdmin();
+	const bobId = unique('bob');
+	const bob = await signedIn(bobId);
+	// A guest whose client names itself, in its auth request and its User-Agent header, with markdown and a line break in each.
+	const guest = await open({ ip: `198.51.100.${nextIp++}`, origin: 'http://localhost:5173', headers: { 'User-Agent': 'Mozilla/5.0 *bold* [link](x)' } });
+	await guest.next();
+	const guestId = (await request(guest, 'auth', 'auth', { scheme: 'guest', agent: 'bottomless-web/0.3\n- fake' })).result.you.user_id as string;
+	// And a connection that has not signed in.
+	const pending = await connect();
+	await pending.next();
+	try {
+		expect((await command(bob, 'list-bob', '/list-online')).frame.error.code).toBe(-32001);
+		expect((await command(admin, 'list-words', '/list-online everyone')).frame.error.message).toBe('Usage: /list-online');
+
+		const listed = await command(admin, 'list', '/list-online');
+		expect(listed.frame.result).toEqual({});
+		const text = listed.notice!.params.body.text as string;
+		const lines = text.split('\n');
+		expect(lines[0]).toMatch(/^\*\*\d+ users online\*\*, \d+ connections:$/);
+		const after = (line: string) => lines[lines.indexOf(line) + 1];
+		const guestLine = `- Guest ${guestId.slice('guest_'.length)} (\`@${guestId}\`), guest`;
+		expect(after(guestLine)).toMatch(/^  - agent: bottomless-web\/0\.3 - fake, user agent: Mozilla\/5\.0 \\\*bold\\\* \\\[link\\\]\(x\), from http:\/\/localhost:5173, via guest, connected \d+s ago$/);
+		expect(after(`- Name of ${bobId.replace('_', '\\_')} (\`@${bobId}\`)`)).toMatch(/^  - no agent, from http:\/\/localhost:5173, via session token, connected \d+s ago$/);
+		expect(text).toContain('(`@admin`), admin\n  - no agent, via admin token, connected ');
+		expect(text).toMatch(/\n\n\d+ connections? not signed in\.$/);
+
+		// An idle connection says so.
+		expect((await request(guest, 'idle', 'status', { idle: 0 })).result).toEqual({});
+		const again = (await command(admin, 'list-again', '/list-online')).notice!.params.body.text as string;
+		const againLines = again.split('\n');
+		expect(againLines[againLines.indexOf(guestLine) + 1]).toMatch(/ ago, idle$/);
+	} finally { admin.close(); bob.close(); guest.close(); pending.close(); }
+});
+
 it('/status leads with the server state, then the Cloudflare usage and the demo budgets', async () => {
 	const admin = await signedInAdmin();
 	try {

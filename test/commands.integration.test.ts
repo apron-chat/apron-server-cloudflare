@@ -106,6 +106,7 @@ const LINES: Record<string, { run?: (users: Users) => string; target?: (users: U
 	'invite-token': { run: (u) => `/invite-token ${u.invited}`, target: (u) => u.invited, usage: '/invite-token' },
 	'kick': { run: (u) => `/kick ${u.kicked}`, target: (u) => u.kicked, usage: '/kick' },
 	'list-dormant': { run: () => '/list-dormant', target: () => undefined, usage: '/list-dormant x' },
+	'list-online': { run: () => '/list-online', target: () => undefined, usage: '/list-online x' },
 	'logins': { usage: '/logins remove' },
 	'merge-accounts': { run: (u) => `/merge-accounts @${u.merged} @${u.mergedInto}`, target: (u) => `${u.merged} -> ${u.mergedInto}`, usage: '/merge-accounts x' },
 	'passkeys': { usage: '/passkeys remove' },
