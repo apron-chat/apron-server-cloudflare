@@ -71,6 +71,12 @@ ALLOWED_ORIGINS = "*"
 AUTH_EXTERNAL = "true"
 AUTH_SIWE = "true"
 AUTH_BLUESKY = "true"
+# Email sign-in (docs/configuration.md, Email sign-in) is off. To turn it on,
+# onboard the domain to Cloudflare Email Sending, add a [[send_email]] table
+# with name = "EMAIL", and uncomment these; without the binding the
+# configuration check fails.
+# AUTH_EMAIL_FROM = "login@apron.chat"
+# AUTH_EMAIL_SERVER = "wss://server.apron.chat/"
 # For Ethereum sign-in: ENS names and smart accounts, through a public
 # mainnet JSON-RPC endpoint without a key.
 AUTH_SIWE_ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"

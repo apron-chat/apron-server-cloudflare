@@ -9,6 +9,7 @@
 
 import type { StoreError } from "../store-error";
 import type { AccountUsageSnapshot } from "../account-usage";
+import type { EmailPolicy } from "../budget";
 import type { BudgetSnapshot, CostEstimate } from "../budget-ledger";
 import type { StoredCredential, StoredIdentity } from "../domain";
 import type { PushFilters, WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
@@ -272,8 +273,10 @@ export interface Credentials {
    * per-IP and daily caps, which bound the rows this can write, but not
    * against the identity count. An identity without a passkey yet (an
    * invited user, or `admin`) takes `userHandle` as its WebAuthn user handle.
+   * The identity's sign-ins in `replaces` go in the same transaction, before
+   * the cap is counted.
    */
-  add(input: { userId: string; userHandle: string; credential: StoredCredential; now: number; ipKey: string }): { userId: string; name: string };
+  add(input: { userId: string; userHandle: string; credential: StoredCredential; now: number; ipKey: string; replaces?: readonly string[] }): { userId: string; name: string };
   /**
    * The WebAuthn user handle an identity's passkeys share: its stored one,
    * or, for an identity with none yet (an invited user), `candidate`, stored
@@ -640,6 +643,14 @@ export interface Server {
 export interface Admission {
   /** Charges a sign-in or registration attempt to its IP's limit; `retry_after` past it. */
   reserveAuthAttempt(input: { ipKey: string; now: number }): void;
+  /**
+   * Charges one sign-in email (protocol §4.11.1) to the server, the
+   * proposing IP, and the address (by `addressKey`, its digest), each a
+   * count for the UTC day, or to none when any is full: `retry_after` until
+   * the day ends. An IP also sends only one a minute after a burst of
+   * three, so one network cannot spend the server's day at once.
+   */
+  chargeEmailSend(input: { ipKey: string; addressKey: string; now: number; policy: EmailPolicy }): void;
   /**
    * Durably reserve the next `count` guest numbers and return them as the
    * half-open range [first, limit). The stored high-water mark advances by

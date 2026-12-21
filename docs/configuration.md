@@ -9,7 +9,7 @@ one, and must match the account's plan.
 
 | File | Plan | Features on by default |
 | --- | --- | --- |
-| [`src/plans/paid.ts`](../src/plans/paid.ts) (selected) | Workers Paid, $5/month | `activity` (typing), presence (user status, with push), live text (with `PUBLIC_ORIGIN` and `UPLOAD_SIGNING_KEY`) |
+| [`src/plans/paid.ts`](../src/plans/paid.ts) (selected) | Workers Paid, $5/month | `activity` (typing), presence (user status, with push), live text (with `PUBLIC_ORIGIN` and `UPLOAD_SIGNING_KEY`), email sign-in (with `AUTH_EMAIL_FROM`) |
 | [`src/plans/free.ts`](../src/plans/free.ts) | Workers Free | presence (user status, with push) |
 
 The paid plan starts from the free one and raises only what Paid's included
@@ -535,6 +535,52 @@ text too. An `https` viewer is none for an `http` `PUBLIC_ORIGIN`, such as
 `wrangler dev`'s, since the viewer reads only `https`. The `url` goes in
 the fragment, which never reaches the viewer's host. It must be an http(s) URL without a fragment or
 user info, or the configuration check fails.
+
+## Email sign-in
+
+Email sign-in (protocol §4.11; [SPEC section 5](../SPEC.md#email-sign-in))
+sends a six-digit code, and a link when the client's request carries
+`state`, to sign in, sign up, or add the address to an account. It is off
+until you:
+
+1. **Onboard a sending domain.** In the Cloudflare dashboard, under
+   **Compute** > **Email Service** > **Email Sending**; the domain must use
+   Cloudflare DNS. It adds SPF, DKIM, bounce and DMARC records, so check
+   first for a DMARC record of your own. A new account starts with a small
+   daily quota.
+2. **Bind it**, in the Wrangler file:
+
+   ```toml
+   [[send_email]]
+   name = "EMAIL"
+   ```
+
+3. **Set `AUTH_EMAIL_FROM` and `AUTH_EMAIL_SERVER`** in `[vars]`. Mail comes
+   from the first, named with the server's title.
+
+To turn it off, remove `AUTH_EMAIL_FROM`. Accounts keep their addresses and
+sessions, but one whose only sign-in is an address can't sign in again until
+email is back.
+
+The limits are the plan's `email` policy (`src/plans/paid.ts`), each
+replaced by its variable:
+
+| Variable | Workers Paid | At most |
+| --- | ---: | ---: |
+| `AUTH_EMAIL_SENDS_PER_DAY` (the server's) | 190 | |
+| `AUTH_EMAIL_SENDS_PER_IP_DAY` (after a burst of 3, one a minute) | 10 | the server's |
+| `AUTH_EMAIL_SENDS_PER_ADDRESS_DAY` (to one address, whoever asks) | 3 | the server's |
+| `AUTH_EMAIL_PROPOSAL_SECONDS` (how long a code and link last) | 600 | 1,800 |
+| `AUTH_EMAIL_MAX_FAILURES` (which cancel a request) | 5 | 10 |
+| `AUTH_EMAIL_ADDRESSES_PER_USER` | 1 | 5 |
+
+Workers Paid includes 3,000 emails a month, then $0.35 per 1,000
+([pricing](https://developers.cloudflare.com/email-service/platform/pricing/)).
+190 a day is at most 5,890 in a 31-day month, about $1.05 more; 96 a day
+adds nothing. The bill cap's estimate does not count emails.
+
+`wrangler dev` with the binding writes each message to a local file instead
+of sending it. The tests stand in for the binding.
 
 ## Server title, description and avatar
 
@@ -1307,6 +1353,10 @@ implementation and recalibrating its resource model.
 | `AUTH_SIWE_ETH_RPC_URL` | Optional `https` Ethereum mainnet JSON-RPC URL. The repository's configurations set `https://ethereum-rpc.publicnode.com`, a public endpoint without a key; a provider's own URL with its key in the path is a secret: remove the variable from the `.toml` and deploy first (`wrangler secret put` refuses a name the deployed Worker has as a variable), then set it with `wrangler secret put`. Used only for `eth_call`: a new account's ENS name (through ENS's Universal Resolver, offchain names included), and smart accounts' signatures (EIP-1271, and ERC-6492 for ones not yet deployed). The server takes its word for those: an address first linked by its key never signs in by the endpoint's word, but a smart account does, so use an endpoint you trust as much as you trust those accounts. Unset, only ordinary wallets (a key's signature) sign in, and names start empty |
 | `AUTH_SIWE_WALLETCONNECT_PROJECT_ID` | Optional WalletConnect project ID (32 lowercase hex digits), from [Reown's dashboard](https://dashboard.reown.com), whose project lists this server's sign-in host among its allowed domains. Set it with `npx wrangler secret put AUTH_SIWE_WALLETCONNECT_PROJECT_ID --config wrangler.production.toml`, not in the `.toml`: it isn't secret, since the sign-in page shows it, but a project's users and requests count against its owner's plan and licence, so other deployments of the repository shouldn't pick it up. With `AUTH_SIWE`, "Continue with Ethereum" also reaches a wallet on another device, or in an app on this one, through WalletConnect: a QR code and a `wc:` link, then the same signed message. Where the browser has no wallet it goes straight there; where it has some, "WalletConnect" is one of the choices. The page loads its WalletConnect script, `/oauth/wallet-connect.js` (built from `browser/` by `scripts/wallet-connect.mjs` before `wrangler dev` and `wrangler deploy`, and served as a static asset, not a Worker request), only then, and its CSP allows WalletConnect's relay (`wss://relay.walletconnect.org`) and its Verify frame (`https://verify.walletconnect.org`), through which a wallet learns the page's real origin. No analytics are sent. Not a secret: the page sends it to the relay. WalletConnect's packages are under the WalletConnect Community License, not an open-source one: past 500 monthly active users (wallets that connect) or 2.5 million relay calls a month, Reown requires a paid commercial licence. Unset, browser wallets only. A wrong ID passes here and fails on the page ("WalletConnect couldn't start"); `node scripts/siwe-browser.mjs` checks the page with stand-in wallets |
 | `AUTH_BLUESKY` | `true` or `false`, default `false`: with `AUTH_EXTERNAL`, `/oauth/authorize` also offers "Continue with Bluesky" (AT Protocol OAuth, any PDS) on an `https` host, or on `http://localhost` in development as AT Protocol's loopback client (its callback comes back through `127.0.0.1` on the same port), serving its client metadata at `/oauth-client-metadata.json` and its callback at `/oauth/bluesky/callback`; a new account's name starts as the handle. It reaches `cloudflare-dns.com`, `plc.directory`, and the account's handle, PDS and authorization server. Turning it on with `AUTH_EXTERNAL` off is a configuration error |
+| `AUTH_EMAIL_FROM` | Unset by default. A plain sender address such as `login@apron.chat`, which turns [email sign-in](#email-sign-in) on; it needs Workers Paid, the `EMAIL` `send_email` binding and `AUTH_EMAIL_SERVER`, or the configuration check fails |
+| `AUTH_EMAIL_SERVER` | The `wss://` (or `ws://`) address clients connect to, such as `wss://server.apron.chat/`, which emails and links name. Required, not derived: clients drop a link that names another address |
+| `AUTH_EMAIL_LINK_URL` | The page emailed links open, `https` (or `http` on a loopback host). Unset, `https://link.apron.chat/`, which opens in any Apron client; most deployments keep it |
+| `AUTH_EMAIL_<KEY>` | Replaces one of the plan's [email limits](#email-sign-in), such as `AUTH_EMAIL_SENDS_PER_DAY` |
 | `ACTIVITY` | `true` advertises and relays typing (cap `activity`, section 4.2 of the spec); `false` turns it off. Unset, the plan decides: on for Workers Paid, off for Free. An admin's `/toggle activity` overrides it until toggled back. With it, registered users' read cursors are kept too (`ext.settings.read_cursors`) |
 | `PRESENCE` | `true` or `false`: whether others see each user's `status` (protocol §4.5); needs push. The status users choose with `me` and their mutes are taken whatever it says. Unset, the plan decides: on for both. An admin's `/toggle presence` overrides it until toggled back. See [User status](#user-status-presence) |
 | `LIVE_TEXT` | `true` or `false`: whether live text (`embed:terminal`, `embed:append`) is on where it is configured (`PUBLIC_ORIGIN` and `UPLOAD_SIGNING_KEY`). Unset, the plan decides: on for Workers Paid, off for Free. An admin's `/toggle livetext` overrides it until toggled back. `LIVE_TEXT_<KEY>` variables set its limits within their ceilings (see [Live text](#live-text)) |
@@ -1314,7 +1364,7 @@ implementation and recalibrating its resource model.
 | `SERVER_TITLE` | The `server` frame's `title` (protocol §3.1), a one-line plain name within the display-name policy (80 code points); unset or empty, left out, and clients show the server's address. The public demo sets it in `wrangler.production.toml`. An admin's `/server title` overrides it (see [Server title, description and avatar](#server-title-description-and-avatar)) |
 | `SERVER_DESCRIPTION` | The `server` frame's `description`, a few words of CommonMark (at most 500 bytes) saying what the server is about; unset or empty, `general`'s description where it fits, else left out. The public demo sets it in `wrangler.production.toml`. An admin's `/server description` overrides it |
 | `SERVER_AVATAR` | The `server` frame's `avatar`, the server's square icon: an `https:` URL, or a small `data:image/{png,jpeg,gif,webp};base64,` URL (at most 8 KiB); unset or empty, left out. The public demo sets it in `wrangler.production.toml`, to apron-web's icon. An admin's `/server avatar` overrides it |
-| `APRON_ADMIN_TOKEN` | Optional secret, unset by default: 24 to 256 of `A-Z a-z 0-9 - _`, not starting `apron_bot_`, `apron_invite_`, `apron_join_`, `apron_device_`, or `apron_session_`. `auth` with `scheme: "token"` and this token signs in as the registered user `admin`, who is always an admin, from any origin and without a passkey ([SPEC section 5, Admins](../SPEC.md#admins)). Anyone holding it can act as the admin, so never put it in a Wrangler var or source: `npx wrangler secret put APRON_ADMIN_TOKEN --config wrangler.production.toml`. Delete the secret (`npx wrangler secret delete …`) to turn it off; the `admin` user never holds a passkey. A malformed value makes every request fail its configuration check. Locally, use `npx wrangler dev --var APRON_ADMIN_TOKEN:…` or `.dev.vars`. |
+| `APRON_ADMIN_TOKEN` | Optional secret, unset by default: 24 to 256 of `A-Z a-z 0-9 - _`, not starting `apron_bot_`, `apron_invite_`, `apron_join_`, `apron_device_`, `apron_session_`, or `apron_email_`. `auth` with `scheme: "token"` and this token signs in as the registered user `admin`, who is always an admin, from any origin and without a passkey ([SPEC section 5, Admins](../SPEC.md#admins)). Anyone holding it can act as the admin, so never put it in a Wrangler var or source: `npx wrangler secret put APRON_ADMIN_TOKEN --config wrangler.production.toml`. Delete the secret (`npx wrangler secret delete …`) to turn it off; the `admin` user never holds a passkey. A malformed value makes every request fail its configuration check. Locally, use `npx wrangler dev --var APRON_ADMIN_TOKEN:…` or `.dev.vars`. |
 | `REMOTE_SELF` | Optional, unset by default: this server's own address as other Apron servers dial it, a `ws://` or `wss://` URI such as `wss://chat.example/ws` (scheme and host are lowercased; anything else is a configuration error). Set, it turns on extension `ext:remote` (shared rooms and their mirrors, the trusted federation recipe, [SPEC section 4](../SPEC.md#extension-extremote)): the `server` of `/remote invite`'s invites, the address a mirror checks its link is bound to, and where owners call its webhooks (`/remote/wake/<key>` on its host and port, which the generated edge rule lets through when `wrangler.production.toml` sets it, [edge admission](edge-admission.md)). An owner offers its links a webhook only with `WEBHOOK_SIGNING_KEY`; without it, a mirror of it stays connected. Unset, nothing of the extension exists. |
 | `REMOTE_LINGER_MS` | Optional, 30000 by default, 0 to 600000: how long a mirror keeps its connection to an owner open with nothing to read or forward (extension `ext:remote`); the owner's webhook call opens it again. 0 stays connected, registers no webhook, and removes on each connection the webhooks an earlier start registered on the owner. |
 | `REMOTE_MIRROR_MESSAGES` | Optional, 600 by default, 0 to 1000000: how many new messages a mirror of this server's rooms may post here a minute, as all its remote users together, beyond each user's own limits (extension `ext:remote`), so that a mirror that makes a new remote user for each message is held to it; past it a post is `retry_after`. 0 is no such bound. As Go's `aprond` `--remote.mirror-messages`. |

@@ -47,6 +47,8 @@ export type MetricEvent =
 	 * (ApronDemoServer.checkDatabaseSize). Take its max, not its sum.
 	 */
 	| "db_bytes"
+	/** A sign-in email sent (ApronDemoServer.handleEmailProposal): `sign-in`, `sign-up` or `add`. */
+	| "email"
 	/**
 	 * Something took 5 seconds or more (src/stalls.ts): its kind (`handler`,
 	 * `queue`, `mutation`, `r2`, `push`, `analytics` or `storage`) and detail

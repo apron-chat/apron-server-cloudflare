@@ -1,6 +1,7 @@
 import { loadLegacyRpId } from "./legacy-passkeys.ts";
 import * as budget from "./budget.ts";
-import { DEFAULT_FEATURES, DEFAULT_LIMITS, LIVE_TEXT_POLICY, MAX_PUSH_CANDIDATES, MAX_PUSHES_PER_MESSAGE, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, type Limits, type LiveTextPolicy, type PushPolicy } from "./budget.ts";
+import { DEFAULT_FEATURES, DEFAULT_LIMITS, EMAIL_POLICY, LIVE_TEXT_POLICY, MAX_PUSH_CANDIDATES, MAX_PUSHES_PER_MESSAGE, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, type EmailPolicy, type Limits, type LiveTextPolicy, type PushPolicy } from "./budget.ts";
+import { DEFAULT_EMAIL_LINK_URL, normalizeEmail } from "./email.ts";
 import { billCap, type BillCap } from "./pricing.ts";
 import { parseWebhookSigningKeys } from "./webhook.ts";
 import { normalizeServerAddress } from "./remote/address.ts";
@@ -124,6 +125,12 @@ export interface RuntimeConfig {
 	 * host, as AT Protocol clients do.
 	 */
 	blueskySignIn: boolean;
+	/**
+	 * Email sign-in (protocol §4.11, scheme `email`): on where
+	 * `AUTH_EMAIL_FROM` is set, which needs the `EMAIL` send_email binding,
+	 * `AUTH_EMAIL_SERVER`, and a plan with an email policy.
+	 */
+	email?: EmailConfig;
 	/**
 	 * A fixed bearer token that signs in as the admin user
 	 * (`APRON_ADMIN_TOKEN`), who can run the admin commands. Set it as a
@@ -343,7 +350,7 @@ interface UploadConfig {
  */
 function adminTokenError(token: string): string | null {
 	if (!/^[A-Za-z0-9_-]{24,256}$/.test(token)) return "APRON_ADMIN_TOKEN must be 24 to 256 letters, digits, - or _";
-	if (["apron_bot_", "apron_invite_", "apron_join_", "apron_device_", "apron_session_"].some((prefix) => token.startsWith(prefix))) return "APRON_ADMIN_TOKEN must not start with apron_bot_, apron_invite_, apron_join_, apron_device_, or apron_session_";
+	if (["apron_bot_", "apron_invite_", "apron_join_", "apron_device_", "apron_session_", "apron_email_"].some((prefix) => token.startsWith(prefix))) return "APRON_ADMIN_TOKEN must not start with apron_bot_, apron_invite_, apron_join_, apron_device_, apron_session_, or apron_email_";
 	return null;
 }
 
@@ -377,6 +384,10 @@ type EnvLike = {
 	AUTH_SIWE_ETH_RPC_URL?: string;
 	AUTH_SIWE_WALLETCONNECT_PROJECT_ID?: string;
 	AUTH_BLUESKY?: string;
+	EMAIL?: unknown;
+	AUTH_EMAIL_FROM?: string;
+	AUTH_EMAIL_SERVER?: string;
+	AUTH_EMAIL_LINK_URL?: string;
 	LIVE_TEXT?: string;
 	TERMINAL_VIEWER_URL?: string;
 	ATTACK_PAUSE?: string;
@@ -799,6 +810,7 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	if (ethRpcUrl !== undefined && !/^https:\/\/[^\s/]+(\/\S*)?$/.test(ethRpcUrl)) throw new ConfigError("AUTH_SIWE_ETH_RPC_URL must be an https URL");
 	const walletConnectProjectId = env.AUTH_SIWE_WALLETCONNECT_PROJECT_ID === undefined || env.AUTH_SIWE_WALLETCONNECT_PROJECT_ID === "" ? undefined : String(env.AUTH_SIWE_WALLETCONNECT_PROJECT_ID);
 	if (walletConnectProjectId !== undefined && !/^[0-9a-f]{32}$/.test(walletConnectProjectId)) throw new ConfigError("AUTH_SIWE_WALLETCONNECT_PROJECT_ID must be a WalletConnect project ID: 32 lowercase hex digits");
+	const email = loadEmail(env);
 	const { legacyRpId, error: legacyRpIdError } = loadLegacyRpId(env.AUTH_PASSKEY_LEGACY_RP_ID, rpId, passkeyPage);
 	if (legacyRpIdError) throw new ConfigError(legacyRpIdError);
 	const serverHost = loadServerHost(env.PUBLIC_ORIGIN, rpId);
@@ -859,6 +871,7 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 		...(ethRpcUrl !== undefined ? { ethRpcUrl } : {}),
 		...(walletConnectProjectId !== undefined ? { walletConnectProjectId } : {}),
 		blueskySignIn,
+		...(email ? { email } : {}),
 		...(adminToken !== undefined ? { adminToken } : {}),
 		...(remoteSelf !== undefined ? { remoteSelf } : {}),
 		remoteLingerMs,
@@ -952,6 +965,85 @@ function loadUploads(env: EnvLike): UploadConfig | undefined {
 	const nosniff = parseSwitch(env.MEDIA_NOSNIFF, "MEDIA_NOSNIFF", false);
 	const textFiles = mediaOrigin === publicOrigin || nosniff;
 	return { mediaOrigin, publicOrigin, signingKey, textFiles };
+}
+
+/** Email sign-in settings (RuntimeConfig.email). */
+export interface EmailConfig {
+	/** The plan's email policy, with any `AUTH_EMAIL_<KEY>` variable in place of its value. */
+	policy: EmailPolicy;
+	/** The address emails come from (`AUTH_EMAIL_FROM`), on a domain onboarded to Email Sending. */
+	from: string;
+	/**
+	 * The page sign-in links open (`AUTH_EMAIL_LINK_URL`, else
+	 * https://link.apron.chat/, the protocol's universal link, which opens in
+	 * whichever Apron client the user has), with the token, `state` and
+	 * server in its fragment (§4.11.2).
+	 */
+	linkUrl: string;
+	/**
+	 * The server's address that emails and links name (`AUTH_EMAIL_SERVER`,
+	 * as clients connect to it): from configuration, never from a request
+	 * (§4.11.2), whose path would let whoever proposes write in the email.
+	 */
+	server: string;
+}
+
+/** The `AUTH_EMAIL_` variables that are not policy values. */
+const EMAIL_SETTINGS: ReadonlySet<string> = new Set(["AUTH_EMAIL_FROM", "AUTH_EMAIL_SERVER", "AUTH_EMAIL_LINK_URL"]);
+
+/**
+ * Email sign-in settings, where the deployment sets `AUTH_EMAIL_FROM`;
+ * without it, none. With it, the rest must be there and well formed, or the
+ * configuration check fails, so email is never quietly off.
+ */
+function loadEmail(env: EnvLike): EmailConfig | undefined {
+	const values = env as EnvLike & Record<string, unknown>;
+	const policy = { ...EMAIL_POLICY } as EmailPolicy;
+	const names = new Map((Object.keys(policy) as (keyof EmailPolicy)[]).map((key) => [`AUTH_EMAIL_${envName(key)}`, key]));
+	for (const [name, raw] of Object.entries(values)) {
+		if (!name.startsWith("AUTH_EMAIL_") || EMAIL_SETTINGS.has(name)) continue;
+		const key = names.get(name);
+		if (!key) throw new ConfigError(`${name} is not an email setting (docs/configuration.md)`);
+		if (raw === undefined || raw === "") continue;
+		const value = Number(raw);
+		if (!Number.isSafeInteger(value) || value <= 0) throw new ConfigError(`${name} must be a positive safe integer`);
+		policy[key] = value;
+	}
+	const sender = env.AUTH_EMAIL_FROM?.trim();
+	if (!sender) return undefined;
+	if (!EMAIL_POLICY) throw new ConfigError("AUTH_EMAIL_FROM needs the Workers Paid plan (src/budget.ts), which can send email");
+	if (!env.EMAIL) throw new ConfigError("AUTH_EMAIL_FROM needs the EMAIL send_email binding");
+	validateEmailPolicy(policy);
+	const from = normalizeEmail(sender);
+	if (!from) throw new ConfigError("AUTH_EMAIL_FROM must be a plain email address, such as login@example.com");
+	// Stated, not derived: clients drop a link whose `server` isn't the
+	// address they connected to (§4.11.2), so a wrong guess would quietly
+	// break every link.
+	const server = parsedUrl(env.AUTH_EMAIL_SERVER?.trim() ?? "");
+	if (!server || (server.protocol !== "wss:" && server.protocol !== "ws:") || server.username || server.password || server.hash) {
+		throw new ConfigError("AUTH_EMAIL_FROM needs AUTH_EMAIL_SERVER, the ws:// or wss:// address clients connect to, which emails and links name");
+	}
+	const link = parsedUrl(env.AUTH_EMAIL_LINK_URL?.trim() || DEFAULT_EMAIL_LINK_URL);
+	const loopback = link !== undefined && ["localhost", "127.0.0.1", "[::1]"].includes(link.hostname);
+	if (!link || !(link.protocol === "https:" || (link.protocol === "http:" && loopback)) || link.username || link.password) {
+		throw new ConfigError("AUTH_EMAIL_LINK_URL must be an https URL (http only on a loopback host)");
+	}
+	return { policy, from, linkUrl: `${link.origin}${link.pathname}${link.search}`, server: server.href };
+}
+
+/** `value` as a URL, or undefined for one that isn't. */
+function parsedUrl(value: string): URL | undefined {
+	try { return new URL(value); } catch { return undefined; }
+}
+
+/** Throws unless the email policy is within its calibrated bounds. */
+function validateEmailPolicy(policy: EmailPolicy): void {
+	if (policy.sendsPerIpDay > policy.sendsPerDay || policy.sendsPerAddressDay > policy.sendsPerDay) throw new ConfigError("AUTH_EMAIL_SENDS_PER_IP_DAY and AUTH_EMAIL_SENDS_PER_ADDRESS_DAY must be at most AUTH_EMAIL_SENDS_PER_DAY");
+	// §4.11.1: a proposal expires within minutes, and a few failures cancel it.
+	if (policy.proposalSeconds > 30 * 60) throw new ConfigError("AUTH_EMAIL_PROPOSAL_SECONDS must be at most 1800 (30 minutes)");
+	if (policy.maxFailures > 10) throw new ConfigError("AUTH_EMAIL_MAX_FAILURES must be at most 10");
+	// An account's passkeys and other sign-ins share MAX_PASSKEYS_PER_USER.
+	if (policy.addressesPerUser > 5) throw new ConfigError("AUTH_EMAIL_ADDRESSES_PER_USER must be at most 5");
 }
 
 /**

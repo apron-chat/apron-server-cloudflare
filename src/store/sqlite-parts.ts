@@ -136,6 +136,7 @@ export function sqliteServer(sqlite: SqliteStore): Server {
 export function sqliteAdmission(sqlite: SqliteStore): Admission {
   return {
     reserveAuthAttempt: (input) => sqlite.admission.reserveAuthAttempt(input),
+    chargeEmailSend: (input) => sqlite.admission.chargeEmailSend(input),
     reserveGuestNumbers: (count, now) => sqlite.admission.reserveGuestNumbers(count, now),
     reserveFrames: (input) => sqlite.admission.reserveFrames(input),
     reserveConnection: (input) => sqlite.admission.reserveConnection(input),

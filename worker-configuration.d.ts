@@ -49,6 +49,11 @@ declare global {
 		AUTH_PASSKEY_LEGACY_RP_ID?: string;
 		AUTH_PASSKEY_RP_ORIGINS?: string;
 		AUTH_PASSKEY_RP_NAME?: string;
+		/** Email sign-in (src/email.ts): the send_email binding, and its settings; off without AUTH_EMAIL_FROM. */
+		EMAIL?: SendEmail;
+		AUTH_EMAIL_FROM?: string;
+		AUTH_EMAIL_SERVER?: string;
+		AUTH_EMAIL_LINK_URL?: string;
 		SERVER_TITLE?: string;
 		SERVER_DESCRIPTION?: string;
 		SERVER_AVATAR?: string;
@@ -111,6 +116,11 @@ declare global {
 			AUTH_PASSKEY_LEGACY_RP_ID?: string;
 			AUTH_PASSKEY_RP_ORIGINS?: string;
 			AUTH_PASSKEY_RP_NAME?: string;
+			/** Email sign-in (src/email.ts): the send_email binding, and its settings; off without AUTH_EMAIL_FROM. */
+			EMAIL?: SendEmail;
+			AUTH_EMAIL_FROM?: string;
+			AUTH_EMAIL_SERVER?: string;
+			AUTH_EMAIL_LINK_URL?: string;
 			SERVER_TITLE?: string;
 			SERVER_DESCRIPTION?: string;
 			SERVER_AVATAR?: string;
