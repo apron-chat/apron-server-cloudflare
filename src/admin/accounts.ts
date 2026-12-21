@@ -99,6 +99,8 @@ export interface AccountAdminHost {
 	 * membership record: their rooms are `rooms` from now on.
 	 */
 	gainRooms(userId: string, gained: readonly string[], rooms: readonly string[]): void;
+	/** A user's roles as others see them, the computed ones (`waiting`) included. */
+	rolesOf(userId: string): readonly string[];
 	/**
 	 * Under the session lock: finishes the token moves a rename or merge
 	 * still owes (Store accounts.tokenMoves), `force` reading them even when
@@ -355,7 +357,7 @@ export class AccountAdmin {
 		}
 		// Clients keep nothing yet for a new `user_id`, and `to` absorbs `from`
 		// in a merge, so the object carries every profile field (§3.3).
-		const identity = { user_id: to, ...(moved.name ? { name: moved.name } : {}), ...(moved.avatar ? { avatar: moved.avatar } : {}), roles: moved.roles, ...(moved.ext ? { ext: moved.ext } : {}) };
+		const identity = { user_id: to, ...(moved.name ? { name: moved.name } : {}), ...(moved.avatar ? { avatar: moved.avatar } : {}), roles: [...host.rolesOf(to)], ...(moved.ext ? { ext: moved.ext } : {}) };
 		const old = { user_id: from, ...(moved.fromName ? { name: moved.fromName } : {}) };
 		host.announceUser(identity, [...new Set([...host.liveRoomsOf(to) ?? [], ...moved.rooms])], old);
 	}

@@ -2734,7 +2734,10 @@ export class SqliteStore {
       // A bot by role keeps its user_id; an owner's bot moves only to another owner's bot ID, with its owner.
       if (kind(identity) === "bot" || (identity.tier === "bot") !== to.startsWith(BOT_PREFIX)) throw new StoreError("denied", "Bot user_id is fixed");
     } else {
-      if (target.tier === WAITING_TIER && identity.tier !== WAITING_TIER) throw new StoreError("denied", `${to} is waiting in the lobby; /welcome them first`.slice(0, 200));
+      // Their account would wait with it, in `public` once lobby mode returns; there, nothing welcomes one.
+      if (target.tier === WAITING_TIER && identity.tier !== WAITING_TIER) {
+        throw new StoreError("denied", (this.memberRow(target) ? `${to} signed up in the lobby and was never welcomed; merge it into ${from} instead` : `${to} is waiting in the lobby; /welcome them first`).slice(0, 200));
+      }
       if (target.tier !== "registered" && target.tier !== WAITING_TIER && target.tier !== "bot") throw new StoreError("invalid_params", `${to} is not a registered user`.slice(0, 200));
       if (kind(identity) !== kind(target)) throw new StoreError("denied", "Bots merge only into bots of their kind, and people only into people");
       const over = (what: (limit: number) => string, limit: number, total: number) => {
