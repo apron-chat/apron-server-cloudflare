@@ -71,6 +71,15 @@ describe("exportArchive", () => {
 		expect(gone.records.filter((record) => record.kind === "room")).toEqual([]);
 	});
 
+	it("leaves out a thread's move made after the listings were read, whose parent may not be listed", async () => {
+		const own = (log: number, parent: string, title: string): ChatRecord => ({ room_id: "20", log_id: log, commit_ms: log, kind: "room", record_json: JSON.stringify({ room_id: "20", log_id: String(log), parent_room_id: parent, title }) });
+		const listed: ArchivedRoom[] = [{ listing: { room_id: "general", log_id: "1" }, joined: false }, { listing: { room_id: "20", log_id: "25", parent_room_id: "general" }, joined: false }];
+		// Listed at 25; then retitled, moved to a new room, retitled there, and posted in.
+		const source = memorySource(listed, [own(20, "general", "Thread"), own(25, "general", "Threads"), own(27, "general", "Newer"), own(30, "40", "Newer"), own(32, "40", "Newest"), message(35, "20", "ada")], users);
+		const all = readArchive((await exported(source)).text);
+		expect(all.records.map((record) => `${record.log_id}@${record.room_id}`)).toEqual(["20@20", "25@20", "27@20", "35@20"]);
+	});
+
 	it("writes the header, every room's listing, then records with the users each page names first", async () => {
 		const source = memorySource(rooms, records, users);
 		const { text, report } = await exported(source, { header: { server: "wss://here" }, exportedAt: "2026-01-01T00:00:00.000Z" });

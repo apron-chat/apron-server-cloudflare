@@ -131,12 +131,18 @@ function repeatedMove(record: ChatRecord, written: Set<string>): boolean {
 	return false;
 }
 
-/** Whether a record is a room record in another room's log: a thread's move, in a parent (PROTOCOL §4.3.1). */
-function copiedRoomRecord(record: ChatRecord, roomId: string): boolean {
+/**
+ * Whether a room record is left out of `listing`'s records: one of another
+ * room (a thread's move, in a parent's log, PROTOCOL §4.3.1), and one that
+ * moved the thread after the listing was read. The parent it went to may not
+ * be listed, and an import makes a thread under its listing's parent.
+ */
+function leftOutRoomRecord(record: ChatRecord, listing: RoomListing): boolean {
 	if (record.kind !== "room") return false;
 	try {
-		const value = JSON.parse(record.record_json) as { room_id?: unknown };
-		return typeof value.room_id === "string" && value.room_id !== roomId;
+		const value = JSON.parse(record.record_json) as { room_id?: unknown; parent_room_id?: unknown };
+		if (typeof value.room_id === "string" && value.room_id !== listing.room_id) return true;
+		return record.log_id > Number(listing.log_id) && value.parent_room_id !== listing.parent_room_id;
 	} catch {
 		return false;
 	}
@@ -175,8 +181,7 @@ async function writeHistory(source: ArchiveSource, out: ArchiveWriter, options: 
 	const moves = new Set<string>();
 	for (const room of rooms) {
 		for await (const read of source.records(room.listing.room_id)) {
-			const roomId = room.listing.room_id;
-			const page = (options.prepare ? await options.prepare(read) : read).filter((record) => !copiedRoomRecord(record, roomId) && !repeatedMove(record, moves));
+			const page = (options.prepare ? await options.prepare(read) : read).filter((record) => !leftOutRoomRecord(record, room.listing) && !repeatedMove(record, moves));
 			if (!page.length) continue;
 			const users = await userPart(page.flatMap(namedUsers));
 			if (users.length) await out.listing({ users });

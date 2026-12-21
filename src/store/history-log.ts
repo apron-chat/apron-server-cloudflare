@@ -728,13 +728,7 @@ export class HistoryModule {
       return [...rooms];
     }
     function assemble(exists: (roomId: string) => boolean): StoreHistoryResult {
-      // A deleted room's room records leave every log (§4.3.1): a thread
-      // removed when emptied (removeEmptyThread) would otherwise come back
-      // from its parents' logs, where its moves are logged too.
-      const rows = [...byLogId.values()].filter((row) => {
-        const roomId = copiedRoom(row);
-        return roomId === undefined || exists(roomId);
-      }).sort(order).slice(0, limit + 1);
+      const rows = [...byLogId.values()].sort(order).slice(0, limit + 1);
       if (rows.length === 0) return empty();
       const roomFields = new Map(sources.map((room) => [room.room_id, { latest_log_id: idString(room.latest_log_id), history_log_id: roomHistoryLogId(room, floor) }]));
       // The runtime wraps this result in a reply.  Reserve a fixed
@@ -751,6 +745,16 @@ export class HistoryModule {
       let stoppedForBytes = false;
       const selected: Array<{ logId: number; kind: string; value: Record<string, unknown> }> = [];
       for (const row of rows.slice(0, limit + 1)) {
+        // A deleted room's room records leave every log (§4.3.1): a thread
+        // removed when emptied (removeEmptyThread) would otherwise come back
+        // from its parents' logs, where its moves are logged too. The slice
+        // still counts one, so its bounds and `more` lead on past it.
+        const copied = copiedRoom(row);
+        if (copied !== undefined && !exists(copied)) {
+          selected.push({ logId: row.log_id, kind: "deleted", value: {} });
+          if (selected.length >= limit) break;
+          continue;
+        }
         const value = parseJson<Record<string, unknown>>(row.record_json);
         // Room records carry this client's delivery fields, as `room_list` and
         // `room_update` records do: their own room's, when it is one of the
@@ -778,7 +782,7 @@ export class HistoryModule {
         if (record.kind === "room") rooms.push(record.value as unknown as RoomRecord);
         else if (record.kind === "reactions") reactions.push(record.value as unknown as ReactionsRecord);
         else if (record.kind === "membership") membership.push(record.value as unknown as MembershipRecord);
-        else messages.push(record.value as unknown as MessageSnapshot);
+        else if (record.kind !== "deleted") messages.push(record.value as unknown as MessageSnapshot);
       }
       // Records keep the user objects they were logged with; history carries no `users` (§3.3).
       return {

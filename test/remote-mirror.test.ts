@@ -282,6 +282,19 @@ it('a mirror stops only the mirror thread of an owner thread that the link left'
 	});
 });
 
+it('a mirror refuses to move a mirror thread itself, before the owner is dialed', async () => {
+	await mirrorOf('mirror-thread-move', async (mirror, store, state) => {
+		addUser(state, 'bob', 'Bob');
+		await mirror.apply(OWNER, { method: 'room_update', params: { updated: [{ room_id: '5000', parent_room_id: 'ops', title: 'Plans', log_id: '5000' }] } });
+		const thread = store.remote!.mirror().rooms[0].threads['5000'];
+		for (const parent_room_id of ['elsewhere', null]) {
+			await expect(mirror.forward({}, { userId: 'bob', tier: 'registered', ipKey: 'ip' }, { id: `move-${parent_room_id}`, method: 'room_set', params: { room_id: thread, parent_room_id, title: 'Moved' } }, () => true))
+				.rejects.toMatchObject({ name: 'denied', message: 'Threads cannot be moved into or out of a room shared with another server' });
+		}
+		expect(store.rooms.get(thread)).toMatchObject({ parent_room_id: 'general', title: 'Plans' });
+	});
+});
+
 it('a mirror sends a rename made while disconnected on its next connection', async () => {
 	await mirrorOf('mirror-rename', async (mirror, store, state) => {
 		addUser(state, 'bob', 'Bob');

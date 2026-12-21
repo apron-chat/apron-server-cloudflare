@@ -1075,6 +1075,24 @@ it("moves a thread to another top-level room for those who may move others' mess
 		// Emptied and removed, the thread leaves its parents' history too: no room record of it comes back from there.
 		expect(store.rooms.removeEmptyThread(threadId, clock.value)).toBe(true);
 		for (const parent of ["general", ops]) expect(page(parent).rooms?.some((room) => room.room_id === threadId) ?? false).toBe(false);
+		// Its records there still count in a slice, so paging a record at a time leads on past them, either way.
+		post(store, clock, "alice", "last", { room_id: "general", body: { text: "last" } });
+		const whole = page("general");
+		for (const forward of [true, false]) {
+			const bounds: string[] = [];
+			const texts: string[] = [];
+			for (let at = forward ? 0 : Number(whole.last_log_id); ;) {
+				const one = sqliteOf(store).historyLog.historyPage({ roomId: "general", ...(forward ? { after: String(at) } : { before: String(at) }), limit: 1, now: clock.value });
+				bounds.push(one.first_log_id!);
+				texts.push(...(one.messages ?? []).map((message) => String(message.body?.text)));
+				if (!one.more) break;
+				at = Number(one.first_log_id) + (forward ? 1 : -1);
+			}
+			expect(bounds.includes(moved.room!.log_id) && bounds.includes(back.room!.log_id)).toBe(true);
+			const all = (whole.messages ?? []).map((message) => String(message.body?.text));
+			expect(texts).toEqual(forward ? all : all.reverse());
+			expect(texts).toContain("last");
+		}
 		expect(sqliteOf(store).historyLog.historyPage({ roomIds: ["general", ops], after: "0", limit: 100, now: clock.value }).rooms?.some((room) => room.room_id === threadId) ?? false).toBe(false);
 		// Without the role, no moves.
 		store.accounts.setRole({ userId: "tia", role: "threader", on: false, now: clock.value });

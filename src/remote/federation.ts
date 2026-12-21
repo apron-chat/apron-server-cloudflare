@@ -1479,6 +1479,11 @@ export class Federation {
 		if (mirror.stopped) throw { name: "denied", message: `This ${mirror.thread ? "thread" : "room"} no longer mirrors ${addressAuthority(server)}, and takes no more writes` } satisfies ProtocolError;
 		if (client.tier !== "registered" || !client.userId) throw { name: "denied", message: "Sign in to write in a shared room" } satisfies ProtocolError;
 		if (request.method === "room_set" && typeof request.params.room_id !== "string" && mirror.room.room_id.startsWith("private_")) throw { name: "denied", message: "Private rooms have no threads on this server" } satisfies ProtocolError;
+		// The owner keeps its threads under the shared room, and this mirror keeps their copies under its own.
+		const parent = request.params.parent_room_id;
+		if (request.method === "room_set" && typeof request.params.room_id === "string" && parent !== undefined && parent !== mirror.room.room_id) {
+			throw { name: "denied", message: "Threads cannot be moved into or out of a room shared with another server" } satisfies ProtocolError;
+		}
 		const body = request.params.body as Record<string, unknown> | undefined;
 		if (request.method === "message" && Array.isArray(body?.embeds) && body.embeds.length) {
 			throw { name: "invalid_params", message: `${addressAuthority(server)}, which hosts this room, takes no attachments from this server: post a link instead` } satisfies ProtocolError;

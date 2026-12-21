@@ -5738,9 +5738,10 @@ export class SqliteStore {
       const creator = storedCreator(existing.fields_json);
       const fieldsJson = JSON.stringify(creator === undefined ? fields : { ...fields, creator_id: creator });
       const parentRoomId = movedFrom === undefined ? existing.parent_room_id : params.parent_room_id as string;
+      // Only a move sets the parent: setting it writes its index row too, also to the same value.
       this.rawExec(
-        "UPDATE rooms SET parent_room_id = ?, record_log_id = ?, latest_log_id = ?, fields_json = ?, updated_ms = ? WHERE room_id = ?",
-        parentRoomId, logId, logId, fieldsJson, context.commitMs, existing.room_id,
+        `UPDATE rooms SET ${movedFrom === undefined ? "" : "parent_room_id = ?, "}record_log_id = ?, latest_log_id = ?, fields_json = ?, updated_ms = ? WHERE room_id = ?`,
+        ...(movedFrom === undefined ? [] : [parentRoomId]), logId, logId, fieldsJson, context.commitMs, existing.room_id,
       );
       row = { ...existing, parent_room_id: parentRoomId, record_log_id: logId, latest_log_id: logId, fields_json: fieldsJson, updated_ms: context.commitMs };
       moved = movedFrom;
@@ -5793,14 +5794,11 @@ export class SqliteStore {
     if (existing.parent_room_id === null) throw new StoreError("invalid_params", "Top-level rooms cannot become threads");
     if (parentId === null || parentId === "") throw new StoreError("invalid_params", "parent_room_id cannot be cleared: threads stay threads");
     if (typeof parentId !== "string") throw new StoreError("invalid_params", "parent_room_id must be a non-empty string");
-    // Never reached here (private rooms are top-level, and have no threads), but a private thread would not move.
-    if (isPrivateRoomId(existing.room_id)) throw new StoreError("denied", "Private threads cannot be moved");
     if (!this.isModerator(input.userId)) throw new StoreError("denied", "Only admins, mods and threaders may move threads");
     if (parentId === existing.room_id) throw new StoreError("invalid_params", "Threads cannot be moved into themselves");
     const parent = this.visibleRoomRow(parentId, input.userId);
     if (!parent) throw new StoreError("invalid_params", "Unknown parent_room_id");
     if (isPrivateRoomId(parent.room_id)) throw new StoreError("denied", "Threads cannot be moved into a private room");
-    if (parent.parent_room_id === existing.room_id) throw new StoreError("invalid_params", "Threads cannot be moved into their own threads");
     if (parent.parent_room_id !== null) throw new StoreError("denied", "Threads cannot be nested on this server");
     // A mirror keeps each thread under the mirror room where it started (ext:remote).
     for (const roomId of [existing.parent_room_id, parent.room_id]) {
