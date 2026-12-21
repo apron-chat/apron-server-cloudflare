@@ -23,6 +23,26 @@ describe('cleanName', () => {
 		expect(cleanName('مي\u200Dم')).toBe('ميم');
 		expect(cleanName('👨\u200Dx\u200D👩')).toBe('👨x👩');
 		expect(cleanName('A\u{E0067}\u{E007F}da')).toBe('Ada');
+		expect(cleanName('\u{1F3F4}\u{E0061}\u{E0062}\u{E0063}\u{E007F}')).toBe('\u{1F3F4}');
+		expect(cleanName('ي\u200Cء ۱\u200C۲ क्\u200C')).toBe('يء ۱۲ क्');
+		// Malayalam's older chillu letters end a word with a joiner.
+		expect(cleanName('ജോണ്\u200D')).toBe('ജോണ്\u200D');
+	});
+
+	it('changes nothing in a name it cleaned, whatever normalizing it made', () => {
+		for (const name of ['™\u200D™', 'Ⓜ\u200Dℹ', '\uFEAA\u200Cب', 'e\u200B\u0301', '\uFB01\u00A0\u200B\u3000x', '👩\u200D\u200B👩']) {
+			const cleaned = cleanName(name);
+			expect(cleanName(cleaned), JSON.stringify(name)).toBe(cleaned);
+		}
+		expect(cleanName('™\u200D™')).toBe('TMTM');
+		expect(cleanName('e\u200B\u0301')).toBe('é');
+	});
+
+	it('reads no more than any name limit allows, so a frame full of combining marks costs little', () => {
+		const marks = `a${'\u0345\u0300\u0316\u0327\u0334'.repeat(6_000)}`;
+		expect(cleanName(marks).length).toBeLessThanOrEqual(2_048);
+		// Still past the limits, so refused as too long.
+		expect(cleanName('x'.repeat(30_000)).length).toBe(2_048);
 	});
 
 	it('maps compatibility characters (NFKC), folds runs of spaces, and trims', () => {

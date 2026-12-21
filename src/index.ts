@@ -7427,8 +7427,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async handleMe(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
 		const identity = identityOf(attachment);
 		if (!identity) throw { name: "denied", message: "Authenticate first" } satisfies ProtocolError;
-		// Cleaned as every display name is (cleanName); what the store keeps is this.
 		const given = optionalString(request.params, "name");
+		// A guest names itself only where guests post (GUEST_POSTING): its name shows beside its posts, and is charged as one.
+		if (given !== undefined && attachment.tier === "anonymous" && !this.config.guestPosting) {
+			throw { name: "denied", message: "Only registered users may change their name" } satisfies ProtocolError;
+		}
+		// Cleaned as every display name is (cleanName); what the store keeps is this.
 		const name = given === undefined ? undefined : cleanName(given);
 		if (name !== undefined) request.params.name = name;
 		const avatar = optionalString(request.params, "avatar");
@@ -7437,10 +7441,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const ext = withoutRemoteExt(clientUserExt(objectParam(request.params, "ext", false)));
 		const writesExt = ext !== undefined && Object.keys(ext).length > 0;
 
-		// A guest names itself only where guests post (GUEST_POSTING): its name shows beside its posts, and is charged as one.
-		if (name !== undefined && attachment.tier === "anonymous" && !this.config.guestPosting) {
-			throw { name: "denied", message: "Only registered users may change their name" } satisfies ProtocolError;
-		}
 		// A bot names itself, so long as the name says it is one (BOT_NAME_PATTERN).
 		if (name !== undefined && hasRole(attachment, "bot") && !BOT_NAME_PATTERN.test(name)) {
 			throw { name: "denied", message: BOT_NAME_RULE } satisfies ProtocolError;
@@ -7521,8 +7521,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * (Store.checkGuestName), kept on its connection and stored nowhere; `""` returns to the generated `Guest <n>`. Announced as any
 	 * profile change: `you` to its other connections and `new` to those who
 	 * share a room with it. Not deduplicated: setting a name twice is the
-	 * same name. No uniqueness is checked: clients show a guest's `user_id`
-	 * beside its name.
+	 * same name. No uniqueness is checked: a guest's current user objects
+	 * carry the role `guest`.
 	 */
 	private renameGuest(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, name: string, removeAvatar: boolean): void {
 		const userId = attachment.userId!;
@@ -13056,6 +13056,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				}
 			},
 			gainRooms: (userId, gained, rooms) => this.gainRooms(userId, gained, rooms),
+			rolesOf: (userId) => this.userOf(userId, "current")?.user.roles ?? [],
 			settleTokenMovesLocked: (force) => this.settleTokenMovesLocked(force),
 			tokenMovesOwed: () => { this.tokenMovesOwed = undefined; },
 			fixedUserId: (userId) => isRemoteForm(userId) || this.remote?.linkServer(userId) !== undefined,
@@ -13086,6 +13087,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		if (!joiner) return;
 		for (const roomId of gained) {
+			// A waiting account sees none outside the lobby, though the merged one was in it.
+			if (state && !this.sees(state, roomId)) continue;
 			const room = this.store.rooms.get(roomId, now);
 			if (!room) continue;
 			const update = this.joinedUpdate(room, before.get(roomId), joiner, totals.get(roomId));
@@ -13500,7 +13503,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const identity = userId.startsWith("guest_") ? null : this.store.accounts.get(userId);
 			if (!identity) throw { name: "invalid_params", message: `${userId} is not a registered user`.slice(0, 200) } satisfies ProtocolError;
 			const who = `**${identity.name || userId}** (\`${userId}\`)`;
-			this.sendNotice(socket, roomId, identity.roles.length ? `${who} has the roles ${identity.roles.map((role) => `\`${role}\``).join(", ")}.` : `${who} has no roles.`);
+			const roles = this.storedRoles(identity);
+			this.sendNotice(socket, roomId, roles.length ? `${who} has the roles ${roles.map((role) => `\`${role}\``).join(", ")}.` : `${who} has no roles.`);
 			this.reply(socket, request, {});
 			return;
 		}
@@ -13570,6 +13574,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.setRooms(userId, rooms.filter((id) => id !== roomId));
 			this.sendToUser(userId, roomUpdate("left", { room_id: roomId }));
 			this.removeIfEmpty(roomId);
+			// Logged as its own leave of the lobby is.
+			if (roomId === this.lobbyId()) {
+				for (const peer of this.connectionsOf(userId)) {
+					const state = connectionAttachment(peer);
+					if (state) await this.guestLobbyChange(peer, state, false);
+				}
+			}
 			return true;
 		}
 		let changed = false;
@@ -14542,8 +14553,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const held = devices.get(userId) ?? [];
 			const webhooks = this.store.webhooks?.of(userId).length ?? 0;
 			const about = [
-				...(first.tier === "anonymous" ? ["guest"] : []),
-				...(first.roles ?? []).map(plainMarkdown),
+				// The computed ones, `guest` and `waiting`, among them.
+				...(this.current(first)?.roles ?? []).map(plainMarkdown),
 				...(held.length ? [`devices: ${held.map((device) => plainMarkdown(device.name)).join(", ")}`] : []),
 				...(pushes.get(userId) ? [`push: ${pushes.get(userId)}`] : []),
 				...(webhooks ? [`webhooks: ${webhooks}`] : []),
@@ -15382,7 +15393,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const stored = connected ? null : this.store.accounts.get(userId);
 		const name = connected?.name ?? stored?.name;
 		const rooms = this.liveRoomsOf(userId) ?? stored?.rooms ?? [];
-		const roles = connected?.roles ?? stored?.roles ?? [];
+		// The computed ones too: a waiting account's `roles` without `waiting` would say it was let in.
+		const roles = (connected ? this.current(connected)?.roles : stored && this.storedRoles(stored)) ?? [];
 		this.announceUser(null, { user_id: userId, ...(name ? { name } : {}), avatar, roles }, rooms);
 	}
 

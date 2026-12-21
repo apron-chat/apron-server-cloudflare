@@ -610,6 +610,63 @@ describe('lobby mode', () => {
 		} finally { peer.close(); watcher.peer.close(); admin.close(); }
 	});
 
+	it('a waiting account stays shown as waiting through an avatar change, a rename and a merge, and a merge shows it no room outside the lobby', async () => {
+		const [aId, bId, joinerId] = [unique('awaits'), unique('bwaits'), unique('general')];
+		// `joinerId` signed up in the lobby, then joined general while the server was public.
+		await setAccess('lobby');
+		const joiner = await signedIn(joinerId, { waiting: true });
+		joiner.peer.close();
+		await setAccess('public');
+		const member = await resume(joiner.token);
+		expect((await request(member.peer, 'join', 'room_join', { room_id: 'general' })).error).toBeUndefined();
+		member.peer.close();
+		await setAccess('lobby');
+		const admin = await signedInAdmin();
+		await request(admin, 'join-lobby', 'room_join', { room_id: 'lobby' });
+		const a = await signedIn(aId, { waiting: true });
+		const b = await signedIn(bId, { waiting: true });
+		try {
+			await runInDurableObject(stub(), (instance) => (instance as unknown as { announceAvatar(userId: string, avatar: string): void }).announceAvatar(aId, ''));
+			expect((await until(a.peer, (frame) => frame.method === 'user' && frame.params.you?.avatar === '')).frame.params.you.roles).toEqual(['waiting']);
+			expect((await until(admin, (frame) => frame.method === 'user' && frame.params.new?.avatar === '')).frame.params.new.roles).toEqual(['waiting']);
+			expect((await command(admin, 'rename', `/rename ${aId} ${aId}x`)).frame.result).toEqual({});
+			const renamed = await until(a.peer, (frame) => frame.method === 'user' && frame.params.you?.user_id === `${aId}x`);
+			expect(renamed.frame.params.you.roles).toEqual(['waiting']);
+			expect((await command(admin, 'role', `/role ${bId}`)).notice!.params.body.text).toContain('has the roles `waiting`');
+			expect((await command(admin, 'online', '/users online', 'lobby')).notice!.params.body.text).toMatch(new RegExp(`\\(\`@${bId}\`\\), waiting`));
+			expect((await command(admin, 'merge', `/merge-accounts ${joinerId} ${bId}`)).frame.result).toEqual({});
+			const { skipped } = await exchange(b.peer, 'after', 'me', {});
+			const told = skipped.filter((frame) => frame.method === 'user').map((frame) => frame.params.you ?? frame.params.new).filter((user) => user.user_id === bId);
+			expect(told.length).toBeGreaterThan(0);
+			for (const user of told) expect(user.roles).toEqual(['waiting']);
+			expect(JSON.stringify(skipped)).not.toContain('general"');
+			// A member isn't merged into one that waits: where nothing welcomes it, the refusal says what to do instead.
+			const memberId = unique('member');
+			(await signedIn(memberId)).peer.close();
+			denied((await command(admin, 'demote', `/merge-accounts ${memberId} ${bId}`)).frame);
+			await setAccess('public');
+			expect((await command(admin, 'demote-public', `/merge-accounts ${memberId} ${bId}`)).frame.error.message).toContain('merge it into');
+		} finally { for (const peer of [admin, a.peer, b.peer]) peer.close(); }
+	});
+
+	it('a guest kicked from the lobby is logged leaving it, and joining it again', async () => {
+		await setAccess('lobby');
+		const admin = await signedInAdmin();
+		await request(admin, 'join-lobby', 'room_join', { room_id: 'lobby' });
+		const { peer: visitor, auth } = await guest();
+		const guestId = auth.result.you.user_id;
+		const change = (joined: boolean) => (frame: Frame) => frame.method === 'room_update' && !!frame.params.memberships?.some((entry: { members: { user: { user_id: string }; joined: boolean }[] }) => entry.members.some((one) => one.user.user_id === guestId && one.joined === joined));
+		try {
+			await until(admin, change(true));
+			const kicked = await command(admin, 'kick', `/kick ${guestId}`, 'lobby');
+			expect(kicked.frame.result).toEqual({});
+			if (!kicked.skipped.some(change(false))) await until(admin, change(false));
+			await until(visitor, (frame) => frame.method === 'room_update' && !!frame.params.left);
+			await request(visitor, 'back', 'room_join', { room_id: 'lobby' });
+			await until(admin, change(true));
+		} finally { admin.close(); visitor.close(); }
+	});
+
 	it('/lobby by a mod shows, closes and opens the lobby, audited; /toggle has no lobby and stays admin-only', async () => {
 		await setAccess('lobby');
 		const admin = await signedInAdmin();

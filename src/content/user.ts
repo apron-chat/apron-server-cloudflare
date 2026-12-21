@@ -36,28 +36,37 @@ export function userExtFits(ext: Record<string, unknown> | undefined): boolean {
 	return ext === undefined || utf8Bytes(JSON.stringify(ext)) <= MAX_USER_EXT_BYTES;
 }
 
-/**
- * Arabic-script letters that never join the letter after them, so that a
- * zero-width non-joiner after one shows nothing.
- */
+/** Arabic-script letters that never join the letter after them, so that a zero-width non-joiner after one shows nothing. */
 const UNJOINED = "\\u0621-\\u0625\\u0627\\u0629\\u062F-\\u0632\\u0648\\u0671-\\u0673\\u0675-\\u0677\\u0688-\\u0699\\u06C0\\u06C3-\\u06CB\\u06CD\\u06CF\\u06D2\\u06D3\\u06D5\\u06EE\\u06EF";
 /** The viramas of the Indic scripts, after which a joiner or non-joiner picks how the letters are drawn. */
 const VIRAMAS = "\\u094D\\u09CD\\u0A4D\\u0ACD\\u0B4D\\u0BCD\\u0C4D\\u0CCD\\u0D4D\\u0DCA";
+/** The tags after a black flag that make England's, Scotland's and Wales's. */
+const FLAG_TAGS = ["gbeng", "gbsct", "gbwls"].map((region) => [...region].map((letter) => String.fromCodePoint(0xE0000 + letter.charCodeAt(0))).join("") + "\u{E007F}");
 
 /**
  * Format characters a display name keeps, since they change how it reads,
- * each only where it does (as RFC 5892's CONTEXTJ rules have it): the
- * joiner inside an emoji ZWJ sequence, a flag's tags (England's), the
- * joiner and non-joiner after an Indic virama, and the non-joiner between
- * Arabic-script letters that would join (Persian's). Anywhere else they
- * are invisible, and could make two names that look the same differ.
+ * each only where it may (close to RFC 5892's CONTEXTJ rules): the joiner
+ * between emoji, a flag's tags, the joiner and non-joiner between a virama
+ * and a letter (and Malayalam's older chillu letters, a virama and a joiner
+ * at the end of a word), and the non-joiner between Arabic-script letters
+ * that would join (Persian's). Anywhere else they are invisible, and could
+ * make two names that look the same differ.
  */
 const SHAPING_IN_NAMES = [
 	"(?<=\\p{Extended_Pictographic}[\\u{1F3FB}-\\u{1F3FF}\\uFE0F]?)\\u200D(?=\\p{Extended_Pictographic})",
-	"(?<=\\u{1F3F4})[\\u{E0030}-\\u{E0039}\\u{E0061}-\\u{E007A}]{3,6}\\u{E007F}",
-	`(?<=[${VIRAMAS}])[\\u200C\\u200D]`,
-	`(?<=(?![${UNJOINED}])\\p{Script=Arabic}\\p{Mn}*)\\u200C(?=\\p{Script=Arabic})`,
+	`(?<=\\u{1F3F4})(?:${FLAG_TAGS.join("|")})`,
+	`(?<=[${VIRAMAS}])[\\u200C\\u200D](?=\\p{L})`,
+	"(?<=\\u0D4D)\\u200D",
+	`(?<=(?![${UNJOINED}])(?=\\p{L})\\p{Script=Arabic}\\p{Mn}*)\\u200C(?=[^\\P{L}\\u0621])(?=\\p{Script=Arabic})`,
 ].join("|");
+
+/**
+ * The UTF-16 units of a name that are read, the rest cut: well past any
+ * name limit (MAX_NAME_BYTES), so that a name that long is still refused,
+ * while normalizing a frame full of combining marks, whose reordering
+ * takes time quadratic in their run, costs nothing to speak of.
+ */
+const MAX_RAW_NAME = 2_048;
 
 /**
  * Characters a display name drops rather than refuses (Unicode general
@@ -71,10 +80,12 @@ const INVISIBLE_IN_NAMES = new RegExp(`(${SHAPING_IN_NAMES})|[\\p{Cc}\\p{Cf}\\p{
 /**
  * A display name as this server keeps it (protocol §3.3: the server may
  * alter names, and `you.name` is the answer), close to the Go server's
- * prepareName: the characters INVISIBLE_IN_NAMES lists dropped, then the
+ * prepareName: the characters INVISIBLE_IN_NAMES lists dropped, and the
  * PRECIS Nickname profile (RFC 8266): every space separator mapped to
  * U+0020, NFKC compatibility normalization, runs of spaces folded to one,
- * and leading and trailing spaces trimmed. Go's drops every joiner, those
+ * and leading and trailing spaces trimmed. Normalized before the drop too,
+ * so that what is kept is judged beside the characters that stay, and
+ * cleaning a cleaned name changes nothing. Go's drops every joiner, those
  * SHAPING_IN_NAMES keeps here too. An unassigned code point is dropped
  * with the rest, where Go's PRECIS refuses the whole name, so a name never empties for one character this runtime's Unicode does not
  * know. `""` means no name: each path treats it as it treats a name left
@@ -82,7 +93,7 @@ const INVISIBLE_IN_NAMES = new RegExp(`(${SHAPING_IN_NAMES})|[\\p{Cc}\\p{Cf}\\p{
  * before are kept as they are.
  */
 export function cleanName(name: string): string {
-	return name.replace(INVISIBLE_IN_NAMES, "$1").replace(/\p{Zs}/gu, " ").normalize("NFKC").replace(/\p{Zs}/gu, " ").replace(/ {2,}/g, " ").trim();
+	return name.slice(0, MAX_RAW_NAME).normalize("NFKC").replace(INVISIBLE_IN_NAMES, "$1").normalize("NFKC").replace(/\p{Zs}+/gu, " ").trim();
 }
 
 /**
