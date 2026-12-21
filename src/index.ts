@@ -7437,6 +7437,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const ext = withoutRemoteExt(clientUserExt(objectParam(request.params, "ext", false)));
 		const writesExt = ext !== undefined && Object.keys(ext).length > 0;
 
+		// A guest names itself only where guests post (GUEST_POSTING): its name shows beside its posts, and is charged as one.
+		if (name !== undefined && attachment.tier === "anonymous" && !this.config.guestPosting) {
+			throw { name: "denied", message: "Only registered users may change their name" } satisfies ProtocolError;
+		}
 		// A bot names itself, so long as the name says it is one (BOT_NAME_PATTERN).
 		if (name !== undefined && hasRole(attachment, "bot") && !BOT_NAME_PATTERN.test(name)) {
 			throw { name: "denied", message: BOT_NAME_RULE } satisfies ProtocolError;
@@ -7512,10 +7516,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * A guest's `me` `name` (§3.3), in every mode, read-only guests' too
-	 * (`me` is not in the `write` row): checked and charged as a registered
-	 * user's (Store.checkGuestName), kept on its connection and stored
-	 * nowhere; `""` returns to the generated `Guest <n>`. Announced as any
+	 * A guest's `me` `name` (§3.3), where guests post (handleMe refuses a
+	 * read-only guest's): checked and charged as a registered user's
+	 * (Store.checkGuestName), kept on its connection and stored nowhere; `""` returns to the generated `Guest <n>`. Announced as any
 	 * profile change: `you` to its other connections and `new` to those who
 	 * share a room with it. Not deduplicated: setting a name twice is the
 	 * same name. No uniqueness is checked: clients show a guest's `user_id`
@@ -11953,6 +11956,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// typed `user_id` (`@` allowed), else, in reply to a message, its
 			// author (welcomeTarget).
 			parse: ({ words, body }) => welcomeArgs(words, body),
+			// In reply, the target is found only as it runs.
+			audit: ({ userId }) => (userId ? { target: userId } : { action: "reply" }),
 			run: ({ grant, runtime, socket, attachment, request, roomId }, args) => runtime.welcomeUser(grant, socket, attachment, request, roomId, args),
 		}),
 	]);

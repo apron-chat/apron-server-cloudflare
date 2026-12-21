@@ -34,8 +34,8 @@ server.apron.chat is its own `AUTH_PASSKEY_RP_ID`). Other connections advertise
 tokens and sessions from the passkey page but not other passkey sessions
 (below), and reject WebAuthn requests as `unsupported`. Guest user IDs are
 `guest_<n>` from a server-wide counter, with the name `Guest <n>`; a
-`user_id` or `name` in `auth` is ignored. A guest may then set a display
-name with `me` `name`, in every mode, even while guests only read: checked
+`user_id` or `name` in `auth` is ignored. Where guests post, a guest may then
+set a display name with `me` `name` (`denied` while guests only read): checked
 and charged as a registered user's, kept on its connection only, and
 announced to those who share a room with it; `""` returns to `Guest <n>`,
 and a passkey registered on that connection keeps the name. Names are not
@@ -43,9 +43,10 @@ unique: a guest always shows the role `guest`, so one that takes a
 member's name does not pass for the member.
 
 Every display name is cleaned as it comes in, close to the Go server:
-control, format (bidirectional overrides, zero-width joiners), private-use,
-surrogate and unassigned characters are dropped (where Go empties a name
-with an unassigned character), compatibility forms are normalized
+control, format (bidirectional overrides, stray zero-width joiners),
+private-use, surrogate and unassigned characters are dropped (where Go empties
+a name with an unassigned character), but for joiners and tags that change how
+a name reads, such as in emoji and Persian (Go drops them), compatibility forms are normalized
 (NFKC), runs of spaces fold to one, and the ends are trimmed; a name left
 empty is no name. This applies to `me`, passkey and sign-up names, and bot
 names made from their owners'; names stored before stay as they were. Numbers are never reissued, so they

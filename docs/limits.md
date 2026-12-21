@@ -184,7 +184,7 @@ join or leave that changes nothing is free). Refusals carry `ext.limits`
 
 | Message | Limit |
 | --- | --- |
-| Guest posting limit reached | Guests (when the deployment lets them post, and for name changes with `me` whether or not): 5 a minute per address |
+| Guest posting limit reached | Guests (when the deployment lets them post, name changes with `me` included): 5 a minute per address |
 | Posting limit reached | 20 a minute per account (100 with any role); 120 a minute per address; 600 a minute on the server |
 | Daily posting limit reached | 1,000 a day per account (4,000 with any role); 200 per guest address; 5,000 per address |
 | Daily posting limit reached for the server | 60,000 a day on the server |
