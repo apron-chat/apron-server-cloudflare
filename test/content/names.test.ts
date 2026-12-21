@@ -8,9 +8,21 @@ describe('cleanName', () => {
 		expect(cleanName('\u202Egnp.exe\u202C Bob\u2066x\u2069')).toBe('gnp.exe Bobx');
 		// Zero-width space, joiner and non-joiner, and a byte order mark.
 		expect(cleanName('Z\u200Bo\u200Ce\u200D\uFEFF')).toBe('Zoe');
-		// A ZWJ emoji sequence falls apart into its parts, as on the Go server.
-		expect(cleanName('Fam 👨\u200D👩\u200D👧')).toBe('Fam 👨👩👧');
 		expect(cleanName('Priv\uE000ate \uDC00x')).toBe('Private x');
+	});
+
+	it('keeps joiners and tags where they change how a name reads, and nowhere else', () => {
+		for (const name of [
+			'Fam 👨\u200D👩\u200D👧', '👩🏽\u200D💻 Ada', '🏳\uFE0F\u200D🌈', '\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}',
+			// Persian's non-joiner between letters that join, and a virama's joiner and non-joiner.
+			'می\u200Cخواهم', 'क्\u200Dष', 'क्\u200Cष',
+		]) expect(cleanName(name)).toBe(name);
+		// After a letter that never joins the next, beside a space, doubled, at an end, or among Latin letters, it shows nothing.
+		expect(cleanName('دار\u200Cم')).toBe('دارم');
+		expect(cleanName('می\u200C خواهم\u200C')).toBe('می خواهم');
+		expect(cleanName('مي\u200Dم')).toBe('ميم');
+		expect(cleanName('👨\u200Dx\u200D👩')).toBe('👨x👩');
+		expect(cleanName('A\u{E0067}\u{E007F}da')).toBe('Ada');
 	});
 
 	it('maps compatibility characters (NFKC), folds runs of spaces, and trims', () => {

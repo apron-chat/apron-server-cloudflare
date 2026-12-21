@@ -678,6 +678,10 @@ describe('lobby mode', () => {
 				events.length = 0;
 				denied((await command(plain, 'plain', '/lobby close')).frame);
 				expect(events).toEqual([expect.objectContaining({ actor: auth.result.you.user_id, command: 'lobby', outcome: 'refused', reason: 'denied' })]);
+				// `/welcome` is audited the same.
+				events.length = 0;
+				expect((await command(mod.peer, 'welcome', `/welcome ${waitingId}`)).frame.result).toEqual({});
+				expect(events).toEqual([expect.objectContaining({ event: 'admin_action', actor: mod.userId, command: 'welcome', target: waitingId, outcome: 'ok' })]);
 			} finally { plain.close(); }
 			const reopened = await guest();
 			try {

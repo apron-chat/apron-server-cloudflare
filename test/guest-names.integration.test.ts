@@ -4,7 +4,7 @@ import { connect as open, request, until, type Frame, type Peer } from './helper
 import { softPasskey } from './helpers/webauthn';
 
 /**
- * Guests' display names (`me` `name`, §3.3): kept on the connection,
+ * Guests' display names (`me` `name`, §3.3), where guests post: kept on the connection,
  * checked and charged as a registered user's, announced as any profile
  * change, and carried over when the guest makes an account.
  */
@@ -82,11 +82,14 @@ it('checks a guest\'s name as a registered user\'s, and charges it to the guests
 	} finally { await guestPostsPerMinute(limit); peer.close(); other.peer.close(); }
 });
 
-it('lets a guest that only reads name itself, but not keep ext', async () => {
+it('keeps the names of guests that only read, changing nothing else a refused me asks', async () => {
 	const before = await setGuestPosting(false);
-	const { peer } = await guest();
+	const { peer, you } = await guest();
 	try {
-		expect((await request(peer, 'name', 'me', { name: 'Reader' })).result.you).toMatchObject({ name: 'Reader', ext: { permissions: { write: false } } });
+		expect((await request(peer, 'name', 'me', { name: 'Reader', status: 'dnd' })).error).toMatchObject({ code: -32001, message: 'Only registered users may change their name' });
+		const { you: now } = (await request(peer, 'check', 'me', {})).result;
+		expect(now).toMatchObject({ name: you.name, ext: { permissions: { write: false } } });
+		expect(now.status).not.toBe('dnd');
 		expect((await request(peer, 'ext', 'me', { ext: { color: 'red' } })).error.code).toBe(-32001);
 	} finally { await setGuestPosting(before); peer.close(); }
 });
