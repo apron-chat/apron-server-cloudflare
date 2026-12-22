@@ -3865,7 +3865,11 @@ export class SqliteStore {
     ipKey: string;
     /** The rooms the new identity starts in, such as the guest's it replaces. */
     rooms?: readonly string[];
-    /** A self sign-up in the lobby: the account waits there (WAITING_TIER) until welcomed. */
+    /**
+     * A self sign-up in the lobby: the account waits there (WAITING_TIER)
+     * until welcomed. Where newcomers are restricted (setAccess) it must be
+     * said either way, so a sign-up that never asked can't make a member.
+     */
     waiting?: boolean;
   }): StoredIdentity & { broadcasts: Broadcast[] } {
     this.ensureReady();
@@ -3884,6 +3888,7 @@ export class SqliteStore {
     const reservation = this.reserveCost("registerIdentity", { reads: 128 + 6 * starting.length, writes: 64 + 8 * starting.length, registrations: 1 }, false, input.now);
     try {
       if (!input.userId || !input.userHandle || !input.ipKey) throw new StoreError("invalid_params", "Registration identity is incomplete");
+      if (input.waiting === undefined && (this.access.lobbyRoom !== null || this.access.waitingRefused)) throw new StoreError("denied", "Registration must say whether the account waits in the lobby");
       ensureText(input.name, "name", this.config.maxNameBytes);
       if ([...input.name].length > this.config.maxNameCodePoints) throw new StoreError("too_large", "name is too long");
       ensureText(credential.credentialId, "credential_id", 16 * 1024);
