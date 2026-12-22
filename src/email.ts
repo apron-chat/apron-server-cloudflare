@@ -149,7 +149,7 @@ export function emailMessage(input: { server: string; address: string; code: str
 	// The server's address, so the code is typed only where it belongs: a
 	// server that asked another for this address's code can't get it (§4.11.2).
 	const rules = `Expires in ${input.minutes} minutes. Only enter the code in an app connected to ${address}.`;
-	const ignore = "Didn't request this? Ignore this email.";
+	const ignore = "Wasn't you? Someone may have mistyped their email. You can ignore this.";
 	const text = [`${lead} ${code}`, ...(link ? [`Or ${byLink}:\n${link}`] : []), rules, ignore].join("\n\n");
 	const e = escapeHtml;
 	const html = [

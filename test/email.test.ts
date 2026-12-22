@@ -34,7 +34,7 @@ describe('email sign-in building blocks (§4.11)', () => {
 		// The server's address, and where to type the code (§4.11.2).
 		expect(signIn.text).toBe([
 			'Your verification code to sign in to Demo as ada_1: 012345', 'Or sign in with this link:\nhttps://link.example/#token=t',
-			'Expires in 10 minutes. Only enter the code in an app connected to chat.example.', "Didn't request this? Ignore this email.",
+			'Expires in 10 minutes. Only enter the code in an app connected to chat.example.', "Wasn't you? Someone may have mistyped their email. You can ignore this.",
 		].join('\n\n'));
 		expect(signIn.html).toMatch(/>012345<\/p>/);
 		expect(signIn.html).toContain('<a href="https://link.example/#token=t">sign in with this link</a>');
