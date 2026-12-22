@@ -1301,6 +1301,8 @@ export class Federation {
 		}
 		if (roomId === undefined || snapshot.deleted) {
 			if (!copy || !current || current.deleted) return;
+			// Out of the rooms mirrored, it goes from here too; but a mirror room that stopped keeps its copies as they were.
+			if (!snapshot.deleted && this.mirrorOf(current.roomId)?.stopped) return;
 			this.write(author, { message_id: copy.messageId, room_id: current.roomId, deleted: true }, server, snapshot);
 			return;
 		}
