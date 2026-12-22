@@ -30,17 +30,16 @@ describe('email sign-in building blocks (§4.11)', () => {
 		expect(emailLink('https://web.example/login?x=1#old', { server: 'wss://chat.example/', token: 't', state: 'https://a&b=c#d' }))
 			.toBe('https://web.example/login?x=1#server=wss://chat.example/&token=t&state=https%3A%2F%2Fa%26b%3Dc%23d');
 		const signIn = emailMessage({ server: 'Demo', address: 'wss://chat.example/', code: '012345', link: 'https://link.example/#token=t', purpose: { kind: 'sign-in', userId: 'ada_1' }, minutes: 10 });
-		expect(signIn.subject).toBe('012345 is your Demo code');
+		expect(signIn.subject).toBe('012345 is your Demo verification code');
 		// The server's address, and where to type the code (§4.11.2).
-		expect(signIn.text).toContain('Your code for wss://chat.example/ is 012345');
-		expect(signIn.text).toContain('Type it only in an app connected to wss://chat.example/');
-		expect(signIn.text).toContain('sign in to Demo as ada_1');
-		expect(signIn.text).toContain('The code and the link expire in 10 minutes and work once.');
-		expect(signIn.html).toContain('is <strong>012345</strong>, to sign in to Demo as ada_1.');
-		expect(signIn.html).toContain('<a href="https://link.example/#token=t">https://link.example/#token=t</a>');
+		expect(signIn.text).toBe([
+			'Your verification code to sign in to Demo as ada_1: 012345', 'Or sign in with this link:\nhttps://link.example/#token=t',
+			'Expires in 10 minutes. Only enter the code in an app connected to chat.example.', "Didn't request this? Ignore this email.",
+		].join('\n\n'));
+		expect(signIn.html).toMatch(/>012345<\/p>/);
+		expect(signIn.html).toContain('<a href="https://link.example/#token=t">sign in with this link</a>');
 		const signUp = emailMessage({ server: 'Demo', address: 'wss://chat.example/', code: '1', purpose: { kind: 'sign-up' }, minutes: 10 }).text;
 		expect(signUp).toContain('create an account on Demo');
-		expect(signUp).toContain('The code expires in 10 minutes and works once.');
 		expect(signUp).not.toContain('link');
 		expect(emailMessage({ server: 'Demo', address: 'wss://chat.example/', code: '1', purpose: { kind: 'add', userId: 'ada_1' }, minutes: 10 }).text).toContain('add this address to ada_1 on Demo');
 		const [proposal, secret] = ['0123456789abcdef'.repeat(4), 'q'.repeat(22)];
@@ -48,7 +47,7 @@ describe('email sign-in building blocks (§4.11)', () => {
 		for (const token of ['apron_email_x', emailLinkToken(proposal, 'short'), 'apron_session_x', '123456']) expect(parseEmailLinkToken(token), token).toBeNull();
 		// A title cannot add markup, or header lines.
 		expect(emailMessage({ server: '<img src=x>', address: 'wss://chat.example/', code: '1', purpose: { kind: 'sign-up' }, minutes: 1 }).html).not.toContain('<img');
-		expect(emailMessage({ server: 'Evil\r\nBcc: x', address: 'wss://chat.example/', code: '1', purpose: { kind: 'sign-up' }, minutes: 1 }).subject).toBe('1 is your Evil Bcc: x code');
+		expect(emailMessage({ server: 'Evil\r\nBcc: x', address: 'wss://chat.example/', code: '1', purpose: { kind: 'sign-up' }, minutes: 1 }).subject).toBe('1 is your Evil Bcc: x verification code');
 	});
 
 	it('is on with AUTH_EMAIL_FROM, from the plan with AUTH_EMAIL_<KEY> overrides, and refuses anything missing or malformed', () => {

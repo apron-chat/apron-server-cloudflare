@@ -126,33 +126,42 @@ export type EmailPurpose =
 	| { kind: "add"; userId: string };
 
 /**
- * The email a proposal sends: a subject, and a body with the code and the
- * server's `address` (§4.11.2), the link (when the proposal carried
- * `state`), what approving it does, and when it expires. The body is plain
- * text and the same lines as HTML, since mail filters distrust a short
- * text with a bare link; everything in the HTML is escaped, so the server
- * title, which an admin sets, cannot add markup.
+ * The email a proposal sends: a subject, and a body with the code, what
+ * approving it does, the server's `address` (§4.11.2), the link (when the
+ * proposal carried `state`), and when it expires. The code comes first, once
+ * and unspaced, under the words "verification code", since mail apps that
+ * offer to copy a code find it by the text. The body is plain text and HTML,
+ * since mail filters distrust a short text with a bare link; everything in
+ * the HTML is escaped, so the server title, which an admin sets, cannot add
+ * markup, and it sets no colors, so dark modes work.
  */
 export function emailMessage(input: { server: string; address: string; code: string; link?: string; purpose: EmailPurpose; minutes: number }): { subject: string; text: string; html: string } {
+	const { code, link, purpose } = input;
 	const server = input.server.replace(/[\r\n]+/g, " ").trim() || "Apron";
-	const address = input.address.replace(/[\r\n]+/g, "").trim();
-	const action = input.purpose.kind === "sign-in"
-		? `sign in to ${server} as ${input.purpose.userId}`
-		: input.purpose.kind === "sign-up"
-			? `create an account on ${server} with this address`
-			: `add this address to ${input.purpose.userId} on ${server}`;
+	// As people know it: `chat.example`, or `chat.example/ws`; only an insecure address keeps its scheme.
+	const address = input.address.replace(/[\r\n]+/g, "").trim().replace(/^wss:\/\//, "").replace(/\/$/, "");
+	const [action, byLink] = purpose.kind === "sign-in"
+		? [`sign in to ${server} as ${purpose.userId}`, "sign in with this link"]
+		: purpose.kind === "sign-up"
+			? [`create an account on ${server}`, "sign up with this link"]
+			: [`add this address to ${purpose.userId} on ${server}`, "add it with this link"];
+	const lead = `Your verification code to ${action}:`;
 	// The server's address, so the code is typed only where it belongs: a
 	// server that asked another for this address's code can't get it (§4.11.2).
-	const lines = [
-		`Your code for ${address} is ${input.code}, to ${action}.`,
-		"",
-		`Type it only in an app connected to ${address}, where you asked for it.`,
-		"",
-		...(input.link ? ["Or open this link in that app:", input.link, ""] : []),
-		`The code${input.link ? " and the link" : ""} expire${input.link ? "" : "s"} in ${input.minutes} minutes and work${input.link ? "" : "s"} once.`,
-		"",
-		`If you didn't ask for this, ignore this email: nothing changes without the code${input.link ? " or the link" : ""}. Never share ${input.link ? "them" : "it"}.`,
-	];
-	const html = lines.filter(Boolean).map((line) => `<p>${line === input.link ? `<a href="${escapeHtml(line)}">${escapeHtml(line)}</a>` : escapeHtml(line).replace(` is ${input.code},`, ` is <strong>${input.code}</strong>,`)}</p>`);
-	return { subject: `${input.code} is your ${server} code`, text: lines.join("\n"), html: `<!doctype html><html lang="en"><body>${html.join("")}</body></html>` };
+	const rules = `Expires in ${input.minutes} minutes. Only enter the code in an app connected to ${address}.`;
+	const ignore = "Didn't request this? Ignore this email.";
+	const text = [`${lead} ${code}`, ...(link ? [`Or ${byLink}:\n${link}`] : []), rules, ignore].join("\n\n");
+	const e = escapeHtml;
+	const html = [
+		`<p>${e(lead)}</p>`,
+		`<p style="font-size:32px;font-weight:bold;letter-spacing:4px;margin:16px 0">${e(code)}</p>`,
+		...(link ? [`<p>Or <a href="${e(link)}">${byLink}</a>.</p>`] : []),
+		`<p>${e(rules)}</p>`,
+		`<p>${e(ignore)}</p>`,
+	].join("\n");
+	return {
+		subject: `${code} is your ${server} verification code`,
+		text,
+		html: `<!doctype html>\n<html lang="en"><body style="font-family:sans-serif;font-size:16px;line-height:1.5">\n${html}\n</body></html>`,
+	};
 }

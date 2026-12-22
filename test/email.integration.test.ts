@@ -71,7 +71,7 @@ async function propose(peer: Peer, email: string, extra: Record<string, unknown>
 	expect(outbox.length).toBe(before + 1);
 	const mail = outbox[before]!;
 	expect(mail).toMatchObject({ to: email.trim().toLowerCase(), from: { email: 'login@demo.test', name: 'Apron Demo' } });
-	const code = new RegExp(`^Your code for ${SERVER} is ([0-9]{6}),`).exec(mail.text)![1]!;
+	const code = /^Your verification code to .+: ([0-9]{6})$/m.exec(mail.text)![1]!;
 	const link = /^(https:\S+)$/m.exec(mail.text)?.[1];
 	return { ...mail, code, link, token: link ? new URLSearchParams(link.split('#')[1]).get('token')! : '' };
 }
@@ -110,7 +110,7 @@ it('signs up and signs in by code or link on connections not signed in, once, fo
 	const state = newState();
 	const before = Date.now();
 	const mail = await propose(proposer, `  ${email.toUpperCase()} `, { name: 'Ada', state });
-	expect(mail.subject).toBe(`${mail.code} is your Apron Demo code`);
+	expect(mail.subject).toBe(`${mail.code} is your Apron Demo verification code`);
 	expect(mail.text).toContain('create an account on Apron Demo');
 	const fragment = new URLSearchParams(mail.link!.split('#')[1]);
 	expect(mail.link!.startsWith('https://link.apron.chat/#')).toBe(true);
