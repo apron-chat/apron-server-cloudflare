@@ -15,9 +15,11 @@ const POLICY = CONFIG.policy;
 
 type Mail = { to: string; from: { email: string; name: string }; subject: string; text: string };
 type Runtime = {
-	config: { email?: EmailConfig; adminToken?: string };
+	config: { email?: EmailConfig; adminToken?: string; access: string };
 	runtimeEnv: Record<string, unknown>;
 	store: { accounts: { register(input: Record<string, unknown>): unknown }; credentials: { add(input: Record<string, unknown>): unknown; resetAuth(input: { userId: string }): number } };
+	lobbyReady: boolean;
+	applyAccess(): void;
 	takeEmailProposal(attachment: { tier: string }, token: string, state?: string): Promise<unknown>;
 	handleEmailProposal(socket: WebSocket, attachment: Record<string, unknown>, request: Record<string, unknown>): Promise<void>;
 	closePolicy(socket: WebSocket, attachment: Record<string, unknown>, code: number, reason: string): void;
@@ -362,4 +364,39 @@ it('limits emails by address and network, refuses malformed proposals before sen
 	expect((await greeting(bare)).server.params.auth).toEqual(['webauthn', 'token', 'guest']);
 	for (const params of [{ email }, { token: '123456' }]) expect((await auth(bare, { scheme: 'email', ...params })).error.code).toBe(-32601);
 	expect(outbox.length).toBe(sent);
+});
+
+it('keeps to the access mode: a new address waits in the lobby, and makes no account where the server is invite-only', async () => {
+	const setAccess = (access: string) => runInDurableObject(stub(), (instance) => {
+		const runtime = instance as unknown as Runtime;
+		runtime.config = { ...runtime.config, access };
+		runtime.lobbyReady = false;
+		runtime.applyAccess();
+	});
+	const [member, newcomer, stranger] = [address(), address(), address()];
+	const signIn = async (email: string) => {
+		const peer = await connect();
+		return approve(peer, (await propose(peer, email, { name: 'Ada' })).code);
+	};
+	try {
+		expect((await signIn(member)).result.you.roles ?? []).toEqual([]);
+		await setAccess('lobby');
+		expect((await signIn(newcomer)).result.you.roles).toEqual(['waiting']);
+		expect((await signIn(member)).result.you.roles ?? []).toEqual([]);
+
+		await setAccess('private');
+		const bare = await open({ ip: ip() });
+		peers.push(bare);
+		const { auth: schemes, signup } = (await greeting(bare)).server.params;
+		expect(schemes).toContain('email');
+		expect(schemes).not.toContain('guest');
+		expect(signup).toEqual(['token']);
+		expect((await signIn(member)).result.token).toBeTruthy();
+		// The proposal's result is any other's, so that it tells nobody who has an account.
+		for (const email of [stranger, newcomer]) expect((await signIn(email)).error).toMatchObject({ code: DENIED, message: expect.stringContaining('invite-only') });
+	} finally {
+		await setAccess('public');
+	}
+	// Nothing was made for the stranger: the same address signs up now.
+	expect((await propose(await connect(), stranger)).text).toContain('create an account');
 });

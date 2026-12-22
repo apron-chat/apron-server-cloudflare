@@ -15108,7 +15108,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * Whether people may come in by themselves: as guests, or by making an
-	 * account (a passkey, or `external`). In `public`, always; in `lobby`,
+	 * account (a passkey, `email`, or `external`). In `public`, always; in `lobby`,
 	 * while it is open; in `private`, never: only invite links let people in.
 	 */
 	private selfSignUp(): boolean {
