@@ -1086,9 +1086,9 @@ export class Federation {
 		if (!place || "own" in place) return;
 		const local = await this.localUser(server, user);
 		if (!local?.remote) return;
-		if (joined === this.isMember(roomId, local.userId)) return;
-		if (joined && this.remote.left(local.userId, roomId, this.now())) return;
 		await this.host.runMutation(async () => {
+			if (joined === this.isMember(roomId, local.userId)) return;
+			if (joined && this.remote.left(local.userId, roomId, this.now())) return;
 			try {
 				this.host.changeMemberNow({ userId: local.userId, roomId, join: joined, ipKey: FEDERATION_IP_KEY, system: true });
 			} catch (error) {
@@ -1276,13 +1276,22 @@ export class Federation {
 	 * read again) is not logged.
 	 */
 	private async copyMessage(server: string, snapshot: MessageSnapshot): Promise<void> {
-		if (typeof snapshot.message_id !== "string") return;
-		const target = this.localRoom(this.remote.mirror(this.now()), server, snapshot.room_id);
-		if (target && Number(snapshot.log_id) <= target.mirror.start) return;
-		const copy = this.remote.copyOf(server, snapshot.message_id, this.now());
-		if (copy?.hidden) return;
+		const original = snapshot.message_id;
+		if (typeof original !== "string") return;
+		const target = () => this.localRoom(this.remote.mirror(this.now()), server, snapshot.room_id);
+		const room = target();
+		if (room ? Number(snapshot.log_id) <= room.mirror.start : !this.remote.copyOf(server, original, this.now())) return;
 		const author = await this.localUser(server, snapshot.from as unknown as Record<string, unknown>);
 		if (!author) return;
+		const body = await this.mapIn(server, snapshot.body);
+		// The rest in the mutation that writes it: what an admin here hid or removed, or a stop, while it waited its turn holds.
+		await this.host.runMutation(async () => this.writeCopy(server, snapshot, author, body, target()?.roomId));
+	}
+
+	/** Writes an owner's snapshot of a message (copyMessage) as `body` in the mirror room `roomId`, if any, within the caller's mutation. */
+	private writeCopy(server: string, snapshot: MessageSnapshot, author: { userId: string; remote?: Remote }, body: Record<string, unknown>, roomId: string | undefined): void {
+		const copy = this.remote.copyOf(server, snapshot.message_id, this.now());
+		if (copy?.hidden) return;
 		const current = copy ? this.remote.message(copy.messageId, this.now()) : undefined;
 		// A copy changes only as its author here (Go's changeCopy): an owner's snapshot of it from anyone else, even a moderator
 		// here, is left out. The owner's moderator's delete keeps its author's `from`, so it passes.
@@ -1290,35 +1299,32 @@ export class Federation {
 			console.warn(JSON.stringify({ event: "remote_not_author_left_out", server, message_id: snapshot.message_id, log_id: snapshot.log_id, user_id: author.userId, author_id: current.authorId }));
 			return;
 		}
-		if (!target || snapshot.deleted) {
+		if (roomId === undefined || snapshot.deleted) {
 			if (!copy || !current || current.deleted) return;
-			await this.write(author, { message_id: copy.messageId, room_id: current.roomId, deleted: true }, server, snapshot);
+			this.write(author, { message_id: copy.messageId, room_id: current.roomId, deleted: true }, server, snapshot);
 			return;
 		}
-		if (!copy && this.remote.left(author.userId, target.roomId, this.now())) return;
-		const body = await this.mapIn(server, snapshot.body);
+		if (!copy && this.remote.left(author.userId, roomId, this.now())) return;
 		// Nothing to show until a live text ends (mapIn): a new copy waits for it, and a copy keeps what it has.
 		if (body.text === "" && body.embeds === undefined) return;
-		let sent: SentRequest | undefined;
 		const replyTo = this.replyCopy(server, snapshot.reply_to?.message_id, current);
+		// The copy as it is here again (a record read again) is no change, and is not logged.
+		const same = current !== undefined && sameCopy(current, roomId, body, replyTo === copy?.messageId ? undefined : replyTo);
 		// This server's own user: a new message or any save (an edit, a restore, a move) needs the write this mirror sent.
-		if (author.remote === undefined) {
-			sent = this.findSent(server, (entry) => entry.method === "message" && entry.user_id === author.userId &&
-				(copy ? entry.message_id === snapshot.message_id : entry.message_id === undefined && entry.owner_room === snapshot.room_id));
-			if (!sent) {
-				// The copy as it is here again (a record read again) is no change.
-				if (!current || !sameCopy(current, target.roomId, body, replyTo === copy?.messageId ? undefined : replyTo)) {
-					console.warn(JSON.stringify({ event: "remote_unsent_left_out", server, kind: copy ? "save" : "message", user_id: author.userId, owner_room: snapshot.room_id, message_id: snapshot.message_id, log_id: snapshot.log_id }));
-				}
-				return;
-			}
+		const sent = author.remote === undefined ? this.findSent(server, (entry) => entry.method === "message" && entry.user_id === author.userId &&
+			(copy ? entry.message_id === snapshot.message_id : entry.message_id === undefined && entry.owner_room === snapshot.room_id)) : undefined;
+		if (author.remote === undefined && !sent && !same) {
+			console.warn(JSON.stringify({ event: "remote_unsent_left_out", server, kind: copy ? "save" : "message", user_id: author.userId, owner_room: snapshot.room_id, message_id: snapshot.message_id, log_id: snapshot.log_id }));
+			return;
 		}
-		await this.write(author, {
-			...(copy ? { message_id: copy.messageId } : {}),
-			room_id: target.roomId,
-			body,
-			...(replyTo && replyTo !== copy?.messageId ? { reply_to: { message_id: replyTo } } : {}),
-		}, server, snapshot);
+		if (!same) {
+			this.write(author, {
+				...(copy ? { message_id: copy.messageId } : {}),
+				room_id: roomId,
+				body,
+				...(replyTo && replyTo !== copy?.messageId ? { reply_to: { message_id: replyTo } } : {}),
+			}, server, snapshot);
+		}
 		if (sent) this.dropSent(server, sent.id);
 	}
 
@@ -1338,7 +1344,8 @@ export class Federation {
 		return kept !== undefined && !this.remote.originalOf(kept, this.now()) ? kept : undefined;
 	}
 
-	private async write(author: { userId: string; remote?: Remote }, params: Record<string, unknown>, server: string, original: MessageSnapshot): Promise<void> {
+	/** Writes a copy, or its delete, within the caller's mutation. */
+	private write(author: { userId: string; remote?: Remote }, params: Record<string, unknown>, server: string, original: MessageSnapshot): void {
 		const name = this.store.accounts.get(author.userId)?.name;
 		// The copy's origin: the owner's room and message, its time, and the author's ID when it is a user of the owner.
 		const own = author.remote && sameAddress(author.remote.server, server) && author.remote.via === undefined;
@@ -1346,16 +1353,14 @@ export class Federation {
 			server, ...(own ? { user_id: author.remote!.user_id } : {}), room_id: original.room_id, message_id: original.message_id,
 			...(/^\d+$/.test(original.message_id) ? { at: original.message_id } : {}),
 		};
-		await this.host.runMutation(async () => {
-			const input: StoreMutationInput = {
-				userId: author.userId, tier: "registered", ipKey: FEDERATION_IP_KEY, method: "message", now: this.now(), system: true, params,
-				identity: { user_id: author.userId, ...(name ? { name } : {}), tier: "registered" },
-				remote: { message: remote, copy: { server, message_id: original.message_id }, ...(author.remote ? { user: author.remote as Record<string, unknown> } : {}) },
-			};
-			const result = this.store.messages.mutate(input);
-			for (const record of result.broadcasts) this.host.broadcastRecord(record);
-			if (result.message && result.message.prev_log_id === undefined) this.host.pushFor(result.message);
-		});
+		const input: StoreMutationInput = {
+			userId: author.userId, tier: "registered", ipKey: FEDERATION_IP_KEY, method: "message", now: this.now(), system: true, params,
+			identity: { user_id: author.userId, ...(name ? { name } : {}), tier: "registered" },
+			remote: { message: remote, copy: { server, message_id: original.message_id }, ...(author.remote ? { user: author.remote as Record<string, unknown> } : {}) },
+		};
+		const result = this.store.messages.mutate(input);
+		for (const record of result.broadcasts) this.host.broadcastRecord(record);
+		if (result.message && result.message.prev_log_id === undefined) this.host.pushFor(result.message);
 	}
 
 	/**
@@ -1365,31 +1370,32 @@ export class Federation {
 	 */
 	private async copyReactions(server: string, record: Record<string, unknown>): Promise<void> {
 		if (typeof record.message_id !== "string") return;
-		const copy = this.remote.copyOf(server, record.message_id, this.now());
-		if (!copy || copy.hidden) return;
-		const room = this.remote.message(copy.messageId, this.now())?.roomId;
+		const original = record.message_id;
+		if (!this.remote.copyOf(server, original, this.now())) return;
 		for (const set of (record.reactions as Array<Record<string, unknown>> | undefined) ?? []) {
 			const user = await this.localUser(server, set.from as Record<string, unknown> | undefined);
-			if (!user || (room && this.remote.left(user.userId, room, this.now()))) continue;
-			let sent: SentRequest | undefined;
-			if (user.remote === undefined) {
-				sent = this.findSent(server, (entry) => entry.method === "reactions" && entry.user_id === user.userId && entry.message_id === record.message_id);
-				if (!sent) {
-					// The set as it is here again (a record that carries every set, or one read again) is no change.
-					const emojis = (Array.isArray(set.emojis) ? set.emojis : []).filter((emoji): emoji is string => typeof emoji === "string");
-					if (!sameSet(this.remote.reactionSet(copy.messageId, user.userId, this.now()), emojis)) {
-						console.warn(JSON.stringify({ event: "remote_unsent_left_out", server, kind: "reactions", user_id: user.userId, message_id: record.message_id, log_id: record.log_id }));
-					}
-					continue;
-				}
-			}
+			if (!user) continue;
+			const emojis = (Array.isArray(set.emojis) ? set.emojis : []).filter((emoji): emoji is string => typeof emoji === "string");
+			// As a message's (copyMessage): decided in the mutation that writes it.
 			await this.host.runMutation(async () => {
+				const copy = this.remote.copyOf(server, original, this.now());
+				if (!copy || copy.hidden) return;
+				const room = this.remote.message(copy.messageId, this.now())?.roomId;
+				if (room && this.remote.left(user.userId, room, this.now())) return;
+				const sent = user.remote === undefined ? this.findSent(server, (entry) => entry.method === "reactions" && entry.user_id === user.userId && entry.message_id === original) : undefined;
+				if (user.remote === undefined && !sent) {
+					// The set as it is here again (a record that carries every set, or one read again) is no change.
+					if (!sameSet(this.remote.reactionSet(copy.messageId, user.userId, this.now()), emojis)) {
+						console.warn(JSON.stringify({ event: "remote_unsent_left_out", server, kind: "reactions", user_id: user.userId, message_id: original, log_id: record.log_id }));
+					}
+					return;
+				}
 				try {
 					const result = this.store.messages.mutate({
 						userId: user.userId, tier: "registered", ipKey: FEDERATION_IP_KEY, method: "reactions", now: this.now(), system: true,
-						params: { message_id: copy.messageId, emojis: Array.isArray(set.emojis) ? set.emojis : [] },
+						params: { message_id: copy.messageId, emojis },
 						identity: { user_id: user.userId, tier: "registered" },
-						remote: { copy: { server, message_id: record.message_id as string }, ...(user.remote ? { user: user.remote as Record<string, unknown> } : {}) },
+						remote: { copy: { server, message_id: original }, ...(user.remote ? { user: user.remote as Record<string, unknown> } : {}) },
 					});
 					for (const broadcast of result.broadcasts) this.host.broadcastRecord(broadcast);
 					if (result.reactions) this.host.reactionsFor(result.reactions);
@@ -1397,8 +1403,8 @@ export class Federation {
 					// A set this server refuses all the same: it stays as it was.
 					if (!(error instanceof StoreError) || unavailable(error)) throw error;
 				}
+				if (sent) this.dropSent(server, sent.id);
 			});
-			if (sent) this.dropSent(server, sent.id);
 		}
 	}
 
@@ -1413,17 +1419,17 @@ export class Federation {
 		const parent = record.parent_room_id;
 		if (typeof ownerThread === "string" && parent === undefined) this.checkPrivacy(server, record);
 		if (typeof ownerThread !== "string" || typeof parent !== "string") return;
-		const mirror = this.remote.mirror(this.now()).rooms.find((room) => room.server === server && room.owner_room === parent && !room.unshared);
-		if (!mirror || mirror.stopped?.includes(ownerThread)) return;
-		const local = mirror.threads[ownerThread];
-		if (!local && mirror.room_id.startsWith("private_")) return;
 		// A room record is whole: a field it lacks is cleared here too.
 		const fields = { title: typeof record.title === "string" ? record.title : "", description: typeof record.description === "string" ? record.description : "" };
-		if (local) {
-			const existing = this.store.rooms.get(local, this.now());
-			if (existing && (existing.title ?? "") === fields.title && (existing.description ?? "") === fields.description) return;
-		}
 		await this.host.runMutation(async () => {
+			// As a message's (copyMessage): decided in the mutation that writes it, so a thread has one mirror thread, and a room that stopped gets none.
+			const state = this.remote.mirror(this.now());
+			const mirror = state.rooms.find((room) => room.server === server && room.owner_room === parent && !room.unshared);
+			if (!mirror || mirror.stopped?.includes(ownerThread)) return;
+			const local = mirror.threads[ownerThread];
+			if (!local && mirror.room_id.startsWith("private_")) return;
+			const existing = local ? this.store.rooms.get(local, this.now()) : undefined;
+			if (existing && (existing.title ?? "") === fields.title && (existing.description ?? "") === fields.description) return;
 			const result = this.store.messages.mutate({
 				userId: "~room", ipKey: FEDERATION_IP_KEY, method: "room_set", now: this.now(), system: true,
 				params: local ? { room_id: local, ...fields } : { parent_room_id: mirror.room_id, ...fields },
@@ -1432,10 +1438,8 @@ export class Federation {
 			});
 			if (!result.room) return;
 			if (!local) {
-				const next = this.remote.mirror(this.now());
-				const room = next.rooms.find((candidate) => candidate.room_id === mirror.room_id);
-				if (room) room.threads[ownerThread] = result.room.room_id;
-				this.remote.setMirror(next, this.now());
+				mirror.threads[ownerThread] = result.room.room_id;
+				this.remote.setMirror(state, this.now());
 			}
 			this.host.roomChanged(result.room);
 		});

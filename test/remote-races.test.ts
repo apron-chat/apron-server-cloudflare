@@ -33,6 +33,50 @@ const membersOf = (store: Store, roomId: string) => (store.rooms.members([roomId
 const connect = (started: Started, client: ReturnType<typeof addUser>, roomId = 'ops') =>
 	started.mirror.connect({}, client, { id: `connect-${roomId}`, method: 'command', params: {} } as never, inviteTo(roomId));
 
+it('a copy hidden, or a remote user removed, as the owner\'s record of them waits to be written stays so', async () => {
+	await withMirror('hide-race', async (started, state) => {
+		const { mirror, store, mutation } = started;
+		const owner = new FakeOwner();
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		owner.post('ops', 'm1', 'rude');
+		await eventually('the copy', () => copy(store, 'm1'));
+		// Carol's edit comes with a new name, which is written first; the admin's delete goes in between.
+		const running = gate();
+		const blocked = mutation(() => running.opened);
+		owner.post('ops', 'm1', 'ruder', { user_id: 'carol', name: 'Caroline' });
+		await sleep(20);
+		const params = { room_id: 'general', message_id: copy(store, 'm1')!, deleted: true };
+		await mirror.forward({}, boss, { id: 'hide', method: 'message', params } as never, () => true);
+		const hiding = mutation(async () => {
+			store.messages.mutate({ userId: 'boss', tier: 'registered', ipKey: 'ip', requestId: 'hide', method: 'message', now: Date.now(), identity: { user_id: 'boss' }, params });
+		});
+		running.open();
+		await Promise.all([blocked, hiding]);
+		await eventually('the edit', () => server(store).cursor === owner.head);
+		expect(texts(store, state, 'm1')).toEqual(['deleted']);
+
+		// The admin's removal of a remote user is on its way when the owner's record of their return comes.
+		owner.member('ops', 'dave', true);
+		owner.member('ops', 'dave', false);
+		await eventually('the leave', () => server(store).cursor === owner.head);
+		const again = gate();
+		const removing = mutation(async () => {
+			await again.opened;
+			const change = { roomId: 'general', userId: 'dave@a.example', ipKey: 'ip', now: Date.now() };
+			store.rooms.changeMembership({ ...change, join: true, system: true });
+			store.rooms.changeMembership({ ...change, join: false, actorId: 'boss' });
+		});
+		owner.member('ops', 'dave', true);
+		await sleep(20);
+		again.open();
+		await removing;
+		await eventually('the join', () => server(store).cursor === owner.head);
+		expect(membersOf(store, 'general')).not.toContain('dave@a.example');
+	});
+});
+
 it('a catch-up that the owner cuts off is read again from where it stopped, whatever came live meanwhile', async () => {
 	await withMirror('catch-up-cut', async ({ mirror, store }, state) => {
 		const owner = new FakeOwner();
@@ -70,15 +114,14 @@ it('a catch-up that the owner cuts off is read again from where it stopped, what
 });
 
 it('records that come as the held ones of a catch-up are written wait their turn', async () => {
-	await withMirror('drain-order', async ({ mirror, store }, state) => {
+	await withMirror('drain-order', async ({ mirror, store, mutation }, state) => {
 		const owner = new FakeOwner();
 		mirrorOps(store, owner.head);
-		const host = (mirror as unknown as { host: { runMutation(fn: () => Promise<void>): Promise<void> } }).host;
 		const writing = gate();
 		owner.before = (frame) => {
 			if (frame.method !== 'history') return undefined;
 			for (const id of ['h1', 'h2', 'h3']) owner.post('ops', id, id);
-			void host.runMutation(() => writing.opened);
+			void mutation(() => writing.opened);
 			return sleep(10);
 		};
 		const dialing = mirror.ensure(OWNER);
@@ -115,5 +158,23 @@ it('a record this server cannot write for now is read again, and one it refuses 
 		failing.mockRestore();
 		await mirror.ensure(OWNER);
 		expect(texts(store, state, 'm1', 'm2', 'm3')).toEqual([undefined, 'busy', 'fine']);
+	});
+});
+
+it('a page read again after an eviction logs nothing twice', async () => {
+	await withMirror('page-again', async (started, state) => {
+		const owner = new FakeOwner();
+		mirrorOps(started.store, owner.head);
+		for (const id of ['m1', 'm2', 'm3']) owner.post('ops', id, id);
+		const from = server(started.store).cursor;
+		await started.mirror.ensure(OWNER);
+		// Evicted after the page's last record, before its place was kept.
+		const again = started.restart();
+		const stored = again.store.remote!.mirror();
+		stored.servers[OWNER].cursor = from;
+		again.store.remote!.setMirror(stored);
+		await again.mirror.ensure(OWNER);
+		expect(texts(again.store, state, 'm1', 'm2', 'm3')).toEqual(['m1', 'm2', 'm3']);
+		expect(['m1', 'm2', 'm3'].map((id) => saves(again.store, state, id))).toEqual([1, 1, 1]);
 	});
 });
