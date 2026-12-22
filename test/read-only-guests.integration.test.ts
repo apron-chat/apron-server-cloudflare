@@ -109,6 +109,19 @@ it('tells a guest it only reads, then denies its writes, joins and leaves includ
 	} finally { guest.close(); }
 });
 
+it('keeps a guest\'s generated name, changing nothing else a refused me asks', async () => {
+	await guestsReadOnly();
+	const guest = await connect();
+	try {
+		await greeting(guest);
+		const { you } = (await request(guest, 'auth', 'auth', { scheme: 'guest' })).result;
+		expect((await request(guest, 'name', 'me', { name: 'Reader', status: 'dnd' })).error).toMatchObject({ code: -32001, message: 'Only registered users may change their name' });
+		const { you: now } = (await request(guest, 'check', 'me', {})).result;
+		expect(now.name).toBe(you.name);
+		expect(now.status).not.toBe('dnd');
+	} finally { guest.close(); }
+});
+
 it('lets a registered user invite a bot that signs in from anywhere with its token', async () => {
 	await guestsReadOnly();
 	const owner = await signedIn('u_owner');

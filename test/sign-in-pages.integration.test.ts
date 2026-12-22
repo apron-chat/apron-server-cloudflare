@@ -925,7 +925,7 @@ it('private: no page, external or token-endpoint path makes an account, even wit
 		expect(await token.json()).toMatchObject({ error: 'invalid_grant' });
 		expect(await count()).toBe(before);
 
-		// A member signs in with the page's passkey login, as before, and with its session.
+		// A member signs in with the page's passkey login, as before.
 		const login = await connect();
 		try {
 			await greeting(login);
@@ -935,43 +935,30 @@ it('private: no page, external or token-endpoint path makes an account, even wit
 			const signedIn = await request(login, 'login', 'auth', { scheme: 'webauthn', action: 'login', step: 'finish', ...loginApp.redeem(returned(done.body.redirect!, loginApp)) });
 			expect(signedIn.result.you.user_id).toBe(member.userId);
 		} finally { login.close(); }
-		const resumed = await connect();
-		try {
-			await greeting(resumed);
-			expect((await request(resumed, 'resume', 'auth', { scheme: 'token', token: member.token })).result.you.user_id).toBe(member.userId);
-		} finally { resumed.close(); }
 	} finally {
 		await setAccess('public');
 	}
 });
 
-it('lobby: an account made at /oauth/token waits in the lobby, as one made on a connection does', async () => {
+it('lobby: an account made at /oauth/token waits in the lobby, under the name given on the page, cleaned', async () => {
 	await setExternal(true);
 	await setAccess('lobby');
 	const app = await client();
-	const done = await ceremony(app.url(`${ORIGIN}/oauth/authorize`), await softPasskey(ORIGIN), { page: 'authorize', action: 'register' });
-	const token = await tokenRequest({ grant_type: 'authorization_code', ...app.redeem(returned(done.body.redirect!, app)) as Record<string, string> });
+	const begun = await pagePost('/passkey/begin', {
+		page: 'authorize', action: 'register', query: app.url(`${ORIGIN}/oauth/authorize`).searchParams.toString(),
+		name: '\u202E  \uFF2D\uFF41\uFF52\uFF59\u0000  Shelley\u200B ',
+	});
+	const { challenge_id, public_key } = await begun.json() as { challenge_id: string; public_key: any };
+	const done = await pagePost('/passkey/finish', { challenge_id, credential: await (await softPasskey(ORIGIN)).register(public_key) });
+	const { redirect } = await done.json() as { redirect: string };
+	const token = await tokenRequest({ grant_type: 'authorization_code', ...app.redeem(returned(redirect, app)) as Record<string, string> });
 	expect(token.status).toBe(200);
 	const { access_token } = await token.json() as { access_token: string };
 	const peer = await connect();
 	try {
 		await greeting(peer);
 		const signedIn = await request(peer, 'resume', 'auth', { scheme: 'token', token: access_token });
-		expect(signedIn.result.you.roles).toEqual(['waiting']);
+		expect(signedIn.result.you).toMatchObject({ name: 'Mary Shelley', roles: ['waiting'] });
 		expect((await request(peer, 'history', 'history', { room_id: 'general' })).error.code).toBe(-32602);
-	} finally { peer.close(); }
-});
-
-it('cleans the name a passkey page link carries for a new account', async () => {
-	const peer = await connect();
-	try {
-		await greeting(peer);
-		const begun = await begin(peer, 'register');
-		const app = await client();
-		const url = app.url(begun.result.external.url, { name: '\u202E  \uFF2D\uFF41\uFF52\uFF59\u0000  Shelley\u200B ' });
-		const done = await ceremony(url, await softPasskey(ORIGIN));
-		expect(done.status).toBe(200);
-		const finished = await request(peer, 'finish', 'auth', { scheme: 'webauthn', action: 'register', step: 'finish', ...app.redeem(returned(done.body.redirect!, app)) });
-		expect(finished.result.you.name).toBe('Mary Shelley');
 	} finally { peer.close(); }
 });

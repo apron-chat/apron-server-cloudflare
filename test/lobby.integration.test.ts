@@ -1,23 +1,19 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { loadConfig } from '../src/config';
-import { PUSH_POLICY } from '../src/budget';
-import { type Store, openStore } from '../src/store';
-import { sqliteOf } from '../src/store/open';
-import { SCHEMA_VERSION } from '../src/store/schema';
+import type { Store } from '../src/store';
 import { LOBBY_TITLE, WAKE_SCOPES } from '../src/domain';
 import { connect as open, exchange, request, until, type Frame, type Peer } from './helpers/socket';
-import { withStore } from './helpers/store';
 import { noAuditSink, type AdminAuditEvent, type AuditSink } from '../src/commands/audit';
 import { softPasskey } from './helpers/webauthn';
 import { importWebhookSigningKey, signWebhookToken } from '../src/webhook';
 
 /**
- * Access modes (`ACCESS=lobby` and `ACCESS=private`): the lobby room, what
- * guests and waiting accounts see and may do, `/welcome`, `/lobby`,
- * the `server` frame of each, switching modes, and the schema 12 upgrade.
- * The suite sets the mode on the running object, as other suites set
- * GUEST_POSTING (vitest.config.ts sets it for the public mode).
+ * Guests, and the access modes that hold them (`ACCESS=lobby` and
+ * `ACCESS=private`): guests' names, what guests and waiting accounts see
+ * and may do, `/welcome`, `/lobby`, the `server` frame of each mode, and
+ * switching modes. The suite sets the mode on the running object, as other
+ * suites set GUEST_POSTING (vitest.config.ts sets it for the public mode).
+ * What the store alone decides is in test/lobby-store.test.ts.
  */
 
 let nextIp = 1;
@@ -34,6 +30,7 @@ type Runtime = {
 	topLevelRooms: string[] | undefined;
 	applyAccess(): void;
 	store: Store;
+	webhookQueues: Map<string, { gap: boolean }>;
 	issueSession(userId: string, origin: string, now: number): Promise<string>;
 };
 
@@ -52,14 +49,14 @@ async function setAccess(access: 'public' | 'lobby' | 'private'): Promise<void> 
 
 afterEach(() => setAccess('public'));
 
-/** A user registered straight into the store (waiting or not), signed in on a new connection with a session token. */
-async function signedIn(userId: string, options: { waiting?: boolean } = {}): Promise<{ peer: Peer; auth: Frame; token: string }> {
+/** A user registered straight into the store (waiting or not, in the lobby then or in `rooms`), signed in on a new connection with a session token. */
+async function signedIn(userId: string, options: { waiting?: boolean; rooms?: string[] } = {}): Promise<{ peer: Peer; auth: Frame; token: string }> {
 	const token = await runInDurableObject(stub(), async (instance) => {
 		const runtime = instance as unknown as Runtime;
 		runtime.store.accounts.register({
 			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
-			...(options.waiting ? { waiting: true, rooms: ['lobby'] } : {}),
+			...(options.waiting ? { waiting: true, rooms: options.rooms ?? ['lobby'] } : {}),
 		});
 		return runtime.issueSession(userId, ORIGIN, Date.now());
 	});
@@ -117,6 +114,12 @@ async function command(peer: Peer, id: string, text: string, roomId = 'general')
 	return { frame, notice, skipped };
 }
 
+/** Mints a sign-up invite for one account with `/invite-code`; its token. */
+async function inviteCode(admin: Peer): Promise<string> {
+	const minted = await command(admin, unique('invite'), '/invite-code 1');
+	return /apron_join_[A-Za-z0-9_-]+/.exec(minted.notice!.params.body.text)![0];
+}
+
 /** Registers a passkey over the wire on `peer`: begin, then finish with a software authenticator. */
 async function registerPasskey(peer: Peer, id: string) {
 	const passkey = await softPasskey(ORIGIN);
@@ -133,6 +136,15 @@ async function generalMessage(peer: Peer): Promise<string> {
 	return posted.result.message_id;
 }
 
+/** The parameters of the `server` frame a new connection opens with. */
+async function openingFrame(): Promise<Frame['params']> {
+	const peer = await connect();
+	try {
+		return (await peer.next()).params;
+	} finally { peer.close(); }
+}
+
+const roomIds = (rooms: Array<{ room_id: string }>) => rooms.map((room) => room.room_id);
 const unknownRoom = (frame: Frame) => expect(frame.error, JSON.stringify(frame)).toMatchObject({ code: -32602 });
 const denied = (frame: Frame) => expect(frame.error, JSON.stringify(frame)).toMatchObject({ code: -32001 });
 /** Whether a frame is a logged membership of `userId`, a join or a leave. */
@@ -146,189 +158,161 @@ async function lobbyLog(peer: Peer, userId: string): Promise<boolean[]> {
 		.filter((entry) => entry.user.user_id === userId).map((entry) => entry.joined);
 }
 
-describe('configuration', () => {
-	const base = { NODE_ENV: 'test' };
-	it('defaults to public, and validates ACCESS, LOBBY_ROOM and GUEST_POSTING', () => {
-		expect(loadConfig({ ...base })).toMatchObject({ access: 'public', lobbyRoom: 'lobby' });
-		expect(loadConfig({ ...base, ACCESS: 'lobby', LOBBY_ROOM: 'front-door' })).toMatchObject({ access: 'lobby', lobbyRoom: 'front-door', guestPosting: true });
-		expect(loadConfig({ ...base, ACCESS: 'private' })).toMatchObject({ access: 'private', guestPosting: false });
-		expect(() => loadConfig({ ...base, ACCESS: 'secret' })).toThrow(/ACCESS must be public, lobby or private/);
-		for (const room of ['general', 'private_1', '123', 'Lobby', 'a'.repeat(33)]) {
-			expect(() => loadConfig({ ...base, ACCESS: 'lobby', LOBBY_ROOM: room }), room).toThrow(/LOBBY_ROOM/);
-			// Read only where it is used.
-			expect(loadConfig({ ...base, ACCESS: 'public', LOBBY_ROOM: room }).lobbyRoom, room).toBe('lobby');
-			expect(loadConfig({ ...base, ACCESS: 'private', LOBBY_ROOM: room }).access, room).toBe('private');
-		}
-		// In a lobby, GUEST_POSTING says whether guests post there (on by
-		// default); a private server has no guests, whatever it says.
-		expect(loadConfig({ ...base, ACCESS: 'lobby', GUEST_POSTING: 'false' }).guestPosting).toBe(false);
-		expect(loadConfig({ ...base, ACCESS: 'lobby', GUEST_POSTING: 'true' }).guestPosting).toBe(true);
-		expect(loadConfig({ ...base, ACCESS: 'private', GUEST_POSTING: 'true' }).guestPosting).toBe(false);
-		expect(loadConfig({ ...base, ACCESS: 'public', GUEST_POSTING: 'true' }).guestPosting).toBe(true);
+describe("guests' names, in public mode", () => {
+	it('lets a guest set and clear its name, announced to those who share a room, and stores nothing', async () => {
+		const ada = await guest();
+		const watcher = await guest();
+		try {
+			const guestId = ada.auth.result.you.user_id;
+			const generated = `Guest ${guestId.slice('guest_'.length)}`;
+			const named = (frame: Frame) => frame.method === 'user' && frame.params.new?.user_id === guestId;
+			expect(ada.auth.result.you.name).toBe(generated);
+			expect((await request(ada.peer, 'name', 'me', { name: 'Ada L' })).result.you).toMatchObject({ user_id: guestId, name: 'Ada L' });
+			expect((await until(watcher.peer, named)).frame.params.new.name).toBe('Ada L');
+			// Its messages carry the name.
+			await request(ada.peer, 'post', 'message', { room_id: 'general', body: { text: 'hello' } });
+			const posted = await until(watcher.peer, (frame) => frame.method === 'message' && frame.params.from?.user_id === guestId);
+			expect(posted.frame.params.from.name).toBe('Ada L');
+			// `""` returns to the generated name.
+			expect((await request(ada.peer, 'clear', 'me', { name: '' })).result.you.name).toBe(generated);
+			expect((await until(watcher.peer, named)).frame.params.new.name).toBe(generated);
+			const rows = await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec('SELECT * FROM identities WHERE user_id = ?', guestId).toArray());
+			expect(rows).toEqual([]);
+		} finally { ada.peer.close(); watcher.peer.close(); }
+	});
+
+	it('checks a guest\'s name as a registered user\'s, and charges it to the guests\' posting limit', async () => {
+		const { peer } = await guest();
+		const limit = await guestPostsPerMinute(2);
+		try {
+			expect((await request(peer, 'long', 'me', { name: 'x'.repeat(200) })).error.code).toBe(-32003);
+			expect((await request(peer, 'number', 'me', { name: 7 })).error.code).toBe(-32602);
+			expect((await request(peer, 'one', 'me', { name: 'One' })).result.you.name).toBe('One');
+			expect((await request(peer, 'two', 'me', { name: 'Two' })).result.you.name).toBe('Two');
+			const limited = await request(peer, 'three', 'me', { name: 'Three' });
+			expect(limited.error.code).toBe(-32002);
+			// A `me` names no limit category, as a registered user's does.
+			expect(limited.error.data.ext).toBeUndefined();
+			expect((await request(peer, 'check', 'me', {})).result.you.name).toBe('Two');
+		} finally { await guestPostsPerMinute(limit); peer.close(); }
+	});
+
+	it('cleans names on every way in, and carries a guest\'s over to the account its passkey makes', async () => {
+		await setAccess('public');
+		const { peer, auth } = await guest();
+		const admin = await signedInAdmin();
+		const joiner = await connect();
+		try {
+			// A guest's: one that cleans to nothing is the generated name.
+			expect((await request(peer, 'empty', 'me', { name: '\u200B\u0000' })).result.you.name).toBe(auth.result.you.name);
+			expect((await request(peer, 'dirty', 'me', { name: '  \u202EGrace\u0007   H\u200B ' })).result.you.name).toBe('Grace H');
+			const { you } = (await registerPasskey(peer, 'register')).finished.result;
+			expect(you).toMatchObject({ name: 'Grace H', user_id: expect.stringMatching(/^grace_h_\d{4}$/) });
+			// A member's: one that cleans to nothing removes the name, and one too long after cleaning is refused.
+			expect((await request(peer, 'member', 'me', { name: '\uFB01ne\u200D  name' })).result.you.name).toBe('fine name');
+			expect((await request(peer, 'member-empty', 'me', { name: '\u2066\u2069' })).result.you.name).toBe('');
+			expect((await request(peer, 'long', 'me', { name: `${'x'.repeat(200)}\u200B` })).error.code).toBe(-32003);
+			// A new account's `name`, here a sign-up invite's (test/sign-in-pages.integration.test.ts has the passkey page's).
+			await joiner.next();
+			await joiner.next();
+			const joined = await request(joiner, 'join', 'auth', { scheme: 'token', token: await inviteCode(admin), name: '\u0007Lin\u00A0\u00A0 Wu\u202C' });
+			expect(joined.result.you.name).toBe('Lin Wu');
+		} finally { joiner.close(); admin.close(); peer.close(); }
 	});
 });
 
 describe('lobby mode', () => {
-	it('makes the Public Lobby, outside the created-room caps, and advertises it', async () => {
-		await setAccess('lobby');
-		const { peer, server } = await guest();
-		try {
-			expect(server.params.auth).toContain('guest');
-			expect(server.params.signup).toEqual(['webauthn', 'token']);
-			// No protocol change: the frame says nothing of the lobby.
-			expect(server.params.ext.settings).not.toHaveProperty('lobby');
-			const listed = await request(peer, 'list', 'room_list', {});
-			expect([...listed.result.joined, ...listed.result.not_joined].map((room: { room_id: string }) => room.room_id)).toEqual(['lobby']);
-			expect(listed.result.joined[0]).toMatchObject({ room_id: 'lobby', title: LOBBY_TITLE });
-		} finally { peer.close(); }
-		await withStore('lobby-caps', {}, (store) => {
-			store.lifecycle.setAccess({ lobbyRoom: 'lobby', waitingRefused: false });
-			expect(store.rooms.ensureLobby('lobby')).toMatchObject({ room_id: 'lobby', title: LOBBY_TITLE });
-			// Made once; a second call adopts it as it is.
-			expect(store.rooms.ensureLobby('lobby')).toBeNull();
-			const counts = { createdTopLevelRooms: () => (sqliteOf(store) as unknown as { createdTopLevelRooms(): number }).createdTopLevelRooms(), recentRoomCount: (_kind: string, now: number) => store.rooms.counts(now).public.recent };
-			expect(counts.createdTopLevelRooms()).toBe(0);
-			expect(counts.recentRoomCount('public', Date.now() + 10_000)).toBe(0);
-		});
-	});
-
-	it('takes welcome and description from the lobby before sign-in and for those it holds, and general\'s for members', async () => {
+	it('opens with the lobby\'s description or none, never general\'s, which only members get', async () => {
 		await setAccess('lobby');
 		const admin = await signedInAdmin();
+		const [ofGeneral, ofLobby] = ['Members only talk here.', 'Say hi to get in.'];
+		const describeRoom = async (room_id: string, title: string, description?: string) =>
+			expect((await request(admin, unique('describe'), 'room_set', { room_id, title, ...(description ? { description } : {}) })).result).toEqual({ room_id });
+		const server = async (line: string) => expect((await command(admin, unique('server'), line)).frame.result).toEqual({});
 		try {
-			expect((await request(admin, 'lobby-desc', 'room_set', { room_id: 'lobby', title: 'Public Lobby', description: 'Say hi to get in.' })).result).toEqual({ room_id: 'lobby' });
-			expect((await request(admin, 'general-desc', 'room_set', { room_id: 'general', title: 'General', description: 'Members talk here.' })).result).toEqual({ room_id: 'general' });
-			const { peer, server } = await guest();
-			try {
-				// The lobby's description once, as the description, and no `welcome` beside it.
-				expect(server.params.description).toBe('Say hi to get in.');
-				expect(server.params).not.toHaveProperty('welcome');
-			} finally { peer.close(); }
+			await describeRoom('general', 'General', ofGeneral);
+			let frame = await openingFrame();
+			expect(frame.auth).toContain('guest');
+			expect(frame.signup).toEqual(['webauthn', 'token']);
+			expect([frame.description, frame.welcome], 'a lobby with no description').not.toContain(ofGeneral);
+			// The lobby's description once, as the description, and no `welcome` beside it.
+			await describeRoom('lobby', LOBBY_TITLE, ofLobby);
+			frame = await openingFrame();
+			expect(frame.description).toBe(ofLobby);
+			expect(frame).not.toHaveProperty('welcome');
 			// With a description of the server's own, the lobby's is the `welcome`.
-			expect((await command(admin, unique('server-desc'), '/server description A server for testing.')).frame.result).toEqual({});
-			try {
-				const { peer: other, server: framed } = await guest();
-				try {
-					expect(framed.params.description).toBe('A server for testing.');
-					expect(framed.params.welcome).toBe('Say hi to get in.');
-				} finally { other.close(); }
-			} finally {
-				expect((await command(admin, unique('server-clear'), '/server description')).frame.result).toEqual({});
-			}
+			await server('/server description A server for testing.');
+			expect(await openingFrame()).toMatchObject({ description: 'A server for testing.', welcome: ofLobby });
+			await server('/server description');
 			// A member signing in is sent a member's frame.
 			const { peer: member } = await signedIn(unique('member'));
 			try {
-				const { frame } = await until(member, (candidate) => candidate.method === 'server');
-				expect(frame.params.description).toBe('Members talk here.');
-				expect(frame.params.welcome).toBe('Members talk here.');
-				expect(frame.params.ext.settings).not.toHaveProperty('lobby');
+				const sent = await until(member, (candidate) => candidate.method === 'server');
+				expect(sent.frame.params).toMatchObject({ description: ofGeneral, welcome: ofGeneral });
 			} finally { member.close(); }
+			// Where nobody comes in by themselves, nothing is read from a room.
+			for (const [where, close] of [
+				['a closed lobby', async () => expect((await command(admin, unique('close'), '/lobby close')).frame.result).toEqual({})],
+				['private', () => setAccess('private')],
+			] as const) {
+				await close();
+				frame = await openingFrame();
+				expect(frame.description, where).toBeUndefined();
+				expect([ofGeneral, ofLobby], where).not.toContain(frame.welcome);
+			}
 		} finally {
-			await request(admin, 'lobby-clear', 'room_set', { room_id: 'lobby', title: 'Public Lobby' });
-			await request(admin, 'general-clear', 'room_set', { room_id: 'general', title: 'General' });
+			await command(admin, unique('server'), '/server description');
+			await describeRoom('lobby', LOBBY_TITLE);
+			await describeRoom('general', 'General');
 			admin.close();
 		}
 	});
 
-	it('never shows general\'s description before sign-in where the frame reads the lobby, or nothing', async () => {
-		await setAccess('lobby');
-		const admin = await signedInAdmin();
-		const description = (frame: Frame) => [frame.params.description, frame.params.welcome];
-		try {
-			const saved = await request(admin, unique('general-desc'), 'room_set', { room_id: 'general', title: 'General', description: 'Members only talk here.' });
-			expect(saved.result, JSON.stringify(saved)).toEqual({ room_id: 'general' });
-			// A lobby without a description: none from general.
-			const open = await connect();
-			try {
-				expect(description(await open.next())).not.toContain('Members only talk here.');
-			} finally { open.close(); }
-			// A closed lobby.
-			expect((await command(admin, unique('close'), '/lobby close')).frame.result).toEqual({});
-			const closed = await connect();
-			try {
-				const server = await closed.next();
-				expect(server.params.description).toBeUndefined();
-				expect(description(server)).not.toContain('Members only talk here.');
-			} finally { closed.close(); }
-			// Private.
-			await setAccess('private');
-			const shut = await connect();
-			try {
-				const server = await shut.next();
-				expect(server.params.description).toBeUndefined();
-				expect(description(server)).not.toContain('Members only talk here.');
-			} finally { shut.close(); }
-		} finally {
-			await request(admin, unique('general-clear'), 'room_set', { room_id: 'general', title: 'General' });
-			admin.close();
-		}
-	});
-
-	it('a guest that makes an account in the lobby is renamed to it: the account\'s logged join, the guest\'s logged leave, then new with old and the role waiting', async () => {
+	it('renames a guest to the account it makes in the lobby: the account\'s logged join, the guest\'s logged leave, then new with old', async () => {
 		await setAccess('lobby');
 		const { peer: member } = await signedIn(unique('watcher'));
-		try {
-			expect((await request(member, 'join', 'room_join', { room_id: 'lobby' })).result).toEqual({});
-			const { peer, auth } = await guest();
-			const guestId = auth.result.you.user_id;
-			await until(member, (frame) => frame.method === 'room_update' && frame.params.memberships?.[0]?.members?.[0]?.user?.user_id === guestId);
-			const { finished } = await registerPasskey(peer, 'register');
-			const accountId = finished.result.you.user_id;
-			expect(accountId).not.toMatch(/^guest_/);
-			// The account's logged join of the lobby first, then the guest's logged
-			// leave, then the rename: `new` (a waiting account) with `old` (the guest).
-			const joined = await until(member, membership(accountId, true));
-			expect(joined.skipped.some((frame) => frame.method === 'user' && frame.params.new?.user_id === accountId)).toBe(false);
-			const left = await until(member, membership(guestId, false));
-			expect(left.skipped.some((frame) => frame.method === 'user' && frame.params.new?.user_id === accountId)).toBe(false);
-			const renamed = await until(member, (frame) => frame.method === 'user' && frame.params.new?.user_id === accountId);
-			expect(renamed.frame.params.old).toEqual({ user_id: guestId, name: auth.result.you.name });
-			expect(renamed.frame.params.new.roles).toEqual(['waiting']);
-			// Its own connection is told too, after its result, so its client shows the guest's posts as the account's.
-			const own = await until(peer, (frame) => frame.method === 'user' && frame.params.old !== undefined);
-			expect(own.frame.params).toMatchObject({ new: { user_id: accountId, roles: ['waiting'] }, old: { user_id: guestId } });
-			// The lobby's log shows the guest come and go, and the account stay.
+		const admin = await signedInAdmin();
+		/** What the lobby's members see, in order, when `guestId` becomes `accountId`. */
+		const seesRename = async (guestId: string, accountId: string, roles: string[]) => {
+			const renames = (frame: Frame) => frame.method === 'user' && frame.params.new?.user_id === accountId;
+			for (const change of [membership(accountId, true), membership(guestId, false)]) {
+				expect((await until(member, change)).skipped.some(renames)).toBe(false);
+			}
+			expect((await until(member, renames)).frame.params).toMatchObject({ new: { roles }, old: { user_id: guestId, name: expect.any(String) } });
+			// The log shows the guest come and go, and the account stay.
 			expect(await lobbyLog(member, guestId)).toEqual([true, false]);
 			expect(await lobbyLog(member, accountId)).toEqual([true]);
-			// Closing the account's connection logs nothing more for the guest.
-			peer.close();
-			const { peer: later } = await guest();
-			await until(member, (frame) => frame.method === 'room_update' && frame.params.memberships?.[0]?.members?.[0]?.user?.user_id !== guestId && frame.params.memberships?.[0]?.members?.[0]?.joined === true);
-			later.close();
-			expect(await lobbyLog(member, guestId)).toEqual([true, false]);
-		} finally { member.close(); }
-	});
-
-	it('a guest that signs up with an invite in the lobby becomes a member in the lobby and general, renamed to it, and leaves as the guest', async () => {
-		await setAccess('lobby');
-		const { peer: member } = await signedIn(unique('watcher'));
-		const admin = await signedInAdmin();
+		};
 		try {
 			expect((await request(member, 'join', 'room_join', { room_id: 'lobby' })).result).toEqual({});
-			const minted = await command(admin, unique('invite'), '/invite-code 1');
-			const token = /apron_join_[A-Za-z0-9_-]+/.exec(minted.notice!.params.body.text)![0];
-			const { peer, auth } = await guest();
-			const guestId = auth.result.you.user_id;
-			await until(member, membership(guestId, true));
-			const signed = await request(peer, 'sign-up', 'auth', { scheme: 'token', token, name: 'Invited Guest' });
+			// With a passkey, an account that waits.
+			const first = await guest();
+			const firstId = first.auth.result.you.user_id;
+			await until(member, membership(firstId, true));
+			const { you } = (await registerPasskey(first.peer, 'register')).finished.result;
+			expect(you.user_id).not.toMatch(/^guest_/);
+			expect(you.roles).toEqual(['waiting']);
+			await seesRename(firstId, you.user_id, ['waiting']);
+			// Its own connection is told too, after its result, so its client shows the guest's posts as the account's.
+			const own = await until(first.peer, (frame) => frame.method === 'user' && frame.params.old !== undefined);
+			expect(own.frame.params).toMatchObject({ new: { user_id: you.user_id, roles: ['waiting'] }, old: { user_id: firstId } });
+			first.peer.close();
+
+			// With an invite, a member, in the lobby and general.
+			const second = await guest();
+			const secondId = second.auth.result.you.user_id;
+			await until(member, membership(secondId, true));
+			// Closing the first account's connection logged nothing more for its guest.
+			expect(await lobbyLog(member, firstId)).toEqual([true, false]);
+			const signed = await request(second.peer, 'sign-up', 'auth', { scheme: 'token', token: await inviteCode(admin), name: 'Invited Guest' });
 			const accountId = signed.result.you.user_id;
 			expect(accountId).not.toMatch(/^guest_/);
-			expect(signed.result.you.roles ?? []).not.toContain('waiting');
-			// The account's logged joins (the lobby, then general) come to this connection after its result.
+			// The account's logged joins come to this connection after its result.
 			const joinedIn = (roomId: string) => (frame: Frame) => membership(accountId, true)(frame) && frame.params.memberships[0].room_id === roomId;
-			const joins = await until(peer, joinedIn('general'));
-			expect(joins.skipped.some(joinedIn('lobby'))).toBe(true);
-			// The lobby's members see the account join, the guest leave, then the rename.
-			await until(member, membership(accountId, true));
-			await until(member, membership(guestId, false));
-			const renamed = await until(member, (frame) => frame.method === 'user' && frame.params.new?.user_id === accountId);
-			expect(renamed.frame.params.old).toMatchObject({ user_id: guestId });
-			expect(renamed.frame.params.new.roles).toEqual([]);
-			expect(await lobbyLog(member, guestId)).toEqual([true, false]);
-			expect(await lobbyLog(member, accountId)).toEqual([true]);
-			// A member: general is its own.
-			expect((await request(peer, 'general', 'history', { room_id: 'general' })).result).toBeDefined();
-			peer.close();
+			expect((await until(second.peer, joinedIn('general'))).skipped.some(joinedIn('lobby'))).toBe(true);
+			await seesRename(secondId, accountId, []);
+			expect((await request(second.peer, 'general', 'history', { room_id: 'general' })).result).toBeDefined();
+			second.peer.close();
 		} finally { member.close(); admin.close(); }
 	});
 
@@ -360,41 +344,28 @@ describe('lobby mode', () => {
 		} finally { await guestPostsPerMinute(limit); member.close(); }
 	});
 
-	it('logs a guest\'s every leave and rejoin of the lobby, each once', async () => {
+	it('logs a guest\'s every join and leave of the lobby once: signing in, by itself, kicked, and with its connection', async () => {
 		await setAccess('lobby');
-		const { peer: member } = await signedIn(unique('watcher'));
+		const admin = await signedInAdmin();
 		try {
-			expect((await request(member, 'join', 'room_join', { room_id: 'lobby' })).result).toEqual({});
+			expect((await request(admin, 'join', 'room_join', { room_id: 'lobby' })).result).toEqual({});
 			const { peer, auth } = await guest();
 			const guestId = auth.result.you.user_id;
-			await until(member, membership(guestId, true));
+			await until(admin, membership(guestId, true));
 			expect((await request(peer, 'leave', 'room_leave', { room_id: 'lobby' })).result).toEqual({});
-			await until(member, membership(guestId, false));
+			await until(admin, membership(guestId, false));
 			expect((await request(peer, 'rejoin', 'room_join', { room_id: 'lobby' })).result).toEqual({});
-			await until(member, membership(guestId, true));
+			await until(admin, membership(guestId, true));
+			const kicked = await command(admin, 'kick', `/kick ${guestId}`, 'lobby');
+			expect(kicked.frame.result).toEqual({});
+			if (!kicked.skipped.some(membership(guestId, false))) await until(admin, membership(guestId, false));
+			await until(peer, (frame) => frame.method === 'room_update' && !!frame.params.left);
+			expect((await request(peer, 'back', 'room_join', { room_id: 'lobby' })).result).toEqual({});
+			await until(admin, membership(guestId, true));
 			peer.close();
-			await until(member, membership(guestId, false));
-			expect(await lobbyLog(member, guestId)).toEqual([true, false, true, false]);
-		} finally { member.close(); }
-	});
-
-	it('logs guests coming into and leaving the lobby for its members', async () => {
-		await setAccess('lobby');
-		const memberId = unique('watcher');
-		const { peer: member } = await signedIn(memberId);
-		try {
-			expect((await request(member, 'join', 'room_join', { room_id: 'lobby' })).result).toEqual({});
-			const { peer, auth } = await guest();
-			const guestId = auth.result.you.user_id;
-			const joined = await until(member, (frame) => frame.method === 'room_update' && frame.params.memberships?.[0]?.members?.[0]?.user?.user_id === guestId);
-			expect(joined.frame.params.memberships[0]).toMatchObject({ room_id: 'lobby', log_id: expect.any(String), members: [{ user: { user_id: guestId }, joined: true }] });
-			peer.close();
-			const left = await until(member, (frame) => frame.method === 'room_update' && frame.params.memberships?.[0]?.members?.[0]?.user?.user_id === guestId);
-			expect(left.frame.params.memberships[0].members[0].joined).toBe(false);
-			// Both are in the lobby's history, as any membership is.
-			const history = await request(member, 'history', 'history', { room_id: 'lobby' });
-			expect(history.result.memberships.filter((record: { members: Array<{ user: { user_id: string } }> }) => record.members[0].user.user_id === guestId)).toHaveLength(2);
-		} finally { member.close(); }
+			await until(admin, membership(guestId, false));
+			expect(await lobbyLog(admin, guestId)).toEqual([true, false, true, false, true, false]);
+		} finally { admin.close(); }
 	});
 
 	it('lets a guest post in the lobby only, and answers every other room as unknown', async () => {
@@ -405,6 +376,8 @@ describe('lobby mode', () => {
 			// ext:permissions as in public mode: a guest here may write (in the lobby).
 			expect(auth.result.you.ext).toEqual({ permissions: {} });
 			expect(auth.result.you.roles).toEqual(['guest']);
+			const listed = (await request(peer, 'list', 'room_list', {})).result;
+			expect(listed).toMatchObject({ joined: [{ room_id: 'lobby', title: LOBBY_TITLE }], not_joined: [] });
 			const messageId = await generalMessage(member);
 			const thread = await request(member, 'thread', 'room_set', { parent_room_id: 'lobby', title: 'Intros' });
 			const threadId = thread.result.room_id;
@@ -413,8 +386,8 @@ describe('lobby mode', () => {
 			const defaulted = await exchange(peer, 'post-default', 'message', { body: { text: 'hello again' } });
 			expect(defaulted.skipped.find((frame) => frame.method === 'message')?.params.room_id).toBe('lobby');
 			expect((await request(peer, 'thread-post', 'message', { room_id: threadId, body: { text: 'in a lobby thread' } })).result.message_id).toBeDefined();
-			// Every other room reads as one that does not exist: each asked on a
-			// guest of its own, as each answer counts as a policy violation.
+			// Every other room reads as one that does not exist: two asked of each
+			// guest, as each answer counts as a policy violation and the third closes.
 			const asked: Array<[string, Record<string, unknown>]> = [
 				['message', { room_id: 'general', body: { text: 'nope' } }],
 				['history', { room_id: 'general' }],
@@ -425,54 +398,21 @@ describe('lobby mode', () => {
 				['message', { room_id: 'lobby', reply_to: { message_id: messageId }, body: { text: 'reply' } }],
 				['command', { room_id: 'general', body: { text: '/help' } }],
 			];
-			for (const [method, params] of asked) {
+			for (let index = 0; index < asked.length; index += 2) {
 				const other = await guest();
 				try {
-					unknownRoom(await request(other.peer, method, method, params));
+					for (const [method, params] of asked.slice(index, index + 2)) unknownRoom(await request(other.peer, method, method, params));
 				} finally { other.peer.close(); }
 			}
 			// It sees the lobby's history and threads.
 			expect((await request(peer, 'lobby-history', 'history', { room_id: 'lobby' })).result).toBeDefined();
 			const threads = await request(peer, 'threads', 'room_list', { parent_room_id: 'lobby' });
-			expect(threads.result.not_joined.map((room: { room_id: string }) => room.room_id)).toContain(threadId);
+			expect(roomIds(threads.result.not_joined)).toContain(threadId);
 			// It starts no thread or room, changes none, and adds nobody.
 			denied(await request(peer, 'new-thread', 'room_set', { parent_room_id: 'lobby', title: 'Mine' }));
 			denied(await request(peer, 'new-room', 'room_set', { title: 'Mine' }));
 			denied(await request(peer, 'edit-thread', 'room_set', { room_id: threadId, title: 'Renamed' }));
 			denied(await request(peer, 'add', 'room_join', { room_id: 'lobby', user_id: 'admin' }));
-			// /help lists no /invite-bot.
-			const help = await command(peer, 'help', '/help', 'lobby');
-			expect(help.notice!.params.body.text).not.toContain('/invite-bot');
-		} finally { peer.close(); member.close(); }
-	});
-
-	it('makes a waiting account of a guest that adds a passkey, which sees only the lobby and resumes as waiting', async () => {
-		await setAccess('lobby');
-		const { peer: member } = await signedIn(unique('member'));
-		const { peer, auth } = await guest();
-		try {
-			const guestId = auth.result.you.user_id;
-			const { finished } = await registerPasskey(peer, 'register');
-			const you = finished.result.you;
-			expect(you.user_id).not.toBe(guestId);
-			expect(you.roles).toEqual(['waiting']);
-			expect(you.ext.permissions).toEqual({});
-			const joined = await request(peer, 'joined', 'room_list', { filter: 'joined' });
-			expect(joined.result.joined.map((room: { room_id: string }) => room.room_id)).toEqual(['lobby']);
-			unknownRoom(await request(peer, 'history', 'history', { room_id: 'general' }));
-			denied(await request(peer, 'bot', 'command', { room_id: 'lobby', body: { text: '/invite-bot' } }));
-			// It may name itself, unlike a guest, and is not added elsewhere.
-			expect((await request(peer, 'name', 'me', { name: 'Waiter' })).result.you.name).toBe('Waiter');
-			const admin = await signedInAdmin();
-			try {
-				denied(await request(admin, 'add', 'room_join', { room_id: 'general', user_id: you.user_id }));
-			} finally { admin.close(); }
-			// A session resume keeps it waiting.
-			const resumed = await resume(finished.result.token);
-			try {
-				expect(resumed.auth.result.you.roles).toEqual(['waiting']);
-				unknownRoom(await request(resumed.peer, 'history', 'history', { room_id: 'general' }));
-			} finally { resumed.peer.close(); }
 		} finally { peer.close(); member.close(); }
 	});
 
@@ -488,8 +428,6 @@ describe('lobby mode', () => {
 		try {
 			expect(auth.result.you.roles).toEqual(['waiting']);
 			unknownRoom(await request(peer, 'unseen', 'room_list', { room_id: roomId }));
-			// No ext.permissions key says who may welcome (no protocol change).
-			expect((await request(mod.peer, 'me', 'me', {})).result.you.ext.permissions).not.toHaveProperty('invite');
 			// A member who shares the lobby with it sees it waiting, then not.
 			expect((await request(admin, 'join-lobby', 'room_join', { room_id: 'lobby' })).result).toEqual({});
 			const before = (await request(admin, 'waiter', 'room_list', { room_id: 'lobby', members: true, user_id: waitingId })).result.users;
@@ -507,7 +445,6 @@ describe('lobby mode', () => {
 			expect(order).toEqual(['you', 'server', 'joined']);
 			const you = noticed.skipped.find((frame) => frame.method === 'user' && frame.params.you)!;
 			expect(you.params.you.roles).toEqual([]);
-			expect(you.params.you.ext.permissions).not.toHaveProperty('lobby');
 			const joined = noticed.skipped.find((frame) => frame.method === 'room_update' && frame.params.joined?.[0]?.room_id === 'general')!;
 			expect(joined.params.memberships).toHaveLength(1);
 			const notice = noticed.frame;
@@ -517,7 +454,7 @@ describe('lobby mode', () => {
 			// The rooms it sees now and has not joined: no `updated` is pushed;
 			// clients list them once `general` arrives, as on any join.
 			const listed = await request(peer, 'list', 'room_list', { filter: 'not_joined' });
-			const ids = listed.result.not_joined.map((room: { room_id: string }) => room.room_id);
+			const ids = roomIds(listed.result.not_joined);
 			expect(ids).toContain(roomId);
 			expect(ids).not.toContain('general');
 			expect(ids).not.toContain('lobby');
@@ -525,57 +462,44 @@ describe('lobby mode', () => {
 			// Again: a member already.
 			expect((await command(mod.peer, 'again', `/welcome ${waitingId}`)).notice!.params.body.text).toContain('already a member');
 			unknownRoom((await command(mod.peer, 'nobody', '/welcome nobody_at_all')).frame);
+			// One that was in general already (from a public spell) gets what is posted there from then on.
+			const returningId = unique('returning');
+			const returning = await signedIn(returningId, { waiting: true, rooms: ['lobby', 'general'] });
+			try {
+				expect((await command(admin, 'welcome-returning', `/welcome ${returningId}`)).frame.result).toEqual({});
+				await until(returning.peer, (frame) => frame.method === 'room_update' && frame.params.joined?.[0]?.room_id === 'general');
+				await request(admin, 'hello', 'message', { room_id: 'general', body: { text: 'hello members' } });
+				await until(returning.peer, (frame) => frame.method === 'message' && frame.params.room_id === 'general' && frame.params.body?.text === 'hello members');
+			} finally { returning.peer.close(); }
 		} finally { peer.close(); mod.peer.close(); admin.close(); }
 	});
 
-	it('/welcome finds its target as the typed user_id (with @, trailing spaces), the one mention, or the author of the message it replies to', async () => {
+	it('/welcome goes by the one mention before the typed user_id, else by the author of the message it replies to', async () => {
 		await setAccess('lobby');
 		const admin = await signedInAdmin();
-		const welcome = (peer: Peer, id: string, params: Record<string, unknown>) => exchange(peer, id, 'command', { room_id: 'lobby', ...params });
-		const welcomedBy = async (guestPeer: Peer) => {
-			const you = await until(guestPeer, (frame) => frame.method === 'user' && frame.params.you !== undefined);
-			expect(you.frame.params.you.roles).toEqual(['guest', 'welcomed']);
+		const welcome = (id: string, params: Record<string, unknown>) => exchange(admin, id, 'command', { room_id: 'lobby', ...params });
+		const isWelcomed = async (peer: Peer) => {
+			const { frame } = await until(peer, (candidate) => candidate.method === 'user' && candidate.params.you !== undefined);
+			expect(frame.params.you.roles).toEqual(['guest', 'welcomed']);
 		};
+		const [mentioned, author] = [await guest(), await guest()];
 		try {
+			// The one mention, whatever the text says.
+			const mentions = [mentioned.auth.result.you.user_id];
+			expect((await welcome('mention', { body: { text: `/welcome @${author.auth.result.you.user_id}`, mentions } })).frame.result).toEqual({});
+			await isWelcomed(mentioned.peer);
 			// In reply to a guest's introduction in the lobby.
-			const intro = await guest();
-			const posted = await request(intro.peer, 'intro', 'message', { room_id: 'lobby', body: { text: 'Hi, I am new here' } });
-			const replied = await welcome(admin, 'reply', { reply_to: { message_id: posted.result.message_id }, body: { text: '/welcome' } });
+			const posted = await request(author.peer, 'intro', 'message', { room_id: 'lobby', body: { text: 'Hi, I am new here' } });
+			const replied = await welcome('reply', { reply_to: { message_id: posted.result.message_id }, body: { text: '/welcome' } });
 			expect(replied.frame, JSON.stringify(replied.frame)).toMatchObject({ result: {} });
-			await welcomedBy(intro.peer);
-			intro.peer.close();
-			// The typed id with `@` and trailing spaces, as autocompletion leaves it.
-			const typed = await guest();
-			expect((await welcome(admin, 'typed', { body: { text: `/welcome @${typed.auth.result.you.user_id}   ` } })).frame.result).toEqual({});
-			await welcomedBy(typed.peer);
-			typed.peer.close();
-			// The one mention, whatever the text shows of it.
-			const mentioned = await guest();
-			expect((await welcome(admin, 'mention', { body: { text: `/welcome @${mentioned.auth.result.you.name}`, mentions: [mentioned.auth.result.you.user_id] } })).frame.result).toEqual({});
-			await welcomedBy(mentioned.peer);
-			mentioned.peer.close();
-			// One mention wins over a typed word.
-			const both = await guest();
-			const other = await guest();
-			expect((await welcome(admin, 'both', { body: { text: `/welcome @${other.auth.result.you.user_id}`, mentions: [both.auth.result.you.user_id] } })).frame.result).toEqual({});
-			await welcomedBy(both.peer);
-			both.peer.close();
-			other.peer.close();
-			// A waiting account, in reply to its message.
-			const waitingId = unique('waiter');
-			const waiting = await signedIn(waitingId, { waiting: true });
-			const said = await request(waiting.peer, 'said', 'message', { room_id: 'lobby', body: { text: 'let me in' } });
-			const admitted = await welcome(admin, 'reply-waiting', { reply_to: { message_id: said.result.message_id }, body: { text: '/welcome' } });
-			expect(admitted.frame.result).toEqual({});
-			expect(admitted.skipped.find((frame) => frame.method === 'message' && frame.params.from.user_id === '~private')!.params.body.text).toContain(`@${waitingId} is now a member`);
-			waiting.peer.close();
+			await isWelcomed(author.peer);
 			// Nothing to go by, or a message the sender cannot find: the usage error, no violation.
 			const usage = { code: -32602, message: 'Usage: /welcome <user_id>, or /welcome in reply to their message' };
-			expect((await welcome(admin, 'bare', { body: { text: '/welcome' } })).frame.error).toMatchObject(usage);
-			expect((await welcome(admin, 'gone', { reply_to: { message_id: '1' }, body: { text: '/welcome' } })).frame.error).toMatchObject(usage);
-			expect((await welcome(admin, 'two', { body: { text: '/welcome', mentions: ['a_1', 'b_2'] } })).frame.error).toMatchObject(usage);
+			expect((await welcome('bare', { body: { text: '/welcome' } })).frame.error).toMatchObject(usage);
+			expect((await welcome('gone', { reply_to: { message_id: '1' }, body: { text: '/welcome' } })).frame.error).toMatchObject(usage);
+			expect((await welcome('two', { body: { text: '/welcome', mentions: ['a_1', 'b_2'] } })).frame.error).toMatchObject(usage);
 			expect(admin.closed()).toBeUndefined();
-		} finally { admin.close(); }
+		} finally { for (const peer of [mentioned.peer, author.peer, admin]) peer.close(); }
 	});
 
 	it('/welcome of a guest marks it welcomed, and its passkey makes a member', async () => {
@@ -590,7 +514,8 @@ describe('lobby mode', () => {
 			try {
 				denied((await command(plain, 'nope', `/welcome ${guestId}`)).frame);
 			} finally { plain.close(); }
-			expect((await command(admin, 'welcome', `/welcome ${guestId}`)).frame.result).toEqual({});
+			// The typed id with `@` and trailing spaces, as autocompletion leaves it.
+			expect((await command(admin, 'welcome', `/welcome @${guestId}   `)).frame.result).toEqual({});
 			const you = await until(peer, (frame) => frame.method === 'user' && frame.params.you !== undefined);
 			expect(you.frame.params.you.roles).toEqual(['guest', 'welcomed']);
 			expect(you.frame.params.you.ext.permissions).toEqual({});
@@ -601,12 +526,11 @@ describe('lobby mode', () => {
 			expect(seen.frame.params.new.roles).toEqual(['guest', 'welcomed']);
 			const { finished } = await registerPasskey(peer, 'register');
 			expect(finished.result.you.roles).toEqual([]);
-			expect(finished.result.you.ext.permissions).not.toHaveProperty('lobby');
 			// A rename of the guest: who shared the lobby gets `new` with `old`, a member's roles, `guest` and `welcomed` gone.
 			const renamed = await until(watcher.peer, (frame) => frame.method === 'user' && frame.params.old?.user_id === guestId);
 			expect(renamed.frame.params.new).toMatchObject({ user_id: finished.result.you.user_id, roles: [] });
 			const joined = await request(peer, 'joined', 'room_list', { filter: 'joined' });
-			expect(joined.result.joined.map((room: { room_id: string }) => room.room_id).sort()).toEqual(['general', 'lobby']);
+			expect(roomIds(joined.result.joined).sort()).toEqual(['general', 'lobby']);
 		} finally { peer.close(); watcher.peer.close(); admin.close(); }
 	});
 
@@ -649,25 +573,7 @@ describe('lobby mode', () => {
 		} finally { for (const peer of [admin, a.peer, b.peer]) peer.close(); }
 	});
 
-	it('a guest kicked from the lobby is logged leaving it, and joining it again', async () => {
-		await setAccess('lobby');
-		const admin = await signedInAdmin();
-		await request(admin, 'join-lobby', 'room_join', { room_id: 'lobby' });
-		const { peer: visitor, auth } = await guest();
-		const guestId = auth.result.you.user_id;
-		const change = (joined: boolean) => (frame: Frame) => frame.method === 'room_update' && !!frame.params.memberships?.some((entry: { members: { user: { user_id: string }; joined: boolean }[] }) => entry.members.some((one) => one.user.user_id === guestId && one.joined === joined));
-		try {
-			await until(admin, change(true));
-			const kicked = await command(admin, 'kick', `/kick ${guestId}`, 'lobby');
-			expect(kicked.frame.result).toEqual({});
-			if (!kicked.skipped.some(change(false))) await until(admin, change(false));
-			await until(visitor, (frame) => frame.method === 'room_update' && !!frame.params.left);
-			await request(visitor, 'back', 'room_join', { room_id: 'lobby' });
-			await until(admin, change(true));
-		} finally { admin.close(); visitor.close(); }
-	});
-
-	it('/lobby by a mod shows, closes and opens the lobby, audited; /toggle has no lobby and stays admin-only', async () => {
+	it('/lobby by a mod shows, closes and opens the lobby, audited', async () => {
 		await setAccess('lobby');
 		const admin = await signedInAdmin();
 		const mod = await signedInMod(admin);
@@ -678,13 +584,6 @@ describe('lobby mode', () => {
 		const setSink = (sink: AuditSink) => runInDurableObject(stub(), (instance) => { (instance as unknown as { audit: AuditSink }).audit = sink; });
 		await setSink({ record: (event) => { events.push(event); } });
 		try {
-			denied((await command(mod.peer, 'activity', '/toggle activity')).frame);
-			// No lobby in /toggle, for admins either.
-			expect((await command(admin, 'toggle-lobby', '/toggle lobby')).frame.error).toMatchObject({ code: -32602, message: expect.stringMatching(/^Usage: \/toggle /) });
-			const help = await command(mod.peer, 'help', '/help');
-			expect(help.notice!.params.body.text).toContain('- `/lobby [open|close]`:');
-			expect(help.notice!.params.body.text).not.toContain('/toggle');
-			events.length = 0;
 			const shown = await command(mod.peer, 'show', '/lobby');
 			expect(shown.notice!.params.body.text).toMatch(/^The Public Lobby is \*\*open\*\*/);
 			const closed = await command(mod.peer, 'close', '/lobby close');
@@ -707,8 +606,7 @@ describe('lobby mode', () => {
 			// `close` again changes nothing.
 			expect((await command(mod.peer, 'close-again', '/lobby close')).notice!.params.body.text).toBe('The Public Lobby is already **closed**.');
 			// Before the result (§1).
-			const modFrame = closed.skipped.find((frame) => frame.method === 'server');
-			expect(modFrame!.params.ext.settings).not.toHaveProperty('lobby');
+			expect(closed.skipped.some((frame) => frame.method === 'server')).toBe(true);
 			// A new connection: no guest, the invite link alone, nothing from the rooms.
 			const fresh = await connect();
 			try {
@@ -748,108 +646,115 @@ describe('lobby mode', () => {
 		} finally { await setSink(noAuditSink); visitor.close(); mod.peer.close(); admin.close(); }
 	});
 
-	it('posts a waiting account under the guests\' limits, and wakes it only from the lobby', async () => {
-		await withStore('lobby-limits', { guestPostsPerMinute: 2, registeredPostsPerMinute: 10, ipPostsPerMinute: 100 }, (store, clock) => {
-			store.lifecycle.setAccess({ lobbyRoom: 'lobby', waitingRefused: false });
-			store.rooms.ensureLobby('lobby', clock.value);
-			const register = (userId: string, waiting: boolean) => store.accounts.register({
-				userId, name: userId, userHandle: `h-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
-				credential: { credentialId: `c-${userId}`, userId, publicKey: 'AAAA', counter: 0 }, ...(waiting ? { waiting, rooms: ['lobby'] } : {}),
-			});
-			register('waiter', true);
-			register('member', false);
-			// A waiting account counts against the identity cap like any account.
-			expect((sqliteOf(store) as unknown as { metaNumber(key: string): number }).metaNumber('identity_count')).toBe(2);
-			const post = (userId: string, n: number, roomId = 'lobby') => store.messages.mutate({
-				userId, tier: 'registered', ipKey: `ip-${userId}`, requestId: `${userId}-${n}`, method: 'message', now: clock.value,
-				params: { room_id: roomId, body: { text: `post ${n}` } }, identity: { user_id: userId, name: userId, tier: 'registered' },
-			});
-			// It cannot post in general at all; the lobby is all it sees.
-			expect(() => post('waiter', 0, 'general')).toThrow(/Unknown room/);
-			post('waiter', 1);
-			post('waiter', 2);
-			expect(() => post('waiter', 3)).toThrow(/Guest posting limit/);
-			for (let n = 1; n <= 3; n += 1) post('member', n);
-			// Another mode ignores the mark: a member's limits, and general.
-			store.lifecycle.setAccess({ lobbyRoom: null, waitingRefused: false });
-			post('waiter', 5, 'general');
-			expect(store.accounts.get('waiter')?.waiting).toBe(true);
-		});
-		await withStore('lobby-push', { push: PUSH_POLICY ? { ...PUSH_POLICY } : null }, (store, clock) => {
-			store.lifecycle.setAccess({ lobbyRoom: 'lobby', waitingRefused: false });
-			store.rooms.ensureLobby('lobby', clock.value);
-			store.accounts.register({
-				userId: 'waiter', name: 'Waiter', userHandle: 'h-waiter', now: clock.value, ipKey: 'ip-waiter',
-				credential: { credentialId: 'c-waiter', userId: 'waiter', publicKey: 'AAAA', counter: 0 }, waiting: true, rooms: ['lobby'],
-			});
-			store.push!.register({ userId: 'waiter', url: 'https://push.example.net/waiter', p256dh: 'p'.repeat(87), auth: 'a'.repeat(22), now: clock.value });
-			// A registration with the trigger `unread` (protocol v11 §4.9.2) besides.
-			store.push!.register({ userId: 'waiter', url: 'https://push.example.net/waiter-unread', p256dh: 'q'.repeat(87), auth: 'b'.repeat(22), wake: WAKE_SCOPES.mentions | WAKE_SCOPES.unread, now: clock.value });
-			const claim = (roomId: string) => store.push!.claim({ senderId: 'someone', roomId, candidates: [{ userId: 'waiter', reasons: WAKE_SCOPES.mentions }], now: clock.value }).subscriptions;
-			// A mention elsewhere wakes nobody the lobby holds, nor counts its unread; one in the lobby does.
-			expect(claim('general')).toHaveLength(0);
-			const woken = claim('lobby');
-			expect(woken).toHaveLength(2);
-			for (const pushed of woken) expect(pushed.unread).toBe(1);
-		});
+	it('refuses moves and replies across the lobby\'s edge', async () => {
+		await setAccess('lobby');
+		const admin = await signedInAdmin();
+		try {
+			const inLobby = await request(admin, unique('lobby-post'), 'message', { room_id: 'lobby', body: { text: 'in the lobby' } });
+			const inGeneral = await request(admin, unique('general-post'), 'message', { room_id: 'general', body: { text: 'members only' } });
+			denied(await request(admin, unique('out'), 'message', { message_id: inLobby.result.message_id, room_id: 'general', body: { text: 'in the lobby' } }));
+			denied(await request(admin, unique('in'), 'message', { message_id: inGeneral.result.message_id, room_id: 'lobby', body: { text: 'members only' } }));
+			denied(await request(admin, unique('reply'), 'message', { room_id: 'lobby', reply_to: { message_id: inGeneral.result.message_id }, body: { text: 'see this' } }));
+			// From elsewhere, a reply may name the lobby's message.
+			expect((await request(admin, unique('reply-in'), 'message', { room_id: 'general', reply_to: { message_id: inLobby.result.message_id }, body: { text: 'about that intro' } })).result.message_id).toBeDefined();
+		} finally { admin.close(); }
+	});
+
+	it('never shares the lobby: /remote invite there is denied, and links do not join it', async () => {
+		await setAccess('lobby');
+		const admin = await signedInAdmin();
+		let link: Peer | undefined;
+		try {
+			const refusal = { code: -32001, message: "Public Lobby can't be shared with other servers" };
+			expect((await command(admin, 'invite-lobby', '/remote invite ws://127.0.0.1:8097/ws', 'lobby')).frame.error).toEqual(refusal);
+			const thread = (await request(admin, unique('lobby-thread'), 'room_set', { parent_room_id: 'lobby', title: 'Side' })).result.room_id as string;
+			expect((await command(admin, 'invite-thread', '/remote invite ws://127.0.0.1:8097/ws', thread)).frame.error).toEqual(refusal);
+			// A link shared elsewhere is a member, but neither joins the lobby nor is added to it.
+			const roomId = (await request(admin, unique('room'), 'room_set', { private: true })).result.room_id as string;
+			const invited = await command(admin, 'invite', '/remote invite ws://127.0.0.1:8097/ws', roomId);
+			expect(invited.frame.result).toEqual({});
+			const token = invited.notice!.params.body.text.match(/&token=(apron_invite_[A-Za-z0-9_-]{43})/)![1];
+			link = await connect(null);
+			await link.next();
+			await link.next();
+			const signedInLink = await request(link, 'auth', 'auth', { scheme: 'token', token });
+			const linkId = signedInLink.result.you.user_id as string;
+			expect(signedInLink.result.you.roles).not.toContain('waiting');
+			const refused = { code: -32001, message: "Links and remote users can't join the lobby" };
+			expect((await request(link, 'join-lobby', 'room_join', { room_id: 'lobby' })).error).toEqual(refused);
+			expect((await request(link, 'join-thread', 'room_join', { room_id: thread })).error).toEqual(refused);
+			expect((await request(admin, unique('add'), 'room_join', { room_id: 'lobby', user_id: linkId })).error).toEqual(refused);
+			// Other rooms it joins as before.
+			expect((await request(link, 'join-general', 'room_join', { room_id: 'general' })).result).toEqual({});
+		} finally { link?.close(); admin.close(); }
+	});
+
+	it('lists /welcome and /lobby in ext:command_list exactly to those who may run them, in each mode', async () => {
+		const list = async (peer: Peer) => {
+			const listed = (await request(peer, unique('list'), 'ext:command_list', {})).result.commands as Array<{ name: string }>;
+			return listed.filter((form) => form.name === 'lobby' || form.name === 'welcome');
+		};
+		const names = async (peer: Peer) => (await list(peer)).map((form) => form.name);
+		await setAccess('lobby');
+		const admin = await signedInAdmin();
+		const mod = await signedInMod(admin);
+		const { peer: member } = await signedIn(unique('member'));
+		const visitor = await guest();
+		try {
+			expect(await list(mod.peer)).toEqual([
+				{ name: 'lobby', group: 'role', description: expect.any(String), hint: '[open|close]' },
+				{ name: 'welcome', group: 'role', description: expect.any(String), hint: '@user', uses: ['reply_to', 'body.mentions'] },
+			]);
+			expect(await names(admin)).toEqual(['lobby', 'welcome']);
+			expect(await names(member)).toEqual([]);
+			expect(await names(visitor.peer)).toEqual([]);
+			// Private: /welcome only (for waiting accounts left from a lobby).
+			await setAccess('private');
+			expect(await names(mod.peer)).toEqual(['welcome']);
+			await setAccess('public');
+			expect(await names(mod.peer)).toEqual([]);
+			expect(await names(admin)).toEqual([]);
+		} finally { for (const peer of [visitor.peer, member, mod.peer, admin]) peer.close(); }
 	});
 });
 
 describe('private mode', () => {
-	it('offers no guests, sends the minimal frame before sign-in, refuses sign-ups and waiting accounts, and lets members in', async () => {
+	it('lets members in and nobody else: no guest, no new account, and no waiting account, which is left no session', async () => {
+		const refusal = { code: -32001, message: 'Server is invite-only. Ask an admin for an invite link' };
 		await setAccess('lobby');
-		const waitingId = unique('waiter');
-		const { peer: was, token: waitingToken } = await signedIn(waitingId, { waiting: true });
-		was.close();
 		const memberId = unique('member');
-		const { peer: m, token: memberToken } = await signedIn(memberId);
+		const { peer: m, token } = await signedIn(memberId);
 		m.close();
+		// A waiting account with a real passkey, made as a guest in the lobby.
+		const before = await guest();
+		const { passkey, finished } = await registerPasskey(before.peer, 'register');
+		expect(finished.result.you.roles).toEqual(['waiting']);
+		before.peer.close();
 		await setAccess('private');
+		const sessions = () => runInDurableObject(stub(), async (_instance, state) => (await state.storage.list({ prefix: 'session:' })).size);
+		const held = await sessions();
 		const peer = await connect();
 		try {
 			const server = await peer.next();
 			expect(server.params.auth).toEqual(['webauthn', 'token']);
 			expect(server.params.signup).toEqual(['token']);
 			expect(server.params.ext).toBeUndefined();
-			expect(server.params.capabilities).not.toContain('ext:emoji');
 			expect(server.params.welcome).toMatch(/invite-only/);
-			const welcome = await peer.next();
-			expect(welcome.params.body.text).toMatch(/invite-only/);
-			expect((await request(peer, 'guest', 'auth', { scheme: 'guest' })).error).toMatchObject({ code: -32601, message: expect.stringMatching(/invite-only/) });
-			const register = await registerPasskey(peer, 'register');
-			denied(register.finished);
-			expect(register.finished.error.message).toMatch(/invite-only/);
+			expect((await peer.next()).params.body.text).toMatch(/invite-only/);
+			expect((await request(peer, 'guest', 'auth', { scheme: 'guest' })).error).toMatchObject({ code: -32601, message: refusal.message });
+			expect((await registerPasskey(peer, 'newcomer')).finished.error).toMatchObject(refusal);
+			const begun = await request(peer, 'login-begin', 'auth', { scheme: 'webauthn', action: 'login', step: 'begin' });
+			const credential = await passkey.assert(begun.result.public_key, 2);
+			const login = await request(peer, 'login-finish', 'auth', { scheme: 'webauthn', action: 'login', step: 'finish', challenge_id: begun.result.challenge_id, credential });
+			expect(login.error).toMatchObject(refusal);
 		} finally { peer.close(); }
-		// A waiting account cannot sign in; a member can, and gets a member's frame.
-		const waiting = await resume(waitingToken);
-		try {
-			expect(waiting.auth.error).toMatchObject({ code: -32001, message: 'Server is invite-only. Ask an admin for an invite link' });
-		} finally { waiting.peer.close(); }
-		const member = await resume(memberToken);
+		expect(await sessions()).toBe(held);
+		const member = await resume(token);
 		try {
 			expect(member.auth.result.you.user_id).toBe(memberId);
-			const frame = await until(member.peer, (candidate) => candidate.method === 'server');
-			expect(frame.frame.params.ext.settings).toBeDefined();
-			expect(frame.frame.params.ext.settings).not.toHaveProperty('lobby');
+			// A member's frame.
+			expect((await until(member.peer, (frame) => frame.method === 'server')).frame.params.ext.settings).toBeDefined();
 		} finally { member.peer.close(); }
-	});
-});
-
-describe('private mode, more', () => {
-	it('refuses a passkey ceremony begun while the lobby was open and finished after the switch', async () => {
-		await setAccess('lobby');
-		const peer = await connect();
-		try {
-			await peer.next();
-			await peer.next();
-			const passkey = await softPasskey(ORIGIN);
-			const begun = await request(peer, 'begin', 'auth', { scheme: 'webauthn', action: 'register', step: 'begin' });
-			expect(begun.result.challenge_id).toBeDefined();
-			await setAccess('private');
-			const credential = await passkey.register(begun.result.public_key);
-			const finished = await request(peer, 'finish', 'auth', { scheme: 'webauthn', action: 'register', step: 'finish', challenge_id: begun.result.challenge_id, credential });
-			expect(finished.error).toMatchObject({ code: -32001, message: 'Server is invite-only. Ask an admin for an invite link' });
-		} finally { peer.close(); }
 	});
 
 	it('/welcome admits a waiting account left from the lobby, which then signs in as a member and sees the rooms', async () => {
@@ -880,7 +785,7 @@ describe('private mode, more', () => {
 			try {
 				expect(back.auth.result.you).toMatchObject({ user_id: waitingId, roles: [] });
 				const listed = await request(back.peer, 'list', 'room_list', {});
-				expect(listed.result.joined.map((room: { room_id: string }) => room.room_id)).toContain('general');
+				expect(roomIds(listed.result.joined)).toContain('general');
 				expect((await request(back.peer, 'history', 'history', { room_id: 'general' })).result).toBeDefined();
 			} finally { back.peer.close(); }
 		} finally { mod.peer.close(); admin.close(); }
@@ -888,87 +793,57 @@ describe('private mode, more', () => {
 });
 
 describe('switching modes', () => {
-	it('signs a waiting account in as a member in public mode, keeping its mark for the lobby', async () => {
-		let threadId = '';
+	it('holds a waiting account to the lobby, makes it a member while the server is public, and holds it again after, with none of the powers it gained', async () => {
 		await setAccess('lobby');
-		const waitingId = unique('waiter');
-		const { peer: first, token } = await signedIn(waitingId, { waiting: true });
-		first.close();
-		await setAccess('public');
-		const pub = await resume(token);
-		try {
-			expect(pub.auth.result.you.roles).toEqual([]);
-			expect(pub.auth.result.you.ext.permissions).not.toHaveProperty('lobby');
-			expect((await request(pub.peer, 'history', 'history', { room_id: 'general' })).result).toBeDefined();
-			// The lobby stays as an ordinary public room, and the server says nothing of it.
-			expect((await request(pub.peer, 'lobby-history', 'history', { room_id: 'lobby' })).result).toBeDefined();
-			// A member there, it joins general and a thread of it.
-			expect((await request(pub.peer, 'join-general', 'room_join', { room_id: 'general' })).result).toEqual({});
-			const thread = (await request(pub.peer, unique('thread'), 'room_set', { parent_room_id: 'general', title: 'Side' })).result.room_id as string;
-			threadId = thread;
-		} finally { pub.peer.close(); }
-		await setAccess('lobby');
-		const back = await resume(token);
-		try {
-			expect(back.auth.result.you.roles).toEqual(['waiting']);
-			// Back in the lobby, every listing names the lobby alone, though it is still in general and the thread (room_list lists every joined room).
-			const joined = await request(back.peer, 'joined', 'room_list', { filter: 'joined' });
-			expect(joined.result.joined.map((room: { room_id: string }) => room.room_id)).toEqual(['lobby']);
-			const all = await request(back.peer, 'all', 'room_list', {});
-			expect([...all.result.joined, ...all.result.not_joined].map((room: { room_id: string }) => room.room_id)).toEqual(['lobby']);
-			unknownRoom(await request(back.peer, 'one', 'room_list', { room_id: threadId }));
-			unknownRoom(await request(back.peer, 'history-thread', 'history', { room_id: threadId }));
-		} finally { back.peer.close(); }
-	});
-});
-
-describe('restricted users keep no member powers', () => {
-	it('a waiting account back in the lobby acts on no role from a public spell, and its bot stays out; a role given while public makes a member', async () => {
-		await setAccess('lobby');
-		const waiterId = unique('waiter');
-		const { peer: w0, token } = await signedIn(waiterId, { waiting: true });
-		w0.close();
-		const promotedId = unique('promoted');
-		const { peer: p0, token: promotedToken } = await signedIn(promotedId, { waiting: true });
-		p0.close();
-		await setAccess('public');
 		const admin = await signedInAdmin();
+		const waiterId = unique('waiter');
+		const { peer: first, auth, token } = await signedIn(waiterId, { waiting: true });
+		try {
+			expect(auth.result.you).toMatchObject({ roles: ['waiting'], ext: { permissions: {} } });
+			unknownRoom(await request(first, 'history', 'history', { room_id: 'general' }));
+			denied((await command(first, 'bot', '/invite-bot', 'lobby')).frame);
+			// It may name itself, and nobody adds it elsewhere.
+			expect((await request(first, 'name', 'me', { name: 'Waiter' })).result.you.name).toBe('Waiter');
+			denied(await request(admin, 'add', 'room_join', { room_id: 'general', user_id: waiterId }));
+		} finally { first.close(); }
+
+		// Public: a member, who joins general and a thread of it and invites a bot. The lobby is a room like any other.
+		await setAccess('public');
 		const pub = await resume(token);
+		let threadId: string;
 		let botToken: string;
 		try {
-			// While public it is a member: it invites a bot.
+			expect(pub.auth.result.you.roles).toEqual([]);
+			expect((await request(pub.peer, 'lobby-history', 'history', { room_id: 'lobby' })).result).toBeDefined();
+			expect((await request(pub.peer, 'join-general', 'room_join', { room_id: 'general' })).result).toEqual({});
+			threadId = (await request(pub.peer, 'thread', 'room_set', { parent_room_id: 'general', title: 'Side' })).result.room_id;
 			const minted = await command(pub.peer, 'bot', '/invite-bot');
 			botToken = /```\n(apron_bot_[A-Za-z0-9_-]+)\n```/.exec(minted.notice!.params.body.text)![1];
-			// A role given while public makes the account a member for good.
-			expect((await command(admin, 'role-friend', `/role ${promotedId} friend`)).frame.result).toEqual({});
 		} finally { pub.peer.close(); }
 		// A role it holds from before (as an older build or an import could leave it).
 		await runInDurableObject(stub(), (_instance, state) => {
 			state.storage.sql.exec("UPDATE identities SET roles_json = '[\"mod\"]' WHERE user_id = ?", waiterId);
 		});
+
 		await setAccess('lobby');
+		const [listing, back, bot] = [await resume(token), await resume(token), await connect(null)];
 		try {
-			const back = await resume(token);
-			try {
-				expect(back.auth.result.you.roles).toEqual(['waiting']);
-				denied((await command(back.peer, 'lobby', '/lobby close', 'lobby')).frame);
-				denied((await command(back.peer, 'welcome', `/welcome @${waiterId}`, 'lobby')).frame);
-				unknownRoom(await request(back.peer, 'history', 'history', { room_id: 'general' }));
-			} finally { back.peer.close(); }
-			const bot = await connect(null);
-			try {
-				await bot.next();
-				await bot.next();
-				expect((await request(bot, 'auth', 'auth', { scheme: 'token', token: botToken })).error).toMatchObject({ code: -32001, message: expect.stringMatching(/waiting in the lobby can't sign in/) });
-			} finally { bot.close(); }
-			const promoted = await resume(promotedToken);
-			try {
-				expect(promoted.auth.result.you.roles).toEqual(['friend']);
-				expect((await request(promoted.peer, 'history', 'history', { room_id: 'general' })).result).toBeDefined();
-			} finally { promoted.peer.close(); }
-			// The computed roles are never given.
-			for (const role of ['waiting', 'welcomed']) expect((await command(admin, `role-${role}`, `/role ${promotedId} ${role}`)).frame.error.code).toBe(-32602);
-		} finally { admin.close(); }
+			expect(back.auth.result.you.roles).toEqual(['waiting']);
+			// Every listing names the lobby alone, though it is still in general and the thread.
+			expect(roomIds((await request(back.peer, 'joined', 'room_list', { filter: 'joined' })).result.joined)).toEqual(['lobby']);
+			const all = (await request(back.peer, 'all', 'room_list', {})).result;
+			expect(roomIds([...all.joined, ...all.not_joined])).toEqual(['lobby']);
+			unknownRoom(await request(back.peer, 'one', 'room_list', { room_id: threadId }));
+			unknownRoom(await request(back.peer, 'history-thread', 'history', { room_id: threadId }));
+			denied((await command(listing.peer, 'lobby', '/lobby close', 'lobby')).frame);
+			denied((await command(listing.peer, 'welcome', `/welcome @${waiterId}`, 'lobby')).frame);
+			const commands = (await request(listing.peer, 'commands', 'ext:command_list', {})).result.commands.map((form: { name: string }) => form.name);
+			expect(commands).toContain('logins list');
+			for (const name of ['lobby', 'welcome', 'invite-bot', 'webhook']) expect(commands).not.toContain(name);
+			await bot.next();
+			await bot.next();
+			expect((await request(bot, 'auth', 'auth', { scheme: 'token', token: botToken })).error).toMatchObject({ code: -32001, message: expect.stringMatching(/waiting in the lobby can't sign in/) });
+		} finally { for (const peer of [listing.peer, back.peer, bot, admin]) peer.close(); }
 	});
 
 	it('a waiting owner\'s bot is not called by its webhooks, nor signs in with a call\'s token, and /webhook is refused', async () => {
@@ -1000,9 +875,9 @@ describe('restricted users keep no member powers', () => {
 		const admin = await signedInAdmin();
 		try {
 			await setAccess('lobby');
-			// A mention of the bot in general: no call, while its owner waits.
+			// A mention of the bot in general: dropped without a call, while its owner waits.
 			expect((await request(admin, unique('mention'), 'message', { room_id: 'general', body: { text: 'hello bot', mentions: [botId] } })).result).toBeDefined();
-			await new Promise((resolve) => setTimeout(resolve, 200));
+			await vi.waitFor(async () => expect(await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).webhookQueues.get(endpointId)?.gap)).toBe(true));
 			expect(hits).toEqual([]);
 			// Nor does a call's token sign it in.
 			const key = await importWebhookSigningKey(env.WEBHOOK_SIGNING_KEY!);
@@ -1028,218 +903,5 @@ describe('restricted users keep no member powers', () => {
 			vi.restoreAllMocks();
 			await runInDurableObject(stub(), (instance) => { (instance as unknown as Runtime).store.webhooks!.forget({ userId: botId, endpointId }); });
 		}
-	});
-
-	it('refuses moves and replies across the lobby\'s edge', async () => {
-		await setAccess('lobby');
-		const admin = await signedInAdmin();
-		try {
-			const inLobby = await request(admin, unique('lobby-post'), 'message', { room_id: 'lobby', body: { text: 'in the lobby' } });
-			const inGeneral = await request(admin, unique('general-post'), 'message', { room_id: 'general', body: { text: 'members only' } });
-			denied(await request(admin, unique('out'), 'message', { message_id: inLobby.result.message_id, room_id: 'general', body: { text: 'in the lobby' } }));
-			denied(await request(admin, unique('in'), 'message', { message_id: inGeneral.result.message_id, room_id: 'lobby', body: { text: 'members only' } }));
-			denied(await request(admin, unique('reply'), 'message', { room_id: 'lobby', reply_to: { message_id: inGeneral.result.message_id }, body: { text: 'see this' } }));
-			// From elsewhere, a reply may name the lobby's message.
-			expect((await request(admin, unique('reply-in'), 'message', { room_id: 'general', reply_to: { message_id: inLobby.result.message_id }, body: { text: 'about that intro' } })).result.message_id).toBeDefined();
-		} finally { admin.close(); }
-	});
-
-	it('welcomes a waiting account already in general with general among its rooms', async () => {
-		await setAccess('lobby');
-		const admin = await signedInAdmin();
-		const waiterId = unique('waiter');
-		const token = await runInDurableObject(stub(), async (instance) => {
-			const runtime = instance as unknown as Runtime;
-			runtime.store.accounts.register({
-				userId: waiterId, name: waiterId, userHandle: `handle-${waiterId}`, now: Date.now(), ipKey: `ip-${waiterId}`,
-				credential: { credentialId: `cred-${waiterId}`, userId: waiterId, publicKey: 'AAAA', counter: 0 }, waiting: true, rooms: ['lobby', 'general'],
-			});
-			return runtime.issueSession(waiterId, ORIGIN, Date.now());
-		});
-		const { peer } = await resume(token);
-		try {
-			expect((await command(admin, unique('welcome'), `/welcome ${waiterId}`)).frame.result).toEqual({});
-			await until(peer, (frame) => frame.method === 'room_update' && frame.params.joined?.[0]?.room_id === 'general');
-			await request(admin, unique('hello'), 'message', { room_id: 'general', body: { text: 'hello members' } });
-			const delivered = await until(peer, (frame) => frame.method === 'message' && frame.params.body?.text === 'hello members');
-			expect(delivered.frame.params.room_id).toBe('general');
-		} finally { peer.close(); admin.close(); }
-	});
-
-	it('keeps every lobby room it had outside the caps, up to four', async () => {
-		await withStore('lobby-rooms', {}, (store) => {
-			store.lifecycle.setAccess({ lobbyRoom: 'lobby', waitingRefused: false });
-			store.rooms.ensureLobby('lobby');
-			store.lifecycle.setAccess({ lobbyRoom: 'front', waitingRefused: false });
-			store.rooms.ensureLobby('front');
-			const counts = { createdTopLevelRooms: () => (sqliteOf(store) as unknown as { createdTopLevelRooms(): number }).createdTopLevelRooms(), recentRoomCount: (_kind: string, now: number) => store.rooms.counts(now).public.recent };
-			expect(counts.createdTopLevelRooms()).toBe(0);
-			expect(counts.recentRoomCount('public', Date.now() + 10_000)).toBe(0);
-			store.rooms.ensureLobby('third');
-			store.rooms.ensureLobby('fourth');
-			expect(() => store.rooms.ensureLobby('fifth')).toThrow(/4 lobby rooms/);
-			expect(store.rooms.lobbyRefusal('fifth')).toMatch(/^Lobby room limit reached/);
-			expect(store.rooms.lobbyRefusal('third')).toBeNull();
-			expect(counts.createdTopLevelRooms()).toBe(0);
-		});
-	});
-
-	it('refuses a former lobby shared with another server while the server was public, and fails to start with it', async () => {
-		const object = env.DEMO.getByName(unique('lobby-shared'));
-		await runInDurableObject(object, (instance) => {
-			const runtime = instance as unknown as Runtime & { assertLobbyRoom(): void };
-			const { store } = runtime;
-			store.lifecycle.setAccess({ lobbyRoom: 'front', waitingRefused: false });
-			store.rooms.ensureLobby('front');
-			// Public again, an admin shares it (ext:remote writes the links it has).
-			store.lifecycle.setAccess({ lobbyRoom: null, waitingRefused: false });
-			store.messages.mutate({
-				userId: '~room', ipKey: 'federation', method: 'room_set', now: Date.now(), system: true,
-				params: { room_id: 'front' }, identity: { user_id: '~room' }, remote: { room: { links: ['wss://other.example/ws'] } },
-			});
-			expect(store.rooms.lobbyRefusal('front')).toMatch(/^LOBBY_ROOM front is shared with or mirrored from another server/);
-			store.lifecycle.setAccess({ lobbyRoom: 'front', waitingRefused: false });
-			expect(() => store.rooms.ensureLobby('front')).toThrow(/shared with or mirrored/);
-			// The object neither starts nor serves with it: a configuration error.
-			runtime.config = { ...runtime.config, access: 'lobby', lobbyRoom: 'front' };
-			runtime.lobbyReady = false;
-			expect(() => runtime.assertLobbyRoom()).toThrow(expect.objectContaining({ name: 'ConfigError', message: expect.stringMatching(/shared with or mirrored/) }));
-			expect(() => runtime.applyAccess()).toThrow(expect.objectContaining({ name: 'ConfigError' }));
-			expect(runtime.lobbyReady).toBe(false);
-			// Another lobby room is fine.
-			runtime.config = { ...runtime.config, lobbyRoom: 'lobby' };
-			runtime.applyAccess();
-			expect(runtime.lobbyReady).toBe(true);
-		});
-	});
-});
-
-describe('federation (ext:remote) in lobby mode', () => {
-	it('never shares the lobby: /remote invite there is denied, and links do not join it', async () => {
-		await setAccess('lobby');
-		const admin = await signedInAdmin();
-		let link: Peer | undefined;
-		try {
-			const refusal = { code: -32001, message: "Public Lobby can't be shared with other servers" };
-			expect((await command(admin, 'invite-lobby', '/remote invite ws://127.0.0.1:8097/ws', 'lobby')).frame.error).toEqual(refusal);
-			const thread = (await request(admin, unique('lobby-thread'), 'room_set', { parent_room_id: 'lobby', title: 'Side' })).result.room_id as string;
-			expect((await command(admin, 'invite-thread', '/remote invite ws://127.0.0.1:8097/ws', thread)).frame.error).toEqual(refusal);
-			// A link shared elsewhere is a member, but neither joins the lobby nor is added to it.
-			const roomId = (await request(admin, unique('room'), 'room_set', { private: true })).result.room_id as string;
-			const invited = await command(admin, 'invite', '/remote invite ws://127.0.0.1:8097/ws', roomId);
-			expect(invited.frame.result).toEqual({});
-			const token = invited.notice!.params.body.text.match(/&token=(apron_invite_[A-Za-z0-9_-]{43})/)![1];
-			link = await connect(null);
-			await link.next();
-			await link.next();
-			const signedInLink = await request(link, 'auth', 'auth', { scheme: 'token', token });
-			const linkId = signedInLink.result.you.user_id as string;
-			expect(signedInLink.result.you.roles).not.toContain('waiting');
-			const refused = { code: -32001, message: "Links and remote users can't join the lobby" };
-			expect((await request(link, 'join-lobby', 'room_join', { room_id: 'lobby' })).error).toEqual(refused);
-			expect((await request(link, 'join-thread', 'room_join', { room_id: thread })).error).toEqual(refused);
-			expect((await request(admin, unique('add'), 'room_join', { room_id: 'lobby', user_id: linkId })).error).toEqual(refused);
-			// Other rooms it joins as before.
-			expect((await request(link, 'join-general', 'room_join', { room_id: 'general' })).result).toEqual({});
-		} finally { link?.close(); admin.close(); }
-	});
-});
-
-describe('ext:command_list', () => {
-	type Listed = { name: string; group?: string; hint?: string; uses?: string[] };
-	const list = async (peer: Peer) => (await request(peer, unique('list'), 'ext:command_list', {})).result.commands as Listed[];
-	const lobbyForms = (listed: Listed[]) => listed.filter((form) => form.name === 'lobby' || form.name === 'welcome');
-
-	it('lists /welcome and /lobby exactly to those who may run them, in each mode', async () => {
-		await setAccess('lobby');
-		const admin = await signedInAdmin();
-		const mod = await signedInMod(admin);
-		const { peer: member } = await signedIn(unique('member'));
-		const waiterId = unique('waiter');
-		const { peer: waiter, token } = await signedIn(waiterId, { waiting: true });
-		const visitor = await guest();
-		try {
-			expect(lobbyForms(await list(mod.peer))).toEqual([
-				{ name: 'lobby', group: 'role', description: expect.any(String), hint: '[open|close]' },
-				{ name: 'welcome', group: 'role', description: expect.any(String), hint: '@user', uses: ['reply_to', 'body.mentions'] },
-			]);
-			expect(lobbyForms(await list(admin)).map((form) => form.name)).toEqual(['lobby', 'welcome']);
-			expect(lobbyForms(await list(member))).toEqual([]);
-			expect(lobbyForms(await list(visitor.peer))).toEqual([]);
-			// A waiting account lists neither, even holding a role from before; nor /invite-bot.
-			waiter.close();
-			await runInDurableObject(stub(), (_instance, state) => {
-				state.storage.sql.exec("UPDATE identities SET roles_json = '[\"mod\"]' WHERE user_id = ?", waiterId);
-			});
-			const back = await resume(token);
-			try {
-				const listed = await list(back.peer);
-				expect(lobbyForms(listed)).toEqual([]);
-				expect(listed.map((form) => form.name)).not.toContain('invite-bot');
-				// Nor /webhook: its bot is neither signed in nor called while it waits.
-				expect(listed.map((form) => form.name)).not.toContain('webhook');
-				expect(listed.map((form) => form.name)).toContain('logins list');
-			} finally { back.peer.close(); }
-			// Private: /welcome only (for waiting accounts left from a lobby).
-			await setAccess('private');
-			expect(lobbyForms(await list(mod.peer)).map((form) => form.name)).toEqual(['welcome']);
-			// Public: neither.
-			await setAccess('public');
-			expect(lobbyForms(await list(mod.peer))).toEqual([]);
-			expect(lobbyForms(await list(admin))).toEqual([]);
-		} finally { visitor.peer.close(); member.close(); mod.peer.close(); admin.close(); }
-	});
-});
-
-describe('private mode, waiting accounts', () => {
-	it('wakes no waiting account by push, and leaves no session when its sign-in is refused', async () => {
-		await withStore('private-push', { push: PUSH_POLICY ? { ...PUSH_POLICY } : null }, (store, clock) => {
-			store.accounts.register({
-				userId: 'waiter', name: 'Waiter', userHandle: 'h-waiter', now: clock.value, ipKey: 'ip-waiter',
-				credential: { credentialId: 'c-waiter', userId: 'waiter', publicKey: 'AAAA', counter: 0 }, waiting: true,
-			});
-			store.push!.register({ userId: 'waiter', url: 'https://push.example.net/waiter', p256dh: 'p'.repeat(87), auth: 'a'.repeat(22), now: clock.value });
-			const claim = () => store.push!.claim({ senderId: 'someone', roomId: 'general', candidates: [{ userId: 'waiter', reasons: WAKE_SCOPES.mentions }], now: clock.value }).subscriptions;
-			store.lifecycle.setAccess({ lobbyRoom: null, waitingRefused: true });
-			expect(claim()).toHaveLength(0);
-		});
-		// A waiting account with a real passkey, made as a guest in the lobby.
-		await setAccess('lobby');
-		const { peer } = await guest();
-		const { passkey, finished } = await registerPasskey(peer, 'register');
-		expect(finished.result.you.roles).toEqual(['waiting']);
-		peer.close();
-		await setAccess('private');
-		const sessions = () => runInDurableObject(stub(), async (_instance, state) => (await state.storage.list({ prefix: 'session:' })).size);
-		const before = await sessions();
-		const login = await connect();
-		try {
-			await login.next();
-			await login.next();
-			const begun = await request(login, 'login-begin', 'auth', { scheme: 'webauthn', action: 'login', step: 'begin' });
-			const credential = await passkey.assert(begun.result.public_key, 2);
-			const refused = await request(login, 'login-finish', 'auth', { scheme: 'webauthn', action: 'login', step: 'finish', challenge_id: begun.result.challenge_id, credential });
-			expect(refused.error).toMatchObject({ code: -32001, message: 'Server is invite-only. Ask an admin for an invite link' });
-		} finally { login.close(); }
-		expect(await sessions()).toBe(before);
-	});
-});
-
-describe('schema', () => {
-	it('keeps schema 11: the waiting tier needs no new version, so rolling back resets nothing', async () => {
-		expect(SCHEMA_VERSION).toBe(11);
-		await withStore('schema11', {}, (store, clock, state) => {
-			store.lifecycle.setAccess({ lobbyRoom: 'lobby', waitingRefused: false });
-			store.accounts.register({
-				userId: 'kept', name: 'Kept', userHandle: 'h-kept', now: clock.value, ipKey: 'ip-kept',
-				credential: { credentialId: 'c-kept', userId: 'kept', publicKey: 'AAAA', counter: 0 }, waiting: true,
-			});
-			// A wake of the same build changes nothing and resets nothing.
-			const again = openStore(state, {}, clock.clock);
-			expect(again.lifecycle.requiresReset()).toBe(false);
-			again.lifecycle.initialize();
-			expect(state.storage.sql.exec<{ tier: string }>("SELECT tier FROM identities WHERE user_id = 'kept'").one().tier).toBe('waiting');
-			expect(again.accounts.get('kept')?.waiting).toBe(true);
-		});
 	});
 });

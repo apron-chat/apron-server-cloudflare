@@ -78,6 +78,7 @@ const SHARED_RUNTIME = [
 	"test/live-text-cost.integration.test.ts",
 	"test/live-text-slots.integration.test.ts",
 	"test/live-text.test.ts",
+	"test/lobby-store.test.ts",
 	"test/maintenance.integration.test.ts",
 	"test/merge-store.integration.test.ts",
 	"test/metrics.test.ts",
