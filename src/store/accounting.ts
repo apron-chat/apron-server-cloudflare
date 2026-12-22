@@ -62,7 +62,7 @@ export const BREAKER_EXEMPT = new Set(["reserveFrames", "reserveConnection", "ge
  * once an hour instead (OverrunNotice.essential), and its excess is charged.
  */
 export const BREAKER_ALERT_ONLY: ReadonlySet<string> = new Set([
-  "reserveAuthAttempt", "registerIdentity", "addCredential", "getCredential", "getIdentity", "updateCredentialCounter",
+  "reserveAuthAttempt", "chargeEmailSend", "registerIdentity", "addCredential", "getCredential", "getIdentity", "updateCredentialCounter",
   "listRooms", "roomMembers", "history",
 ]);
 

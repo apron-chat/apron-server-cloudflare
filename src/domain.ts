@@ -18,8 +18,8 @@ export interface StoredCredential {
 	backedUp?: boolean;
 	transports?: string[];
 	/**
-	 * Set for a sign-in on the `/oauth/authorize` page that is not a passkey
-	 * (externalCredentialId): kept in the passkeys' table so that a rename,
+	 * Set for a sign-in that is not a passkey, on the `/oauth/authorize` page
+	 * or by email (§4.11) (externalCredentialId): kept in the passkeys' table so that a rename,
 	 * `/purge`, `/invite-reset`, idle pruning and a reset's carry treat it as
 	 * they treat a passkey, but never offered to, or matched by, WebAuthn.
 	 */
@@ -37,8 +37,8 @@ export interface StoredCredential {
 /** What vouched for a Sign-In with Ethereum signature: the address's key, or the chain for a smart account (StoredCredential.signer). */
 export type EthereumSigner = "key" | "contract";
 
-/** The sign-ins the `/oauth/authorize` page offers besides passkeys: Sign-In with Ethereum, and an AT Protocol (Bluesky) account. */
-export type ExternalKind = "ethereum" | "bluesky";
+/** The sign-ins besides passkeys: Sign-In with Ethereum and an AT Protocol (Bluesky) account, on the `/oauth/authorize` page, and an email address (src/email.ts). */
+export type ExternalKind = "ethereum" | "bluesky" | "email";
 /**
  * Prefix of an external sign-in's credential ID (StoredCredential.external).
  * WebAuthn credential IDs are base64url, which has no `:`, so the two never
@@ -47,12 +47,14 @@ export type ExternalKind = "ethereum" | "bluesky";
 export const EXTERNAL_CREDENTIAL_PREFIX = "ext:";
 /**
  * The credential ID of an external sign-in: `ext:eth:` and the lowercase
- * address for Ethereum, `ext:` and the DID for an AT Protocol account. An
+ * address for Ethereum, `ext:` and the DID for an AT Protocol account,
+ * `ext:email:` and the address (normalizeEmail) for email. An
  * account is named by what its issuer assigns and never changes (protocol
  * §4.12.4): the address, the DID; never an ENS name or a handle.
  */
 export function externalCredentialId(kind: ExternalKind, subject: string): string {
-	return kind === "ethereum" ? `${EXTERNAL_CREDENTIAL_PREFIX}eth:${subject.toLowerCase()}` : `${EXTERNAL_CREDENTIAL_PREFIX}${subject}`;
+	if (kind === "ethereum") return `${EXTERNAL_CREDENTIAL_PREFIX}eth:${subject.toLowerCase()}`;
+	return `${EXTERNAL_CREDENTIAL_PREFIX}${kind === "email" ? "email:" : ""}${subject}`;
 }
 
 /** Whether a credential ID is an external sign-in's, not a passkey's. */
@@ -60,12 +62,13 @@ export function isExternalCredentialId(credentialId: string): boolean {
 	return credentialId.startsWith(EXTERNAL_CREDENTIAL_PREFIX);
 }
 
-/** An external sign-in's kind and subject (the address or the DID), from its credential ID. */
+/** An external sign-in's kind and subject (the Ethereum or email address, or the DID), from its credential ID. */
 export function externalSubject(credentialId: string): { kind: ExternalKind; subject: string } | undefined {
 	if (!isExternalCredentialId(credentialId)) return undefined;
 	const rest = credentialId.slice(EXTERNAL_CREDENTIAL_PREFIX.length);
 	if (rest.startsWith("eth:")) return { kind: "ethereum", subject: rest.slice(4) };
 	if (rest.startsWith("did:")) return { kind: "bluesky", subject: rest };
+	if (rest.startsWith("email:")) return { kind: "email", subject: rest.slice(6) };
 	return undefined;
 }
 

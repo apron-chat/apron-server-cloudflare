@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { beginUpgrade, finishUpgrade, firstKind, legacyBegin, offerUpgrade, passkeysForRpId, SINCE_KEY, skipUpgrade, type LegacyPort, type StoredUpgrade } from "./legacy-passkeys";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { emailCode, emailInbox, emailLink, emailLinkToken, emailMessage, emailRemovedNotice, isEmailCode, normalizeEmail, parseEmailLinkToken, validEmailState, type EmailMessage, type EmailPurpose } from "./email";
 import { AuthError, AuthTooLargeError, candidateUserIdFor, MEMBER_NAME, UnknownCredentialError, WebAuthnService, type ChallengeRecord, type CredentialRepository } from "./auth";
 import { isAllowedOrigin, loadConfig, MAX_SERVER_DESCRIPTION_BYTES, pushExpiryDays, pushHostAllowed, validServerDescription, validServerTitle, type RuntimeConfig, type ServerMetadata } from "./config";
 import { ACCOUNT_USAGE_POLICY, ADMISSION_BUDGET, PLAN, MAX_REACTION_EMOJIS_PER_USER, IDLE_CHANGES_PER_CONNECTION_MINUTE, MAX_FRAME_LEASE, MAX_PENDING_WAKES, MAX_PUSH_CANDIDATES, MAX_ROOM_METADATA_TOTAL_LIMIT, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, thresholdRecords, DEGRADE_SHARE, EXHAUSTED_SHARE } from "./budget";
@@ -209,6 +210,8 @@ const META_SCHEDULED_BACKUP = "history:export:scheduled";
  */
 const AVATAR_CACHE_CONTROL = "public, max-age=604800, s-maxage=86400, immutable";
 const INTERNAL_IP_HEADER = "X-Apron-Trusted-IP-Key";
+/** A connection's IPv6 /48 (hashIpv6PrefixKey), for the email limit it shares; absent for IPv4. */
+const INTERNAL_PREFIX_HEADER = "X-Apron-Trusted-Prefix-Key";
 /**
  * The paths the entry Worker forwards live text to the object on (§4.8.3):
  * a write's `PUT` and a reader's `GET`. The Worker builds these requests
@@ -249,6 +252,8 @@ const PAGE_FINISHED_KEY_PREFIX = "signin-finished:";
 const ETHEREUM_KEY_PREFIX = "signin-eth:";
 const BLUESKY_KEY_PREFIX = "signin-bsky:";
 const NEW_ACCOUNT_KEY_PREFIX = "signin-new:";
+/** An email proposal (StoredEmailProposal), under the SHA-256 of its `state`, or of a random value without one. */
+const EMAIL_PROPOSAL_KEY_PREFIX = "signin-email:";
 /**
  * How long a pending passkey outlasts its code: a redemption takes the code
  * before it writes the passkey, so the passkey is never unknown in between.
@@ -263,10 +268,10 @@ const SIGN_IN_EXPIRY_PREFIX = "signin-expiry:";
  * last sweep (at most hourly, SESSION_SWEEP_INTERVAL_MS, but a quiet server's
  * full alarms may be a day apart). Each is small, and any later version
  * reads one as expired. The same holds for `finished` records (a page
- * finish's sealed answer, kept for a code's lifetime) past a version
- * without them.
+ * finish's sealed answer, kept for a code's lifetime) and `email` ones (a
+ * pending proposal's address) past a version without them.
  */
-const SIGN_IN_RECORD_KEY = /^signin-(code|ceremony|request|pending|upgrade|finished|eth|bsky|new):[0-9a-f]{64}$/;
+const SIGN_IN_RECORD_KEY = /^signin-(code|ceremony|request|pending|upgrade|finished|eth|bsky|new|email):[0-9a-f]{64}$/;
 /**
  * The path the entry Worker forwards the sign-in pages' requests to the
  * object on, with the route after it, and the header that carries the
@@ -315,6 +320,8 @@ interface ConnectionAttachment {
 	v: 1;
 	connId: string;
 	ipKey: string;
+	/** The address's IPv6 /48, for the sign-in emails it shares (chargeEmailSend); none for IPv4. */
+	prefixKey?: string;
 	tier: "pending" | "anonymous" | "registered";
 	userId?: string;
 	name?: string;
@@ -348,6 +355,8 @@ interface ConnectionAttachment {
 	 */
 	credential?: string;
 	challenge?: ChallengeRecord;
+	/** The ID of the email proposal this connection made last (§4.11.1): its code works here without `state`. */
+	emailProposal?: string;
 	/** When the connection was accepted, which a connection that never pings is judged stale from (staleAfter). */
 	openedAt?: number;
 	/**
@@ -928,15 +937,20 @@ function objectField(value: unknown, key: string): unknown {
 
 /**
  * A sign-in as `/logins` names it: a passkey by the start of its ID, an
- * Ethereum address checksummed, a Bluesky account by its DID. `removed`
+ * Ethereum address checksummed, a Bluesky account by its DID, an email
+ * address as it is (normalizeEmail takes none with a backtick). `removed`
  * gives it an article, for "Removed … from your account's sign-ins".
  */
 function signInName(credentialId: string, removed = false): string {
 	const external = externalSubject(credentialId);
 	if (external?.kind === "ethereum") return `${removed ? "the " : ""}Ethereum account \`${checksumAddress(external.subject)}\``;
 	if (external?.kind === "bluesky") return `${removed ? "the " : ""}Bluesky account \`${external.subject}\``;
+	if (external?.kind === "email") return `${removed ? "the email" : "Email"} address \`${external.subject}\``;
 	return `${removed ? "the p" : "P"}asskey \`${credentialId.slice(0, 8)}…\``;
 }
+
+/** An external sign-in added to an account, as the account's other connections are told of it. */
+const ADDED_SIGN_IN: Record<ExternalKind, string> = { ethereum: "An Ethereum account", bluesky: "A Bluesky account", email: "An email address" };
 
 /** `/emoji`'s arguments: add (with its image attached) or remove the custom emoji `key`, written `:name:`. */
 type EmojiArgs = { action: "add" | "remove"; key: string };
@@ -1191,6 +1205,26 @@ interface ExternalSignIn {
 	signer?: EthereumSigner;
 }
 
+/** What a verified external sign-in does: signs in to `userId` (`login`), or is added to it (`adds`) or creates it (`register`). */
+type ExternalOutcome = Pick<StoredSignInCode, "action" | "userId" | "adds"> & { register?: { name: string; userHandle: string } };
+
+/** A pending email proposal (§4.11.1), until it is approved, fails too often, or expires. */
+interface StoredEmailProposal {
+	v: 1;
+	/** The address it was sent to (normalizeEmail). */
+	address: string;
+	/** SHA-256 of the emailed code, and of the link's secret where there was a link. */
+	code: string;
+	link?: string;
+	/** Failed attempts so far, whichever connections made them. */
+	failures: number;
+	/** The account it adds the address to, under the user handle it had, which `/invite-reset` clears; without it, it signs in or up. */
+	adds?: { userId: string; userHandle: string };
+	/** A new account's name, as the proposal asked. */
+	name?: string;
+	expiresMs: number;
+}
+
 /** Where `/oauth/authorize` was opened, for its other sign-ins: the client's request, the page's query, and an addition's account. */
 interface StoredAuthorizeContext {
 	request: AuthorizationRequest;
@@ -1290,6 +1324,8 @@ interface PasskeySignIn {
 	ext?: Record<string, unknown>;
 	seen?: number;
 	handle?: string;
+	/** An addition's: the sign-ins of the account that the new one takes the place of. */
+	replaces?: readonly string[];
 }
 
 interface IdentityShape {
@@ -1581,8 +1617,8 @@ export function asStoreConfig(config: RuntimeConfig): Partial<StoreConfig> {
 	};
 }
 
-function trustedIpKey(request: Request): string | null {
-	const value = request.headers.get(INTERNAL_IP_HEADER);
+function trustedIpKey(request: Request, header = INTERNAL_IP_HEADER): string | null {
+	const value = request.headers.get(header);
 	return value && /^[A-Za-z0-9_-]{22}$/.test(value) ? value : null;
 }
 
@@ -1615,6 +1651,7 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 			v: 1,
 			connId: attachment.connId,
 			ipKey: attachment.ipKey,
+			...(typeof attachment.prefixKey === "string" ? { prefixKey: attachment.prefixKey } : {}),
 			tier: attachment.tier === "anonymous" || attachment.tier === "registered" ? attachment.tier : "pending",
 			...(typeof attachment.userId === "string" ? { userId: attachment.userId } : {}),
 			...(typeof attachment.name === "string" ? { name: attachment.name } : {}),
@@ -1629,6 +1666,7 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 			...(typeof attachment.authScheme === "string" && DEFINED_AUTH_SCHEMES.has(attachment.authScheme) ? { authScheme: attachment.authScheme } : {}),
 			...(typeof attachment.credential === "string" && CREDENTIAL_KEY_PATTERN.test(attachment.credential) ? { credential: attachment.credential } : {}),
 			...(challenge ? { challenge } : {}),
+			...(typeof attachment.emailProposal === "string" && /^[0-9a-f]{64}$/.test(attachment.emailProposal) ? { emailProposal: attachment.emailProposal } : {}),
 			...(Number.isSafeInteger(attachment.webhookUntil) ? { webhookUntil: attachment.webhookUntil } : {}),
 			...(Array.isArray(attachment.webhookRooms) ? {
 				webhookRooms: attachment.webhookRooms.filter((tag): tag is string => typeof tag === "string" && /^[A-Za-z0-9_-]{8}$/.test(tag)).slice(0, WEBHOOK_LIMITS.messagesPerCall),
@@ -3380,6 +3418,7 @@ async function fetchConnection(request: Request, env: Env, ctx?: ExecutionContex
 	if (!env.DEMO) return responseError(503, "Server capacity unavailable");
 	const headers = stripForwardingHeaders(request.headers);
 	headers.set(INTERNAL_IP_HEADER, key);
+	if (prefixKey) headers.set(INTERNAL_PREFIX_HEADER, prefixKey);
 	headers.delete("content-length");
 	const forwarded = new Request(request, { headers });
 	const stub = env.DEMO.getByName(OBJECT_NAME);
@@ -3794,10 +3833,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const pair = new WebSocketPair();
 		const server = pair[1] as WebSocketConnection;
 		const endpoint = endpointOf(request);
+		const prefixKey = this.config.email && trustedIpKey(request, INTERNAL_PREFIX_HEADER);
 		const attachment: ConnectionAttachment = {
 			v: 1,
 			connId: randomId("c"),
 			ipKey,
+			...(prefixKey ? { prefixKey } : {}),
 			tier: "pending",
 			...(origin ? { origin } : {}),
 			...(endpoint ? { endpoint } : {}),
@@ -4397,16 +4438,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 				],
 				// Passkeys where they are offered: in the client on AUTH_PASSKEY_RP_ORIGINS, and
 				// through the passkey page for every client where the host serves it;
-				// tokens from anywhere (bots, invites, sessions from the page). No
-				// `email` (the demo has no way to send mail); `external` only with
+				// tokens from anywhere (bots, invites, sessions from the page).
+				// `email` only with AUTH_EMAIL_FROM; `external` only with
 				// AUTH_EXTERNAL, for clients that implement nothing else.
-				auth: [...(this.passkeysOfferedTo(origin, endpoint) ? ["webauthn"] : []), "token", ...(external ? ["external"] : []), "guest"],
+				auth: [...(this.passkeysOfferedTo(origin, endpoint) ? ["webauthn"] : []), ...(this.config.email ? ["email"] : []), "token", ...(external ? ["external"] : []), "guest"],
 				// Schemes that create an account (§3.2): a passkey registration (or
-				// `external`, whose page can create one), and a token only as an
+				// `external`, whose page can create one), an address that no
+				// account holds, and a token only as an
 				// admin's sign-up invite (`/invite-code`); other tokens sign in to
 				// existing users. A guest is a throwaway identity for one
 				// connection, not an account, so `guest` is listed only in `auth`.
-				signup: [...(this.passkeysOfferedTo(origin, endpoint) ? ["webauthn"] : []), "token", ...(external ? ["external"] : [])],
+				signup: [...(this.passkeysOfferedTo(origin, endpoint) ? ["webauthn"] : []), ...(this.config.email ? ["email"] : []), "token", ...(external ? ["external"] : [])],
 				// External sign-in's one way, where its page has only one (ext:auth_external): its name, as a label (§3.2).
 				...(externalWays.length === 1 ? { labels: { external: externalWays[0].label } } : {}),
 				// For the sign-in screen (§3.2); the `~private` welcome below goes in a room.
@@ -4471,6 +4513,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const metadata: ServerMetadata = { ...this.config.server, ...this.storedServerMetadata() };
 		const fallback = metadata.description === undefined ? roomServerDescription(general) : undefined;
 		return fallback ? { ...metadata, description: fallback } : metadata;
+	}
+
+	/** The server's name on its sign-in pages and in its emails: `/server title`, else SERVER_TITLE, else AUTH_PASSKEY_RP_NAME. */
+	private serverTitle(): string {
+		return { ...this.config.server, ...this.storedServerMetadata() }.title ?? this.config.rpName;
 	}
 
 	/** What admins set with `/server`, or nothing while it cannot be read. */
@@ -4888,13 +4935,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		// Before an attempt is charged: a scheme this server does not offer the
 		// connection is `unsupported` (§3.2), even one the spec does not define
-		// (such as an `ext:` name), and so are `email` (no mail here), `external`
-		// (unless AUTH_EXTERNAL), and `webauthn` from an origin not configured
+		// (such as an `ext:` name), and so are `email` (unless AUTH_EMAIL_FROM),
+		// `external` (unless AUTH_EXTERNAL), and `webauthn` from an origin not configured
 		// for passkeys without the passkey page.
 		const offered = request.params.scheme;
 		if (typeof offered === "string") {
 			if (!DEFINED_AUTH_SCHEMES.has(offered)) throw { name: "unsupported", message: "Unknown authentication scheme" } satisfies ProtocolError;
-			if (offered === "email") throw { name: "unsupported", message: "Email sign-in is not offered" } satisfies ProtocolError;
+			if (offered === "email" && !this.config.email) throw { name: "unsupported", message: "Email sign-in is not offered" } satisfies ProtocolError;
 			if (offered === "external" && !this.externalOrigin(attachment)) throw { name: "unsupported", message: "External sign-in is not offered" } satisfies ProtocolError;
 			if (offered === "webauthn") {
 				const origin = this.requestOrigin(socket);
@@ -4928,9 +4975,15 @@ export class ApronDemoServer extends DurableObject<Env> {
 			await this.rescheduleAlarm();
 			return;
 		}
-		if (scheme === "token") {
+		if (scheme === "email" && params.token === undefined) {
+			await this.handleEmailProposal(socket, attachment, request);
+			return;
+		}
+		if (scheme === "token" || scheme === "email") {
 			const token = requiredString(params, "token");
-			if (this.config.adminToken !== undefined && await sameToken(token, this.config.adminToken)) await this.handleAdminToken(socket, attachment, request);
+			// An emailed code or link's token approves under either scheme (§4.11.3).
+			if (scheme === "email" || (this.config.email && (isEmailCode(token) || parseEmailLinkToken(token)))) await this.handleEmailApproval(socket, attachment, request, token);
+			else if (this.config.adminToken !== undefined && await sameToken(token, this.config.adminToken)) await this.handleAdminToken(socket, attachment, request);
 			else if (token.startsWith(BOT_TOKEN_PREFIX)) await this.handleBotToken(socket, attachment, request, token);
 			else if (token.startsWith(WEBHOOK_TOKEN_PREFIX)) await this.handleWebhookToken(socket, attachment, request, token);
 			else if (token.startsWith(INVITE_TOKEN_PREFIX)) await this.handleInviteToken(socket, attachment, request, token);
@@ -5079,7 +5132,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 					if (connectionAttachment(socket)?.closing || !this.store.accounts.get(input.userId)?.userHandle) {
 						throw { name: "denied", message: "Your account changed; reconnect and try again" } satisfies ProtocolError;
 					}
-					const added = this.store.credentials.add({ userId: input.userId, userHandle: input.userHandle, credential: input.credential, now: input.now, ipKey: input.ipKey });
+					const added = this.store.credentials.add({ userId: input.userId, userHandle: input.userHandle, credential: input.credential, now: input.now, ipKey: input.ipKey, ...(signIn.replaces ? { replaces: signIn.replaces } : {}) });
 					return { user_id: added.userId, name: added.name };
 				}
 				signIn.handle = input.userHandle;
@@ -5105,20 +5158,23 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Deliveries are held from before the account was written.
 	 */
 	private async completePasskeySignIn(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame,
-		finished: { identity: { user_id: string; name?: string }; credential?: StoredCredential }, signIn: PasskeySignIn,
+		finished: { identity: { user_id: string; name?: string }; credential?: StoredCredential; external?: string }, signIn: PasskeySignIn,
 		options: { adds: boolean; newAccount: boolean; origin?: string; added?: ExternalKind }): Promise<void> {
-		const latest = connectionAttachment(socket);
-		if (!latest || latest.closing || !openSocket(socket)) return;
 		if (options.adds) {
-			// The connection stays signed in as it was, now with one more passkey.
 			// The account's other connections are told, so an unexpected passkey
-			// can be spotted and removed with /logins.
+			// can be spotted and removed with /logins: first, since a connection
+			// that added one and closed at once would keep it quiet otherwise.
 			const text = options.added
-				? `${options.added === "ethereum" ? "An Ethereum account" : "A Bluesky account"} was added to your account's sign-ins from another connection. If it wasn't you, remove it with \`/logins\`.`
+				? `${ADDED_SIGN_IN[options.added]} was added to your account's sign-ins from another connection${signIn.replaces?.length ? `, replacing ${signIn.replaces.map((id) => signInName(id, true)).join(" and ")}` : ""}. If it wasn't you, remove it with \`/logins\`.`
 				: "A passkey was added to your account from another connection. If it wasn't you, remove it with `/logins`.";
 			for (const peer of this.connectionsOf(finished.identity.user_id, socket)) {
 				this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text, format: "markdown" } } });
 			}
+		}
+		const latest = connectionAttachment(socket);
+		if (!latest || latest.closing || !openSocket(socket)) return;
+		if (options.adds) {
+			// The connection stays signed in as it was, now with one more passkey.
 			this.reply(socket, request, { you: this.you(latest) });
 			this.releaseDeliveries(socket);
 			await this.rescheduleAlarm();
@@ -5132,11 +5188,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const token = await this.issueSession(finished.identity.user_id, options.origin, nowMs(), signIn.handle);
 		const sessionCredential = await sessionKey(token);
 		if (connectionAttachment(socket)?.closing || !openSocket(socket)) return;
-		// A passkey `/invite-reset` removed while the ceremony was verifying
+		// A passkey or external sign-in that `/invite-reset` removed meanwhile
 		// signs nobody in; with no await from here, a later purge finds this
 		// connection signed in and closes it.
 		if (finished.credential && !this.store.credentials.get(finished.credential.credentialId)) {
 			throw { name: "denied", message: "This passkey is no longer on the account" } satisfies ProtocolError;
+		}
+		if (finished.external !== undefined && this.store.credentials.externalOwner(finished.external) !== finished.identity.user_id) {
+			throw { name: "denied", message: "This sign-in is no longer on the account" } satisfies ProtocolError;
 		}
 		const previous = this.guestBefore(socket, attachment);
 		this.becomeRegistered(socket, attachment, request, { userId: finished.identity.user_id, name: finished.identity.name, avatar: signIn.avatar, roles: signIn.roles, ext: signIn.ext },
@@ -5273,7 +5332,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * since, or for `requestedName`, which replaces the page's name); or the
 	 * passkey added to an addition's account.
 	 */
-	private async redeemPasskeyCode(code: StoredSignInCode, repository: CredentialRepository, ipKey: string, requestedName?: string): Promise<{ identity: { user_id: string; name?: string }; credential?: StoredCredential }> {
+	private async redeemPasskeyCode(code: StoredSignInCode, repository: CredentialRepository, ipKey: string, requestedName?: string): Promise<{ identity: { user_id: string; name?: string }; credential?: StoredCredential; external?: string }> {
 		if (code.external) return await this.redeemExternalCode(code, code.external, repository, ipKey);
 		const gone = { name: "denied", message: "This passkey is no longer on the account" } satisfies ProtocolError;
 		if (code.action === "login") {
@@ -5297,14 +5356,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * What a code from one of `/oauth/authorize`'s other sign-ins does (an
-	 * Ethereum address, an AT Protocol DID): signs in to its account, if the
+	 * Ethereum address, an AT Protocol DID), or an approved email proposal:
+	 * signs in to its account, if the
 	 * sign-in is still that account's; adds it to an addition's account; or
-	 * creates the account, under the name chosen on the page (a `user_id`
+	 * creates the account, under the name chosen (a `user_id`
 	 * from it, or a new one if that was taken since). The sign-in is stored
 	 * as a credential (StoredCredential.external), with a WebAuthn user handle
-	 * for its sessions as a passkey account has.
+	 * for its sessions as a passkey account has. Its credential ID comes back
+	 * as `external`, for a last check that the account still has it.
 	 */
-	private async redeemExternalCode(code: StoredSignInCode, external: ExternalSignIn, repository: CredentialRepository, ipKey: string): Promise<{ identity: { user_id: string; name?: string } }> {
+	private async redeemExternalCode(code: ExternalOutcome, external: ExternalSignIn, repository: CredentialRepository, ipKey: string): Promise<{ identity: { user_id: string; name?: string }; external: string }> {
 		const credentialId = externalCredentialId(external.kind, external.subject);
 		if (code.action === "login") {
 			const gone = { name: "denied", message: "This sign-in is no longer on the account" } satisfies ProtocolError;
@@ -5313,14 +5374,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (!identity) throw gone;
 			// When it was last used, as a passkey's sign-in records.
 			this.store.credentials.updateCounter(credentialId, 0);
-			return { identity };
+			return { identity, external: credentialId };
 		}
 		const credential: StoredCredential = { credentialId, userId: code.userId, publicKey: "", counter: 0, external: external.kind, ...(external.signer ? { signer: external.signer } : {}) };
 		if (code.adds) {
 			const handle = this.store.accounts.get(code.userId)?.userHandle || this.store.credentials.ensureHandle(code.userId, bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16))), nowMs());
 			if (!handle) throw { name: "denied", message: "Your account changed; reconnect and try again" } satisfies ProtocolError;
 			const identity = await repository.registerCredential({ userId: code.userId, name: "", userHandle: handle, credential, ipKey, now: nowMs(), adds: true });
-			return { identity };
+			return { identity, external: credentialId };
 		}
 		const created = code.register;
 		if (!created) throw { name: "denied", message: "Sign-in code is invalid or expired" } satisfies ProtocolError;
@@ -5328,7 +5389,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const identity = await repository.registerCredential({
 			userId, name: created.name, userHandle: created.userHandle, credential: { ...credential, userId }, ipKey, now: nowMs(),
 		});
-		return { identity };
+		return { identity, external: credentialId };
 	}
 
 	/**
@@ -5389,6 +5450,210 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const finished = await this.redeemPasskeyCode(code, signIn.repository, attachment.ipKey, name);
 		await this.completePasskeySignIn(socket, attachment, request, finished, signIn, {
 			adds: code.adds === true, newAccount: code.action === "register" && !code.adds, ...(code.external ? { added: code.external.kind } : {}),
+		});
+	}
+
+	// --- Email sign-in (protocol §4.11, src/email.ts) ---
+
+	/**
+	 * Sends one email through the `EMAIL` binding (Cloudflare Email Service),
+	 * counted by `kind`. One the service refuses is counted and logged, by
+	 * its code (`E_…`) and its words without the address they may quote, and
+	 * its code returned.
+	 */
+	private async deliverEmail(to: string, message: EmailMessage, kind: string): Promise<string | undefined> {
+		try {
+			await this.runtimeEnv.EMAIL!.send({ to, from: { email: this.config.email!.from, name: this.serverTitle() }, ...message });
+		} catch (error) {
+			const reason = String((error as { code?: unknown } | null)?.code ?? "unknown").slice(0, 64);
+			recordMetric(this.runtimeEnv.METRICS, "email_failed", [reason]);
+			console.warn(JSON.stringify({ event: "email_send_failed", code: reason, error: String((error as Error)?.message ?? error).replaceAll(to, "[address]").slice(0, 200) }));
+			return reason;
+		}
+		recordMetric(this.runtimeEnv.METRICS, "email", [kind]);
+		return undefined;
+	}
+
+	/**
+	 * Tells each email address among an account's sign-ins `gone` that it no
+	 * longer signs in to `userId`, in case someone else did that with a
+	 * session of theirs. Not charged to the send limits, which whoever did it
+	 * could use up first to keep it quiet: an address is told once for the
+	 * charged email that proved it. The change stands if it can't be sent.
+	 */
+	private tellRemovedEmails(userId: string, gone: readonly string[], change: "replaced" | "removed"): void {
+		const email = this.config.email;
+		if (!email) return;
+		for (const credentialId of gone) {
+			const external = externalSubject(credentialId);
+			if (external?.kind !== "email") continue;
+			this.ctx.waitUntil(this.deliverEmail(external.subject, emailRemovedNotice({ server: this.serverTitle(), address: email.server, userId, change }), change));
+		}
+	}
+
+	/**
+	 * An email proposal (§4.11.1, §4.11.2): `auth` with `email` and no
+	 * `token`. On a connection signed in to an account it adds the address
+	 * to that account; anywhere else, a guest's included, it signs in, or
+	 * signs up when no account holds the address. The result is `{}` either
+	 * way, and only the address's owner reads which. The email has a
+	 * six-digit code, which works on this connection or with the proposal's
+	 * `state` on any, and for a proposal with `state` a link, whose token
+	 * works on any. One that nothing could approve is refused before it is
+	 * sent. Each email is charged first (chargeEmailSend).
+	 */
+	private async handleEmailProposal(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame): Promise<void> {
+		const email = this.config.email!;
+		const address = normalizeEmail(request.params.email);
+		if (!address) throw { name: "invalid_params", message: "email must be an email address, such as ada@example.com" } satisfies ProtocolError;
+		const state = optionalString(request.params, "state");
+		if (state !== undefined && !validEmailState(state)) throw { name: "invalid_params", message: "state must be 16 to 256 printable ASCII characters" } satisfies ProtocolError;
+		const adds = attachment.tier === "registered" ? attachment.userId! : undefined;
+		if (adds && hasRole(attachment, "bot")) throw { name: "denied", message: "Bots sign in with their token and do not take an email address" } satisfies ProtocolError;
+		// An address would outlive the token: deleting APRON_ADMIN_TOKEN must turn `admin` off.
+		if (adds === ADMIN_USER_ID) throw { name: "denied", message: "Admin user signs in with APRON_ADMIN_TOKEN only (use /admin to make more)" } satisfies ProtocolError;
+		// Its code would work on this connection only, which can't sign in to an account.
+		if (attachment.tier === "anonymous" && state === undefined) throw { name: "invalid_params", message: "Send state with a guest's request, to use its code on a new connection" } satisfies ProtocolError;
+		const name = adds ? undefined : this.requestedName(request.params);
+		const code = emailCode();
+		const secret = state !== undefined ? bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16))) : undefined;
+		// Its ID comes from `state`, so a code presented with that finds it; the link's token carries it.
+		const id = await sha256Hex(state ?? bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))));
+		const key = EMAIL_PROPOSAL_KEY_PREFIX + id;
+		const digests = { code: await sha256Hex(code), ...(secret !== undefined ? { link: await sha256Hex(secret) } : {}) };
+		const addressKey = await sha256Hex(emailInbox(address));
+		// Closed meanwhile, as `/invite-reset` closes an account's connections: an
+		// addition stored now would be bound to the account as it is after that.
+		if (connectionAttachment(socket)?.closing || !openSocket(socket)) return;
+		const now = nowMs();
+		const expiresMs = now + email.policy.proposalSeconds * 1_000;
+		const owner = this.store.credentials.externalOwner(externalCredentialId("email", address));
+		// Already this account's: nothing to approve, so nothing is sent.
+		const held = adds !== undefined && owner === adds;
+		if (adds && !held && this.store.credentials.signIns(adds).length - this.replacedEmails(adds).length >= MAX_PASSKEYS_PER_USER) {
+			throw { name: "denied", message: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys and other sign-ins` } satisfies ProtocolError;
+		}
+		// An account without a handle yet (an invited user) gets one now, as a passkey ceremony's begin does.
+		const userHandle = adds && !held ? this.store.accounts.get(adds)?.userHandle || this.store.credentials.ensureHandle(adds, bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16))), now) : undefined;
+		if (userHandle === null) throw { name: "denied", message: "Your account changed; reconnect and try again" } satisfies ProtocolError;
+		if (!held) this.store.admission.chargeEmailSend({ ipKey: attachment.ipKey, ...(attachment.prefixKey ? { prefixKey: attachment.prefixKey } : {}), addressKey, now, policy: email.policy });
+		await this.withSessionLock(async () => {
+			// A new proposal replaces the connection's last (§4.11.1), and any under the same `state`.
+			const previous = connectionAttachment(socket)?.emailProposal;
+			await this.dropEmailProposals([...(previous !== undefined ? [EMAIL_PROPOSAL_KEY_PREFIX + previous] : []), key]);
+			if (!held) await this.putSignInRecord(key, {
+				v: 1, address, ...digests, failures: 0, ...(adds && userHandle ? { adds: { userId: adds, userHandle } } : {}), ...(name !== undefined ? { name } : {}), expiresMs,
+			} satisfies StoredEmailProposal);
+		});
+		if (held) delete attachment.emailProposal;
+		else attachment.emailProposal = id;
+		// A connection not signed in may wait for its code as long as the
+		// proposal lasts, past the sign-in deadline: each wait costs an email,
+		// which the limits bound.
+		const current = connectionAttachment(socket);
+		attachment.authDeadline = Math.max(current?.authDeadline ?? 0, current?.tier === "pending" ? expiresMs : 0);
+		writeSessionAttachment(socket, attachment, ["emailProposal", "authDeadline"]);
+		if (!held) {
+			// For the email's wording only: approval decides again.
+			const purpose: EmailPurpose = adds ? { kind: "add", userId: adds } : owner ? { kind: "sign-in", userId: owner } : { kind: "sign-up" };
+			const link = state !== undefined && secret !== undefined ? emailLink(email.linkUrl, { server: email.server, token: emailLinkToken(id, secret), state }) : undefined;
+			const message = emailMessage({ server: this.serverTitle(), address: email.server, code, ...(link ? { link } : {}), purpose, minutes: Math.max(1, Math.floor(email.policy.proposalSeconds / 60)) });
+			const failed = await this.deliverEmail(address, message, purpose.kind);
+			// Cloudflare won't mail it again, for a day after a full mailbox and otherwise until someone lifts it.
+			if (failed === "E_RECIPIENT_SUPPRESSED") throw { name: "denied", message: "Email to this address bounced or was reported as spam, so none can be sent; use another address or way to sign in" } satisfies ProtocolError;
+			if (failed !== undefined) throw { name: "internal_error", message: "Email could not be sent, try again later" } satisfies ProtocolError;
+		}
+		this.reply(socket, request, {});
+		await this.rescheduleAlarm();
+	}
+
+	/**
+	 * Deletes email proposals with their expiry entries: a record made later
+	 * under the same `state` has the same key, which an entry left behind
+	 * would end early.
+	 */
+	private async dropEmailProposals(keys: string[]): Promise<void> {
+		await this.store.meter.foreground({ reads: keys.length, writes: 2 * keys.length }, async () => {
+			const found = await this.ctx.storage.get<StoredEmailProposal>(keys);
+			const stale = [...found].flatMap(([key, proposal]) => [key, signInExpiryKey(proposal.expiresMs, key)]);
+			if (stale.length) await this.ctx.storage.delete(stale);
+		});
+	}
+
+	/** The email addresses of an account that one more takes the place of: its oldest, past `addressesPerUser`. */
+	private replacedEmails(userId: string): string[] {
+		const held = this.store.credentials.externalSignIns(userId).map((entry) => entry.credentialId).filter((id) => externalSubject(id)?.kind === "email");
+		return held.slice(0, Math.max(0, held.length + 1 - this.config.email!.policy.addressesPerUser));
+	}
+
+	/**
+	 * Takes the email proposal that `token` approves (§4.11.2, §4.11.3): a
+	 * code's by `state`, else this connection's own; a link token's by the ID
+	 * in it. An addition is approved only on a connection of its account,
+	 * unless `/invite-reset` ran since, and a sign-in only on one not signed in, guests' included, so no link
+	 * moves a connection into another account. It is used up here, once; a
+	 * wrong code, or a connection that cannot approve it, counts against it
+	 * instead, and `maxFailures` of those cancel it (§4.11.1). Read and
+	 * written under the session lock, so attempts racing each other all count.
+	 */
+	private async takeEmailProposal(attachment: ConnectionAttachment, token: string, state: string | undefined): Promise<StoredEmailProposal> {
+		const invalid = { name: "denied", message: "Code or link is invalid or expired, request a new email" } satisfies ProtocolError;
+		const link = parseEmailLinkToken(token);
+		const stateId = state !== undefined ? await sha256Hex(state) : undefined;
+		const id = link ? link.proposal : isEmailCode(token) ? stateId ?? attachment.emailProposal : undefined;
+		if (id === undefined || (stateId !== undefined && stateId !== id)) throw invalid;
+		const key = EMAIL_PROPOSAL_KEY_PREFIX + id;
+		const digest = await sha256Hex(link ? link.secret : token);
+		return await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: 2 }, async () => {
+			const proposal = await this.ctx.storage.get<StoredEmailProposal>(key);
+			if (proposal?.v !== 1 || !(proposal.expiresMs > nowMs()) || proposal.failures >= this.config.email!.policy.maxFailures) throw invalid;
+			const refusal = (link ? proposal.link : proposal.code) !== digest ? (link ? invalid.message : "Code is not the one in the email, check it and try again")
+				: proposal.adds ? (attachment.tier !== "registered" || attachment.userId !== proposal.adds.userId ? "That address is for another account's connection"
+					: this.store.accounts.get(proposal.adds.userId)?.userHandle !== proposal.adds.userHandle ? "Your account changed, request a new email" : undefined)
+					: attachment.tier !== "pending" ? "You are already signed in, sign in to another account on a new connection" : undefined;
+			if (refusal !== undefined) {
+				await this.ctx.storage.put(key, { ...proposal, failures: proposal.failures + 1 } satisfies StoredEmailProposal);
+				throw { name: "denied", message: refusal } satisfies ProtocolError;
+			}
+			await this.ctx.storage.delete([key, signInExpiryKey(proposal.expiresMs, key)]);
+			return proposal;
+		}));
+	}
+
+	/**
+	 * Approves an email proposal (§4.11.3), as redeeming a sign-in page's
+	 * code does: the address, one of an account's sign-ins, signs in to its
+	 * account with a bearer session token, or creates it (under the
+	 * proposal's `name`, charged as a registration); an addition adds it to
+	 * the account, in place of its oldest past `addressesPerUser`, which is
+	 * told by email, and answers `you`. One that another account holds is `denied`.
+	 */
+	private async handleEmailApproval(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
+		const proposal = await this.takeEmailProposal(attachment, token, optionalString(request.params, "state"));
+		delete attachment.emailProposal;
+		writeSessionAttachment(socket, attachment, ["emailProposal"]);
+		const credentialId = externalCredentialId("email", proposal.address);
+		const owner = this.store.credentials.externalOwner(credentialId);
+		const adds = proposal.adds?.userId;
+		if (adds && owner === adds) {
+			this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment) });
+			return;
+		}
+		const name = proposal.name ?? JOIN_DEFAULT_NAME;
+		const outcome: ExternalOutcome = adds ? { action: "register", userId: adds, adds: true }
+			: owner ? { action: "login", userId: owner }
+				: {
+					action: "register", userId: candidateUserIdFor(name, (candidate) => this.store.accounts.idTaken(candidate)),
+					register: { name, userHandle: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16))) },
+				};
+		const signIn = this.passkeySignIn(socket, attachment);
+		// The approval proved the new address, so an account at its cap changes address in one step.
+		if (adds) signIn.replaces = this.replacedEmails(adds);
+		this.holdDeliveries(socket);
+		const finished = await this.redeemExternalCode(outcome, { kind: "email", subject: proposal.address }, signIn.repository, attachment.ipKey);
+		if (adds && signIn.replaces) this.tellRemovedEmails(adds, signIn.replaces, "replaced");
+		await this.completePasskeySignIn(socket, attachment, request, finished, signIn, {
+			adds: adds !== undefined, newAccount: outcome.action === "register" && !adds, added: "email",
 		});
 	}
 
@@ -5461,7 +5726,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/** A sign-in page's brand line: the server's title (an admin's `/server` title, where it can be read) and host. */
 	private pageBrand(origin: string): { title: string; host: string } {
-		return { title: { ...this.config.server, ...this.storedServerMetadata() }.title ?? this.config.rpName, host: new URL(origin).host };
+		return { title: this.serverTitle(), host: new URL(origin).host };
 	}
 
 	/**
@@ -11568,7 +11833,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * passkey keeps the number `/passkeys` gave it. `/logins remove <n>`
 	 * removes one, though never the last. Both answer with a `~private`
 	 * notice before the result, and a removal is also told to the account's
-	 * other connections. Sessions a removed sign-in started stay valid until
+	 * other connections, and to an email address it removed. Sessions a removed sign-in started go on, and renew, until
 	 * they expire. `/passkeys` (`deprecated`) runs the same, saying so first.
 	 */
 	private loginsCommand(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, args: LoginsArgs, deprecated = false): void {
@@ -11591,6 +11856,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// user's messages by push; the user's other devices register again on
 		// their next connection.
 		this.store.push?.clearSubscriptions(userId, nowMs());
+		this.tellRemovedEmails(userId, [chosen.credentialId], "removed");
 		const text = `Removed ${signInName(chosen.credentialId, true)} from your account's sign-ins.`;
 		for (const peer of this.connectionsOf(userId, socket)) {
 			this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text, format: "markdown" } } });

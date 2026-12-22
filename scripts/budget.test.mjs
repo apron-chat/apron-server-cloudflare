@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ADMISSION_BUDGET, DEFAULT_LIMITS } from '../src/budget.ts';
-import { customDomains, mediaHostname, relyingPartyId, renderBinding, signInPages, renderEdgeRules, replaceBinding, splitPreviews, validateAdmission, validateDeploymentConfiguration, validateEdgeStop, webClientTarget, wranglerVars } from './budget.mjs';
+import { customDomains, mediaHostname, relyingPartyId, renderBinding, signInPages, renderEdgeRules, replaceBinding, splitPreviews, validateAdmission, validateDeploymentConfiguration, validateEdgeStop, webClientTarget, workerEnv, wranglerVars } from './budget.mjs';
 import { readFileSync } from 'node:fs';
 import { loadConfig } from '../src/config.ts';
 
@@ -448,10 +448,20 @@ test('Previews need their own domain and DEMO binding, and share no bucket, data
 	assert.throws(() => check(route(previewRoute) + production.replace('binding = "MEDIA"', 'binding = "OTHER"') + previews + '[[previews.r2_buckets]]\nbinding = "MEDIA"\nbucket_name = "apron-media-preview"\n'), /MEDIA bucket/);
 });
 
+test("production's email settings load with its EMAIL binding, and fail the deploy check without it; Previews send none", () => {
+	const source = readFileSync(new URL('../wrangler.production.toml', import.meta.url), 'utf8');
+	const { production, previews } = splitPreviews(source);
+	const { from, server } = loadConfig(workerEnv(production)).email;
+	assert.deepEqual({ from, server }, { from: 'login@server.apron.chat', server: 'wss://server.apron.chat/' });
+	const unbound = splitPreviews(source.replace('[[send_email]]\nname = "EMAIL"\n', '')).production;
+	assert.throws(() => loadConfig(workerEnv(unbound)), /EMAIL send_email binding/);
+	assert.equal(loadConfig(workerEnv(previews)).email, undefined);
+});
+
 test("production writes out the plan's own history limits, and daily backups", () => {
 	const { production } = splitPreviews(readFileSync(new URL('../wrangler.production.toml', import.meta.url), 'utf8'));
 	const vars = wranglerVars(production);
-	const config = loadConfig(vars);
+	const config = loadConfig(workerEnv(production));
 	for (const key of ['historyHotRecords', 'historyMaxAgeSeconds', 'historyD1Records', 'historyColdRecords', 'cleanupThresholdPercent', 'roomCreationWindowSeconds']) {
 		const name = `LIMIT_${key.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase()}`;
 		assert.ok(Object.hasOwn(vars, name), `wrangler.production.toml sets ${name}`);

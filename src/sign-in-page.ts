@@ -9,6 +9,7 @@
  * shown which account it is.
  */
 import type { ExternalKind } from "./domain";
+import { escapeHtml } from "./html";
 import { legacyPageParts } from "./legacy-passkeys-page";
 import {
 	CREATE_ACCOUNT_PATH, ETHEREUM_BEGIN_PATH, ETHEREUM_FINISH_PATH, BLUESKY_BEGIN_PATH, PAGE_BEGIN_PATH, PAGE_FINISH_PATH, PAGE_PREPARED_FRESH_MS, type SignInPage,
@@ -97,10 +98,6 @@ export function pageHeaders(nonce?: string, options: { wallets?: boolean; wallet
 		"X-Content-Type-Options": "nosniff",
 		"Referrer-Policy": "no-referrer",
 	});
-}
-
-export function escapeHtml(value: string): string {
-	return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
 /** JSON inside a `<script type="application/json">`: no `<` can close the element. */

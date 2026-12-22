@@ -477,6 +477,15 @@ export function wranglerVars(source) {
 	return isTable(vars) ? { ...vars } : {};
 }
 
+/**
+ * What `loadConfig` reads of a Wrangler config: its vars, and a stand-in for
+ * the EMAIL binding where the config has one, which AUTH_EMAIL_FROM needs.
+ */
+export function workerEnv(source) {
+	const email = tables(wranglerConfig(source).send_email).some((binding) => binding.name === 'EMAIL');
+	return { ...wranglerVars(source), ...(email ? { EMAIL: {} } : {}) };
+}
+
 /** A `true`/`false` Wrangler var in `source`, else `fallback`. */
 export function wranglerSwitch(source, name, fallback) {
 	const value = wranglerVars(source)[name];
@@ -537,7 +546,7 @@ function main() {
 	const { production: main, previews } = splitPreviews(production);
 	// Both sets of vars must load as the Worker loads them, or it would fail every request.
 	for (const part of [main, ...(previews ? [previews] : [])]) {
-		loadConfig(wranglerVars(part));
+		loadConfig(workerEnv(part));
 	}
 	const hosts = customDomains(main).filter((domain) => domain.enabled);
 	if (hosts.length !== 1) throw new Error('Expected exactly one production custom domain');
