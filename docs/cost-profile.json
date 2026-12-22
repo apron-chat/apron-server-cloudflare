@@ -1,6 +1,6 @@
 {
-	"version": "32e318e-dirty",
-	"commit": "32e318ebf798e5b3a2c315b274a547468cf81f84",
+	"version": "f874db1",
+	"commit": "f874db1126ed8ce58c9e6bb626dd6c9ef98c997a",
 	"heldAlarms": 0,
 	"steps": [
 		{
@@ -343,10 +343,10 @@
 		},
 		{
 			"step": "lobby: passkey.register (a guest becomes a waiting account: its join, the guest's leave, the rename)",
-			"reads": 53,
-			"writes": 32,
-			"reservedReads": 1994,
-			"reservedWrites": 224
+			"reads": 55,
+			"writes": 33,
+			"reservedReads": 2006,
+			"reservedWrites": 232
 		}
 	]
 }
