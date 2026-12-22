@@ -19,7 +19,7 @@ const PRIVATE = { lobbyRoom: null, waitingRefused: true };
 function register(store: Store, clock: TestClock, userId: string, waiting = false): void {
 	store.accounts.register({
 		userId, name: userId, userHandle: `h-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
-		credential: { credentialId: `c-${userId}`, userId, publicKey: 'AAAA', counter: 0 }, ...(waiting ? { waiting, rooms: ['lobby'] } : {}),
+		credential: { credentialId: `c-${userId}`, userId, publicKey: 'AAAA', counter: 0 }, waiting, ...(waiting ? { rooms: ['lobby'] } : {}),
 	});
 }
 
@@ -64,6 +64,22 @@ it('pushes to a waiting account only from the lobby, and nothing where it cannot
 		expect(claim('general')).toHaveLength(0);
 		store.lifecycle.setAccess(PUBLIC);
 		expect(claim('general')).toHaveLength(2);
+	});
+});
+
+it('refuses a registration that does not say whether the account waits, where newcomers are restricted', async () => {
+	await withStore('lobby-unsaid', {}, (store, clock) => {
+		const unsaid = (userId: string) => store.accounts.register({
+			userId, name: userId, userHandle: `h-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+			credential: { credentialId: `c-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
+		});
+		for (const access of [LOBBY, PRIVATE]) {
+			store.lifecycle.setAccess(access);
+			expect(() => unsaid('ada')).toThrow(/must say whether/);
+			expect(store.accounts.get('ada')).toBeNull();
+		}
+		store.lifecycle.setAccess(PUBLIC);
+		expect(unsaid('ada').userId).toBe('ada');
 	});
 });
 
