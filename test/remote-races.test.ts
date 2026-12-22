@@ -33,6 +33,25 @@ const membersOf = (store: Store, roomId: string) => (store.rooms.members([roomId
 const connect = (started: Started, client: ReturnType<typeof addUser>, roomId = 'ops') =>
 	started.mirror.connect({}, client, { id: `connect-${roomId}`, method: 'command', params: {} } as never, inviteTo(roomId));
 
+it('a mirror room that stopped keeps its copies as they were when their originals change', async () => {
+	await withMirror('stopped-copies', async ({ mirror, store }, state) => {
+		const owner = new FakeOwner();
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		owner.post('ops', 'm1', 'public');
+		await eventually('the copy', () => copy(store, 'm1'));
+		// The owner makes the room private, which stops its public mirror room, though the link is in it still.
+		owner.room('ops', { private: true });
+		await eventually('the stop', () => rooms(store)[0].unshared);
+		owner.post('ops', 'm1', 'edited in private');
+		owner.post('ops', 'm2', 'said in private', { user_id: 'dave', name: 'Dave' });
+		await eventually('the edit', () => server(store).cursor === owner.head);
+		expect(texts(store, state, 'm1', 'm2')).toEqual(['public', undefined]);
+		// Nor is there an account here for who writes there.
+		expect(store.accounts.exists('dave@a.example')).toBe(false);
+	});
+});
+
 it('a copy hidden, or a remote user removed, as the owner\'s record of them waits to be written stays so', async () => {
 	await withMirror('hide-race', async (started, state) => {
 		const { mirror, store, mutation } = started;
