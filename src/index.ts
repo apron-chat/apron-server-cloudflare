@@ -5294,22 +5294,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 					return { user_id: added.userId, name: added.name };
 				}
 				signIn.handle = input.userHandle;
-				// A new account (§4.10) only where people come in by themselves.
-				if (!this.selfSignUp()) throw { name: "denied", message: this.closedRefusal() } satisfies ProtocolError;
-				// A guest registering on its connection keeps the rooms it had joined.
-				const guest = connectionAttachment(socket) ?? attachment;
-				const guestRooms = guest.tier === "anonymous" ? guest.rooms : undefined;
-				// In the lobby, an account people make themselves waits there, and
-				// one a guest an admin or mod welcomed makes is a member, who
-				// starts in `general` too.
-				const lobby = this.lobbyId();
-				const welcomed = lobby !== undefined && guest.tier === "anonymous" && guest.lobby === "welcomed";
-				const waiting = lobby !== undefined && !welcomed;
-				const rooms = waiting ? guestRooms ?? [lobby]
-					: welcomed ? [...(guestRooms ?? []), ...DEFAULT_JOINED_ROOMS]
-					: guestRooms;
-				signIn.waiting = waiting;
-				const identity = this.store.accounts.register({ ...input, ...(rooms ? { rooms } : {}), ...(waiting ? { waiting } : {}) });
+				const place = this.newAccountPlace(connectionAttachment(socket) ?? attachment);
+				signIn.waiting = place.waiting;
+				const identity = this.store.accounts.register({ ...input, ...place });
 				// Each starting room's logged join goes to the room's other members
 				// before anything else can commit (§4.2.2), and to this connection
 				// after its `auth` result (§3.2).
@@ -6272,14 +6259,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 				return identity ? { user_id: identity.userId, name: identity.name } : null;
 			},
 			registerCredential: (input) => {
-				// A new account only where people come in by themselves; in the
-				// lobby it waits there, as one made on a connection does
-				// (passkeySignIn). Refused, the token request is `invalid_grant`.
-				if (!this.selfSignUp()) throw { name: "denied", message: this.closedRefusal() } satisfies ProtocolError;
-				const lobby = this.lobbyId();
-				if (lobby !== undefined) this.applyAccess();
+				// Refused, the token request is `invalid_grant`.
+				const place = this.newAccountPlace();
+				if (place.waiting) this.applyAccess();
 				handle = input.userHandle;
-				const identity = this.store.accounts.register({ ...input, ...(lobby !== undefined ? { waiting: true, rooms: [lobby] } : {}) });
+				const identity = this.store.accounts.register({ ...input, ...place });
 				for (const record of identity.broadcasts) this.broadcastRecord(record);
 				return { user_id: identity.userId, name: identity.name };
 			},
@@ -15115,6 +15099,23 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private selfSignUp(): boolean {
 		return this.config.access === "public" || this.lobbyOpen();
+	}
+
+	/**
+	 * Where an account that someone makes themselves (§4.10) starts, by any
+	 * scheme: the one place that decides it. Throws where only invite links
+	 * let people in. In the lobby the account waits there, unless `on`, the
+	 * connection it is made on, is a guest's that an admin or mod welcomed:
+	 * then it is a member, who starts in `general` too. A guest's account
+	 * keeps the rooms the guest had joined.
+	 */
+	private newAccountPlace(on?: ConnectionAttachment): { waiting: boolean; rooms?: string[] } {
+		if (!this.selfSignUp()) throw { name: "denied", message: this.closedRefusal() } satisfies ProtocolError;
+		const guest = on?.tier === "anonymous" ? on : undefined;
+		const lobby = this.lobbyId();
+		if (lobby === undefined) return { waiting: false, ...(guest?.rooms ? { rooms: guest.rooms } : {}) };
+		if (guest?.lobby === "welcomed") return { waiting: false, rooms: [...(guest.rooms ?? []), ...DEFAULT_JOINED_ROOMS] };
+		return { waiting: true, rooms: guest?.rooms ?? [lobby] };
 	}
 
 	/** The refusal of a guest or a sign-up where selfSignUp says no. */
