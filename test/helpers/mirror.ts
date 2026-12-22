@@ -12,7 +12,7 @@ export const SELF = 'wss://demo.test/ws';
 export type Frame = Record<string, any>;
 export type Mirror = Federation;
 /** One start of the mirror: `restart()` gives another over the same storage, as a new instance has it. */
-export interface Started { mirror: Mirror; store: Store; restart: () => Started; notices: string[]; replies: Array<Record<string, unknown>> }
+export interface Started { mirror: Mirror; store: Store; restart: () => Started; mutation: FederationHost['runMutation']; notices: string[]; replies: Array<Record<string, unknown>> }
 
 /** Mirrors OWNER's room `ops` in `general`, read through `cursor`, from `start`. */
 export function mirrorOps(store: Store, cursor = 0, start = 0): void {
@@ -35,13 +35,13 @@ export async function withMirror<T>(
 			const notices: string[] = [];
 			const replies: Array<Record<string, unknown>> = [];
 			let tail: Promise<unknown> = Promise.resolve();
+			const mutation: FederationHost['runMutation'] = (run) => {
+				const mine = tail.then(run);
+				tail = mine.catch(() => undefined);
+				return mine;
+			};
 			const mirror: Mirror = new Federation({
-				store, self: SELF, lingerMs: 60_000, storage: state.storage,
-				runMutation: (run) => {
-					const mine = tail.then(run);
-					tail = mine.catch(() => undefined);
-					return mine;
-				},
+				store, self: SELF, lingerMs: 60_000, storage: state.storage, runMutation: mutation,
 				broadcastRecord: () => undefined, roomChanged: () => undefined, roomCreated: () => undefined,
 				changeMemberNow: (change) => {
 					const result = store.rooms.changeMembership({ ...change, now: Date.now() });
@@ -53,7 +53,7 @@ export async function withMirror<T>(
 				wakeAt: async () => undefined, pushFor: () => undefined, reactionsFor: () => undefined, mayDial: () => true, olderOriginal: async () => undefined,
 				...host,
 			});
-			return { mirror, store, restart: start, notices, replies };
+			return { mirror, store, restart: start, mutation, notices, replies };
 		};
 		const started = start();
 		started.store.lifecycle.initialize();
