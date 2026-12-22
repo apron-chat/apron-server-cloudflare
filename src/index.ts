@@ -1532,7 +1532,8 @@ function endpointOf(request: Request): string | undefined {
 
 /** "Bot of <owner>", cut to the name limits by whole code points. */
 function botName(owner: string, limits: { maxNameCodePoints: number; maxNameBytes: number }): string {
-	return fitName(cleanName(`Bot of ${owner}`), limits);
+	// Cleaned again: the cut may leave half an emoji's joiner at the end.
+	return cleanName(fitName(cleanName(`Bot of ${owner}`), limits));
 }
 
 /** `text` cut to the name limits by whole code points. */

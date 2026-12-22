@@ -42,14 +42,15 @@ and a passkey registered on that connection keeps the name. Names are not
 unique: a guest always shows the role `guest`, so one that takes a
 member's name does not pass for the member.
 
-Every display name is cleaned as it comes in, close to the Go server:
-control, format (bidirectional overrides, stray zero-width joiners),
-private-use, surrogate and unassigned characters are dropped (where Go empties
-a name with an unassigned character), but for joiners and tags that change how
-a name reads, such as in emoji and Persian (Go drops them), compatibility forms are normalized
-(NFKC), runs of spaces fold to one, and the ends are trimmed; a name left
-empty is no name. This applies to `me`, passkey and sign-up names, and bot
-names made from their owners'; names stored before stay as they were. Numbers are never reissued, so they
+Every display name is cleaned as it comes in, by the same rules as the Go
+server's: characters that show nothing or may mislead are dropped (control,
+format such as bidirectional overrides, private-use, surrogate, unassigned,
+and Hangul fillers and the like), but for joiners, selectors and tags where
+they change how a name reads, such as in emoji, Persian and Hindi;
+compatibility forms are normalized (NFKC), runs of spaces fold to one, and
+the ends are trimmed; a name left empty is no name. This applies to `me`,
+passkey and sign-up names, and bot names made from their owners'; names
+stored before stay as they were. Numbers are never reissued, so they
 have gaps (see [SPEC section 5](../SPEC.md#guest)). No user ever gets a
 `user_id` starting with `~`, which the protocol reserves for system
 identities such as `~private`.

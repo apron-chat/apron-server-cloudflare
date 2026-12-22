@@ -42,23 +42,33 @@ const UNJOINED = "\\u0621-\\u0625\\u0627\\u0629\\u062F-\\u0632\\u0648\\u0671-\\u
 const VIRAMAS = "\\u094D\\u09CD\\u0A4D\\u0ACD\\u0B4D\\u0BCD\\u0C4D\\u0CCD\\u0D4D\\u0DCA";
 /** The tags after a black flag that make England's, Scotland's and Wales's. */
 const FLAG_TAGS = ["gbeng", "gbsct", "gbwls"].map((region) => [...region].map((letter) => String.fromCodePoint(0xE0000 + letter.charCodeAt(0))).join("") + "\u{E007F}");
+/** Joiners, variation selectors and tags: invisible by themselves, and kept by SHAPING_IN_NAMES alone. */
+const SHAPERS = "\\u200C\\u200D\\u180B-\\u180F\\uFE0E\\uFE0F\\u{E0020}-\\u{E007F}\\u{E0100}-\\u{E01EF}";
 
 /**
- * Format characters a display name keeps, since they change how it reads,
- * each only where it may (close to RFC 5892's CONTEXTJ rules): the joiner
- * between emoji, a flag's tags, the joiner and non-joiner between a virama
- * and a letter (and Malayalam's older chillu letters, a virama and a joiner
- * at the end of a word), and the non-joiner between Arabic-script letters
- * that would join (Persian's). Anywhere else they are invisible, and could
- * make two names that look the same differ.
+ * Invisible characters a display name keeps, since they change how it
+ * reads, each only where it may (for joiners, close to RFC 5892's CONTEXTJ
+ * rules, which PRECIS follows): the joiner between emoji, the selector of an
+ * emoji's or a keycap's presentation, a flag's tags, the joiner and
+ * non-joiner between a virama and a letter (and Malayalam's older chillu
+ * letters, a virama and a joiner at the end of a word), the non-joiner
+ * between Arabic-script letters that would join (Persian's), and the
+ * selectors of a Han character's variant (Japanese names') and a Mongolian
+ * letter's form. Anywhere else they show nothing, and could make two names
+ * that look the same differ.
  */
 const SHAPING_IN_NAMES = [
 	"(?<=\\p{Extended_Pictographic}[\\u{1F3FB}-\\u{1F3FF}\\uFE0F]?)\\u200D(?=\\p{Extended_Pictographic})",
+	"(?<=\\p{Extended_Pictographic})[\\uFE0E\\uFE0F]",
+	"(?<=[0-9#*])\\uFE0F(?=\\u20E3)",
 	`(?<=\\u{1F3F4})(?:${FLAG_TAGS.join("|")})`,
 	`(?<=[${VIRAMAS}])[\\u200C\\u200D](?=\\p{L})`,
 	"(?<=\\u0D4D)\\u200D",
 	`(?<=(?![${UNJOINED}])(?=\\p{L})\\p{Script=Arabic}\\p{Mn}*)\\u200C(?=[^\\P{L}\\u0621])(?=\\p{Script=Arabic})`,
+	"(?<=\\p{Script=Han})[\\u{E0100}-\\u{E01EF}]",
+	"(?<=(?=\\p{L})\\p{Script=Mongolian})[\\u180B-\\u180F]",
 ].join("|");
+const SHAPERS_IN_NAMES = new RegExp(`(${SHAPING_IN_NAMES})|[${SHAPERS}]`, "gu");
 
 /**
  * The UTF-16 units of a name that are read, the rest cut: well past any
@@ -69,31 +79,33 @@ const SHAPING_IN_NAMES = [
 const MAX_RAW_NAME = 2_048;
 
 /**
- * Characters a display name drops rather than refuses (Unicode general
- * categories Cc, Cf, Co, Cs, Cn): controls, format characters such as
- * bidirectional overrides and stray zero-width joiners, private use, lone
- * surrogates, and unassigned code points, which the PRECIS Nickname profile
- * disallows. Those SHAPING_IN_NAMES keeps are captured, to be put back.
+ * Characters a display name always drops rather than refuses: those of the
+ * Unicode categories Cc, Cf, Co, Cs, Cn, Zl and Zp (controls, format
+ * characters such as bidirectional overrides, private use, lone surrogates,
+ * unassigned code points, line and paragraph separators), and those that
+ * show nothing (Default_Ignorable_Code_Point: Hangul fillers and the like).
+ * SHAPERS are judged after, by what stands beside them.
  */
-const INVISIBLE_IN_NAMES = new RegExp(`(${SHAPING_IN_NAMES})|[\\p{Cc}\\p{Cf}\\p{Co}\\p{Cs}\\p{Cn}]`, "gu");
+const DROPPED_IN_NAMES = new RegExp(`(?![${SHAPERS}])[\\p{Cc}\\p{Cf}\\p{Co}\\p{Cs}\\p{Cn}\\p{Zl}\\p{Zp}\\p{Default_Ignorable_Code_Point}]`, "gu");
 
 /**
  * A display name as this server keeps it (protocol §3.3: the server may
- * alter names, and `you.name` is the answer), close to the Go server's
- * prepareName: the characters INVISIBLE_IN_NAMES lists dropped, and the
- * PRECIS Nickname profile (RFC 8266): every space separator mapped to
- * U+0020, NFKC compatibility normalization, runs of spaces folded to one,
- * and leading and trailing spaces trimmed. Normalized before the drop too,
- * so that what is kept is judged beside the characters that stay, and
- * cleaning a cleaned name changes nothing. Go's drops every joiner, those
- * SHAPING_IN_NAMES keeps here too. An unassigned code point is dropped
- * with the rest, where Go's PRECIS refuses the whole name, so a name never empties for one character this runtime's Unicode does not
- * know. `""` means no name: each path treats it as it treats a name left
- * out or removed. The length limits apply to the result. Names stored
- * before are kept as they are.
+ * alter names, and `you.name` is the answer), by the rules the Go server
+ * follows too (its `aprond/internal/names`; both run the cases of
+ * `test/content/names.json`): DROPPED_IN_NAMES dropped; NFKC compatibility
+ * normalization; SHAPERS kept only where they change how the name reads;
+ * every space separator mapped to U+0020, runs of them folded to one, and
+ * the ends trimmed. That is the PRECIS Nickname profile (RFC 8266), but
+ * dropping what the profile would refuse the whole name for, and keeping
+ * emoji whole. Cleaning a cleaned name changes nothing. `""` means no name: each path treats it as it
+ * treats a name left out or removed. The length limits apply to the result.
+ * Names stored before are kept as they are.
  */
 export function cleanName(name: string): string {
-	return name.slice(0, MAX_RAW_NAME).normalize("NFKC").replace(INVISIBLE_IN_NAMES, "$1").normalize("NFKC").replace(/\p{Zs}+/gu, " ").trim();
+	let text = name.slice(0, MAX_RAW_NAME).replace(DROPPED_IN_NAMES, "").normalize("NFKC");
+	// Again when that changed it: what is dropped may let a mark move between a letter's virama and the joiner kept for it.
+	for (let shaped = ""; (shaped = text.replace(SHAPERS_IN_NAMES, "$1").normalize("NFKC")) !== text; ) text = shaped;
+	return text.replace(/\p{Zs}+/gu, " ").trim();
 }
 
 /**

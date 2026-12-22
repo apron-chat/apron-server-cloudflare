@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { cleanName } from '../../src/content/user';
+import cases from './names.json';
 
 describe('cleanName', () => {
+	// The Go server's cases too (its aprond/internal/names/testdata/names.json, the same file), so that a name reads the same on both.
+	it('gives what the Go server gives', () => {
+		expect(cases.length).toBeGreaterThan(40);
+		for (const { why, name, cleaned } of cases) {
+			expect(cleanName(name), why).toBe(cleaned);
+			expect(cleanName(cleaned), `${why}, cleaned again`).toBe(cleaned);
+		}
+	});
+
 	it('drops controls, format characters, private use and lone surrogates', () => {
 		expect(cleanName('Ada\u0000\u0007\u001b[31m Lovelace\u007f')).toBe('Ada[31m Lovelace');
 		// A right-to-left override and an isolate, which could reverse the text around them.
