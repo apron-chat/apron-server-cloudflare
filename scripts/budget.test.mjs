@@ -448,21 +448,20 @@ test('Previews need their own domain and DEMO binding, and share no bucket, data
 	assert.throws(() => check(route(previewRoute) + production.replace('binding = "MEDIA"', 'binding = "OTHER"') + previews + '[[previews.r2_buckets]]\nbinding = "MEDIA"\nbucket_name = "apron-media-preview"\n'), /MEDIA bucket/);
 });
 
-test("production's commented email settings pass the deploy check once uncommented with their binding, and fail it without", () => {
+test("production's email settings load with its EMAIL binding, and fail the deploy check without it; Previews send none", () => {
 	const source = readFileSync(new URL('../wrangler.production.toml', import.meta.url), 'utf8');
-	const on = source.replace(/^# (AUTH_EMAIL_(?:FROM|SERVER) = )/gm, '$1');
-	const load = (config) => loadConfig(workerEnv(splitPreviews(config).production)).email;
-	assert.equal(load(source), undefined);
-	assert.throws(() => load(on), /EMAIL send_email binding/);
-	const email = load(on.replace('\n# BEGIN GENERATED', '\n[[send_email]]\nname = "EMAIL"\n\n# BEGIN GENERATED'));
-	assert.equal(email.from, 'login@apron.chat');
-	assert.equal(email.server, 'wss://server.apron.chat/');
+	const { production, previews } = splitPreviews(source);
+	const { from, server } = loadConfig(workerEnv(production)).email;
+	assert.deepEqual({ from, server }, { from: 'login@apron.chat', server: 'wss://server.apron.chat/' });
+	const unbound = splitPreviews(source.replace('[[send_email]]\nname = "EMAIL"\n', '')).production;
+	assert.throws(() => loadConfig(workerEnv(unbound)), /EMAIL send_email binding/);
+	assert.equal(loadConfig(workerEnv(previews)).email, undefined);
 });
 
 test("production writes out the plan's own history limits, and daily backups", () => {
 	const { production } = splitPreviews(readFileSync(new URL('../wrangler.production.toml', import.meta.url), 'utf8'));
 	const vars = wranglerVars(production);
-	const config = loadConfig(vars);
+	const config = loadConfig(workerEnv(production));
 	for (const key of ['historyHotRecords', 'historyMaxAgeSeconds', 'historyD1Records', 'historyColdRecords', 'cleanupThresholdPercent', 'roomCreationWindowSeconds']) {
 		const name = `LIMIT_${key.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase()}`;
 		assert.ok(Object.hasOwn(vars, name), `wrangler.production.toml sets ${name}`);

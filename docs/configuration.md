@@ -540,14 +540,16 @@ user info, or the configuration check fails.
 
 Email sign-in (protocol §4.11; [SPEC section 5](../SPEC.md#email-sign-in))
 sends a six-digit code, and a link when the client's request carries
-`state`, to sign in, sign up, or add the address to an account. It is off
-until you:
+`state`, to sign in, sign up, or add the address to an account. It is on in
+`wrangler.production.toml`; your own deployment has it off until you:
 
 1. **Onboard a sending domain.** In the Cloudflare dashboard, under
    **Compute** > **Email Service** > **Email Sending**; the domain must use
    Cloudflare DNS. It adds SPF, DKIM, bounce and DMARC records, so check
    first for a DMARC record of your own. A new account starts with a small
-   daily quota.
+   daily quota. Do this before the first deploy with email on: Wrangler
+   doesn't check the domain, and until it is onboarded every request for an
+   email fails with "Email could not be sent, try again later".
 2. **Bind it**, in the Wrangler file:
 
    ```toml

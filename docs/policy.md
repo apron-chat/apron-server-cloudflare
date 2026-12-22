@@ -539,7 +539,7 @@ adds the address to their account; the demo keeps one an account, and a new
 one replaces it. `/logins` lists and removes it like any sign-in, and
 `/rename`, `/merge-accounts`, `/invite-reset` and `/purge` treat it as one. The server
 sends 5 emails a day to one address, 10 for one IP, and 190 in all. These
-count whoever asks, so someone can use up an address's three, or with enough
+count whoever asks, so someone can use up an address's five, or with enough
 networks the server's 190, and email sign-in then waits for the next UTC day;
 other ways to sign in are not affected.
 
