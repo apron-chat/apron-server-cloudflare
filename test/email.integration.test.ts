@@ -18,6 +18,8 @@ type Runtime = {
 	runtimeEnv: Record<string, unknown>;
 	store: { accounts: { register(input: Record<string, unknown>): unknown }; credentials: { add(input: Record<string, unknown>): unknown; resetAuth(input: { userId: string }): number } };
 	takeEmailProposal(attachment: { tier: string }, token: string, state?: string): Promise<unknown>;
+	handleEmailProposal(socket: WebSocket, attachment: Record<string, unknown>, request: Record<string, unknown>): Promise<void>;
+	closePolicy(socket: WebSocket, attachment: Record<string, unknown>, code: number, reason: string): void;
 	issueSession(userId: string, origin: string | undefined, now: number): Promise<string>;
 };
 
@@ -217,14 +219,28 @@ it('adds an address to an account, replaces it, and follows the account through 
 	expect((await auth(peer, { scheme: 'email', email })).result).toEqual({});
 	expect(outbox.length).toBe(sent);
 
-	// One address an account: another takes its place, even at the cap on sign-ins, and the other connections are told.
+	// Removed, it is told so, in case its owner didn't do that; then it is added again.
+	const notice = { to: email, from: { email: 'login@demo.test', name: 'Apron Demo' } };
+	await command(peer, '/logins remove 2');
+	expect(outbox.at(-1)).toMatchObject({ ...notice, subject: 'Your Apron Demo sign-in email was removed' });
+	expect((await approve(watcher, (await propose(watcher, email)).code)).result.you.user_id).toBe(userId);
+
+	// One address an account: another takes its place, even at the cap on sign-ins, and the other connections and the old address are told.
 	const fill = (id: string, count: number) => runInDurableObject(stub(), (instance) => {
 		for (let n = 0; n < count; n++) (instance as unknown as Runtime).store.credentials.add({ userId: id, userHandle: 'unused', credential: { credentialId: `cred-${id}-${n}`, userId: id, publicKey: 'AAAA', counter: 0 }, now: Date.now(), ipKey: `fill-${id}` });
 	});
 	await fill(userId, 6);
-	expect((await approve(peer, (await propose(peer, replacement)).code)).result.you.user_id).toBe(userId);
+	// They are told even when the connection that did it, with a stolen session say, closes at once.
+	const thief = await signedIn(userId);
+	const { token: swap } = await propose(thief, replacement, { state: newState() });
+	thief.send({ id: 'swap', method: 'auth', params: { scheme: 'email', token: swap } });
+	thief.close();
 	expect(await told()).toContain(`An email address was added to your account's sign-ins from another connection, replacing the email address \`${email}\`.`);
-	const logins = (await command(peer, '/logins')).notice;
+	expect(outbox.at(-1)).toMatchObject({ ...notice, subject: 'Your Apron Demo sign-in email was replaced' });
+	expect(outbox.at(-1)!.text).toContain(`no longer signs in to Apron Demo as ${userId}. It was replaced with another one.`);
+	// The new address stays between the account's owner and its reader.
+	expect(JSON.stringify(outbox.at(-1))).not.toContain(replacement);
+	const logins = (await command(watcher, '/logins')).notice;
 	expect([logins.includes(replacement), logins.includes(email)]).toEqual([true, false]);
 
 	// One another account holds is refused when approved, not when proposed (§4.11.3); bots and `admin` take none.
@@ -256,6 +272,19 @@ it('adds an address to an account, replaces it, and follows the account through 
 	expect(anew.mail.text).toContain(`as ${anew.you}`);
 	expect(anew.you).not.toBe(renamed);
 	expect((await command(boss, `/purge ${anew.you}`)).reply.result).toBeDefined();
+	// An addition being proposed as the reset lands isn't stored, which would bind it to the account after the reset.
+	await signedIn(otherId);
+	const quiet = outbox.length;
+	await runInDurableObject(stub(), async (instance, ctx) => {
+		const runtime = instance as unknown as Runtime;
+		const socket = ctx.getWebSockets().find((entry) => (entry.deserializeAttachment() as { userId?: string }).userId === otherId)!;
+		const attachment = socket.deserializeAttachment() as Record<string, unknown>;
+		const proposing = runtime.handleEmailProposal(socket, structuredClone(attachment), { id: 'late', method: 'auth', params: { scheme: 'email', email: address() } });
+		runtime.store.credentials.resetAuth({ userId: otherId });
+		runtime.closePolicy(socket, attachment, 1008, 'reset');
+		await proposing;
+	});
+	expect(outbox.length).toBe(quiet);
 	const last = await ownerOf(replacement);
 	expect(last.mail.text).toContain('create an account');
 	// A reset that lands while an approval is issuing its session signs nobody in.

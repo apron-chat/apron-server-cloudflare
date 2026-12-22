@@ -47,7 +47,7 @@ export type MetricEvent =
 	 * (ApronDemoServer.checkDatabaseSize). Take its max, not its sum.
 	 */
 	| "db_bytes"
-	/** A sign-in email sent (ApronDemoServer.handleEmailProposal): `sign-in`, `sign-up` or `add`. */
+	/** An email sent (ApronDemoServer.deliverEmail): a code's (`sign-in`, `sign-up` or `add`), or the notice to an address no longer on its account (`replaced` or `removed`). */
 	| "email"
 	/** One the mail service refused: its error code (`E_ACCOUNT_SUSPENDED`, `E_RECIPIENT_SUPPRESSED`, …), or `unknown`. */
 	| "email_failed"

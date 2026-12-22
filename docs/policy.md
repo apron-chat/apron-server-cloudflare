@@ -536,8 +536,10 @@ failures cancel it. The answer to a request never says whether an address has
 an account. A guest signs in or up on a new connection, so that a link from
 someone else can't move them into another account. A signed-in user's request
 adds the address to their account; the demo keeps one an account, and a new
-one replaces it. `/logins` lists and removes it like any sign-in, and
-`/rename`, `/merge-accounts`, `/invite-reset` and `/purge` treat it as one. The server
+one replaces it. `/logins` lists and removes it like any sign-in. The old
+address is told by email either way, in case someone else did it.
+`/rename`, `/merge-accounts`, `/invite-reset` and `/purge` treat it like any
+other sign-in. The server
 sends 5 emails a day to one address, 10 for one IP, 30 for one IPv6 /48, and 190 in all. These
 count whoever asks, so someone can use up an address's five, or with enough
 networks the server's 190, and email sign-in then waits for the next UTC day;

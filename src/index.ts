@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { beginUpgrade, finishUpgrade, firstKind, legacyBegin, offerUpgrade, passkeysForRpId, SINCE_KEY, skipUpgrade, type LegacyPort, type StoredUpgrade } from "./legacy-passkeys";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { emailCode, emailInbox, emailLink, emailLinkToken, emailMessage, isEmailCode, normalizeEmail, parseEmailLinkToken, validEmailState, type EmailPurpose } from "./email";
+import { emailCode, emailInbox, emailLink, emailLinkToken, emailMessage, emailRemovedNotice, isEmailCode, normalizeEmail, parseEmailLinkToken, validEmailState, type EmailMessage, type EmailPurpose } from "./email";
 import { AuthError, AuthTooLargeError, candidateUserIdFor, MEMBER_NAME, UnknownCredentialError, WebAuthnService, type ChallengeRecord, type CredentialRepository } from "./auth";
 import { isAllowedOrigin, loadConfig, MAX_SERVER_DESCRIPTION_BYTES, pushExpiryDays, pushHostAllowed, validServerDescription, validServerTitle, type RuntimeConfig, type ServerMetadata } from "./config";
 import { ACCOUNT_USAGE_POLICY, ADMISSION_BUDGET, PLAN, MAX_REACTION_EMOJIS_PER_USER, IDLE_CHANGES_PER_CONNECTION_MINUTE, MAX_FRAME_LEASE, MAX_PENDING_WAKES, MAX_PUSH_CANDIDATES, MAX_ROOM_METADATA_TOTAL_LIMIT, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, thresholdRecords, DEGRADE_SHARE, EXHAUSTED_SHARE } from "./budget";
@@ -5140,18 +5140,21 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async completePasskeySignIn(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame,
 		finished: { identity: { user_id: string; name?: string }; credential?: StoredCredential; external?: string }, signIn: PasskeySignIn,
 		options: { adds: boolean; newAccount: boolean; origin?: string; added?: ExternalKind }): Promise<void> {
-		const latest = connectionAttachment(socket);
-		if (!latest || latest.closing || !openSocket(socket)) return;
 		if (options.adds) {
-			// The connection stays signed in as it was, now with one more passkey.
 			// The account's other connections are told, so an unexpected passkey
-			// can be spotted and removed with /logins.
+			// can be spotted and removed with /logins: first, since a connection
+			// that added one and closed at once would keep it quiet otherwise.
 			const text = options.added
 				? `${ADDED_SIGN_IN[options.added]} was added to your account's sign-ins from another connection${signIn.replaces?.length ? `, replacing ${signIn.replaces.map((id) => signInName(id, true)).join(" and ")}` : ""}. If it wasn't you, remove it with \`/logins\`.`
 				: "A passkey was added to your account from another connection. If it wasn't you, remove it with `/logins`.";
 			for (const peer of this.connectionsOf(finished.identity.user_id, socket)) {
 				this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text, format: "markdown" } } });
 			}
+		}
+		const latest = connectionAttachment(socket);
+		if (!latest || latest.closing || !openSocket(socket)) return;
+		if (options.adds) {
+			// The connection stays signed in as it was, now with one more passkey.
 			this.reply(socket, request, { you: this.you(latest) });
 			this.releaseDeliveries(socket);
 			await this.rescheduleAlarm();
@@ -5433,11 +5436,39 @@ export class ApronDemoServer extends DurableObject<Env> {
 	// --- Email sign-in (protocol §4.11, src/email.ts) ---
 
 	/**
-	 * Sends one email through the `EMAIL` binding (Cloudflare Email Service).
-	 * A method of its own so the tests can stand in for the mail service.
+	 * Sends one email through the `EMAIL` binding (Cloudflare Email Service),
+	 * counted by `kind`. One the service refuses is counted and logged, by
+	 * its code (`E_…`) and its words without the address they may quote, and
+	 * its code returned.
 	 */
-	private async deliverEmail(to: string, message: { subject: string; text: string; html: string }): Promise<void> {
-		await this.runtimeEnv.EMAIL!.send({ to, from: { email: this.config.email!.from, name: this.serverTitle() }, ...message });
+	private async deliverEmail(to: string, message: EmailMessage, kind: string): Promise<string | undefined> {
+		try {
+			await this.runtimeEnv.EMAIL!.send({ to, from: { email: this.config.email!.from, name: this.serverTitle() }, ...message });
+		} catch (error) {
+			const reason = String((error as { code?: unknown } | null)?.code ?? "unknown").slice(0, 64);
+			recordMetric(this.runtimeEnv.METRICS, "email_failed", [reason]);
+			console.warn(JSON.stringify({ event: "email_send_failed", code: reason, error: String((error as Error)?.message ?? error).replaceAll(to, "[address]").slice(0, 200) }));
+			return reason;
+		}
+		recordMetric(this.runtimeEnv.METRICS, "email", [kind]);
+		return undefined;
+	}
+
+	/**
+	 * Tells each email address among an account's sign-ins `gone` that it no
+	 * longer signs in to `userId`, in case someone else did that with a
+	 * session of theirs. Not charged to the send limits, which whoever did it
+	 * could use up first to keep it quiet: an address is told once for the
+	 * charged email that proved it. The change stands if it can't be sent.
+	 */
+	private tellRemovedEmails(userId: string, gone: readonly string[], change: "replaced" | "removed"): void {
+		const email = this.config.email;
+		if (!email) return;
+		for (const credentialId of gone) {
+			const external = externalSubject(credentialId);
+			if (external?.kind !== "email") continue;
+			this.ctx.waitUntil(this.deliverEmail(external.subject, emailRemovedNotice({ server: this.serverTitle(), address: email.server, userId, change }), change));
+		}
 	}
 
 	/**
@@ -5471,6 +5502,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const key = EMAIL_PROPOSAL_KEY_PREFIX + id;
 		const digests = { code: await sha256Hex(code), ...(secret !== undefined ? { link: await sha256Hex(secret) } : {}) };
 		const addressKey = await sha256Hex(emailInbox(address));
+		// Closed meanwhile, as `/invite-reset` closes an account's connections: an
+		// addition stored now would be bound to the account as it is after that.
+		if (connectionAttachment(socket)?.closing || !openSocket(socket)) return;
 		const now = nowMs();
 		const expiresMs = now + email.policy.proposalSeconds * 1_000;
 		const owner = this.store.credentials.externalOwner(externalCredentialId("email", address));
@@ -5504,18 +5538,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const purpose: EmailPurpose = adds ? { kind: "add", userId: adds } : owner ? { kind: "sign-in", userId: owner } : { kind: "sign-up" };
 			const link = state !== undefined && secret !== undefined ? emailLink(email.linkUrl, { server: email.server, token: emailLinkToken(id, secret), state }) : undefined;
 			const message = emailMessage({ server: this.serverTitle(), address: email.server, code, ...(link ? { link } : {}), purpose, minutes: Math.max(1, Math.floor(email.policy.proposalSeconds / 60)) });
-			try {
-				await this.deliverEmail(address, message);
-			} catch (error) {
-				// The mail service's reason: its code (`E_…`), and its words without the address they may quote.
-				const reason = String((error as { code?: unknown } | null)?.code ?? "unknown").slice(0, 64);
-				recordMetric(this.runtimeEnv.METRICS, "email_failed", [reason]);
-				console.warn(JSON.stringify({ event: "email_send_failed", code: reason, error: String((error as Error)?.message ?? error).replaceAll(address, "[address]").slice(0, 200) }));
-				// Cloudflare won't mail it again, for a day after a full mailbox and otherwise until someone lifts it.
-				if (reason === "E_RECIPIENT_SUPPRESSED") throw { name: "denied", message: "Email to this address bounced or was reported as spam, so none can be sent; use another address or way to sign in" } satisfies ProtocolError;
-				throw { name: "internal_error", message: "Email could not be sent, try again later" } satisfies ProtocolError;
-			}
-			recordMetric(this.runtimeEnv.METRICS, "email", [purpose.kind]);
+			const failed = await this.deliverEmail(address, message, purpose.kind);
+			// Cloudflare won't mail it again, for a day after a full mailbox and otherwise until someone lifts it.
+			if (failed === "E_RECIPIENT_SUPPRESSED") throw { name: "denied", message: "Email to this address bounced or was reported as spam, so none can be sent; use another address or way to sign in" } satisfies ProtocolError;
+			if (failed !== undefined) throw { name: "internal_error", message: "Email could not be sent, try again later" } satisfies ProtocolError;
 		}
 		this.reply(socket, request, {});
 		await this.rescheduleAlarm();
@@ -5579,8 +5605,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * code does: the address, one of an account's sign-ins, signs in to its
 	 * account with a bearer session token, or creates it (under the
 	 * proposal's `name`, charged as a registration); an addition adds it to
-	 * the account, in place of its oldest past `addressesPerUser`, and
-	 * answers `you`. One that another account holds is `denied`.
+	 * the account, in place of its oldest past `addressesPerUser`, which is
+	 * told by email, and answers `you`. One that another account holds is `denied`.
 	 */
 	private async handleEmailApproval(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
 		const proposal = await this.takeEmailProposal(attachment, token, optionalString(request.params, "state"));
@@ -5605,6 +5631,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (adds) signIn.replaces = this.replacedEmails(adds);
 		this.holdDeliveries(socket);
 		const finished = await this.redeemExternalCode(outcome, { kind: "email", subject: proposal.address }, signIn.repository, attachment.ipKey);
+		if (adds && signIn.replaces) this.tellRemovedEmails(adds, signIn.replaces, "replaced");
 		await this.completePasskeySignIn(socket, attachment, request, finished, signIn, {
 			adds: adds !== undefined, newAccount: outcome.action === "register" && !adds, added: "email",
 		});
@@ -11786,7 +11813,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * passkey keeps the number `/passkeys` gave it. `/logins remove <n>`
 	 * removes one, though never the last. Both answer with a `~private`
 	 * notice before the result, and a removal is also told to the account's
-	 * other connections. Sessions a removed sign-in started stay valid until
+	 * other connections, and to an email address it removed. Sessions a removed sign-in started go on, and renew, until
 	 * they expire. `/passkeys` (`deprecated`) runs the same, saying so first.
 	 */
 	private loginsCommand(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, args: LoginsArgs, deprecated = false): void {
@@ -11809,6 +11836,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// user's messages by push; the user's other devices register again on
 		// their next connection.
 		this.store.push?.clearSubscriptions(userId, nowMs());
+		this.tellRemovedEmails(userId, [chosen.credentialId], "removed");
 		const text = `Removed ${signInName(chosen.credentialId, true)} from your account's sign-ins.`;
 		for (const peer of this.connectionsOf(userId, socket)) {
 			this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text, format: "markdown" } } });
