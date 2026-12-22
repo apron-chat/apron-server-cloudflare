@@ -378,7 +378,7 @@ export const PAID_PLAN: Plan = Object.freeze({
 		// script that mails strangers from it stops at ten.
 		sendsPerIpDay: 10,
 		// Retries for a lost or slow email, but not a flood of one inbox.
-		sendsPerAddressDay: 3,
+		sendsPerAddressDay: 5,
 		proposalSeconds: 10 * 60,
 		maxFailures: 5,
 		// One address an account for now; AUTH_EMAIL_ADDRESSES_PER_USER raises it.

@@ -569,7 +569,7 @@ replaced by its variable:
 | --- | ---: | ---: |
 | `AUTH_EMAIL_SENDS_PER_DAY` (the server's) | 190 | |
 | `AUTH_EMAIL_SENDS_PER_IP_DAY` (after a burst of 3, one a minute) | 10 | the server's |
-| `AUTH_EMAIL_SENDS_PER_ADDRESS_DAY` (to one address, whoever asks) | 3 | the server's |
+| `AUTH_EMAIL_SENDS_PER_ADDRESS_DAY` (to one address, whoever asks) | 5 | the server's |
 | `AUTH_EMAIL_PROPOSAL_SECONDS` (how long a code and link last) | 600 | 1,800 |
 | `AUTH_EMAIL_MAX_FAILURES` (which cancel a request) | 5 | 10 |
 | `AUTH_EMAIL_ADDRESSES_PER_USER` | 1 | 5 |
