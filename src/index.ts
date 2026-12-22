@@ -6947,7 +6947,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		setExt(attachment, identity.ext);
 		// In the lobby a waiting account sees only it and its threads; another
 		// mode ignores the mark (a member there), but keeps it.
-		if (identity.waiting && this.config.access === "lobby") attachment.lobby = "waiting";
+		// Asked again: a `/welcome` since the identity was read reached the
+		// account's other connections, but not this one, not yet signed in.
+		if (identity.waiting && this.config.access === "lobby" && this.store.accounts.isWaiting(identity.userId)) attachment.lobby = "waiting";
 		else delete attachment.lobby;
 		// The guest's mark goes with it (guestLeaves logs its leave from the copy it kept).
 		delete attachment.lobbyLogged;

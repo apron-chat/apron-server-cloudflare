@@ -4714,7 +4714,6 @@ export class SqliteStore {
   setRole(input: { userId: string; role: string; on?: boolean; now?: number }): { changed: boolean; on: boolean; name: string; roles: string[] } {
     this.ensureReady();
     if (!ROLE_PATTERN.test(input.role)) throw new StoreError("invalid_params", "Roles must be 1 to 24 lowercase letters, digits, _ or -, starting with a letter");
-    if (COMPUTED_ROLES.includes(input.role)) throw new StoreError("invalid_params", `Role ${input.role} is computed by the server and can't be given`);
     return this.reserved("setRole", { reads: 12, writes: 4 }, false, input.now ?? this.clock.now(), () => this.transaction(() => {
       const identity = this.identityRow(input.userId);
       if (identity?.tier === WAITING_TIER && !this.memberRow(identity)) throw new StoreError("denied", "That user is waiting in the lobby; /welcome them first");
@@ -4728,6 +4727,8 @@ export class SqliteStore {
         if (input.role === "bot" && identity.tier === "bot") throw new StoreError("denied", "Owned bots always keep the bot role");
         return this.writeRoles(identity, held.filter((role) => role !== input.role), on);
       }
+      // Only giving one is refused: a user may hold one from before the server computed it.
+      if (COMPUTED_ROLES.includes(input.role)) throw new StoreError("invalid_params", `Role ${input.role} is computed by the server and can't be given`);
       if (held.includes(input.role)) return unchanged;
       if (input.role === "admin" && held.includes("bot")) throw new StoreError("denied", "Bots can't be admins");
       if (input.role === "bot") {
