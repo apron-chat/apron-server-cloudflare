@@ -580,7 +580,9 @@ replaced by its variable:
 Workers Paid includes 3,000 emails a month, then $0.35 per 1,000
 ([pricing](https://developers.cloudflare.com/email-service/platform/pricing/)).
 190 a day is at most 5,890 in a 31-day month, about $1.05 more; 96 a day
-adds nothing. The bill cap's estimate does not count emails.
+adds nothing. Telling an address that it was replaced on its account, or
+removed, is outside these limits, at most one for each email that added an
+address. The bill cap's estimate does not count emails.
 
 A send that fails is logged as `email_send_failed` and counted in the
 `email_failed` metric (`npm run usage:report`), each with Cloudflare's error

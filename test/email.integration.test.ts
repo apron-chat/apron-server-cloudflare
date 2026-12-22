@@ -217,13 +217,23 @@ it('adds an address to an account, replaces it, and follows the account through 
 	expect((await auth(peer, { scheme: 'email', email })).result).toEqual({});
 	expect(outbox.length).toBe(sent);
 
-	// One address an account: another takes its place, even at the cap on sign-ins, and the other connections are told.
+	// Removed, it is told so, in case its owner didn't do that; then it is added again.
+	const notice = { to: email, from: { email: 'login@demo.test', name: 'Apron Demo' } };
+	await command(peer, '/logins remove 2');
+	expect(outbox.at(-1)).toMatchObject({ ...notice, subject: 'Your Apron Demo sign-in email was removed' });
+	expect((await approve(watcher, (await propose(watcher, email)).code)).result.you.user_id).toBe(userId);
+
+	// One address an account: another takes its place, even at the cap on sign-ins, and the other connections and the old address are told.
 	const fill = (id: string, count: number) => runInDurableObject(stub(), (instance) => {
 		for (let n = 0; n < count; n++) (instance as unknown as Runtime).store.credentials.add({ userId: id, userHandle: 'unused', credential: { credentialId: `cred-${id}-${n}`, userId: id, publicKey: 'AAAA', counter: 0 }, now: Date.now(), ipKey: `fill-${id}` });
 	});
 	await fill(userId, 6);
 	expect((await approve(peer, (await propose(peer, replacement)).code)).result.you.user_id).toBe(userId);
 	expect(await told()).toContain(`An email address was added to your account's sign-ins from another connection, replacing the email address \`${email}\`.`);
+	expect(outbox.at(-1)).toMatchObject({ ...notice, subject: 'Your Apron Demo sign-in email was replaced' });
+	expect(outbox.at(-1)!.text).toContain(`no longer signs in to Apron Demo as ${userId}. It was replaced with another one.`);
+	// The new address stays between the account's owner and its reader.
+	expect(JSON.stringify(outbox.at(-1))).not.toContain(replacement);
 	const logins = (await command(peer, '/logins')).notice;
 	expect([logins.includes(replacement), logins.includes(email)]).toEqual([true, false]);
 

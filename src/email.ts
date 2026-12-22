@@ -125,6 +125,34 @@ export type EmailPurpose =
 	| { kind: "sign-up" }
 	| { kind: "add"; userId: string };
 
+/** An email as the `EMAIL` binding sends it, less its addresses. */
+export interface EmailMessage { subject: string; text: string; html: string }
+
+/** A server title or address on one line, so it can't add header lines. */
+const oneLine = (value: string) => value.replace(/[\r\n]+/g, " ").trim();
+/** A server's address as people know it: `chat.example`, or `chat.example/ws`; only an insecure one keeps its scheme. */
+const shortAddress = (address: string) => oneLine(address).replace(/^wss:\/\//, "").replace(/\/$/, "");
+const htmlPage = (paragraphs: string[]) => `<!doctype html>\n<html lang="en"><body style="font-family:sans-serif;font-size:16px;line-height:1.5">\n${paragraphs.join("\n")}\n</body></html>`;
+
+/**
+ * The email that tells an address it no longer signs in to `userId`:
+ * another replaced it, or it was removed. Its owner may not be the one who
+ * did that, so it says what to do then. The new address isn't named, since
+ * whoever reads the old one's mail may not be the account's owner any more.
+ */
+export function emailRemovedNotice(input: { server: string; address: string; userId: string; change: "replaced" | "removed" }): EmailMessage {
+	const server = oneLine(input.server) || "Apron";
+	const lines = [
+		`This email address no longer signs in to ${server} as ${input.userId}. It was ${input.change === "replaced" ? "replaced with another one" : "removed from the account"}.`,
+		`Wasn't you? Someone may have access to your account. Ask an admin of ${shortAddress(input.address)} to reset it.`,
+	];
+	return {
+		subject: `Your ${server} sign-in email was ${input.change}`,
+		text: lines.join("\n\n"),
+		html: htmlPage(lines.map((line) => `<p>${escapeHtml(line)}</p>`)),
+	};
+}
+
 /**
  * The email a proposal sends: a subject, and a body with the code, what
  * approving it does, the server's `address` (§4.11.2), the link (when the
@@ -135,11 +163,10 @@ export type EmailPurpose =
  * the HTML is escaped, so the server title, which an admin sets, cannot add
  * markup, and it sets no colors, so dark modes work.
  */
-export function emailMessage(input: { server: string; address: string; code: string; link?: string; purpose: EmailPurpose; minutes: number }): { subject: string; text: string; html: string } {
+export function emailMessage(input: { server: string; address: string; code: string; link?: string; purpose: EmailPurpose; minutes: number }): EmailMessage {
 	const { code, link, purpose } = input;
-	const server = input.server.replace(/[\r\n]+/g, " ").trim() || "Apron";
-	// As people know it: `chat.example`, or `chat.example/ws`; only an insecure address keeps its scheme.
-	const address = input.address.replace(/[\r\n]+/g, "").trim().replace(/^wss:\/\//, "").replace(/\/$/, "");
+	const server = oneLine(input.server) || "Apron";
+	const address = shortAddress(input.address);
 	const [action, byLink] = purpose.kind === "sign-in"
 		? [`sign in to ${server} as ${purpose.userId}`, "sign in with this link"]
 		: purpose.kind === "sign-up"
@@ -158,10 +185,10 @@ export function emailMessage(input: { server: string; address: string; code: str
 		...(link ? [`<p>Or <a href="${e(link)}">${byLink}</a>.</p>`] : []),
 		`<p>${e(rules)}</p>`,
 		`<p>${e(ignore)}</p>`,
-	].join("\n");
+	];
 	return {
 		subject: `${code} is your ${server} verification code`,
 		text,
-		html: `<!doctype html>\n<html lang="en"><body style="font-family:sans-serif;font-size:16px;line-height:1.5">\n${html}\n</body></html>`,
+		html: htmlPage(html),
 	};
 }
