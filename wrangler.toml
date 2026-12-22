@@ -1,7 +1,9 @@
 name = "apron-cloudflare-demo-dev"
 main = "src/index.ts"
 compatibility_date = "2026-08-15"
-compatibility_flags = ["nodejs_compat"]
+# enable_request_signal (the default from compatibility date 2026-11-17) tells
+# the entry Worker that a client hung up during its upgrade (closeAbandoned).
+compatibility_flags = ["nodejs_compat", "enable_request_signal"]
 
 # The sign-in page's WalletConnect script (AUTH_SIWE_WALLETCONNECT_PROJECT_ID),
 # built from browser/ before each `wrangler dev` and `wrangler deploy`, and

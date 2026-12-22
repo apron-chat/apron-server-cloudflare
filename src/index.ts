@@ -2737,7 +2737,7 @@ export async function fetchEntry(request: Request, env: Env, ctx?: ExecutionCont
 		recordMetric(env.METRICS, "edge_stop", ["flood"]);
 		return notifyTrigger({ kind: "edge_stop", exceeded: ["flood"] }, adminChannels(env));
 	});
-	const response = await fetchConnection(request, env);
+	const response = await fetchConnection(request, env, ctx);
 	sampleEntry(env, ctx, response);
 	if (!isConnectionStatus(request)) return response;
 	const headers = new Headers(response.headers);
@@ -3302,7 +3302,23 @@ async function handleRemoteWake(request: Request, env: Env, url: URL, key: strin
 	}
 }
 
-async function fetchConnection(request: Request, env: Env): Promise<Response> {
+/**
+ * Closes the connection the object accepted for a client that has since hung
+ * up. Nobody then takes the client's end of the socket pair, so no close ever
+ * reaches the object, whose own close (the sign-in timeout) waits for an
+ * answer that cannot come: the runtime keeps the object in memory, awake and
+ * billed, for up to hours. Taking that end here and closing it is the answer.
+ * Needs `enable_request_signal` (wrangler.toml), without which the signal
+ * never tells.
+ */
+function closeAbandoned(request: Request, response: Response, env: Env): void {
+	if (!request.signal.aborted || !response.webSocket) return;
+	response.webSocket.accept();
+	response.webSocket.close(1001, "Client left during the upgrade");
+	recordMetric(env.METRICS, "upgrade_abandoned");
+}
+
+async function fetchConnection(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
 	const url = new URL(request.url);
 	if (url.pathname.startsWith("/w/")) return handleUploadWrite(request, env, url.pathname.slice(3));
 	if (url.pathname.startsWith("/live/")) return handleLiveRead(request, env, url.pathname.slice(6));
@@ -3368,7 +3384,10 @@ async function fetchConnection(request: Request, env: Env): Promise<Response> {
 	const forwarded = new Request(request, { headers });
 	const stub = env.DEMO.getByName(OBJECT_NAME);
 	try {
-		const response = fromObject(await stub.fetch(forwarded));
+		const opening = stub.fetch(forwarded);
+		// A client that hangs up ends this request at once, unless it still has work to wait for.
+		ctx?.waitUntil(opening.then((opened) => closeAbandoned(request, opened, env)).catch(() => undefined));
+		const response = fromObject(await opening);
 		if (response.status === 429 && response.headers.get(FULL_HEADER) === "1") objectFullUntil = Date.now() + FULL_MEMORY_MS;
 		const paused = response.status === 503 ? Number(response.headers.get(PAUSED_HEADER)) : NaN;
 		if (Number.isFinite(paused) && paused > Date.now()) objectPausedUntil = Math.min(paused, Date.now() + PAUSE_MEMORY_MS);
@@ -4229,7 +4248,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const due = new Set(connectionDeadlines(attachment).filter(([, at]) => at <= now).map(([kind]) => kind));
 			if (due.has("auth")) {
 				// One that never sent a frame, not even an answered ping, may have
-				// lost its client during the upgrade: counted apart, as `silent`.
+				// lost its client during the upgrade (closeAbandoned should have
+				// closed it first): counted apart, as `silent`.
 				// frameTimes is empty until the first frame (it is pruned only as
 				// new frames come), as lastFrameAt is unset.
 				const silent = attachment.frameTimes.length === 0 && !this.ctx.getWebSocketAutoResponseTimestamp(socket);

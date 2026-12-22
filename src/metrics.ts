@@ -11,6 +11,8 @@
 export type MetricEvent =
 	/** A stale connection closed (closeStale): `pinged` or `unpinged`, and its origin (`none` without one). */
 	| "stale_close"
+	/** A client hung up during its upgrade, and the connection the object had accepted for it was closed (closeAbandoned). */
+	| "upgrade_abandoned"
 	/** An alarm ran: `light` (status changes only) or `full`. */
 	| "alarm"
 	/** Pushes delivered: `sent`, `failed` or `gone`, valued by count. */
