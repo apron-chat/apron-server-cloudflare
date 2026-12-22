@@ -151,8 +151,6 @@ interface Session {
 	server: string;
 	connection?: LinkConnection;
 	connecting?: Promise<LinkConnection>;
-	/** Live records that arrive while a catch-up reads history (§4.3.5). */
-	buffer?: Array<Record<string, unknown>>;
 	/** Work under way that keeps the connection open. */
 	inflight: number;
 	idle?: ReturnType<typeof setTimeout>;
@@ -680,47 +678,36 @@ export class Federation {
 	}
 
 	private async dial(session: Session): Promise<LinkConnection> {
-		const token = this.remote.mirror(this.now()).servers[session.server]?.token;
+		const { server } = session;
+		const token = this.remote.mirror(this.now()).servers[server]?.token;
 		if (!token) throw new Error("this server no longer signs in to that owner");
-		session.buffer = [];
-		// Unset until the sign-in is done: a close during it is the open's failure, which throws.
-		let opened: LinkConnection | undefined;
-		let connection: LinkConnection;
+		const connection = await LinkConnection.open(server, token, {
+			hold: true,
+			onFrame: (frame) => this.onFrame(session, frame),
+			onClose: (closed) => {
+				if (session.connection === closed) session.connection = undefined;
+				console.log(JSON.stringify({ event: "remote_mirror_closed", server }));
+			},
+		});
 		try {
-			connection = opened = await LinkConnection.open(session.server, token, {
-				onFrame: (frame) => this.onFrame(session, frame),
-				onClose: () => {
-					if (opened === undefined) return;
-					if (session.connection === opened) session.connection = undefined;
-					console.log(JSON.stringify({ event: "remote_mirror_closed", server: session.server }));
-				},
+			const bound = remoteOf(connection.you)?.server;
+			if (!sameAddress(bound, this.host.self)) throw new Error(`the link is bound to ${typeof bound === "string" ? bound : "no server"}`);
+			session.connection = connection;
+			console.log(JSON.stringify({ event: "remote_mirror_connected", server }));
+			await connection.holding(async () => {
+				session.stay = !await this.registerWebhook(server, connection);
+				await this.checkJoined(server, connection);
+				await this.catchUp(server, connection);
 			});
 		} catch (error) {
-			session.buffer = undefined;
+			// Not read to its end: a mirror that took live records now would go past what it did not read.
+			connection.close();
 			throw error;
 		}
-		const bound = remoteOf(connection.you)?.server;
-		if (!sameAddress(bound, this.host.self)) {
-			connection.close();
-			session.buffer = undefined;
-			throw new Error(`the link is bound to ${typeof bound === "string" ? bound : "no server"}`);
-		}
-		session.connection = connection;
-		console.log(JSON.stringify({ event: "remote_mirror_connected", server: session.server }));
-		try {
-			session.stay = !await this.registerWebhook(session.server, connection);
-			await this.checkJoined(session.server, connection);
-			await this.catchUp(session, connection);
-		} finally {
-			// The records held while reading history, then live.
-			const held = session.buffer ?? [];
-			session.buffer = undefined;
-			for (const frame of held) await this.apply(session.server, frame);
-		}
-		this.touch(session.server);
+		this.touch(server);
 		// Joins, leaves and names that a close cut off go now.
-		void this.flushMemberships(session.server);
-		void this.flushRenames(session.server);
+		void this.flushMemberships(server);
+		void this.flushRenames(server);
 		return connection;
 	}
 
@@ -794,24 +781,25 @@ export class Federation {
 	}
 
 	/** Pages forward through the owner's log from this mirror's place, writing each record (§4.3.5). */
-	private async catchUp(session: Session, connection: LinkConnection): Promise<void> {
+	private async catchUp(server: string, connection: LinkConnection): Promise<void> {
 		let head: string | undefined;
 		for (;;) {
-			const cursor = this.remote.mirror(this.now()).servers[session.server]?.cursor ?? 0;
+			const cursor = this.remote.mirror(this.now()).servers[server]?.cursor ?? 0;
 			const page = await connection.call("history", { after: String(cursor + 1), ...(head ? { before: head } : {}), limit: HISTORY_PAGE }, await requestId(`mirror-history:${cursor}:${this.now()}`), 30_000);
 			if (page.error || !page.result) throw new Error(`history: ${page.error?.message ?? "no result"}`);
 			head ??= typeof page.result.latest_log_id === "string" ? String(Number(page.result.latest_log_id) + 1) : undefined;
 			// The owner's log no longer reaches back to this mirror's place (§4.3.3): it reads from the bound, and what lay between is lost.
 			const bound = lowerBound(page.result);
 			if (bound !== undefined && bound > cursor + 1) {
-				console.warn(JSON.stringify({ event: "remote_history_lost", server: session.server, from: cursor + 1, to: bound - 1 }));
-				this.advance(session.server, bound - 1);
+				console.warn(JSON.stringify({ event: "remote_history_lost", server, from: cursor + 1, to: bound - 1 }));
+				this.advance(server, bound - 1);
 				continue;
 			}
-			for (const { kind, record } of pageRecords(page.result)) await this.applyRecord(session.server, kind, record);
+			for (const { kind, record } of pageRecords(page.result)) await this.applyRecord(server, kind, record);
 			const last = Number(page.result.last_log_id);
-			if (Number.isFinite(last)) this.advance(session.server, last);
-			if (page.result.more !== true) return;
+			if (Number.isFinite(last)) this.advance(server, last);
+			// One that says there is more, but not past what, is not asked for the same page again.
+			if (page.result.more !== true || !(last > cursor)) return;
 		}
 	}
 
@@ -826,33 +814,24 @@ export class Federation {
 		session.inflight += 1;
 		try {
 			const connection = await this.ensure(server);
-			session.buffer ??= [];
-			try {
+			await connection.holding(async () => {
 				for (let after = start + 1; after <= readTo;) {
-					const page = await connection.call("history", { room_id: ownerRoom, after: String(after), before: String(readTo + 1), limit: HISTORY_PAGE }, await requestId(`mirror-reread:${ownerRoom}:${after}:${this.now()}`), 30_000);
+					const page = await connection.call("history", { room_id: ownerRoom, after: String(after), before: String(readTo), limit: HISTORY_PAGE }, await requestId(`mirror-reread:${ownerRoom}:${after}:${this.now()}`), 30_000);
 					if (page.error || !page.result) throw new Error(`history: ${page.error?.message ?? "no result"}`);
 					for (const { kind, record } of pageRecords(page.result)) await this.applyRecord(server, kind, record);
 					const last = Number(page.result.last_log_id);
 					if (page.result.more !== true || !Number.isFinite(last)) break;
 					after = last + 1;
 				}
-			} finally {
-				const held = session.buffer ?? [];
-				session.buffer = undefined;
-				for (const frame of held) await this.apply(server, frame);
-			}
+			});
 		} finally {
 			session.inflight -= 1;
 			this.touch(server);
 		}
 	}
 
-	/** A frame from the owner that is not a reply: held while catching up, else written now. */
+	/** A frame from the owner that is not a reply, once nothing is being read (LinkConnection.holding). */
 	private async onFrame(session: Session, frame: Record<string, unknown>): Promise<void> {
-		if (session.buffer) {
-			session.buffer.push(frame);
-			return;
-		}
 		await this.apply(session.server, frame);
 		this.touch(session.server);
 	}
@@ -862,10 +841,13 @@ export class Federation {
 		const params = (frame.params ?? {}) as Record<string, unknown>;
 		const cursor = this.remote.mirror(this.now()).servers[server]?.cursor ?? 0;
 		const records: Array<{ kind: string; record: Record<string, unknown> }> = [];
+		let joined: Array<Record<string, unknown>> = [];
 		if (frame.method === "message") records.push({ kind: "messages", record: params });
 		else if (frame.method === "reactions") records.push({ kind: "reactions", record: params });
 		else if (frame.method === "room_update") {
-			for (const key of ["joined", "updated"]) for (const room of (params[key] as Array<Record<string, unknown>> | undefined) ?? []) records.push({ kind: "rooms", record: room });
+			joined = (params.joined as Array<Record<string, unknown>> | undefined) ?? [];
+			// First, and not by the cursor: a room record keeps its own older log ID.
+			for (const room of [...joined, ...(params.updated as Array<Record<string, unknown>> | undefined) ?? []]) await this.applyRecord(server, "rooms", room);
 			for (const record of (params.memberships as Array<Record<string, unknown>> | undefined) ?? []) records.push({ kind: "memberships", record });
 			for (const left of (params.left as Array<Record<string, unknown>> | undefined) ?? []) {
 				if (typeof left.room_id === "string") this.stop(server, left.room_id);
@@ -874,18 +856,22 @@ export class Federation {
 			await this.profileFrom(server, params.new as Record<string, unknown> | undefined);
 			return;
 		}
+		// The link was joined to a thread: its first members come with it (the creator joined before the link).
+		await this.seedThreads(server, joined, params.users);
 		for (const { kind, record } of records) {
 			const logId = Number(record.log_id);
-			// What a catch-up read already; a room record keeps its own older log ID, so it always goes.
-			if (kind !== "rooms" && Number.isFinite(logId) && logId <= cursor) continue;
+			// What a catch-up read already.
+			if (Number.isFinite(logId) && logId <= cursor) continue;
 			await this.applyRecord(server, kind, record);
-			if (kind !== "rooms" && Number.isFinite(logId)) this.advance(server, logId);
+			if (Number.isFinite(logId)) this.advance(server, logId);
 		}
-		// The link was joined to a thread: its first members come with it (the creator joined before the link).
-		if (frame.method === "room_update") await this.seedThreads(server, (params.joined as Array<Record<string, unknown>> | undefined) ?? [], params.users);
 	}
 
-	/** One record of the owner's log, written into the mirror (a failure is logged and skipped). */
+	/**
+	 * One record of the owner's log, written into the mirror. One that this server refuses is
+	 * logged and skipped; one that it cannot write for now (unavailable) throws, which closes the connection
+	 * with the record unread, so the next one reads it again.
+	 */
 	private async applyRecord(server: string, kind: string, record: Record<string, unknown>): Promise<void> {
 		try {
 			if (kind === "messages") await this.copyMessage(server, record as unknown as MessageSnapshot);
@@ -893,6 +879,7 @@ export class Federation {
 			else if (kind === "rooms") await this.copyRoom(server, record);
 			else if (kind === "memberships") await this.copyMembership(server, record);
 		} catch (error) {
+			if (unavailable(error)) throw error;
 			console.warn(JSON.stringify({ event: "remote_copy_failed", server, kind, log_id: record.log_id, error: message(error) }));
 		}
 	}
@@ -956,7 +943,7 @@ export class Federation {
 				candidate: (n) => remoteUserIdCandidate(place.remoteId, place.server, n),
 			});
 		} catch (error) {
-			if (!(error instanceof StoreError)) throw error;
+			if (!(error instanceof StoreError) || unavailable(error)) throw error;
 			console.warn(JSON.stringify({ event: "remote_user_skipped", server, user_id: place.peerId, error: error.message }));
 			return undefined;
 		}
@@ -1106,7 +1093,7 @@ export class Federation {
 				this.host.changeMemberNow({ userId: local.userId, roomId, join: joined, ipKey: FEDERATION_IP_KEY, system: true });
 			} catch (error) {
 				// Past a limit (such as the private rooms one user may be in): left out.
-				if (!(error instanceof StoreError) && !isProtocolError(error)) throw error;
+				if ((!(error instanceof StoreError) && !isProtocolError(error)) || unavailable(error)) throw error;
 				console.warn(JSON.stringify({ event: "remote_member_skipped", server, room_id: roomId, user_id: local.userId, error: message(error) }));
 			}
 		});
@@ -1152,6 +1139,7 @@ export class Federation {
 						await this.host.runMutation(async () => { this.host.changeMemberNow({ userId: place.own, roomId: target.roomId, join: true, ipKey: FEDERATION_IP_KEY, system: true }); });
 					} else await this.copyMember(server, target.roomId, user, true);
 				} catch (error) {
+					if (unavailable(error)) throw error;
 					console.warn(JSON.stringify({ event: "remote_member_skipped", server, room_id: target.roomId, user_id: String(member.user_id), error: message(error) }));
 				}
 			}
@@ -1407,7 +1395,7 @@ export class Federation {
 					if (result.reactions) this.host.reactionsFor(result.reactions);
 				} catch (error) {
 					// A set this server refuses all the same: it stays as it was.
-					if (!(error instanceof StoreError)) throw error;
+					if (!(error instanceof StoreError) || unavailable(error)) throw error;
 				}
 			});
 			if (sent) this.dropSent(server, sent.id);
@@ -1648,7 +1636,7 @@ export class Federation {
 		if (session.stay || this.host.lingerMs <= 0) return;
 		session.idle = setTimeout(() => {
 			session.idle = undefined;
-			if (session.inflight > 0 || session.buffer || session.connecting) return this.touch(server);
+			if (session.inflight > 0 || session.connection?.busy || session.connecting) return this.touch(server);
 			session.connection?.close();
 		}, this.host.lingerMs);
 	}
@@ -1767,6 +1755,11 @@ function unreachable(server: string): ProtocolError {
 
 function isProtocolError(error: unknown): boolean {
 	return !!error && typeof error === "object" && typeof (error as Record<string, unknown>).name === "string" && typeof (error as Record<string, unknown>).message === "string";
+}
+
+/** Whether the store could not write now (out of its budget or capacity, or unavailable), where any other StoreError refuses what it was given. */
+function unavailable(error: unknown): boolean {
+	return error instanceof StoreError && (error.code === "retry_after" || error.code === "internal_error");
 }
 
 function message(error: unknown): string {
