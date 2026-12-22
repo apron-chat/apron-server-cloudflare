@@ -580,6 +580,8 @@ export interface EmailPolicy {
 	sendsPerDay: number;
 	/** Emails one IP's proposals may send a UTC day. */
 	sendsPerIpDay: number;
+	/** Emails one native IPv6 /48 may send a UTC day, across its /56s, each an IP to `sendsPerIpDay`: one host can hold a whole /48. */
+	sendsPerPrefixDay: number;
 	/** Emails one address may be sent a UTC day, whoever asks. */
 	sendsPerAddressDay: number;
 	/** How long a proposal, and the code and link it sends, lasts. */

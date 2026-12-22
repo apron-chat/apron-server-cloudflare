@@ -650,7 +650,7 @@ export interface Admission {
    * the day ends. An IP also sends only one a minute after a burst of
    * three, so one network cannot spend the server's day at once.
    */
-  chargeEmailSend(input: { ipKey: string; addressKey: string; now: number; policy: EmailPolicy }): void;
+  chargeEmailSend(input: { ipKey: string; prefixKey?: string; addressKey: string; now: number; policy: EmailPolicy }): void;
   /**
    * Durably reserve the next `count` guest numbers and return them as the
    * half-open range [first, limit). The stored high-water mark advances by

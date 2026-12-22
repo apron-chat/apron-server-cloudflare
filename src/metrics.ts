@@ -49,6 +49,8 @@ export type MetricEvent =
 	| "db_bytes"
 	/** A sign-in email sent (ApronDemoServer.handleEmailProposal): `sign-in`, `sign-up` or `add`. */
 	| "email"
+	/** One the mail service refused: its error code (`E_ACCOUNT_SUSPENDED`, `E_RECIPIENT_SUPPRESSED`, …), or `unknown`. */
+	| "email_failed"
 	/**
 	 * Something took 5 seconds or more (src/stalls.ts): its kind (`handler`,
 	 * `queue`, `mutation`, `r2`, `push`, `analytics` or `storage`) and detail

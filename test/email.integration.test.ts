@@ -8,7 +8,7 @@ import { connect as open, exchange, greeting, request, until, type Frame, type P
 // each test turns email on in the object.
 const ADMIN_TOKEN = 'admin-token-0123456789abcdef';
 const SERVER = 'wss://demo.test/ws';
-const EMAIL = { send: async (mail: Mail) => { if (sendFails) throw new Error(`no route to ${mail.to}`); outbox.push(mail); } };
+const EMAIL = { send: async (mail: Mail) => { if (sendFails) throw Object.assign(new Error(`no route to ${mail.to}`), { code: sendFails }); outbox.push(mail); } };
 const CONFIG = loadConfig({ ...env, EMAIL, AUTH_EMAIL_FROM: 'login@demo.test', AUTH_EMAIL_SERVER: SERVER } as unknown as Parameters<typeof loadConfig>[0]).email!;
 const POLICY = CONFIG.policy;
 
@@ -22,7 +22,7 @@ type Runtime = {
 };
 
 let outbox: Mail[] = [];
-let sendFails = false;
+let sendFails = '';
 let peers: Peer[] = [];
 let nextIp = 1;
 const stub = () => env.DEMO.getByName('public-demo-v1');
@@ -45,7 +45,7 @@ beforeEach(async () => {
 	await configure({ sendsPerAddressDay: 20 });
 });
 afterEach(async () => {
-	sendFails = false;
+	sendFails = '';
 	for (const peer of peers) peer.close();
 	peers = [];
 	await configure(null);
@@ -183,11 +183,13 @@ it('cancels a proposal after a few failures from any connections, at once or in 
 	expect((await approve(await connect(), again.token)).error.code).toBe(DENIED);
 	expect((await approve(first, other.code)).result.you.user_id).toBeTruthy();
 	await settled();
-	// A failed send says so, and the next proposal works.
+	// A failed send says so, a recipient the mail service blocks apart, and the next proposal works.
 	const unlucky = await connect();
-	sendFails = true;
+	sendFails = 'E_INTERNAL_SERVER_ERROR';
 	expect((await auth(unlucky, { scheme: 'email', email })).error).toMatchObject({ code: -32603, message: 'Email could not be sent, try again later' });
-	sendFails = false;
+	sendFails = 'E_RECIPIENT_SUPPRESSED';
+	expect((await auth(unlucky, { scheme: 'email', email })).error).toMatchObject({ code: DENIED, message: expect.stringMatching(/^Email to this address bounced or was reported as spam/) });
+	sendFails = '';
 	expect((await approve(unlucky, (await propose(unlucky, email)).code)).result.you.user_id).toBeTruthy();
 });
 
@@ -273,12 +275,18 @@ it('adds an address to an account, replaces it, and follows the account through 
 it('limits emails by address and network, refuses malformed proposals before sending, and is unsupported without a sender', async () => {
 	await configure({});
 	const email = address();
-	for (let count = 0; count < POLICY.sendsPerAddressDay; count++) await propose(await connect(), email);
-	expect((await auth(await connect(), { scheme: 'email', email })).error).toMatchObject({ code: -32002, message: 'Sign-in emails to this address are used up for today' });
+	const tagged = (tag: string) => email.replace('@', `+${tag}@`);
+	for (let count = 0; count < POLICY.sendsPerAddressDay; count++) await propose(await connect(), count ? tagged(`t${count}`) : email);
+	expect((await auth(await connect(), { scheme: 'email', email: tagged('more') })).error).toMatchObject({ code: -32002, message: 'Sign-in emails to this address are used up for today' });
 	// A network's burst of three, then one a minute.
 	const at = ip();
 	for (let count = 0; count < 3; count++) await propose(await connect({ at }), address());
 	expect((await auth(await connect({ at }), { scheme: 'email', email: address() })).error).toMatchObject({ code: -32002, message: 'Sign-in emails are limited for this network' });
+	// An IPv6 /48 shares one count across its /56s; another /48 has its own.
+	await configure({ sendsPerPrefixDay: 2 });
+	for (const subnet of ['100', '200']) await propose(await connect({ at: `2001:db8:1:${subnet}::1` }), address());
+	expect((await auth(await connect({ at: '2001:db8:1:300::1' }), { scheme: 'email', email: address() })).error).toMatchObject({ code: -32002, message: 'Sign-in emails are used up for this network today' });
+	await propose(await connect({ at: '2001:db8:2:100::1' }), address());
 
 	const sent = outbox.length;
 	for (const params of [{}, { email: 7 }, { email: 'Ada <ada@example.com>' }, { email, state: 'too-short' }]) {

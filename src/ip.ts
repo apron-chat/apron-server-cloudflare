@@ -216,6 +216,7 @@ export function stripForwardingHeaders(headers: Headers): Headers {
 		"cf-connecting-ipv6",
 		"cf-worker",
 		"x-apron-trusted-ip-key",
+		"x-apron-trusted-prefix-key",
 		"x-apron-client-ip-key",
 		"x-forwarded-for",
 		"x-forwarded-host",

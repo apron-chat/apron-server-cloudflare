@@ -571,7 +571,8 @@ replaced by its variable:
 | --- | ---: | ---: |
 | `AUTH_EMAIL_SENDS_PER_DAY` (the server's) | 190 | |
 | `AUTH_EMAIL_SENDS_PER_IP_DAY` (after a burst of 3, one a minute) | 10 | the server's |
-| `AUTH_EMAIL_SENDS_PER_ADDRESS_DAY` (to one address, whoever asks) | 5 | the server's |
+| `AUTH_EMAIL_SENDS_PER_PREFIX_DAY` (an IPv6 /48's, across its /56s) | 30 | |
+| `AUTH_EMAIL_SENDS_PER_ADDRESS_DAY` (to one address, whoever asks, `+tags` ignored) | 5 | the server's |
 | `AUTH_EMAIL_PROPOSAL_SECONDS` (how long a code and link last) | 600 | 1,800 |
 | `AUTH_EMAIL_MAX_FAILURES` (which cancel a request) | 5 | 10 |
 | `AUTH_EMAIL_ADDRESSES_PER_USER` | 1 | 5 |
@@ -580,6 +581,13 @@ Workers Paid includes 3,000 emails a month, then $0.35 per 1,000
 ([pricing](https://developers.cloudflare.com/email-service/platform/pricing/)).
 190 a day is at most 5,890 in a 31-day month, about $1.05 more; 96 a day
 adds nothing. The bill cap's estimate does not count emails.
+
+A send that fails is logged as `email_send_failed` and counted in the
+`email_failed` metric (`npm run usage:report`), each with Cloudflare's error
+code, such as `E_DAILY_LIMIT_EXCEEDED` or `E_ACCOUNT_SUSPENDED`. After a spam
+report, or a bounce from a mailbox that doesn't exist, Cloudflare stops
+mailing that address until you lift it
+([suppressions](https://developers.cloudflare.com/email-service/concepts/suppressions/)).
 
 `wrangler dev` with the binding writes each message to a local file instead
 of sending it. The tests stand in for the binding.

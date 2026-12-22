@@ -4,6 +4,8 @@
 // external one is (domain.ts, StoredCredential.external); this module holds
 // what needs no storage, so config.ts and the tests can use it too.
 
+import { escapeHtml } from "./html.ts";
+
 /** The longest address taken, in characters (RFC 5321's path limit, less its angle brackets). */
 export const MAX_EMAIL_CHARS = 254;
 /** The longest `state` a proposal may carry, in UTF-8 bytes (§4.11.1). */
@@ -46,6 +48,15 @@ export function normalizeEmail(value: unknown): string | null {
 	if (labels.length < 2 || labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
 	if (/^[0-9]+$/.test(labels[labels.length - 1])) return null;
 	return address;
+}
+
+/**
+ * The inbox a normalized address most likely reaches, for the limit on
+ * emails to it: without a `+tag`, which would otherwise give one inbox any
+ * number of limits. Accounts keep the address as given.
+ */
+export function emailInbox(address: string): string {
+	return address.replace(/^([^+@]+)\+[^@]*/, "$1");
 }
 
 /**
@@ -95,14 +106,13 @@ export function parseEmailLinkToken(token: string): { proposal: string; secret: 
  * the server's address, the link token, and the proposal's `state` in its
  * fragment, which replaces any fragment `page` has. Written only for a
  * proposal that carried `state`, so the client that proposed can tell its
- * own link from one someone else sent it.
+ * own link from one someone else sent it. `state` is the client's text, so
+ * its `:` and `/` are encoded, and it can't read as another address.
  */
 export function emailLink(page: string, keys: { server: string; token: string; state: string }): string {
-	const encode = (value: string) => encodeURIComponent(value)
-		.replace(/%3A/g, ":").replace(/%2F/g, "/")
-		.replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
-	const base = page.split("#")[0];
-	return `${base}#${(["server", "token", "state"] as const).map((key) => `${key}=${encode(keys[key])}`).join("&")}`;
+	const encode = (value: string) => encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+	const server = encode(keys.server).replace(/%3A/g, ":").replace(/%2F/g, "/");
+	return `${page.split("#")[0]}#server=${server}&token=${encode(keys.token)}&state=${encode(keys.state)}`;
 }
 
 /**
@@ -116,13 +126,14 @@ export type EmailPurpose =
 	| { kind: "add"; userId: string };
 
 /**
- * The email a proposal sends: a subject, and a plain-text body with the
- * code and the server's `address` (§4.11.2), the link (when the proposal
- * carried `state`), what approving it does, and when it expires. Plain text
- * only, so nothing in it is markup a mail client renders, and the server
- * title, which an admin sets, cannot add any.
+ * The email a proposal sends: a subject, and a body with the code and the
+ * server's `address` (§4.11.2), the link (when the proposal carried
+ * `state`), what approving it does, and when it expires. The body is plain
+ * text and the same lines as HTML, since mail filters distrust a short
+ * text with a bare link; everything in the HTML is escaped, so the server
+ * title, which an admin sets, cannot add markup.
  */
-export function emailMessage(input: { server: string; address: string; code: string; link?: string; purpose: EmailPurpose; minutes: number }): { subject: string; text: string } {
+export function emailMessage(input: { server: string; address: string; code: string; link?: string; purpose: EmailPurpose; minutes: number }): { subject: string; text: string; html: string } {
 	const server = input.server.replace(/[\r\n]+/g, " ").trim() || "Apron";
 	const address = input.address.replace(/[\r\n]+/g, "").trim();
 	const action = input.purpose.kind === "sign-in"
@@ -142,5 +153,6 @@ export function emailMessage(input: { server: string; address: string; code: str
 		"",
 		`If you didn't ask for this, ignore this email: nothing changes without the code${input.link ? " or the link" : ""}. Never share ${input.link ? "them" : "it"}.`,
 	];
-	return { subject: `${input.code} is your ${server} code`, text: lines.join("\n") };
+	const html = lines.filter(Boolean).map((line) => `<p>${line === input.link ? `<a href="${escapeHtml(line)}">${escapeHtml(line)}</a>` : escapeHtml(line).replace(` is ${input.code},`, ` is <strong>${input.code}</strong>,`)}</p>`);
+	return { subject: `${input.code} is your ${server} code`, text: lines.join("\n"), html: `<!doctype html><html lang="en"><body>${html.join("")}</body></html>` };
 }

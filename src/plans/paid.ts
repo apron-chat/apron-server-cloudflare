@@ -377,6 +377,8 @@ export const PAID_PLAN: Plan = Object.freeze({
 		// A household or office behind one address signs a few people up; a
 		// script that mails strangers from it stops at ten.
 		sendsPerIpDay: 10,
+		// Three times that, as connection attempts are.
+		sendsPerPrefixDay: 30,
 		// Retries for a lost or slow email, but not a flood of one inbox.
 		sendsPerAddressDay: 5,
 		proposalSeconds: 10 * 60,

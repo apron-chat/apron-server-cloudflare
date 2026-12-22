@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { beginUpgrade, finishUpgrade, firstKind, legacyBegin, offerUpgrade, passkeysForRpId, SINCE_KEY, skipUpgrade, type LegacyPort, type StoredUpgrade } from "./legacy-passkeys";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { emailCode, emailLink, emailLinkToken, emailMessage, isEmailCode, normalizeEmail, parseEmailLinkToken, validEmailState, type EmailPurpose } from "./email";
+import { emailCode, emailInbox, emailLink, emailLinkToken, emailMessage, isEmailCode, normalizeEmail, parseEmailLinkToken, validEmailState, type EmailPurpose } from "./email";
 import { AuthError, AuthTooLargeError, candidateUserIdFor, MEMBER_NAME, UnknownCredentialError, WebAuthnService, type ChallengeRecord, type CredentialRepository } from "./auth";
 import { isAllowedOrigin, loadConfig, MAX_SERVER_DESCRIPTION_BYTES, pushExpiryDays, pushHostAllowed, validServerDescription, validServerTitle, type RuntimeConfig, type ServerMetadata } from "./config";
 import { ACCOUNT_USAGE_POLICY, ADMISSION_BUDGET, PLAN, MAX_REACTION_EMOJIS_PER_USER, IDLE_CHANGES_PER_CONNECTION_MINUTE, MAX_FRAME_LEASE, MAX_PENDING_WAKES, MAX_PUSH_CANDIDATES, MAX_ROOM_METADATA_TOTAL_LIMIT, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, thresholdRecords, DEGRADE_SHARE, EXHAUSTED_SHARE } from "./budget";
@@ -210,6 +210,8 @@ const META_SCHEDULED_BACKUP = "history:export:scheduled";
  */
 const AVATAR_CACHE_CONTROL = "public, max-age=604800, s-maxage=86400, immutable";
 const INTERNAL_IP_HEADER = "X-Apron-Trusted-IP-Key";
+/** A connection's IPv6 /48 (hashIpv6PrefixKey), for the email limit it shares; absent for IPv4. */
+const INTERNAL_PREFIX_HEADER = "X-Apron-Trusted-Prefix-Key";
 /**
  * The paths the entry Worker forwards live text to the object on (§4.8.3):
  * a write's `PUT` and a reader's `GET`. The Worker builds these requests
@@ -318,6 +320,8 @@ interface ConnectionAttachment {
 	v: 1;
 	connId: string;
 	ipKey: string;
+	/** The address's IPv6 /48, for the sign-in emails it shares (chargeEmailSend); none for IPv4. */
+	prefixKey?: string;
 	tier: "pending" | "anonymous" | "registered";
 	userId?: string;
 	name?: string;
@@ -1613,8 +1617,8 @@ export function asStoreConfig(config: RuntimeConfig): Partial<StoreConfig> {
 	};
 }
 
-function trustedIpKey(request: Request): string | null {
-	const value = request.headers.get(INTERNAL_IP_HEADER);
+function trustedIpKey(request: Request, header = INTERNAL_IP_HEADER): string | null {
+	const value = request.headers.get(header);
 	return value && /^[A-Za-z0-9_-]{22}$/.test(value) ? value : null;
 }
 
@@ -1647,6 +1651,7 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 			v: 1,
 			connId: attachment.connId,
 			ipKey: attachment.ipKey,
+			...(typeof attachment.prefixKey === "string" ? { prefixKey: attachment.prefixKey } : {}),
 			tier: attachment.tier === "anonymous" || attachment.tier === "registered" ? attachment.tier : "pending",
 			...(typeof attachment.userId === "string" ? { userId: attachment.userId } : {}),
 			...(typeof attachment.name === "string" ? { name: attachment.name } : {}),
@@ -3397,6 +3402,7 @@ async function fetchConnection(request: Request, env: Env): Promise<Response> {
 	if (!env.DEMO) return responseError(503, "Server capacity unavailable");
 	const headers = stripForwardingHeaders(request.headers);
 	headers.set(INTERNAL_IP_HEADER, key);
+	if (prefixKey) headers.set(INTERNAL_PREFIX_HEADER, prefixKey);
 	headers.delete("content-length");
 	const forwarded = new Request(request, { headers });
 	const stub = env.DEMO.getByName(OBJECT_NAME);
@@ -3808,10 +3814,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const pair = new WebSocketPair();
 		const server = pair[1] as WebSocketConnection;
 		const endpoint = endpointOf(request);
+		const prefixKey = this.config.email && trustedIpKey(request, INTERNAL_PREFIX_HEADER);
 		const attachment: ConnectionAttachment = {
 			v: 1,
 			connId: randomId("c"),
 			ipKey,
+			...(prefixKey ? { prefixKey } : {}),
 			tier: "pending",
 			...(origin ? { origin } : {}),
 			...(endpoint ? { endpoint } : {}),
@@ -5428,8 +5436,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Sends one email through the `EMAIL` binding (Cloudflare Email Service).
 	 * A method of its own so the tests can stand in for the mail service.
 	 */
-	private async deliverEmail(to: string, message: { subject: string; text: string }): Promise<void> {
-		await this.runtimeEnv.EMAIL!.send({ to, from: { email: this.config.email!.from, name: this.serverTitle() }, subject: message.subject, text: message.text });
+	private async deliverEmail(to: string, message: { subject: string; text: string; html: string }): Promise<void> {
+		await this.runtimeEnv.EMAIL!.send({ to, from: { email: this.config.email!.from, name: this.serverTitle() }, ...message });
 	}
 
 	/**
@@ -5462,7 +5470,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const id = await sha256Hex(state ?? bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))));
 		const key = EMAIL_PROPOSAL_KEY_PREFIX + id;
 		const digests = { code: await sha256Hex(code), ...(secret !== undefined ? { link: await sha256Hex(secret) } : {}) };
-		const addressKey = await sha256Hex(address);
+		const addressKey = await sha256Hex(emailInbox(address));
 		const now = nowMs();
 		const expiresMs = now + email.policy.proposalSeconds * 1_000;
 		const owner = this.store.credentials.externalOwner(externalCredentialId("email", address));
@@ -5474,7 +5482,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// An account without a handle yet (an invited user) gets one now, as a passkey ceremony's begin does.
 		const userHandle = adds && !held ? this.store.accounts.get(adds)?.userHandle || this.store.credentials.ensureHandle(adds, bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16))), now) : undefined;
 		if (userHandle === null) throw { name: "denied", message: "Your account changed; reconnect and try again" } satisfies ProtocolError;
-		if (!held) this.store.admission.chargeEmailSend({ ipKey: attachment.ipKey, addressKey, now, policy: email.policy });
+		if (!held) this.store.admission.chargeEmailSend({ ipKey: attachment.ipKey, ...(attachment.prefixKey ? { prefixKey: attachment.prefixKey } : {}), addressKey, now, policy: email.policy });
 		await this.withSessionLock(async () => {
 			// A new proposal replaces the connection's last (§4.11.1), and any under the same `state`.
 			const previous = connectionAttachment(socket)?.emailProposal;
@@ -5499,8 +5507,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 			try {
 				await this.deliverEmail(address, message);
 			} catch (error) {
-				// The mail service's reason, without the address it may quote.
-				console.warn(JSON.stringify({ event: "email_send_failed", error: String((error as Error)?.message ?? error).replaceAll(address, "[address]").slice(0, 200) }));
+				// The mail service's reason: its code (`E_…`), and its words without the address they may quote.
+				const reason = String((error as { code?: unknown } | null)?.code ?? "unknown").slice(0, 64);
+				recordMetric(this.runtimeEnv.METRICS, "email_failed", [reason]);
+				console.warn(JSON.stringify({ event: "email_send_failed", code: reason, error: String((error as Error)?.message ?? error).replaceAll(address, "[address]").slice(0, 200) }));
+				// Cloudflare won't mail it again, for a day after a full mailbox and otherwise until someone lifts it.
+				if (reason === "E_RECIPIENT_SUPPRESSED") throw { name: "denied", message: "Email to this address bounced or was reported as spam, so none can be sent; use another address or way to sign in" } satisfies ProtocolError;
 				throw { name: "internal_error", message: "Email could not be sent, try again later" } satisfies ProtocolError;
 			}
 			recordMetric(this.runtimeEnv.METRICS, "email", [purpose.kind]);
