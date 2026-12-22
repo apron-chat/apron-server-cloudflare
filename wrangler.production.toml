@@ -73,9 +73,9 @@ AUTH_SIWE = "true"
 AUTH_BLUESKY = "true"
 # Email sign-in (docs/configuration.md, Email sign-in), through the EMAIL
 # binding (below). The sender's domain must be onboarded to Cloudflare Email
-# Sending: a deploy doesn't check, and until it is every send fails. To turn
-# email off, remove AUTH_EMAIL_FROM.
-AUTH_EMAIL_FROM = "login@apron.chat"
+# Sending, as server.apron.chat is: a deploy doesn't check, and without it
+# every send fails. To turn email off, remove AUTH_EMAIL_FROM.
+AUTH_EMAIL_FROM = "login@server.apron.chat"
 AUTH_EMAIL_SERVER = "wss://server.apron.chat/"
 # For Ethereum sign-in: ENS names and smart accounts, through a public
 # mainnet JSON-RPC endpoint without a key.

@@ -452,7 +452,7 @@ test("production's email settings load with its EMAIL binding, and fail the depl
 	const source = readFileSync(new URL('../wrangler.production.toml', import.meta.url), 'utf8');
 	const { production, previews } = splitPreviews(source);
 	const { from, server } = loadConfig(workerEnv(production)).email;
-	assert.deepEqual({ from, server }, { from: 'login@apron.chat', server: 'wss://server.apron.chat/' });
+	assert.deepEqual({ from, server }, { from: 'login@server.apron.chat', server: 'wss://server.apron.chat/' });
 	const unbound = splitPreviews(source.replace('[[send_email]]\nname = "EMAIL"\n', '')).production;
 	assert.throws(() => loadConfig(workerEnv(unbound)), /EMAIL send_email binding/);
 	assert.equal(loadConfig(workerEnv(previews)).email, undefined);
