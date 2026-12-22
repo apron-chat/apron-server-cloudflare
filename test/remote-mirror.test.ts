@@ -21,7 +21,7 @@ type Internals = {
 	copyReactions(server: string, record: Record<string, unknown>): Promise<void>;
 	flushRenames(server: string): Promise<void>;
 	mapOut(server: string, request: Record<string, unknown>, ownerRoom: string, client: { userId: string; tier: string; ipKey: string }): Promise<Record<string, any>>;
-	catchUp(session: unknown, connection: LinkConnection): Promise<void>;
+	catchUp(server: string, connection: LinkConnection): Promise<void>;
 	reread(server: string, ownerRoom: string, start: number, readTo: number): Promise<void>;
 	noteSent(server: string, sent: { id: string; user_id: string; method: 'message' | 'reactions'; owner_room?: string; message_id?: string; at: number }): void;
 	sessions: Map<string, unknown>;
@@ -311,7 +311,7 @@ it('a mirror reads from the owner\'s history bound once it has passed its place'
 		});
 		try {
 			const connection = await LinkConnection.open(OWNER, 't');
-			await mirror.catchUp({ server: OWNER, inflight: 0 }, connection);
+			await mirror.catchUp(OWNER, connection);
 			expect(afters).toEqual(['11', '500']);
 			expect(store.remote!.mirror().servers[OWNER].cursor).toBe(600);
 			connection.close();
@@ -329,7 +329,7 @@ it('a mirror reads again the records of a new mirror room that it read before th
 			const connection = await LinkConnection.open(OWNER, 't');
 			mirror.sessions.set(OWNER, { server: OWNER, connection, inflight: 0 });
 			await mirror.reread(OWNER, 'ops', 10, 50);
-			expect(owner.requests.filter((frame) => frame.method === 'history').map((frame) => frame.params)).toEqual([{ room_id: 'ops', after: '11', before: '51', limit: 100 }]);
+			expect(owner.requests.filter((frame) => frame.method === 'history').map((frame) => frame.params)).toEqual([{ room_id: 'ops', after: '11', before: '50', limit: 100 }]);
 			expect(snapshotOf(state, store.remote!.copyOf(OWNER, '20')!.messageId)?.body?.text).toBe('missed');
 			connection.close();
 		} finally { vi.restoreAllMocks(); }
