@@ -492,6 +492,15 @@ stores no identity row.
   afterwards, one uncharged control row like the carried budget row, so
   guest IDs are never reissued.
 
+## Email sign-in
+
+A proposal and an approval are `auth` frames on an open socket. A proposal is
+an auth attempt, one credential lookup, three limiter rows in one transaction,
+and at most two key-value reads and six writes. An approval is one read and
+two writes, then what an external sign-in's code costs. Each email counts
+toward Workers Paid's 3,000 a month, then $0.35 per 1,000: at 190 a day, at
+most about $1.05 a month, which the bill cap's estimate does not count.
+
 ## Frames, activity, and pings
 
 Connections reserve frames in blocks of 10 (`frameLease`) for 64 reads and

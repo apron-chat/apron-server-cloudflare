@@ -7,6 +7,7 @@
  * charges through chargePosting, chargeEvent and chargeRegistration.
  */
 
+import type { EmailPolicy } from "../budget";
 import { type Bucket, type Rate, chargeBucket } from "../limiter";
 import { type LimitCategory, StoreError, limitData } from "../store-error";
 import { TRIP_WINDOW_MS } from "./accounting";
@@ -196,6 +197,29 @@ export class AdmissionModule {
       const effective = this.core.effectiveNow(input.now);
       sql.transaction(() => {
         this.chargeEvent(sql, "auth", `ip:${input.ipKey}`, effective, { perMinute: this.core.config.authAttemptsPerIpMinute }, "Authentication attempts limited");
+      });
+    });
+  }
+
+  /**
+   * Charges one sign-in email (protocol §4.11.1) to the server, the
+   * proposing IP, its IPv6 /48 (`prefixKey`), and the inbox (by
+   * `addressKey`, the digest of `emailInbox`), each a count for the UTC day, or to none when any is full: `retry_after` until
+   * the day ends. An IP also sends only one a minute after a burst of
+   * three, so one network cannot spend the server's day at once.
+   */
+  chargeEmailSend(input: { ipKey: string; prefixKey?: string; addressKey: string; now: number; policy: EmailPolicy }): void {
+    this.core.ensureReady();
+    const { policy } = input;
+    this.core.reserved("chargeEmailSend", { reads: 32, writes: 16 }, false, input.now, (sql) => {
+      const effective = this.core.effectiveNow(input.now);
+      const charge = (key: string, rate: Rate, limit: number, message: string, often = message) =>
+        this.chargeEvent(sql, "email", key, effective, rate, often, { limit, message });
+      sql.transaction(() => {
+        charge("global", { perMinute: policy.sendsPerDay }, policy.sendsPerDay, "Sign-in emails are used up for today");
+        charge(`ip:${input.ipKey}`, { perMinute: 1, burst: 3 }, policy.sendsPerIpDay, "Sign-in emails are used up for this network today", "Sign-in emails are limited for this network");
+        if (input.prefixKey) charge(`prefix:${input.prefixKey}`, { perMinute: policy.sendsPerPrefixDay }, policy.sendsPerPrefixDay, "Sign-in emails are used up for this network today");
+        charge(`address:${input.addressKey}`, { perMinute: policy.sendsPerAddressDay }, policy.sendsPerAddressDay, "Sign-in emails to this address are used up for today");
       });
     });
   }

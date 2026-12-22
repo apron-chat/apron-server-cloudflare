@@ -206,9 +206,10 @@ room caps, and ends with a checklist for a well-behaved client.
 
 The `server` frame's `welcome` is CommonMark for your sign-in screen. The server
 advertises `webauthn`, `token` (for bot tokens and passkey-page sessions) and
-`guest` to custom frontends, and never `email` (nor `external`, unless the
-deployment sets `AUTH_EXTERNAL`); `signup` names the schemes that create an account
-(`webauthn`, and `token` for an admin's `/invite-code`
+`guest` to custom frontends, `email` where the deployment sets
+`AUTH_EMAIL_FROM`, and `external` where it sets `AUTH_EXTERNAL`; `signup`
+names the schemes that create an account
+(`webauthn`, `email` for an address no account holds, and `token` for an admin's `/invite-code`
 sign-up token, whose `auth` result carries the new user's own token to save).
 A user who signed up with a token can add a passkey by registering one while
 signed in, or an Ethereum or Bluesky sign-in where `AUTH_EXTERNAL` and
@@ -220,6 +221,17 @@ authorization request (PKCE, `state`, `resource=https://server.apron.chat`)
 and whose code it sends back in the `webauthn` finish
 ([policy](policy.md#passkey-page)). The `token` from that finish resumes
 from any origin; `web.apron.chat`'s own passkey sessions resume only there.
+Email sign-in works in any client, on a connection that has not signed in,
+not even as a guest (a guest may ask, with `state`, and use the code on a new
+connection). Send `{"scheme": "email", "email": "ada@example.com",
+"name": "Ada", "state": "<random>"}`, with 32 random bytes in base64url as the
+`state`, and then the code the user types, `{"scheme": "email", "token":
+"418092", "state": "<the same>"}`; with the `state`, any such connection will
+do. The result carries `you` and a session `token` to resume with. The email
+also has a link: use its token at once only when its `state` is yours and its
+`server` is the one you asked, and ask the user before using any other
+(§4.11.2). On a connection signed in to an account, the same two requests add
+the address to it.
 Inspect each connection's `server.params.auth` rather than assuming passkeys
 are available everywhere.
 A frontend with a Content Security Policy must permit the endpoint in

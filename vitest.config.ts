@@ -56,6 +56,7 @@ const SHARED_RUNTIME = [
 	"test/content/snapshot.test.ts",
 	"test/content/user.test.ts",
 	"test/deadline.test.ts",
+	"test/email.test.ts",
 	"test/external-helpers.test.ts",
 	"test/history.integration.test.ts",
 	"test/history/backup-size.test.ts",

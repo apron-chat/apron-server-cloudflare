@@ -3669,7 +3669,7 @@ export class SqliteStore {
       ...(Array.isArray(metadata.transports) ? { transports: metadata.transports.filter((item): item is string => typeof item === "string") } : {}),
       ...(typeof metadata.deviceType === "string" ? { deviceType: metadata.deviceType } : {}),
       ...(typeof metadata.backedUp === "boolean" ? { backedUp: metadata.backedUp } : {}),
-      ...(metadata.external === "ethereum" || metadata.external === "bluesky" ? { external: metadata.external } : {}),
+      ...(metadata.external === "ethereum" || metadata.external === "bluesky" || metadata.external === "email" ? { external: metadata.external } : {}),
       ...(metadata.signer === "key" || metadata.signer === "contract" ? { signer: metadata.signer } : {}),
     };
   }
@@ -3936,8 +3936,10 @@ export class SqliteStore {
    * per-IP and daily caps, which bound the rows this can write, but not
    * against the identity count. An identity without a passkey yet (an
    * invited user, or `admin`) takes `userHandle` as its WebAuthn user handle.
+   * The identity's sign-ins in `replaces` go in the same transaction, before
+   * the cap is counted.
    */
-  addCredential(input: { userId: string; userHandle: string; credential: StoredCredential; now: number; ipKey: string }): { userId: string; name: string } {
+  addCredential(input: { userId: string; userHandle: string; credential: StoredCredential; now: number; ipKey: string; replaces?: readonly string[] }): { userId: string; name: string } {
     this.ensureReady();
     const { credential } = input;
     this.assertAccounting();
@@ -3954,6 +3956,7 @@ export class SqliteStore {
         if (!identity || identity.tier !== "registered" || parseRoles(identity.roles_json).includes("bot")) throw new StoreError("denied", credential.external ? "Only a registered user can add a sign-in" : "Only a registered user can add a passkey");
         if (identity.user_id === ADMIN_USER_ID) throw new StoreError("denied", "Admin user signs in with APRON_ADMIN_TOKEN only");
         if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", alreadyRegistered(credential));
+        for (const id of input.replaces ?? []) this.rawExec("DELETE FROM credentials WHERE credential_id = ? AND user_id = ?", id, input.userId);
         const count = integerColumn(this.rawRows<{ count: number }>(
           "SELECT COUNT(*) AS count FROM (SELECT 1 FROM credentials WHERE user_id = ? LIMIT ?)", input.userId, MAX_PASSKEYS_PER_USER,
         )[0]?.count);

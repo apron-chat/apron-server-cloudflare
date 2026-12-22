@@ -528,6 +528,21 @@ on a signed-in connection answers `you` for the same account and is
 `denied` for another; on a guest connection, it may only create a new
 account (`external` never signs in to another account).
 
+`AUTH_EMAIL_FROM` offers `email` (protocol [§4.11](https://github.com/shazow/apron/blob/main/PROTOCOL.md#411-email-sign-in);
+[configuration](configuration.md#email-sign-in)). A request emails a six-digit
+code, and a link if it carried `state`. Either signs in to the account that
+holds the address, or creates one, and works once within 10 minutes; five
+failures cancel it. The answer to a request never says whether an address has
+an account. A guest signs in or up on a new connection, so that a link from
+someone else can't move them into another account. A signed-in user's request
+adds the address to their account; the demo keeps one an account, and a new
+one replaces it. `/logins` lists and removes it like any sign-in, and
+`/rename`, `/merge-accounts`, `/invite-reset` and `/purge` treat it as one. The server
+sends 5 emails a day to one address, 10 for one IP, 30 for one IPv6 /48, and 190 in all. These
+count whoever asks, so someone can use up an address's five, or with enough
+networks the server's 190, and email sign-in then waits for the next UTC day;
+other ways to sign in are not affected.
+
 `AUTH_SIWE=true` and `AUTH_BLUESKY=true` add "Continue with Ethereum"
 and "Continue with Bluesky" to that page. Ethereum signs a Sign-In with
 Ethereum message (EIP-4361) with the browser's wallet, or a choice of them
@@ -555,8 +570,8 @@ right after the `server` frame, before any `auth`, with no `room_id`
 (protocol Appendix B): the server version, and, while guests only read, that
 they do. The `server` frame's `welcome`, for the sign-in screen, is
 `general`'s description; while it has none, it is a summary of how guests,
-sign-ins, invites, and bot tokens fit together. There is no email sign-in, and `external` only with
-`AUTH_EXTERNAL` (above).
+sign-ins, invites, and bot tokens fit together. `email` is offered only with
+`AUTH_EMAIL_FROM`, and `external` only with `AUTH_EXTERNAL` (above).
 
 A registered user's `/invite-bot` creates or renames their bot, `bot_<their
 user_id>` named "Bot of <their name>", and returns its bearer token in a
@@ -666,7 +681,7 @@ entries, invite uses, passkeys, roles, room mutes, threads) is `denied`; a
 value past its size limit is `too_large`; other rejected values are
 `invalid_params`. A request method sent without an `id`, and an `id` on
 `activity` or `ping`, are ignored. An `auth` scheme the server does not
-offer the connection (`email` always, `external` without `AUTH_EXTERNAL`,
+offer the connection (`email` without `AUTH_EMAIL_FROM`, `external` without `AUTH_EXTERNAL`,
 `webauthn` from an origin not configured for passkeys on a host without the
 passkey page) is `unsupported`. Each limit, its error
 text, and what a client should do about it are in [limits](limits.md).
