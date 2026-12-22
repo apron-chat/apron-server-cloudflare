@@ -4,11 +4,11 @@
  *
  * On a normal day the object hibernates seconds after each event. Some days
  * it stayed in memory for hours instead (on 2026-11-14 for eight). Each
- * episode began about 30 seconds after a client aborted its WebSocket
- * upgrade, when the sign-in timeout closed the socket it left; that a socket
- * accepted for a client already gone then holds the object is a hypothesis,
- * not yet reproduced. A Durable Object event's wall time runs until the next
- * event while something holds the object, so the sampled logs showed
+ * episode began with a client that hung up during its WebSocket upgrade: the
+ * socket accepted for it never closes and holds the object in memory, which
+ * the entry Worker now prevents (closeAbandoned in src/index.ts). A Durable
+ * Object event's wall time runs until the next event while something holds
+ * the object, so the sampled logs showed
  * minutes-long alarms that were really idle gaps. This meter tells a real
  * wait from such a hold, at almost no cost:
  *

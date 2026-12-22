@@ -223,7 +223,10 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   estimates. The production config also binds a Workers Analytics Engine
   dataset, `METRICS` (`apron_server_metrics`), and `src/metrics.ts` writes one
   unsampled data point per event worth counting: stale connections closed
-  (`stale_close`: `pinged` or `unpinged`, and the origin), alarms (`alarm`:
+  (`stale_close`: `pinged` or `unpinged`, and the origin), upgrades whose
+  client hung up before the answer (`upgrade_abandoned`: the entry Worker
+  closed the connection the object had accepted, which otherwise keeps the
+  object awake for up to hours), alarms (`alarm`:
   `light` for status changes only, or `full`), pushes delivered (`push`:
   `sent`, `failed` or `gone`), storage overruns and accounting closing and
   reopening (`accounting`: `overrun` with the operation and its rows, as the
