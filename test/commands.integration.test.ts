@@ -119,7 +119,7 @@ const LINES: Record<string, { run?: (users: Users) => string; target?: (users: U
 	'toggle': { run: () => '/toggle activity', target: () => 'activity', usage: '/toggle' },
 	'users': { run: () => '/users online', target: () => undefined, usage: '/users x' },
 	'webhook': { usage: '/webhook bogus' },
-	// Offered only with ACCESS=lobby (test/lobby.integration.test.ts); elsewhere an unknown command.
+	// Offered only with ACCESS=lobby or private (test/lobby.integration.test.ts); elsewhere an unknown command.
 	'welcome': { usage: '/welcome' },
 };
 

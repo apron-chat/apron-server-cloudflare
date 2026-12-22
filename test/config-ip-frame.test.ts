@@ -368,6 +368,18 @@ describe('configuration policy boundaries', () => {
 		expect(() => config({ GUEST_POSTING: '1' })).toThrow(ConfigError);
 	});
 
+	it('takes ACCESS, public by default, with LOBBY_ROOM read only for a lobby, and guests who post there but never in private', () => {
+		expect(config()).toMatchObject({ access: 'public', lobbyRoom: 'lobby' });
+		expect(config({ ACCESS: 'lobby', LOBBY_ROOM: 'front-door' })).toMatchObject({ access: 'lobby', lobbyRoom: 'front-door', guestPosting: true });
+		expect(config({ ACCESS: 'lobby', GUEST_POSTING: 'false' }).guestPosting).toBe(false);
+		expect(config({ ACCESS: 'private', GUEST_POSTING: 'true' })).toMatchObject({ access: 'private', guestPosting: false });
+		expect(() => config({ ACCESS: 'secret' })).toThrow(/ACCESS must be public, lobby or private/);
+		for (const room of ['general', 'private_1', '123', 'Lobby', 'a'.repeat(33)]) {
+			expect(() => config({ ACCESS: 'lobby', LOBBY_ROOM: room }), room).toThrow(/LOBBY_ROOM/);
+		}
+		for (const access of ['public', 'private']) expect(config({ ACCESS: access, LOBBY_ROOM: 'general' }).lobbyRoom, access).toBe('lobby');
+	});
+
 	it('leaves dormancy and its deletes off unless DORMANT_ACCOUNT_DAYS and DELETE_AFTER_DORMANT_DAYS set them, in whole days', () => {
 		expect(config()).toMatchObject({ dormantAccountDays: 0, deleteAfterDormantDays: 0 });
 		expect(config({ DORMANT_ACCOUNT_DAYS: '', DELETE_AFTER_DORMANT_DAYS: '' })).toMatchObject({ dormantAccountDays: 0, deleteAfterDormantDays: 0 });
