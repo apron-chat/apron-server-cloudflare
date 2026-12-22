@@ -5140,18 +5140,21 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async completePasskeySignIn(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame,
 		finished: { identity: { user_id: string; name?: string }; credential?: StoredCredential; external?: string }, signIn: PasskeySignIn,
 		options: { adds: boolean; newAccount: boolean; origin?: string; added?: ExternalKind }): Promise<void> {
-		const latest = connectionAttachment(socket);
-		if (!latest || latest.closing || !openSocket(socket)) return;
 		if (options.adds) {
-			// The connection stays signed in as it was, now with one more passkey.
 			// The account's other connections are told, so an unexpected passkey
-			// can be spotted and removed with /logins.
+			// can be spotted and removed with /logins: first, since a connection
+			// that added one and closed at once would keep it quiet otherwise.
 			const text = options.added
 				? `${ADDED_SIGN_IN[options.added]} was added to your account's sign-ins from another connection${signIn.replaces?.length ? `, replacing ${signIn.replaces.map((id) => signInName(id, true)).join(" and ")}` : ""}. If it wasn't you, remove it with \`/logins\`.`
 				: "A passkey was added to your account from another connection. If it wasn't you, remove it with `/logins`.";
 			for (const peer of this.connectionsOf(finished.identity.user_id, socket)) {
 				this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: { text, format: "markdown" } } });
 			}
+		}
+		const latest = connectionAttachment(socket);
+		if (!latest || latest.closing || !openSocket(socket)) return;
+		if (options.adds) {
+			// The connection stays signed in as it was, now with one more passkey.
 			this.reply(socket, request, { you: this.you(latest) });
 			this.releaseDeliveries(socket);
 			await this.rescheduleAlarm();
@@ -5499,6 +5502,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const key = EMAIL_PROPOSAL_KEY_PREFIX + id;
 		const digests = { code: await sha256Hex(code), ...(secret !== undefined ? { link: await sha256Hex(secret) } : {}) };
 		const addressKey = await sha256Hex(emailInbox(address));
+		// Closed meanwhile, as `/invite-reset` closes an account's connections: an
+		// addition stored now would be bound to the account as it is after that.
+		if (connectionAttachment(socket)?.closing || !openSocket(socket)) return;
 		const now = nowMs();
 		const expiresMs = now + email.policy.proposalSeconds * 1_000;
 		const owner = this.store.credentials.externalOwner(externalCredentialId("email", address));
@@ -11807,7 +11813,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * passkey keeps the number `/passkeys` gave it. `/logins remove <n>`
 	 * removes one, though never the last. Both answer with a `~private`
 	 * notice before the result, and a removal is also told to the account's
-	 * other connections, and to an email address it removed. Sessions a removed sign-in started stay valid until
+	 * other connections, and to an email address it removed. Sessions a removed sign-in started go on, and renew, until
 	 * they expire. `/passkeys` (`deprecated`) runs the same, saying so first.
 	 */
 	private loginsCommand(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, args: LoginsArgs, deprecated = false): void {
