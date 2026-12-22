@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ADMISSION_BUDGET, DEFAULT_LIMITS } from '../src/budget.ts';
-import { customDomains, mediaHostname, relyingPartyId, renderBinding, signInPages, renderEdgeRules, replaceBinding, splitPreviews, validateAdmission, validateDeploymentConfiguration, validateEdgeStop, webClientTarget, wranglerVars } from './budget.mjs';
+import { customDomains, mediaHostname, relyingPartyId, renderBinding, signInPages, renderEdgeRules, replaceBinding, splitPreviews, validateAdmission, validateDeploymentConfiguration, validateEdgeStop, webClientTarget, workerEnv, wranglerVars } from './budget.mjs';
 import { readFileSync } from 'node:fs';
 import { loadConfig } from '../src/config.ts';
 
@@ -446,6 +446,17 @@ test('Previews need their own domain and DEMO binding, and share no bucket, data
 	assert.doesNotThrow(() => check(route(previewRoute) + production + previews + '[[previews.r2_buckets]]\nbinding = "MEDIA"\nbucket_name = "apron-media-preview"\n'));
 	// Production's own checks read production's settings only: a Preview's bucket does not stand in for its MEDIA binding.
 	assert.throws(() => check(route(previewRoute) + production.replace('binding = "MEDIA"', 'binding = "OTHER"') + previews + '[[previews.r2_buckets]]\nbinding = "MEDIA"\nbucket_name = "apron-media-preview"\n'), /MEDIA bucket/);
+});
+
+test("production's commented email settings pass the deploy check once uncommented with their binding, and fail it without", () => {
+	const source = readFileSync(new URL('../wrangler.production.toml', import.meta.url), 'utf8');
+	const on = source.replace(/^# (AUTH_EMAIL_(?:FROM|SERVER) = )/gm, '$1');
+	const load = (config) => loadConfig(workerEnv(splitPreviews(config).production)).email;
+	assert.equal(load(source), undefined);
+	assert.throws(() => load(on), /EMAIL send_email binding/);
+	const email = load(on.replace('\n# BEGIN GENERATED', '\n[[send_email]]\nname = "EMAIL"\n\n# BEGIN GENERATED'));
+	assert.equal(email.from, 'login@apron.chat');
+	assert.equal(email.server, 'wss://server.apron.chat/');
 });
 
 test("production writes out the plan's own history limits, and daily backups", () => {
