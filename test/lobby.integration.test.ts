@@ -56,7 +56,7 @@ async function signedIn(userId: string, options: { waiting?: boolean; rooms?: st
 		runtime.store.accounts.register({
 			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
-			...(options.waiting ? { waiting: true, rooms: options.rooms ?? ['lobby'] } : {}),
+			waiting: options.waiting === true, ...(options.waiting ? { rooms: options.rooms ?? ['lobby'] } : {}),
 		});
 		return runtime.issueSession(userId, ORIGIN, Date.now());
 	});
@@ -532,6 +532,42 @@ describe('lobby mode', () => {
 			const joined = await request(peer, 'joined', 'room_list', { filter: 'joined' });
 			expect(roomIds(joined.result.joined).sort()).toEqual(['general', 'lobby']);
 		} finally { peer.close(); watcher.peer.close(); admin.close(); }
+	});
+
+	it('/welcome while a waiting account signs in reaches that connection too: it is a member\'s', async () => {
+		await setAccess('lobby');
+		const admin = await signedInAdmin();
+		const { peer: first } = await guest();
+		const { finished, passkey } = await registerPasskey(first, 'register');
+		const { you } = finished.result;
+		expect(you.roles).toEqual(['waiting']);
+		// Its next sign-in is held as its session is stored, once the account was read. A flag, polled: the two are different requests.
+		const gate = { held: false, open: false };
+		const setIssue = (wrap: (issue: Runtime['issueSession']) => Runtime['issueSession']) => runInDurableObject(stub(), (instance) => {
+			const runtime = instance as unknown as Runtime;
+			runtime.issueSession = wrap(runtime.issueSession);
+		});
+		await setIssue((issue) => async function (this: Runtime, ...args) {
+			gate.held = true;
+			while (!gate.open) await scheduler.wait(5);
+			return issue.apply(this, args);
+		});
+		const second = await connect();
+		try {
+			const begun = await request(second, 'begin', 'auth', { scheme: 'webauthn', action: 'login', step: 'begin' });
+			const credential = await passkey.assert(begun.result.public_key);
+			second.send({ id: 'finish', method: 'auth', params: { scheme: 'webauthn', action: 'login', step: 'finish', challenge_id: begun.result.challenge_id, credential } });
+			await vi.waitFor(() => expect(gate.held).toBe(true));
+			expect((await command(admin, 'welcome', `/welcome ${you.user_id}`)).frame.result).toEqual({});
+			gate.open = true;
+			const { frame } = await until(second, (candidate) => candidate.id === 'finish');
+			expect(frame.result.you).toMatchObject({ user_id: you.user_id, roles: [] });
+			expect((await request(second, 'general', 'history', { room_id: 'general' })).result).toBeDefined();
+		} finally {
+			gate.open = true;
+			await runInDurableObject(stub(), (instance) => { delete (instance as unknown as Partial<Runtime>).issueSession; });
+			for (const peer of [first, second, admin]) peer.close();
+		}
 	});
 
 	it('a waiting account stays shown as waiting through an avatar change, a rename and a merge, and a merge shows it no room outside the lobby', async () => {
