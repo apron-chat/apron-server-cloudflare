@@ -549,11 +549,13 @@ export class Federation {
 					else await this.syncLinks(roomId);
 					return;
 				}
+				// Invited back meanwhile, it and its remote users stay.
+				const gone = () => !this.isMember(roomId, linkId);
 				const threads = room && room.parent_room_id === undefined ? this.remote.threadsOf(roomId, this.now()) : [];
 				for (const thread of threads) {
 					if (!this.isMember(thread, linkId)) continue;
 					await this.host.runMutation(async () => {
-						if (this.store.rooms.get(thread, this.now())) this.host.changeMemberNow({ userId: linkId, roomId: thread, join: false, ipKey: FEDERATION_IP_KEY, system: true });
+						if (gone() && this.store.rooms.get(thread, this.now())) this.host.changeMemberNow({ userId: linkId, roomId: thread, join: false, ipKey: FEDERATION_IP_KEY, system: true });
 					});
 				}
 				const suffix = `@${addressAuthority(server)}`;
@@ -564,7 +566,7 @@ export class Federation {
 						const owner = typeof remote?.via === "string" ? remote.via : remote?.server;
 						if (owner !== undefined ? !sameAddress(owner, server) : !user.user_id.endsWith(suffix)) continue;
 						await this.host.runMutation(async () => {
-							if (this.store.rooms.get(target, this.now())) this.host.changeMemberNow({ userId: user.user_id, roomId: target, join: false, ipKey: FEDERATION_IP_KEY, system: true });
+							if (gone() && this.store.rooms.get(target, this.now())) this.host.changeMemberNow({ userId: user.user_id, roomId: target, join: false, ipKey: FEDERATION_IP_KEY, system: true });
 						});
 					}
 				}
