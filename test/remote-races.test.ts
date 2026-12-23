@@ -497,7 +497,7 @@ it('records that come as the held ones of a catch-up are written wait their turn
 	});
 });
 
-it('a record this server cannot write for now is read again, and one it refuses is not', async () => {
+it('a record waits for a store that can write nothing for now, and one this server refuses holds up nothing', async () => {
 	await withMirror('store-busy', async ({ mirror, store }, state) => {
 		const owner = new FakeOwner();
 		mirrorOps(store, owner.head);
@@ -505,10 +505,31 @@ it('a record this server cannot write for now is read again, and one it refuses 
 		const mutate = store.messages.mutate.bind(store.messages);
 		const failing = vi.spyOn(store.messages, 'mutate').mockImplementation((input) => {
 			const text = (input.params.body as { text?: string } | undefined)?.text;
-			if (text === 'busy') throw new StoreError('retry_after', 'Server capacity reached');
+			if (text === 'busy') throw new StoreError('retry_after', 'Server capacity reached', { data: { reason: 'daily_budget' } });
 			if (text === 'refused') throw new StoreError('too_large', 'Too large');
 			return mutate(input);
 		});
+		// A user it has no room for, as its storage is nearly full, may never fit: the rest goes on, what makes room too.
+		owner.post('ops', 'm0', 'too long kept');
+		const ensureUser = store.remote!.ensureUser.bind(store.remote!);
+		const full = vi.spyOn(store.remote!, 'ensureUser').mockImplementation((input) => {
+			if (input.remoteId === 'dave') throw new StoreError('retry_after', 'Server capacity reached');
+			return ensureUser(input);
+		});
+		owner.post('ops', 'new', 'hello', { user_id: 'dave', name: 'Dave' });
+		owner.say('ops', { message_id: 'm0', deleted: true });
+		await eventually('the delete', () => texts(store, state, 'm0')[0] === 'deleted');
+		expect(copy(store, 'new')).toBeUndefined();
+		full.mockRestore();
+		// So does a name: a bot's must say it is one.
+		owner.post('ops', 'b1', 'hi', { user_id: 'helper', name: 'Helper bot' });
+		await eventually('the bot', () => copy(store, 'b1'));
+		state.storage.sql.exec('UPDATE identities SET roles_json = ? WHERE user_id = ?', '["bot"]', 'helper@a.example');
+		for (const socket of owner.open) socket.send(JSON.stringify({ method: 'user', params: { new: { user_id: 'helper', name: 'Helper' } } }));
+		owner.post('ops', 'b2', 'renamed', { user_id: 'helper', name: 'Helper' });
+		await eventually('its next message', () => copy(store, 'b2'));
+		expect(owner.sent('auth')).toHaveLength(1);
+
 		owner.post('ops', 'm1', 'refused');
 		owner.post('ops', 'm2', 'busy');
 		owner.post('ops', 'm3', 'fine');
