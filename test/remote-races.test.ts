@@ -242,6 +242,55 @@ it('/remote revoke ends a connection that is being made, and undoes nothing else
 	}, { forgetLinkTokens: () => signOut.opened });
 });
 
+it('the owner gets the name a user has, however it changes while another is sent', async () => {
+	await withMirror('names', async ({ mirror, store }, state) => {
+		const owner = new FakeOwner();
+		addUser(state, 'bob', 'Bob');
+		mirrorOps(store, owner.head);
+		const rename = (name: string) => {
+			state.storage.sql.exec('UPDATE identities SET name = ? WHERE user_id = ?', name, 'bob');
+			mirror.onProfile('bob');
+		};
+		// As an owner does: a `me` with an id it had before is a resend, and changes nothing.
+		const seen = new Set<string>();
+		let name = '';
+		let sending = gate();
+		sending.open();
+		owner.before = (frame) => {
+			if (frame.method !== 'me') return undefined;
+			if (!seen.has(frame.id)) name = frame.params.name;
+			seen.add(frame.id);
+			return sending.opened;
+		};
+		const settled = async (wanted: string) => {
+			await eventually(`the owner to have ${wanted}`, () => name === wanted);
+			await eventually('nothing left to send', () => !server(store).renames);
+		};
+		// His first name goes with his first write, and changes as it does.
+		sending = gate();
+		const posting = mirror.forward({}, { userId: 'bob', tier: 'registered', ipKey: 'ip' }, { id: 'p1', method: 'message', params: { room_id: 'general', body: { text: 'hi' } } } as never, () => false);
+		await eventually('his name', () => name === 'Bob');
+		rename('Bobby');
+		await sleep(20);
+		sending.open();
+		await posting;
+		await settled('Bobby');
+		// Again, as the one before is on its way.
+		sending = gate();
+		rename('Robert');
+		await eventually('his name', () => name === 'Robert');
+		rename('Rob');
+		await sleep(20);
+		sending.open();
+		await settled('Rob');
+		// And back to one the owner had before.
+		rename('Bob');
+		await settled('Bob');
+		rename('Rob');
+		await settled('Rob');
+	});
+});
+
 it('a copy hidden, or a remote user removed, as the owner\'s record of them waits to be written stays so', async () => {
 	await withMirror('hide-race', async (started, state) => {
 		const { mirror, store, mutation } = started;

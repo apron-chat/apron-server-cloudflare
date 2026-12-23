@@ -1010,32 +1010,65 @@ export class Federation {
 		return this.store.meter.foreground({ reads: 1 }, () => this.host.storage.get<OwnUser>(this.ownKey(server, userId)));
 	}
 
-	private async putOwnUser(server: string, userId: string, own: OwnUser): Promise<void> {
-		await this.store.meter.foreground({ writes: 1 }, () => this.host.storage.put(this.ownKey(server, userId), own));
+	/** Changes the given fields of what is kept of this server's user on an owner, one change at a time. */
+	private changeOwnUser(server: string, userId: string, change: OwnUser): Promise<void> {
+		return this.inTurn(this.ownKey(server, userId), async () => {
+			const own = { ...await this.ownUser(server, userId), ...change };
+			await this.store.meter.foreground({ writes: 1 }, () => this.host.storage.put(this.ownKey(server, userId), own));
+		});
+	}
+
+	private readonly turns = new Map<string, Promise<unknown>>();
+
+	/** Runs `run` once whatever else `key` has under way is done, failed or not. */
+	private inTurn<T>(key: string, run: () => Promise<T>): Promise<T> {
+		const mine = (this.turns.get(key) ?? Promise.resolve()).then(run);
+		const done = mine.then(() => undefined, () => undefined).then(() => {
+			if (this.turns.get(key) === done) this.turns.delete(key);
+		});
+		this.turns.set(key, done);
+		return mine;
 	}
 
 	/** Notes this server's user's `user_id` on an owner, as a record of the owner's shows it. */
 	private async noteOwnId(server: string, userId: string, ownerId: string): Promise<void> {
-		const own = await this.ownUser(server, userId);
-		if (own?.id === ownerId) return;
-		await this.putOwnUser(server, userId, { ...own, id: ownerId });
+		if ((await this.ownUser(server, userId))?.id !== ownerId) await this.changeOwnUser(server, userId, { id: ownerId });
 	}
 
 	/**
 	 * Sends this server's user's name to the owner with an act-as `me`, when
 	 * the owner has not had it: before their first write, and after each
-	 * change. The result's `you` gives their `user_id` there. False when the
-	 * owner did not answer (a closed connection).
+	 * change (`changed`: only if the owner has them at all). One at a time for
+	 * a user, and again until the name sent is the one they have, however it
+	 * changed meanwhile; then it is no longer queued. Each has an `id` of its
+	 * own: with one made from the name, an owner would take a change back to an
+	 * earlier name for a resend. The result's `you` gives their `user_id`
+	 * there. False when the owner did not answer (a closed connection).
 	 */
-	private async sendProfile(connection: LinkConnection, server: string, userId: string): Promise<boolean> {
-		const name = this.store.accounts.get(userId)?.name ?? "";
-		const own = await this.ownUser(server, userId);
-		if (own?.sent && own.name === name) return true;
-		const answer = await connection.call("me", { ...(name ? { name } : {}), ext: { remote: { user_id: userId } } }, await requestId(`${userId}:me:${name}`));
-		if (answer.error && unanswered(connection, answer)) return false;
-		const you = answer.result?.you as Record<string, unknown> | undefined;
-		await this.putOwnUser(server, userId, { ...own, ...(typeof you?.user_id === "string" ? { id: you.user_id } : {}), name, sent: true });
-		return true;
+	private sendProfile(connection: LinkConnection, server: string, userId: string, changed = false): Promise<boolean> {
+		return this.inTurn(`me ${server} ${userId}`, async () => {
+			for (;;) {
+				const own = await this.ownUser(server, userId);
+				const name = this.store.accounts.get(userId)?.name ?? "";
+				if (own?.sent ? own.name === name : changed) {
+					this.dropRename(server, userId);
+					return true;
+				}
+				const answer = await connection.call("me", { ...(name ? { name } : {}), ext: { remote: { user_id: userId } } }, await requestId(`${userId}:me:${crypto.randomUUID()}`));
+				if (answer.error && unanswered(connection, answer)) return false;
+				const you = answer.result?.you as Record<string, unknown> | undefined;
+				await this.changeOwnUser(server, userId, { ...(typeof you?.user_id === "string" ? { id: you.user_id } : {}), name, sent: true });
+			}
+		});
+	}
+
+	/** Forgets that a user's name waits to be sent (onProfile). */
+	private dropRename(server: string, userId: string): void {
+		if (!this.remote.mirror(this.now()).servers[server]?.renames?.includes(userId)) return;
+		this.updateServer(server, (entry) => {
+			entry.renames = (entry.renames ?? []).filter((id) => id !== userId);
+			if (!entry.renames.length) delete entry.renames;
+		});
 	}
 
 	/** Hook, after this server's user changed their name: each owner that has it gets the new one, now or on its next connection. */
@@ -1051,23 +1084,16 @@ export class Federation {
 		for (const server of servers) void this.flushRenames(server);
 	}
 
-	private readonly renameFlushes = new Map<string, Promise<void>>();
-
 	/** Sends the queued names of one owner on its open connection, one flush at a time. */
 	private flushRenames(server: string): Promise<void> {
-		const next = (this.renameFlushes.get(server) ?? Promise.resolve()).then(async () => {
+		return this.inTurn(`names ${server}`, async () => {
 			const session = this.sessions.get(server);
 			const connection = session?.connection;
 			if (!session || !connection?.open) return;
 			session.inflight += 1;
 			try {
-				for (const userId of [...this.remote.mirror(this.now()).servers[server]?.renames ?? []]) {
-					// A user the owner has not had sends their name with their first write.
-					if ((await this.ownUser(server, userId))?.sent && !await this.sendProfile(connection, server, userId)) return;
-					this.updateServer(server, (entry) => {
-						entry.renames = (entry.renames ?? []).filter((id) => id !== userId);
-						if (!entry.renames.length) delete entry.renames;
-					});
+				for (const userId of this.remote.mirror(this.now()).servers[server]?.renames ?? []) {
+					if (!await this.sendProfile(connection, server, userId, true)) return;
 				}
 			} finally {
 				session.inflight -= 1;
@@ -1076,8 +1102,6 @@ export class Federation {
 		}).catch((error) => {
 			console.warn(JSON.stringify({ event: "remote_rename_not_sent", server, error: message(error) }));
 		});
-		this.renameFlushes.set(server, next);
-		return next;
 	}
 
 	// ─────────────────────────── mirror: memberships ───────────────────────────
@@ -1203,15 +1227,11 @@ export class Federation {
 		});
 	}
 
-	private readonly membershipFlushes = new Map<string, Promise<void>>();
-
 	/** Sends the queued joins and leaves of one owner, one flush at a time, as work that keeps the connection open. */
 	private flushMemberships(server: string): Promise<void> {
-		const next = (this.membershipFlushes.get(server) ?? Promise.resolve()).then(() => this.sendMemberships(server)).catch((error) => {
+		return this.inTurn(`memberships ${server}`, () => this.sendMemberships(server)).catch((error) => {
 			console.warn(JSON.stringify({ event: "remote_membership_not_sent", server, error: message(error) }));
 		});
-		this.membershipFlushes.set(server, next);
-		return next;
 	}
 
 	private async sendMemberships(server: string): Promise<void> {
