@@ -499,3 +499,45 @@ it('a mirror without a webhook stays connected, dials again when the owner close
 		expect(owner.open.size).toBe(0);
 	}, { lingerMs: 20 });
 });
+
+it('an owner\'s thread has one mirror thread, made again if retention here removed it, and forgotten once it is gone in both', async () => {
+	await withMirror('one-thread', async ({ mirror, store }, state) => {
+		const owner = new FakeOwner();
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		owner.room('t1', { parent_room_id: 'ops', title: 'Plans', members: ['carol'] });
+		await eventually('the thread', () => rooms(store)[0].threads.t1);
+		const made = [rooms(store)[0].threads.t1];
+		// As retention does with a thread whose records are all older than it keeps.
+		const retire = () => state.storage.sql.exec('DELETE FROM rooms WHERE room_id = ?', made.at(-1)!);
+		const reconnect = async () => {
+			owner.close();
+			await sleep(5);
+			await mirror.ensure(OWNER);
+		};
+		// Its owner's people write in it again, live, and while this mirror is away.
+		retire();
+		owner.post('t1', 'm1', 'after a long silence');
+		await eventually('the copy', () => copy(store, 'm1'));
+		made.push(rooms(store)[0].threads.t1);
+		retire();
+		owner.close();
+		await sleep(5);
+		owner.post('t1', 'm2', 'and another');
+		await mirror.ensure(OWNER);
+		made.push(rooms(store)[0].threads.t1);
+		expect(new Set(made).size).toBe(3);
+		expect(texts(store, state, 'm1', 'm2')).toEqual(['after a long silence', 'and another']);
+		expect(store.rooms.get(made[2])?.title).toBe('Plans');
+		// Quiet, it is not.
+		retire();
+		await reconnect();
+		expect(store.remote!.threadsOf('general')).toEqual([]);
+		expect(rooms(store)[0].threads.t1).toBe(made[2]);
+		// Gone there too, nothing is kept of it.
+		owner.rooms.delete('t1');
+		await reconnect();
+		expect(rooms(store)[0].threads).toEqual({});
+		expect(rooms(store)[0].stopped).toBeUndefined();
+	});
+});
