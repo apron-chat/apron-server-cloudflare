@@ -30,9 +30,12 @@ const texts = (store: Store, state: DurableObjectState, ...originals: string[]) 
 /** How many snapshots of the copies of `original` were logged. */
 const saves = (store: Store, state: DurableObjectState, original: string) =>
 	state.storage.sql.exec<{ record_json: string }>('SELECT record_json FROM records').toArray().filter((row) => JSON.parse(row.record_json).message_id === copy(store, original)).length;
+/** Whether every mirror room has all that its owner's has (MirrorFilling). */
+const filled = (store: Store) => rooms(store).length > 0 && rooms(store).every((room) => !room.filling);
 /** As the waits of all that failed and is tried again pass. */
 const waited = (store: Store) => {
 	const state = store.remote!.mirror();
+	for (const { filling } of state.rooms) if (filling) delete filling.after;
 	for (const { memberships } of Object.values(state.servers)) for (const item of memberships ?? []) delete item.after;
 	store.remote!.setMirror(state);
 };
@@ -56,7 +59,7 @@ it('two /remote connects of one room at once make one mirror room, and one long 
 		const from = owner.head;
 		owner.requests.length = 0;
 		await connect(started, boss);
-		expect(owner.sent('history').map((params) => Number(params.after)).filter((after) => after <= from)).toEqual([]);
+		expect(owner.sent('history').filter((params) => Number(params.after) <= from)).toEqual([]);
 		expect(rooms(store).map((room) => room.unshared)).toEqual([true, undefined]);
 	});
 });
@@ -108,13 +111,14 @@ it('a connection lost during /remote connect leaves no mirror room, or one that 
 		owner.room('t1', { parent_room_id: 'ops', title: 'Plans', members: ['carol'] });
 		// The owner goes as it is asked for each thing in turn: whatever was, Boss is not told that all is there.
 		const asked: string[] = [];
-		for (let drop = 1; !rooms(store).some((room) => room.seeded); drop += 1) {
+		for (let drop = 1; !filled(store); drop += 1) {
 			let n = 0;
 			owner.before = (frame) => { asked[n] = frame.method; return ++n === drop ? 'close' : undefined; };
 			const made = rooms(store).length > 0;
 			const before = notices.length;
 			const error = made ? undefined : await connect(started, boss).then(() => undefined, (reason: { message: string }) => reason.message);
-			if (made) await mirror.ensure(OWNER).catch(() => undefined);
+			waited(store);
+			if (made) await mirror.ensure(OWNER).then(() => sleep(150), () => undefined);
 			else if (error !== undefined) expect(rooms(store)).toEqual([]);
 			else if (!rooms(store)[0].threads.t1) expect(notices.slice(before).join()).toMatch(/come once a\.example can be reached/);
 			expect(drop).toBeLessThan(20);
@@ -139,11 +143,59 @@ it('a mirror room whose /remote connect an eviction cut short gets its members a
 		const { mirror, store } = started.restart();
 		owner.post('t1', 'm1', 'meanwhile');
 		await mirror.ensure(OWNER);
+		await eventually('it to be filled in', () => filled(store));
 		const [room] = rooms(store);
 		expect(membersOf(store, room.room_id)).toEqual(['boss', 'carol@a.example']);
 		expect(membersOf(store, room.threads.t1)).toEqual(['carol@a.example']);
 		expect(texts(store, state, 'm1')).toEqual(['meanwhile']);
 	}, { roomCreated: () => made() });
+});
+
+it('a mirror room being filled in keeps its place when the owner refuses for now, holds up no other room, and undoes nothing read since', async () => {
+	await withMirror('filling', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store } = started;
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		owner.room('dev', { title: 'Dev', members: ['carol'] });
+		owner.room('t1', { parent_room_id: 'dev', title: 'Plans', members: ['carol'] });
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		// Much is logged as the room is listed. The owner gives one page of it, then has had enough of this mirror's reading.
+		owner.pageSize = 2;
+		owner.before = (frame) => {
+			if (frame.method === 'room_list' && frame.params.members) for (const id of ['d1', 'd2', 'gone', 'edited']) owner.post(id === 'd2' ? 't1' : 'dev', id, id);
+			if (frame.method === 'history' && frame.params.after !== undefined) owner.refuses.set('history', LATER);
+			return undefined;
+		};
+		await connect(started, boss, 'dev');
+		owner.before = () => undefined;
+		const [, dev] = rooms(store);
+		expect(dev.filling).toMatchObject({ listed: true, tries: 1 });
+		const read = dev.filling!.read;
+		expect(texts(store, state, 'd1', 'd2', 'gone')).toEqual(['d1', 'd2', undefined]);
+		// The other room goes on, both ways, and has first what moved to it and changed there.
+		owner.post('ops', 'gone', 'gone');
+		owner.post('ops', 'edited', 'edited');
+		const { gone, edited } = { gone: { message_id: 'gone', deleted: true }, edited: { message_id: 'edited', body: { text: 'corrected' } } };
+		for (const fields of [gone, edited]) owner.say('ops', fields);
+		owner.post('ops', 'moving', 'from the other room');
+		await eventually('the other room\'s records', () => copy(store, 'moving'));
+		owner.post('t1', 'moving', 'to a thread');
+		await mirror.forward({}, boss, { id: 'w1', method: 'message', params: { room_id: 'general', body: { text: 'hi' } } } as never, () => false);
+		expect(texts(store, state, 'gone', 'edited', 'moving')).toEqual(['deleted', 'corrected', 'from the other room']);
+		// The owner lets it read again: from its place, and in the log's order.
+		owner.refuses.clear();
+		owner.requests.length = 0;
+		waited(store);
+		await mirror.onAlarm(Date.now());
+		await eventually('the rest', () => filled(store));
+		expect(owner.sent('history').filter((params) => Number(params.after) <= read)).toEqual([]);
+		expect(texts(store, state, 'd1', 'd2', 'gone', 'edited', 'moving')).toEqual(['d1', 'd2', 'deleted', 'corrected', 'to a thread']);
+		// Each as the owner has it now, never as it was before.
+		expect(['gone', 'edited'].map((id) => saves(store, state, id))).toEqual([2, 2]);
+		expect(snapshotOf(state, copy(store, 'moving')!)?.room_id).toBe(rooms(store)[1].threads.t1);
+		expect(owner.open.size).toBe(1);
+	});
 });
 
 it('a mirror room stops for the owner\'s list of the link\'s rooms only if it was there when the list was asked for', async () => {
@@ -190,6 +242,29 @@ it('a mirror room stops for the owner\'s list of the link\'s rooms only if it wa
 		await mirror.ensure(OWNER);
 		expect(rooms(store)[1].unshared).toBe(true);
 		expect(mirror.mirrorOf(rooms(store)[1].threads.t1)?.stopped).toBe(true);
+
+		// Connected again, it is a new mirror room, which a leave from before, held back as the mirror reads, does not stop.
+		owner.close();
+		await sleep(5);
+		const reading = gate();
+		owner.member('dev', 'link_1', true);
+		await connect(started, boss, 'dev');
+		owner.close();
+		await sleep(5);
+		owner.before = (frame) => {
+			if (frame.method === 'auth' && owner.rooms.get('dev')!.joined && !rooms(store)[2].unshared) owner.member('dev', 'link_1', false);
+			return frame.method === 'history' && frame.params.after !== undefined ? reading.opened : undefined;
+		};
+		const catching = mirror.ensure(OWNER);
+		await eventually('the stop', () => rooms(store)[2].unshared);
+		owner.member('dev', 'link_1', true);
+		const again = connect(started, boss, 'dev');
+		await eventually('the new mirror room', () => rooms(store).length === 4);
+		reading.open();
+		await Promise.all([catching, again]);
+		owner.post('dev', 'm3', 'and again');
+		await eventually('its records', () => copy(store, 'm3'));
+		expect(rooms(store).map((room) => !!room.unshared)).toEqual([false, true, true, false]);
 	});
 });
 
@@ -545,14 +620,41 @@ it('a mirror without a webhook stays connected, dials again when the owner close
 		await sleep(60);
 		expect(owner.open.size).toBe(0);
 	}, { lingerMs: 20 });
+	await withMirror('closed-each-time', async ({ mirror, store }) => {
+		const owner = new FakeOwner();
+		mirrorOps(store, owner.head);
+		// It answers all that is asked, then closes, each time. The waits before the next tries, passed at once.
+		const waits: number[] = [];
+		const timeout = globalThis.setTimeout;
+		let instant = 0;
+		vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms = 0) => {
+			if ([1_000, 2_000, 4_000, 8_000].includes(ms)) waits.push(ms);
+			if (ms === 0) instant += 1;
+			return timeout(fn, waits.at(-1) === ms ? 0 : ms);
+		}) as never);
+		owner.before = (frame) => { if (frame.method === 'history') timeout(() => owner.close(), 5); return undefined; };
+		await mirror.ensure(OWNER).catch(() => undefined);
+		await eventually('the last try', () => waits.length === 4 && owner.sent('history').length === 5 && owner.open.size === 0);
+		await new Promise((resolve) => timeout(resolve, 50));
+		expect({ waits, dials: owner.sent('auth').length }).toEqual({ waits: [1_000, 2_000, 4_000, 8_000], dials: 5 });
+		// Mirroring nothing there any more, it closes once its work is done, and looks for that now and then.
+		owner.before = (frame) => (frame.method === 'history' ? new Promise((resolve) => timeout(resolve, 100)) : undefined);
+		owner.rooms.get('ops')!.joined = false;
+		instant = 0;
+		await mirror.ensure(OWNER);
+		expect(instant).toBeLessThan(10);
+		await eventually('the close', () => owner.open.size === 0);
+	}, { lingerMs: 0 });
 });
 
 it('an owner\'s thread has one mirror thread, made again if retention here removed it, and forgotten once it is gone in both', async () => {
-	await withMirror('one-thread', async ({ mirror, store }, state) => {
+	await withMirror('one-thread', async (started, state) => {
+		const { mirror, store } = started;
 		const owner = new FakeOwner();
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
 		mirrorOps(store, owner.head);
 		await mirror.ensure(OWNER);
-		owner.room('t1', { parent_room_id: 'ops', title: 'Plans', members: ['carol'] });
+		owner.room('t1', { parent_room_id: 'ops', title: 'Plans', members: ['carol', 'boss@demo.test'] });
 		await eventually('the thread', () => rooms(store)[0].threads.t1);
 		const made = [rooms(store)[0].threads.t1];
 		// As retention does with a thread whose records are all older than it keeps.
@@ -572,8 +674,10 @@ it('an owner\'s thread has one mirror thread, made again if retention here remov
 		await sleep(5);
 		owner.post('t1', 'm2', 'and another');
 		await mirror.ensure(OWNER);
+		await eventually('the copy', () => copy(store, 'm2'));
 		made.push(rooms(store)[0].threads.t1);
 		expect(new Set(made).size).toBe(3);
+		expect(membersOf(store, made[2])).toEqual(['boss', 'carol@a.example']);
 		expect(texts(store, state, 'm1', 'm2')).toEqual(['after a long silence', 'and another']);
 		expect(store.rooms.get(made[2])?.title).toBe('Plans');
 		// Quiet, it is not.
@@ -581,11 +685,48 @@ it('an owner\'s thread has one mirror thread, made again if retention here remov
 		await reconnect();
 		expect(store.remote!.threadsOf('general')).toEqual([]);
 		expect(rooms(store)[0].threads.t1).toBe(made[2]);
+		// One from long ago that the owner lets the link into while this mirror is away is made then, for what is said since.
+		owner.close();
+		await sleep(5);
+		owner.room('t0', { parent_room_id: 'ops', title: 'Old plans', members: ['carol'], joined: false });
+		owner.post('t0', 'm-old', 'before');
+		await reconnect();
+		expect(server(store).cursor).toBe(owner.head);
+		owner.close();
+		await sleep(5);
+		owner.rooms.get('t0')!.joined = true;
+		owner.post('t0', 'm-new', 'since');
+		await mirror.ensure(OWNER);
+		await eventually('its record', () => copy(store, 'm-new'));
+		expect(texts(store, state, 'm-old', 'm-new')).toEqual([undefined, 'since']);
+		expect(membersOf(store, rooms(store)[0].threads.t0)).toEqual(['carol@a.example']);
+		state.storage.sql.exec('DELETE FROM rooms WHERE room_id = ?', rooms(store)[0].threads.t0);
+		owner.rooms.delete('t0');
 		// Gone there too, nothing is kept of it.
 		owner.rooms.delete('t1');
 		await reconnect();
 		expect(rooms(store)[0].threads).toEqual({});
 		expect(rooms(store)[0].stopped).toBeUndefined();
+
+		// One that an admin here unshared is not made again, though the owner could not be told.
+		owner.room('t2', { parent_room_id: 'ops', title: 'Secret plans', members: ['carol'] });
+		await eventually('the thread', () => rooms(store)[0].threads.t2);
+		owner.refuses.set('room_leave', LATER);
+		await mirror.unshare({}, boss, { id: 'unshare', method: 'command', params: {} } as never, rooms(store)[0].threads.t2);
+		state.storage.sql.exec('DELETE FROM rooms WHERE room_id = ?', rooms(store)[0].threads.t2);
+		owner.post('t2', 'm3', 'not shown here');
+		await reconnect();
+		owner.post('t2', 'm4', 'nor this');
+		// Nor is a private mirror room, which stops alone.
+		owner.room('dev', { title: 'Dev', private: true, members: ['carol'] });
+		await connect(started, boss, 'dev');
+		state.storage.sql.exec('DELETE FROM rooms WHERE room_id = ?', rooms(store)[1].room_id);
+		owner.post('dev', 'd1', 'anyone here?');
+		owner.post('ops', 'm5', 'in the other room');
+		await eventually('the other room\'s', () => copy(store, 'm5'));
+		expect(texts(store, state, 'm3', 'm4', 'd1')).toEqual([undefined, undefined, undefined]);
+		expect(store.remote!.threadsOf('general')).toEqual([]);
+		expect(rooms(store).map((room) => room.owner_room)).toEqual(['ops']);
 	});
 });
 
