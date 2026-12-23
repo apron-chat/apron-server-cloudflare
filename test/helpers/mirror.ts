@@ -30,8 +30,10 @@ export async function withMirror<T>(
 	name: string, fn: (started: Started, state: DurableObjectState) => Promise<T>, host: Partial<FederationHost> = {}, config: Partial<StoreConfig> = {},
 ): Promise<T> {
 	return runInDurableObject(env.DEMO.getByName(`${name}-${crypto.randomUUID()}`), async (_instance, state) => {
+		const stores: Store[] = [];
 		const start = (): Started => {
 			const store = openStore(state, { ...config, remote: true });
+			stores.push(store);
 			const notices: string[] = [];
 			const replies: Array<Record<string, unknown>> = [];
 			let tail: Promise<unknown> = Promise.resolve();
@@ -55,11 +57,17 @@ export async function withMirror<T>(
 			});
 			return { mirror, store, restart: start, mutation, notices, replies };
 		};
+		// No owner answers until a test has one do so.
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('down', { status: 503 }));
 		const started = start();
 		started.store.lifecycle.initialize();
 		try {
 			return await fn(started, state);
-		} finally { vi.restoreAllMocks(); }
+		} finally {
+			// Mirroring nothing, none of them dials again, into another test's owner.
+			for (const store of stores) store.remote!.setMirror({ rooms: [], servers: {} });
+			vi.restoreAllMocks();
+		}
 	});
 }
 

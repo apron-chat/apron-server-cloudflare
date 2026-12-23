@@ -1,19 +1,16 @@
-import { env, runInDurableObject } from 'cloudflare:test';
 import { expect, it, vi } from 'vitest';
-import { openStore, type MessageSnapshot, type Store, type StoreConfig } from '../src/store';
-import { Federation, type FederationHost } from '../src/remote/federation';
+import type { MessageSnapshot, Store, StoreConfig } from '../src/store';
+import type { Federation, FederationHost } from '../src/remote/federation';
 import { LinkConnection } from '../src/remote/link-connection';
 import { wakeKey } from '../src/remote/address';
 import { importWebhookSigningKey, signWebhook, checkVerificationResponse } from '../src/webhook';
 import { LIVE_TEXT_POLICY, UPLOAD_POLICY } from '../src/budget';
+import { addUser, mirrorOps, OWNER, SELF, snapshotOf, type Started, withMirror } from './helpers/mirror';
 
 // The mirror's side of extension `ext:remote` (src/remote/federation.ts),
 // against a stand-in owner: the copies, users, threads and memberships it
 // writes, what it sends, and its webhook. The interop harness runs it
 // against real owners.
-
-const OWNER = 'ws://a.example/ws';
-const SELF = 'wss://demo.test/ws';
 
 type Internals = {
 	apply(server: string, frame: Record<string, unknown>): Promise<void>;
@@ -26,48 +23,18 @@ type Internals = {
 	sessions: Map<string, unknown>;
 } & Pick<Federation, 'forward' | 'onProfile' | 'ensure' | 'wake' | 'syncLinks'>;
 
-/**
- * A fresh store in its own object with ext:remote on, mirroring OWNER's
- * room `ops` into `general`, and the mirror over it. `restart()` gives a
- * new store and mirror over the same storage, as a new instance has them.
- */
-async function mirrorOf<T>(
+/** A mirror over a fresh store (withMirror), mirroring OWNER's room `ops` into `general`. */
+function mirrorOf<T>(
 	name: string,
 	fn: (mirror: Internals, store: Store, state: DurableObjectState, restart: () => { mirror: Internals; store: Store }) => Promise<T>,
 	host: Partial<FederationHost> = {}, cursor = 0, start = 0, config: Partial<StoreConfig> = {},
 ): Promise<T> {
-	return runInDurableObject(env.DEMO.getByName(`${name}-${crypto.randomUUID()}`), async (_instance, state) => {
-		const make = () => {
-			const store = openStore(state, { ...config, remote: true });
-			const full: FederationHost = {
-				store, self: SELF, lingerMs: 60_000, storage: state.storage,
-				runMutation: (fn) => fn(), broadcastRecord: () => undefined, roomChanged: () => undefined, roomCreated: () => undefined,
-				changeMemberNow: (change) => store.rooms.changeMembership({ ...change, now: Date.now() }).changed,
-				reply: () => undefined, notice: () => undefined, userChanged: () => undefined,
-				mintLinkToken: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
-				wakeAt: async () => undefined, pushFor: () => undefined, reactionsFor: () => undefined, mayDial: () => true, olderOriginal: async () => undefined,
-				...host,
-			};
-			return { mirror: new Federation(full) as unknown as Internals, store };
-		};
-		const { mirror, store } = make();
-		store.lifecycle.initialize();
-		store.remote!.setMirror({ rooms: [{ room_id: 'general', server: OWNER, owner_room: 'ops', start, threads: {} }], servers: { [OWNER]: { token: 't', cursor } } });
-		return fn(mirror, store, state, make);
-	});
-}
-
-function addUser(state: DurableObjectState, userId: string, name: string, roles: string[] = []): void {
-	const now = Date.now();
-	state.storage.sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES (?, '', ?, 'registered', ?, ?, ?)", userId, name, now, now, JSON.stringify(roles));
-}
-
-/** A message's latest snapshot, as stored. */
-function snapshotOf(state: DurableObjectState, messageId: string): MessageSnapshot | undefined {
-	const row = state.storage.sql.exec<{ record_json: string }>(
-		'SELECT r.record_json FROM message_state m JOIN records r ON r.room_id = m.room_id AND r.log_id = m.latest_log_id WHERE m.message_id = ?', messageId,
-	).toArray()[0];
-	return row ? JSON.parse(row.record_json) as MessageSnapshot : undefined;
+	const internals = ({ mirror, store }: Started) => ({ mirror: mirror as unknown as Internals, store });
+	return withMirror(name, (started, state) => {
+		mirrorOps(started.store, cursor, start);
+		const { mirror, store } = internals(started);
+		return fn(mirror, store, state, () => internals(started.restart()));
+	}, host, config);
 }
 
 /**
