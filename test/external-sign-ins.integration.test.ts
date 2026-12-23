@@ -135,8 +135,9 @@ it('signs in with Ethereum: a new account named on the page, then the same accou
 	expect(first.body.create).toMatchObject({ kind: 'ethereum', name: '' });
 	expect(first.body.create.from).toBeUndefined();
 
-	expect((await pagePost('/oauth/create', { ticket: first.body.create.ticket, name: ' ' })).body.error).toBe('Enter a display name.');
-	const created = await pagePost('/oauth/create', { ticket: first.body.create.ticket, name: 'Satoshi' });
+	// The name is cleaned as every display name is: one that shows nothing is none.
+	for (const name of [' ', '\u3164\u200b']) expect((await pagePost('/oauth/create', { ticket: first.body.create.ticket, name })).body.error).toBe('Enter a display name.');
+	const created = await pagePost('/oauth/create', { ticket: first.body.create.ticket, name: 'Sa\u200btos\u202ehi\u3000' });
 	expect(created.status).toBe(200);
 	// The ticket is used up.
 	expect((await pagePost('/oauth/create', { ticket: first.body.create.ticket, name: 'Satoshi' })).body.error).toBe('This sign-in expired. Start again from the app.');
