@@ -99,7 +99,7 @@ export interface MirrorRoom {
   threads: Record<string, string>;
   /** Set once the link left the owner's room, or this server unshared it: it takes no more records or writes. */
   unshared?: true;
-  /** Set once its first members were joined from the owner's member list. */
+  /** Set once the owner's members and threads are here, with the records since `start` (Federation.reconcile). */
   seeded?: true;
   /** The owner's threads that the link left: their mirror threads take no more records or writes. */
   stopped?: string[];
