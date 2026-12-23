@@ -85,7 +85,7 @@ export class PushModule {
       const identity = sql.identityRow(input.userId);
       if (!identity) throw new StoreError("denied", "Sign in to receive push notifications");
       // A waiting account is a member only where no lobby restricts it.
-      const member = identity.tier === "registered" || (identity.tier === WAITING_TIER && sql.lobbyRoom() === null);
+      const member = identity.tier === "registered" || (identity.tier === WAITING_TIER && sql.lobby() === null);
       const moderator = member && parseRoles(identity.roles_json).some((role) => JOINED_WAKE_ROLES.includes(role));
       const wake = moderator ? requested : requested & ~WAKE_SCOPES.joined;
       // A wake that selects no scope this server supports for the user is refused (protocol §4.9.2).
@@ -231,8 +231,8 @@ export class PushModule {
         // A private room's message wakes only who is in it when it goes, however they were chosen.
         if (isPrivateRoomId(input.roomId) && !sql.isMember(input.roomId, userId)) continue;
         // With a lobby, a waiting account wakes only for the lobby and its threads.
-        const lobby = sql.lobbyRoom();
-        if (lobby !== null && sql.restrictedViewer(userId) && !roomScopes().includes(lobby)) continue;
+        const lobby = sql.lobby();
+        if (lobby !== null && sql.restrictedViewer(userId) && !roomScopes().some((roomId) => lobby.has(roomId))) continue;
         // Where waiting accounts cannot sign in (`ACCESS=private`), nothing wakes them.
         if (sql.waitingRefused() && sql.identityRow(userId)?.tier === WAITING_TIER) continue;
         // A muted or `dnd` user gets no pushes (protocol §4.9, §4.5) and takes no wake.

@@ -369,15 +369,15 @@ describe('configuration policy boundaries', () => {
 	});
 
 	it('takes ACCESS, public by default, with LOBBY_ROOM read only for a lobby, and guests who post there but never in private', () => {
-		expect(config()).toMatchObject({ access: 'public', lobbyRoom: 'lobby' });
-		expect(config({ ACCESS: 'lobby', LOBBY_ROOM: 'front-door' })).toMatchObject({ access: 'lobby', lobbyRoom: 'front-door', guestPosting: true });
+		expect(config()).toMatchObject({ access: 'public', lobbyRooms: { home: 'lobby', ids: ['lobby'] } });
+		expect(config({ ACCESS: 'lobby', LOBBY_ROOM: 'front-door' })).toMatchObject({ access: 'lobby', lobbyRooms: { home: 'front-door', ids: ['front-door'] }, guestPosting: true });
 		expect(config({ ACCESS: 'lobby', GUEST_POSTING: 'false' }).guestPosting).toBe(false);
 		expect(config({ ACCESS: 'private', GUEST_POSTING: 'true' })).toMatchObject({ access: 'private', guestPosting: false });
 		expect(() => config({ ACCESS: 'secret' })).toThrow(/ACCESS must be public, lobby or private/);
 		for (const room of ['general', 'private_1', '123', 'Lobby', 'a'.repeat(33)]) {
 			expect(() => config({ ACCESS: 'lobby', LOBBY_ROOM: room }), room).toThrow(/LOBBY_ROOM/);
 		}
-		for (const access of ['public', 'private']) expect(config({ ACCESS: access, LOBBY_ROOM: 'general' }).lobbyRoom, access).toBe('lobby');
+		for (const access of ['public', 'private']) expect(config({ ACCESS: access, LOBBY_ROOM: 'general' }).lobbyRooms.ids, access).toEqual(['lobby']);
 	});
 
 	it('leaves dormancy and its deletes off unless DORMANT_ACCOUNT_DAYS and DELETE_AFTER_DORMANT_DAYS set them, in whole days', () => {

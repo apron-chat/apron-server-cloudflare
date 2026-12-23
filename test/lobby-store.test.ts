@@ -2,6 +2,7 @@ import { env, runInDurableObject } from 'cloudflare:test';
 import { expect, it } from 'vitest';
 import { PUSH_POLICY } from '../src/budget';
 import { WAKE_SCOPES } from '../src/domain';
+import { LobbyRooms } from '../src/lobby-rooms';
 import type { Store } from '../src/store';
 import { sqliteOf } from '../src/store/open';
 import { type TestClock, withStore } from './helpers/store';
@@ -12,9 +13,9 @@ import { type TestClock, withStore } from './helpers/store';
  * test/lobby.integration.test.ts has the rest, over the wire.
  */
 
-const LOBBY = { lobbyRoom: 'lobby', waitingRefused: false };
-const PUBLIC = { lobbyRoom: null, waitingRefused: false };
-const PRIVATE = { lobbyRoom: null, waitingRefused: true };
+const LOBBY = { lobby: new LobbyRooms('lobby'), waitingRefused: false };
+const PUBLIC = { lobby: null, waitingRefused: false };
+const PRIVATE = { lobby: null, waitingRefused: true };
 
 function register(store: Store, clock: TestClock, userId: string, waiting = false): void {
 	store.accounts.register({
@@ -60,6 +61,10 @@ it('pushes to a waiting account only from the lobby, and nothing where it cannot
 		// A mention elsewhere neither wakes it nor counts as unread.
 		expect(claim('general')).toHaveLength(0);
 		expect(claim('lobby').map((pushed) => pushed.unread)).toEqual([1, 1]);
+		// From any room of a lobby of several, past the time between two pushes.
+		clock.value += 10 * 60_000;
+		store.lifecycle.setAccess({ lobby: new LobbyRooms('front', ['lobby']), waitingRefused: false });
+		expect(claim('lobby')).toHaveLength(2);
 		store.lifecycle.setAccess(PRIVATE);
 		expect(claim('general')).toHaveLength(0);
 		store.lifecycle.setAccess(PUBLIC);
@@ -118,7 +123,7 @@ it('refuses a former lobby shared with another server while the server was publi
 	await runInDurableObject(object, (instance) => {
 		const runtime = instance as unknown as { config: Record<string, unknown>; lobbyReady: boolean; store: Store; applyAccess(): void; assertLobbyRoom(): void };
 		const { store } = runtime;
-		store.lifecycle.setAccess({ lobbyRoom: 'front', waitingRefused: false });
+		store.lifecycle.setAccess({ lobby: new LobbyRooms('front'), waitingRefused: false });
 		store.rooms.ensureLobby('front');
 		// Public again, an admin shares it (ext:remote writes the links it has).
 		store.lifecycle.setAccess(PUBLIC);
@@ -127,16 +132,16 @@ it('refuses a former lobby shared with another server while the server was publi
 			params: { room_id: 'front' }, identity: { user_id: '~room' }, remote: { room: { links: ['wss://other.example/ws'] } },
 		});
 		expect(store.rooms.lobbyRefusal('front')).toMatch(/^LOBBY_ROOM front is shared with or mirrored from another server/);
-		store.lifecycle.setAccess({ lobbyRoom: 'front', waitingRefused: false });
+		store.lifecycle.setAccess({ lobby: new LobbyRooms('front'), waitingRefused: false });
 		expect(() => store.rooms.ensureLobby('front')).toThrow(/shared with or mirrored/);
 		// The object neither starts nor serves with it: a configuration error.
-		runtime.config = { ...runtime.config, access: 'lobby', lobbyRoom: 'front' };
+		runtime.config = { ...runtime.config, access: 'lobby', lobbyRooms: new LobbyRooms('front') };
 		runtime.lobbyReady = false;
 		expect(() => runtime.assertLobbyRoom()).toThrow(expect.objectContaining({ name: 'ConfigError', message: expect.stringMatching(/shared with or mirrored/) }));
 		expect(() => runtime.applyAccess()).toThrow(expect.objectContaining({ name: 'ConfigError' }));
 		expect(runtime.lobbyReady).toBe(false);
 		// Another lobby room is fine.
-		runtime.config = { ...runtime.config, lobbyRoom: 'lobby' };
+		runtime.config = { ...runtime.config, lobbyRooms: new LobbyRooms('lobby') };
 		runtime.applyAccess();
 		expect(runtime.lobbyReady).toBe(true);
 	});

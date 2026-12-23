@@ -102,7 +102,7 @@ export class AdmissionModule {
   chargePosting(sql: Sql, input: { userId: string; tier: Tier; ipKey: string; now: number; weight?: number; uncategorized?: boolean; link?: string }): void {
     const { userId, ipKey, now } = input;
     // A waiting account posts under the guests' limits until welcomed in (restrictedViewer).
-    const tier: Tier = input.tier === "registered" && sql.lobbyRoom() !== null && sql.identityRow(userId)?.tier === WAITING_TIER ? "anonymous" : input.tier;
+    const tier: Tier = input.tier === "registered" && sql.lobby() !== null && sql.identityRow(userId)?.tier === WAITING_TIER ? "anonymous" : input.tier;
     const weight = Math.max(1, input.weight ?? 1);
     // A link's remote user (extension `ext:remote`) posts at the trusted
     // limits, and the link's own bucket, which all its remote users share,

@@ -12,6 +12,7 @@
  */
 
 import { defaultStoreConfig, type StoreConfig } from "./config";
+import type { LobbyRooms } from "../lobby-rooms";
 import type { Sql, StoreCore, TransactionJournal } from "./core";
 import { RoomCapsModule } from "./room-caps";
 import { HistoryModule } from "./history-log";
@@ -263,7 +264,7 @@ export class SqliteStore {
     maintenanceRow: () => this.maintenanceRow(),
     retainedEmbed: (messageId, embedId) => this.retainedEmbed(messageId, embedId),
     visibleRoomRow: (roomId, userId) => this.visibleRoomRow(roomId, userId),
-    lobbyRoom: () => this.access.lobbyRoom,
+    lobby: () => this.access.lobby,
     waitingRefused: () => this.access.waitingRefused,
     restrictedViewer: (userId) => this.restrictedViewer(userId),
     lobbyRoomIds: () => this.lobbyRoomIds(),
@@ -275,14 +276,14 @@ export class SqliteStore {
     updateLimitRow: (row, updates, now, weight) => this.updateLimitRow(row, updates, now, weight),
   };
   /**
-   * The access mode as the runtime sets it (Lifecycle.setAccess): the lobby
-   * room while the server has one (`ACCESS=lobby`), else null; then guests
-   * and waiting accounts (WAITING_TIER) see only it and its threads
+   * The access mode as the runtime sets it (Lifecycle.setAccess): the
+   * lobby's rooms while the server has one (`ACCESS=lobby`), else null; then
+   * guests and waiting accounts (WAITING_TIER) see only them and their threads
    * (visibleRoomRow), post under the guests' limits (chargePosting), and
    * wake for nothing else (push claim). `waitingRefused` (`ACCESS=private`):
    * no push wakes a waiting account. With neither, a waiting account is a member.
    */
-  readonly access: { lobbyRoom: string | null; waitingRefused: boolean } = { lobbyRoom: null, waitingRefused: false };
+  readonly access: { lobby: LobbyRooms | null; waitingRefused: boolean } = { lobby: null, waitingRefused: false };
   /** The lobby rooms' `room_id`s as `_meta` keeps them (META_LOBBY_ROOM), once read. */
   private lobbyRoomMeta: string[] | undefined;
   /** The core the implementation modules run over (core.ts). */
@@ -3888,7 +3889,7 @@ export class SqliteStore {
     const reservation = this.reserveCost("registerIdentity", { reads: 128 + 6 * starting.length, writes: 64 + 8 * starting.length, registrations: 1 }, false, input.now);
     try {
       if (!input.userId || !input.userHandle || !input.ipKey) throw new StoreError("invalid_params", "Registration identity is incomplete");
-      if (input.waiting === undefined && (this.access.lobbyRoom !== null || this.access.waitingRefused)) throw new StoreError("denied", "Registration must say whether the account waits in the lobby");
+      if (input.waiting === undefined && (this.access.lobby !== null || this.access.waitingRefused)) throw new StoreError("denied", "Registration must say whether the account waits in the lobby");
       ensureText(input.name, "name", this.config.maxNameBytes);
       if ([...input.name].length > this.config.maxNameCodePoints) throw new StoreError("too_large", "name is too long");
       ensureText(credential.credentialId, "credential_id", 16 * 1024);
@@ -4225,7 +4226,7 @@ export class SqliteStore {
     if (!row) return null;
     if (isPrivateRoomId(row.room_id) && !this.isMember(row.room_id, userId)) return null;
     // A restricted viewer sees only the lobby's messages (sees).
-    if (this.access.lobbyRoom !== null && this.restrictedViewer(userId)) {
+    if (this.access.lobby !== null && this.restrictedViewer(userId)) {
       const room = this.roomRow(row.room_id);
       if (!room || !this.inLobby(room)) return null;
     }
@@ -4295,7 +4296,7 @@ export class SqliteStore {
    * waiting account in the lobby.
    */
   private memberRow(identity: RawIdentityRow | null | undefined): identity is RawIdentityRow {
-    return !!identity && (identity.tier === "registered" || (identity.tier === WAITING_TIER && this.access.lobbyRoom === null));
+    return !!identity && (identity.tier === "registered" || (identity.tier === WAITING_TIER && this.access.lobby === null));
   }
 
   /** Whether an identity row is an account people sign in to with passkeys or tokens: registered or waiting, never a bot. */
@@ -4310,26 +4311,25 @@ export class SqliteStore {
    * none without a lobby.
    */
   private restrictedViewer(userId: string): boolean {
-    if (this.access.lobbyRoom === null || userId.startsWith("~")) return false;
+    if (this.access.lobby === null || userId.startsWith("~")) return false;
     const identity = this.identityRow(userId);
     return !identity || identity.tier === WAITING_TIER;
   }
 
-  /** Whether a room row is the lobby or one of its threads: all a restricted viewer sees (restrictedViewer). */
+  /** Whether a room row is one of the lobby's rooms or a thread of one (LobbyRooms.holds): all a restricted viewer sees (restrictedViewer). */
   private inLobby(row: Pick<RawRoomRow, "room_id" | "parent_room_id">): boolean {
-    const lobby = this.access.lobbyRoom;
-    return lobby !== null && (row.room_id === lobby || row.parent_room_id === lobby);
+    return !!this.access.lobby?.holds(row);
   }
 
-  /** Whether a room is the lobby or one of its threads, by its `room_id` (one key lookup for any other). */
+  /** Whether a room is one of the lobby's or a thread of one, by its `room_id` (one key lookup for any other). */
   private inLobbyId(roomId: string): boolean {
-    if (this.access.lobbyRoom === null) return false;
-    if (roomId === this.access.lobbyRoom) return true;
+    if (this.access.lobby === null) return false;
+    if (this.access.lobby.has(roomId)) return true;
     const row = this.roomRow(roomId);
     return !!row && this.inLobby(row);
   }
 
-  /** Whether a move between two rooms crosses the lobby's edge: one is the lobby or its thread, the other not. */
+  /** Whether a move between two rooms crosses the lobby's edge: one is in it (inLobby), the other not. */
   private crossesLobby(from: string, to: string): boolean {
     return this.inLobbyId(from) !== this.inLobbyId(to);
   }
@@ -4342,7 +4342,7 @@ export class SqliteStore {
    */
   private shownRoles(rolesJson: string | null, tier: string | null | undefined): string[] {
     const roles = parseRoles(rolesJson);
-    return tier === WAITING_TIER && (this.access.lobbyRoom !== null || this.access.waitingRefused) ? [...roles, WAITING_TIER] : roles;
+    return tier === WAITING_TIER && (this.access.lobby !== null || this.access.waitingRefused) ? [...roles, WAITING_TIER] : roles;
   }
 
   /** The lobby rooms' `room_id`s as kept in `_meta` (META_LOBBY_ROOM), once read. */
@@ -4363,8 +4363,8 @@ export class SqliteStore {
   }
 
   /** Lifecycle.setAccess: the access mode as the runtime's configuration sets it (see access). */
-  setAccess(access: { lobbyRoom: string | null; waitingRefused: boolean }): void {
-    this.access.lobbyRoom = access.lobbyRoom;
+  setAccess(access: { lobby: LobbyRooms | null; waitingRefused: boolean }): void {
+    this.access.lobby = access.lobby;
     this.access.waitingRefused = access.waitingRefused;
   }
 
@@ -4374,7 +4374,7 @@ export class SqliteStore {
    */
   isWaiting(userId: string, now = this.clock.now()): boolean {
     this.ensureReady();
-    if (this.access.lobbyRoom === null) return false;
+    if (this.access.lobby === null) return false;
     return this.reserved("isWaiting", { reads: 4 }, false, now, () => this.identityRow(userId)?.tier === WAITING_TIER);
   }
 
@@ -5096,7 +5096,7 @@ export class SqliteStore {
         const member = this.rawRows("SELECT user_id FROM memberships WHERE room_id = ? AND user_id = ? LIMIT 1", input.roomId, input.userId).length > 0;
         if (member === input.join) return { rooms: this.userRooms(input.userId, input.join ? input.roomId : undefined), changed: false };
         // The lobby is never shared with other servers (ext:remote, `ACCESS=lobby`): links and remote users don't join it or its threads.
-        if (input.join && this.access.lobbyRoom !== null && this.inLobby(room) && this.remoteHolder(input.userId)) {
+        if (input.join && this.access.lobby !== null && this.inLobby(room) && this.remoteHolder(input.userId)) {
           throw new StoreError("denied", "Links and remote users can't join the lobby");
         }
         if (privateJoin && this.caps.privateMembershipCount(this.sqlHandle, input.userId) >= this.config.maxPrivateMembershipsPerUser) {
@@ -5236,7 +5236,7 @@ export class SqliteStore {
       if (!target) throw new StoreError("invalid_params", `${field} refers to a message that is unknown or no longer kept`);
       if (isPrivateRoomId(target.room_id) && target.room_id !== options.roomId) throw new StoreError("denied", `${field} refers to a message in a private room. Replies must be kept in the same private room`);
       // From the lobby, a reply refers only to the lobby's messages (`ACCESS=lobby`).
-      if (this.access.lobbyRoom !== null && target.room_id !== options.roomId && this.inLobbyId(options.roomId) && !this.inLobbyId(target.room_id)) {
+      if (this.access.lobby !== null && target.room_id !== options.roomId && this.inLobbyId(options.roomId) && !this.inLobbyId(target.room_id)) {
         throw new StoreError("denied", `${field} refers to a message outside the lobby. Replies in the lobby must be kept in the lobby`);
       }
     }
@@ -5358,7 +5358,7 @@ export class SqliteStore {
     }
     // Nor across the lobby's edge (`ACCESS=lobby`): a move would show those
     // it holds another room's id, or make what members said public.
-    if (current !== null && current.room_id !== roomId && this.access.lobbyRoom !== null && this.crossesLobby(current.room_id, roomId)) {
+    if (current !== null && current.room_id !== roomId && this.access.lobby !== null && this.crossesLobby(current.room_id, roomId)) {
       throw new StoreError("denied", "Messages cannot be moved into or out of the lobby");
     }
     const deleted = params.deleted === undefined ? false : params.deleted;
@@ -6071,7 +6071,7 @@ export class SqliteStore {
     if (!row) return null;
     // With a lobby, a guest or waiting account sees only it and its threads,
     // and every other room reads as absent, as a private room does (sees).
-    if (this.access.lobbyRoom !== null && !this.inLobby(row) && this.restrictedViewer(userId)) return null;
+    if (this.access.lobby !== null && !this.inLobby(row) && this.restrictedViewer(userId)) return null;
     if (!isPrivateRoomId(row.room_id)) return row;
     return this.isMember(row.room_id, userId) ? row : null;
   }

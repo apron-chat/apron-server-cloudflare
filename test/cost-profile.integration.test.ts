@@ -1,5 +1,6 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { expect, it, vi } from 'vitest';
+import { LobbyRooms } from '../src/lobby-rooms';
 import { connect, greeting, request, until, type Frame, type Peer } from './helpers/socket';
 import { sqliteIn } from './helpers/store';
 import { softPasskey } from './helpers/webauthn';
@@ -74,7 +75,7 @@ const adapter = {
 	 */
 	setAccess(instance: unknown, access: 'public' | 'lobby'): void {
 		const server = instance as { config: Record<string, unknown>; lobbyReady: boolean; applyAccess(): void };
-		server.config = { ...server.config, access, lobbyRoom: 'lobby', guestPosting: access === 'lobby' || server.config.guestPosting };
+		server.config = { ...server.config, access, lobbyRooms: new LobbyRooms('lobby'), guestPosting: access === 'lobby' || server.config.guestPosting };
 		server.lobbyReady = false;
 		server.applyAccess();
 	},

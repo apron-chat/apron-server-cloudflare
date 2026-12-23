@@ -21,6 +21,7 @@ import type { ExportPort, HistoryHead, RestorePort } from "../history/tier";
 import type { LiveKind } from "../live-text";
 import type { StatusChoice } from "../presence";
 import type { StoreConfig } from "./config";
+import type { LobbyRooms } from "../lobby-rooms";
 import type {
   Broadcast, DormantMember, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, MovedIdentity, OlderReferenceQuery, OverrunNotice, PendingHistory, PendingUpload,
   PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
@@ -425,7 +426,7 @@ export interface Rooms {
    */
   chargeGuestMembership(input: { ipKey: string; now?: number }): void;
   /**
-   * Makes the lobby room (`ACCESS=lobby`) if it is missing, outside the
+   * Makes a room of the lobby (`ACCESS=lobby`) if it is missing, outside the
    * room caps for good (as every lobby the object had); its record when made.
    */
   ensureLobby(roomId: string, now?: number): RoomRecord | null;
@@ -818,11 +819,11 @@ export interface Lifecycle {
   /** Initializes schema once. Calling this on every hibernation wake is safe. */
   initialize(): void;
   /**
-   * The access mode (`ACCESS`): the lobby room while there is one, else
-   * null (guests and waiting accounts then see only it), and whether
+   * The access mode (`ACCESS`): the lobby's rooms while there is one, else
+   * null (guests and waiting accounts then see only them), and whether
    * waiting accounts are refused altogether (`private`).
    */
-  setAccess(access: { lobbyRoom: string | null; waitingRefused: boolean }): void;
+  setAccess(access: { lobby: LobbyRooms | null; waitingRefused: boolean }): void;
   /** Whether stored data is from a schema that is not upgraded in place (resetStorage wipes it). */
   requiresReset(): boolean;
   /**

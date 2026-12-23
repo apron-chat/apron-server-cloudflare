@@ -1,5 +1,6 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { LobbyRooms } from '../src/lobby-rooms';
 import type { Store } from '../src/store';
 import { LOBBY_TITLE, WAKE_SCOPES } from '../src/domain';
 import { connect as open, exchange, request, until, type Frame, type Peer } from './helpers/socket';
@@ -34,11 +35,11 @@ type Runtime = {
 	issueSession(userId: string, origin: string, now: number): Promise<string>;
 };
 
-/** Puts the running object in `access` mode, with the lobby open and the admin token set. */
-async function setAccess(access: 'public' | 'lobby' | 'private'): Promise<void> {
+/** Puts the running object in `access` mode, with the lobby open, of the room `lobby` and any `others`, and the admin token set. */
+async function setAccess(access: 'public' | 'lobby' | 'private', others: string[] = []): Promise<void> {
 	await runInDurableObject(stub(), (instance) => {
 		const server = instance as unknown as Runtime;
-		server.config = { ...server.config, access, lobbyRoom: 'lobby', guestPosting: access !== 'private', adminToken: ADMIN_TOKEN };
+		server.config = { ...server.config, access, lobbyRooms: new LobbyRooms('lobby', others), guestPosting: access !== 'private', adminToken: ADMIN_TOKEN };
 		server.lobbyReady = false;
 		server.toggles.delete('lobby');
 		server.store.server.setToggle('lobby', undefined);
@@ -694,6 +695,43 @@ describe('lobby mode', () => {
 			// From elsewhere, a reply may name the lobby's message.
 			expect((await request(admin, unique('reply-in'), 'message', { room_id: 'general', reply_to: { message_id: inLobby.result.message_id }, body: { text: 'about that intro' } })).result.message_id).toBeDefined();
 		} finally { admin.close(); }
+	});
+
+	it('holds newcomers to every room of a lobby of several, which they start in the first of', async () => {
+		await setAccess('lobby', ['faq']);
+		const admin = await signedInAdmin();
+		const waiterId = unique('waiter');
+		const { peer: waiter } = await signedIn(waiterId, { waiting: true });
+		const { peer, auth } = await guest();
+		try {
+			const guestId = auth.result.you.user_id;
+			const listed = (await request(peer, 'list', 'room_list', {})).result;
+			expect([roomIds(listed.joined), roomIds(listed.not_joined)]).toEqual([['lobby'], ['faq']]);
+			for (const roomId of ['lobby', 'faq']) expect((await request(admin, `join-${roomId}`, 'room_join', { room_id: roomId })).result).toEqual({});
+			// Its join of each is logged, and its leave of each once it is gone.
+			expect((await request(peer, 'join', 'room_join', { room_id: 'faq' })).result).toEqual({});
+			await until(admin, (frame) => membership(guestId, true)(frame) && JSON.stringify(frame).includes('"faq"'));
+			const thread = (await request(admin, unique('thread'), 'room_set', { parent_room_id: 'faq', title: 'Rules' })).result.room_id as string;
+			for (const roomId of ['faq', thread]) {
+				expect((await request(peer, `post-${roomId}`, 'message', { room_id: roomId, body: { text: 'hello' } })).result.message_id).toBeDefined();
+			}
+			unknownRoom(await request(peer, 'general', 'history', { room_id: 'general' }));
+			const defaulted = await exchange(peer, 'post-default', 'message', { body: { text: 'hello' } });
+			expect(defaulted.skipped.find((frame) => frame.method === 'message')?.params.room_id).toBe('lobby');
+			// Newcomers see both rooms, so a move or a reply from one to the other shows them nothing new.
+			const intro = (await request(admin, unique('intro'), 'message', { room_id: 'lobby', body: { text: 'intro' } })).result.message_id;
+			expect((await request(admin, unique('reply'), 'message', { room_id: 'faq', reply_to: { message_id: intro }, body: { text: 're' } })).error).toBeUndefined();
+			expect((await request(admin, unique('move'), 'message', { message_id: intro, room_id: 'faq', body: { text: 'intro' } })).error).toBeUndefined();
+			denied(await request(admin, unique('out'), 'message', { message_id: intro, room_id: 'general', body: { text: 'intro' } }));
+			// A waiting account may be added to either, and neither is shared.
+			expect((await request(admin, unique('add'), 'room_join', { room_id: 'faq', user_id: waiterId })).result).toEqual({});
+			denied(await request(admin, unique('add'), 'room_join', { room_id: 'general', user_id: waiterId }));
+			denied((await command(admin, 'invite', '/remote invite ws://127.0.0.1:8097/ws', 'faq')).frame);
+			peer.close();
+			const left: Frame[] = [];
+			while (left.length < 2) left.push((await until(admin, membership(guestId, false))).frame);
+			expect(left.map((frame) => JSON.stringify(frame).includes('"faq"')).sort()).toEqual([false, true]);
+		} finally { peer.close(); waiter.close(); admin.close(); }
 	});
 
 	it('never shares the lobby: /remote invite there is denied, and links do not join it', async () => {
