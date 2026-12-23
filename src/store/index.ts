@@ -67,7 +67,7 @@ export { isPendingHistory } from "./types";
 export { defaultStoreConfig, type StoreConfig } from "./config";
 export { StoreError } from "../store-error";
 /** A refusal's `reason` while storage is unavailable (accounting closed on a storage failure). */
-export { STORAGE_UNAVAILABLE } from "./accounting";
+export { OPERATION_PAUSED, STORAGE_UNAVAILABLE } from "./accounting";
 /** How many retired IDs one accounts.dueRetiredIds returns at most: as many means more are due. */
 export { MAX_REMOVALS_RESENT, MAX_RENAMES_RESENT, RETIRED_SWEEP_BATCH } from "./limits";
 /** How many uploads one uploads.cleanup sweeps at most, and how long past its write expiry a pending upload is kept. */

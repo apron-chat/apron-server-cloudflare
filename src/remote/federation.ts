@@ -22,7 +22,7 @@
  * this module needs of it.
  */
 import type { Broadcast, MessageSnapshot, MirrorFilling, MirrorRoom, MirrorServer, MirrorState, QueuedChange, Remote as RemoteStore, RemoteUserRecord, RoomRecord, SentRequest, Store, StoreMutationInput, StoreMutationResult } from "../store";
-import { StoreError } from "../store";
+import { OPERATION_PAUSED, STORAGE_UNAVAILABLE, StoreError } from "../store";
 import type { ProtocolError, RequestFrame } from "../protocol";
 import { apronLink } from "../protocol";
 import { base64Decode, verificationResponse, verifyWebhookSignature, WEBHOOK_PUBLIC_KEY_PREFIX } from "../webhook";
@@ -861,7 +861,7 @@ export class Federation {
 					} catch (error) {
 						console.warn(JSON.stringify({ event: "remote_room_not_filled", server, room_id: room.room_id, error: message(error) }));
 						const filling = this.fillingOf(room.room_id);
-						const next = filling && !unavailable(error) ? triedAgain(filling, this.now(), error instanceof Refused ? error.answer : undefined) : filling;
+						const next = filling && !holdsLog(error) ? triedAgain(filling, this.now(), error instanceof Refused ? error.answer : undefined) : filling;
 						this.setFilling(room.room_id, next);
 						this.again(session, (next?.after ?? 0) - this.now());
 						if (!connection.open) break;
@@ -1059,9 +1059,11 @@ export class Federation {
 	 * those before, and leaves the other rooms', but for the messages it has
 	 * copied that moved to them.
 	 *
-	 * One that this server refuses is logged and skipped. One that it could
-	 * not write for now (unavailable) throws, which closes the connection with
-	 * the record unread, so the next one reads it again.
+	 * One that this server refuses, for now or for good, is logged and
+	 * skipped, so that no one record, room or user holds up what is after it.
+	 * Only a store that can write nothing for now holds the log (holdsLog):
+	 * that throws, which closes the connection with the record unread, so the
+	 * next one reads it again.
 	 */
 	private async applyRecord(server: string, kind: string, record: Record<string, unknown>, reader?: MirrorRoom): Promise<void> {
 		try {
@@ -1076,7 +1078,7 @@ export class Federation {
 			else if (kind === "reactions") await this.copyReactions(server, record);
 			else if (kind === "memberships") await this.copyMembership(server, record);
 		} catch (error) {
-			if (unavailable(error)) throw error;
+			if (holdsLog(error)) throw error;
 			console.warn(JSON.stringify({ event: "remote_copy_failed", server, kind, log_id: record.log_id, error: message(error) }));
 		}
 	}
@@ -1140,7 +1142,7 @@ export class Federation {
 				candidate: (n) => remoteUserIdCandidate(place.remoteId, place.server, n),
 			});
 		} catch (error) {
-			if (!(error instanceof StoreError) || unavailable(error)) throw error;
+			if (!(error instanceof StoreError) || holdsLog(error)) throw error;
 			console.warn(JSON.stringify({ event: "remote_user_skipped", server, user_id: place.peerId, error: error.message }));
 			return undefined;
 		}
@@ -1152,7 +1154,7 @@ export class Federation {
 		return { userId: user.userId, remote: { server: user.server, user_id: user.remoteId, ...(user.via ? { via: user.via } : {}) } };
 	}
 
-	/** A remote user's new name (remoteName), from the owner's records. */
+	/** A remote user's new name (remoteName), from the owner's records. One this server refuses, such as a bot's that does not say so, costs nothing else. */
 	private async rename(userId: string, name: string): Promise<void> {
 		await this.host.runMutation(async () => {
 			this.store.messages.mutate({
@@ -1160,6 +1162,9 @@ export class Federation {
 				params: { name }, identity: { user_id: userId, tier: "registered" },
 			});
 			this.host.userChanged(userId);
+		}).catch((error) => {
+			if (!(error instanceof StoreError) || holdsLog(error)) throw error;
+			console.warn(JSON.stringify({ event: "remote_rename_refused", user_id: userId, error: error.message }));
 		});
 	}
 
@@ -1266,7 +1271,7 @@ export class Federation {
 				this.host.changeMemberNow({ userId: local.userId, roomId, join: joined, ipKey: FEDERATION_IP_KEY, system: true });
 			} catch (error) {
 				// Past a limit (such as the private rooms one user may be in): left out.
-				if ((!(error instanceof StoreError) && !isProtocolError(error)) || unavailable(error)) throw error;
+				if ((!(error instanceof StoreError) && !isProtocolError(error)) || holdsLog(error)) throw error;
 				console.warn(JSON.stringify({ event: "remote_member_skipped", server, room_id: roomId, user_id: local.userId, error: message(error) }));
 			}
 		});
@@ -1496,7 +1501,7 @@ export class Federation {
 				}, server, snapshot);
 			}
 		} catch (error) {
-			if (!(error instanceof StoreError) || unavailable(error) || this.store.rooms.get(roomId, this.now())) throw error;
+			if (!(error instanceof StoreError) || holdsLog(error) || this.store.rooms.get(roomId, this.now())) throw error;
 			return this.gone(server, snapshot.room_id, Number(snapshot.log_id));
 		}
 		if (sent) this.dropSent(server, sent.id);
@@ -1579,7 +1584,7 @@ export class Federation {
 					if (result.reactions) this.host.reactionsFor(result.reactions);
 				} catch (error) {
 					// A set this server refuses all the same: it stays as it was.
-					if (!(error instanceof StoreError) || unavailable(error)) throw error;
+					if (!(error instanceof StoreError) || holdsLog(error)) throw error;
 				}
 				if (sent) this.dropSent(server, sent.id);
 			}
@@ -1980,9 +1985,14 @@ function isProtocolError(error: unknown): boolean {
 	return !!error && typeof error === "object" && typeof (error as Record<string, unknown>).name === "string" && typeof (error as Record<string, unknown>).message === "string";
 }
 
-/** Whether the store could not write now (out of its budget or capacity, or unavailable), where any other StoreError refuses what it was given. */
-function unavailable(error: unknown): boolean {
-	return error instanceof StoreError && (error.code === "retry_after" || error.code === "internal_error");
+/**
+ * Whether an error is of the whole store, and sure to pass by itself: out of
+ * its budget for the day, an operation paused for an hour, or storage that
+ * does not answer. Anything else (storage that is full included) is of what it
+ * was given, and may never pass.
+ */
+function holdsLog(error: unknown): boolean {
+	return error instanceof StoreError && ["daily_budget", OPERATION_PAUSED, STORAGE_UNAVAILABLE].includes(String(error.data?.reason));
 }
 
 /** An owner's refusal of a request of this mirror's own, or no answer to it. */
