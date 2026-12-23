@@ -11268,7 +11268,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			for (const room of listed) {
 				const list = members.get(room.room_id) ?? [];
 				room.members = list.map((member) => ({ user_id: member.user_id }));
-				room.member_count = totals.get(room.room_id) ?? list.length;
+				room.member_count = totals.get(room.room_id)!;
 				for (const member of list) users.set(member.user_id, member);
 			}
 			result.users = sortedUsers(users.values());
@@ -14161,9 +14161,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// ones, lists only some of them: the total is every stored member and
 			// every connected guest.
 			const registered = counts.get(roomId);
-			if (totals) {
-				const guests = registered === undefined ? 0 : (connected.get(roomId) ?? []).filter((member) => member.user_id.startsWith("guest_")).length;
-				totals.set(roomId, Math.max(users.size, (registered ?? 0) + guests));
+			if (registered === undefined) totals?.set(roomId, users.size);
+			else if (totals) {
+				const guests = (connected.get(roomId) ?? []).filter((member) => member.user_id.startsWith("guest_")).length;
+				totals.set(roomId, Math.max(users.size, registered + guests));
 			}
 		}
 		if (!this.config.push) return members;
