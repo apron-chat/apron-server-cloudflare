@@ -270,9 +270,10 @@ export interface StoreRemoteInput {
   /**
    * A mirror's copy (with `system`): written where its room is, whoever may
    * see it; a reactions set leaves out the custom emoji this server lacks;
-   * and a new copy notes its original (`server`, `message_id`).
+   * and a copy notes its original (`server`, `message_id`), and the
+   * `log_id` of the original's snapshot it now has (`seen`).
    */
-  copy?: { server: string; message_id: string };
+  copy?: { server: string; message_id: string; seen?: number };
 }
 
 /**

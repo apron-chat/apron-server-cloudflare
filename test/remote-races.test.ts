@@ -419,7 +419,7 @@ it('a record this server cannot write for now is read again, and one it refuses 
 	});
 });
 
-it('a page read again after an eviction logs nothing twice', async () => {
+it('a page read again after an eviction logs nothing twice, and spends no write that is still on its way', async () => {
 	await withMirror('page-again', async (started, state) => {
 		const owner = new FakeOwner();
 		mirrorOps(started.store, owner.head);
@@ -427,13 +427,34 @@ it('a page read again after an eviction logs nothing twice', async () => {
 		const from = server(started.store).cursor;
 		await started.mirror.ensure(OWNER);
 		// Evicted after the page's last record, before its place was kept.
-		const again = started.restart();
-		const stored = again.store.remote!.mirror();
-		stored.servers[OWNER].cursor = from;
-		again.store.remote!.setMirror(stored);
+		const evicted = async () => {
+			owner.close();
+			await sleep(5);
+			const again = started.restart();
+			const stored = again.store.remote!.mirror();
+			stored.servers[OWNER].cursor = from;
+			again.store.remote!.setMirror(stored);
+			return again;
+		};
+		// The first start of a version that keeps how new each copy is, over copies from before.
+		for (const column of ['seen', 'reactions_seen']) state.storage.sql.exec(`ALTER TABLE remote_copies DROP COLUMN ${column}`);
+		let again = await evicted();
 		await again.mirror.ensure(OWNER);
 		expect(texts(again.store, state, 'm1', 'm2', 'm3')).toEqual(['m1', 'm2', 'm3']);
 		expect(['m1', 'm2', 'm3'].map((id) => saves(again.store, state, id))).toEqual([1, 1, 1]);
+
+		// Of two edits of Bob's, the owner has logged one.
+		addUser(state, 'bob', 'Bob');
+		const say = (id: string, params: Frame) => again.mirror.forward({}, { userId: 'bob', tier: 'registered', ipKey: 'ip' }, { id, method: 'message', params: { room_id: 'general', ...params } } as never, () => false);
+		await say('p1', { body: { text: 'one' } });
+		const original = owner.log.at(-1)!.record.message_id;
+		await say('p2', { message_id: copy(again.store, original), body: { text: 'two' } });
+		(again.mirror as any).noteSent(OWNER, { id: 'p3', user_id: 'bob', method: 'message', message_id: original, at: Date.now() });
+		again = await evicted();
+		await again.mirror.ensure(OWNER);
+		owner.post('ops', original, 'three', owner.log.at(-1)!.record.from);
+		await eventually('the other edit', () => texts(again.store, state, original)[0] === 'three');
+		expect(saves(again.store, state, original)).toBe(3);
 	});
 });
 
