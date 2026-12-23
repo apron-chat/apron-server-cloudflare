@@ -1377,7 +1377,7 @@ it('gives member_count whether or not members leaves registered members out, and
 		const rejoined = await exchange(admin, 'rejoin', 'room_join', { room_id: roomId });
 		expect(rejoined.skipped.find((frame) => frame.method === 'room_update')?.params.joined[0].member_count).toBe(3);
 
-		// A listing too large to carry its members still says how many there are, unless even that doesn't fit.
+		// A listing too large to carry its members still says how many there are.
 		await runInDurableObject(stub(), (instance) => {
 			type Listing = { joined?: Array<Record<string, unknown>>; users?: unknown };
 			const server = instance as unknown as { boundedListing(result: Listing): Listing; config: { limits: { historyMaxResponseBytes: number } } };
@@ -1386,7 +1386,7 @@ it('gives member_count whether or not members leaves registered members out, and
 			});
 			const limit = server.config.limits.historyMaxResponseBytes;
 			expect(server.boundedListing(listing(2, limit / 20))).toEqual({ joined: [{ room_id: 'r0', member_count: limit / 20 }, { room_id: 'r1', member_count: limit / 20 }] });
-			expect(server.boundedListing(listing(Math.ceil(limit / 30), 1)).joined?.[0]).toEqual({ room_id: 'r0' });
+			expect(server.boundedListing(listing(Math.ceil(limit / 30), 1)).joined?.[0]).toEqual({ room_id: 'r0', member_count: 1 });
 		});
 
 		// Leaves and purges keep the stored count equal to the stored memberships.

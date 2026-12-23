@@ -1728,8 +1728,8 @@ The numeric rows are grouped by their unit and enforcement scope:
   the ping timeout). `roomListMembersPerRoom`
   is how many registered members each room lists in `members`, in `user_id`
   order, besides every connected member; each costs two indexed reads per
-  listed room. A room with more says how many members it has in
-  `member_count`. `guestNumberBlock` is how many guest numbers (`guest_<n>`) one
+  listed room. Every room listed with its members says how many joined in
+  `member_count`, whether or not it lists them all. `guestNumberBlock` is how many guest numbers (`guest_<n>`) one
   durable write reserves; see above. `guestHistoryDepth` is how many records
   back from a room's head a guest may page with `before` alone (at most
   1,000; the newest page is always open): enough to look around every public

@@ -11319,7 +11319,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * truncated, and its rooms' client fields are at most roomMetadataMinBytes
 	 * each plus roomMetadataTotalBytes together, so past the cap `members`
 	 * and `users` are left out and the rooms are sent whole, with how many are
-	 * in each (`member_count`) unless even those don't fit.
+	 * in each (`member_count`).
 	 */
 	private boundedListing(result: ListingResult): ListingResult {
 		const limit = this.config.limits.historyMaxResponseBytes;
@@ -11328,7 +11328,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const rooms = [...(result.joined ?? []), ...(result.not_joined ?? [])];
 		for (const room of rooms) delete room.members;
 		delete result.users;
-		if (!fits()) for (const room of rooms) delete room.member_count;
 		return result;
 	}
 
