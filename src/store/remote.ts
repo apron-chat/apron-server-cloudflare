@@ -108,8 +108,10 @@ export interface MirrorRoom {
   owner_room: string;
   /** The owner's log ID when mirroring began: older records are not copied. */
   start: number;
-  /** Present until the mirror room has all that its owner's has since `start`; it is not kept up with the other rooms' until then. */
+  /** Present until the mirror room, or some of its threads, have all that the owner's have since `start`; those are not kept up with the other rooms until then. */
   filling?: MirrorFilling;
+  /** The owner's threads that could have no mirror thread here, such as past a limit on rooms, and when that is tried again (ms). */
+  left_out?: Record<string, number>;
   /** The owner's threads of the room that the link joined, each with its mirror thread here. */
   threads: Record<string, string>;
   /** Set once the link left the owner's room, or this server unshared it: it takes no more records or writes. */
@@ -124,6 +126,8 @@ export interface MirrorRoom {
  * costs none of them.
  */
 export interface MirrorFilling {
+  /** The owner's threads that are filled in, the room and its others being kept up; without it, the whole room is. */
+  threads?: string[];
   /** Set once the owner's members and threads are here. */
   listed?: true;
   /** The room's own place in the owner's log: its records up to it are here. */

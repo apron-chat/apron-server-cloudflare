@@ -132,6 +132,8 @@ const STEADY_MS = 60_000;
 /** How often one queued change, or one step of filling in a mirror room, may fail before the mirror goes on without it: about a day in all (triedAgain). */
 const MAX_TRIES = 10;
 const MAX_WAIT_MS = 86_400_000;
+/** The longest that threads which come to be filled in wait for what failed before them. */
+const REFILL_WAIT_MS = 60_000;
 /** How long a record that the owner's webhook names may take to come live, before the mirror reads the log for it (wakeUp). */
 const LIVE_WAIT_MS = 1_000;
 /** How long a webhook call waits for the registration it may be of. */
@@ -656,6 +658,7 @@ export class Federation {
 		if (roomId === mirror.room_id) {
 			mirror.unshared = true;
 			delete mirror.filling;
+			delete mirror.left_out;
 			if (!here(roomId)) state.rooms = state.rooms.filter((room) => room !== mirror);
 		} else {
 			const stopped = new Set(mirror.stopped);
@@ -681,12 +684,18 @@ export class Federation {
 
 	/** Keeps how far a mirror room is filled in, or, without `filling`, that it is; unless it is already, or stopped. */
 	private setFilling(roomId: string, filling?: MirrorFilling): void {
+		this.changeRoom(roomId, (room) => {
+			if (!room.filling) return false;
+			if (filling) room.filling = filling;
+			else delete room.filling;
+		});
+	}
+
+	/** Changes what is kept of a mirror room, unless `change` gives false. */
+	private changeRoom(roomId: string, change: (room: MirrorRoom) => false | void): void {
 		const state = this.remote.mirror(this.now());
 		const room = state.rooms.find((candidate) => candidate.room_id === roomId);
-		if (!room?.filling) return;
-		if (filling) room.filling = filling;
-		else delete room.filling;
-		this.remote.setMirror(state, this.now());
+		if (room && change(room) !== false) this.remote.setMirror(state, this.now());
 	}
 
 	/** This mirror's place in the owner's log: it has every record up to it, but for the mirror rooms being filled in (MirrorFilling). */
@@ -818,8 +827,7 @@ export class Federation {
 	 * Stops the mirror rooms and threads whose rooms the link is no longer in,
 	 * by the owner's list of those it is in, as `history` without `room_id`
 	 * cannot show the link's own leave; nor that it was let into a thread from
-	 * before this mirror's place, whose mirror room is filled in with it
-	 * (refill). The list says nothing of a mirror room made after it was asked
+	 * before this mirror's place, which is filled in then (refill). The list says nothing of a mirror room made after it was asked
 	 * for. Without a list, the next connection looks.
 	 */
 	private async checkRooms(server: string, connection: LinkConnection): Promise<void> {
@@ -834,8 +842,10 @@ export class Federation {
 			if (this.localRoom(this.remote.mirror(this.now()), server, room.owner_room)?.mirror.room_id !== room.room_id) continue;
 			for (const ownerRoom of [room.owner_room, ...Object.keys(room.threads)]) if (!joined.has(ownerRoom)) this.stop(server, ownerRoom);
 			this.checkPrivacy(server, joined.get(room.owner_room));
-			const missed = [...joined.values()].some((thread) => thread.parent_room_id === room.owner_room && !room.threads[String(thread.room_id)] && Number(thread.log_id) <= this.cursor(server));
-			if (missed && !room.room_id.startsWith("private_")) this.refill(server, room.owner_room);
+			if (room.room_id.startsWith("private_")) continue;
+			const missed = [...joined.values()].filter((thread) => thread.parent_room_id === room.owner_room && !room.threads[String(thread.room_id)] && Number(thread.log_id) <= this.cursor(server))
+				.map((thread) => String(thread.room_id)).filter((id) => !((room.left_out?.[id] ?? 0) > this.now()) && !room.filling?.threads?.includes(id));
+			if (missed.length) this.refill(room.room_id, missed, this.cursor(server));
 		}
 	}
 
@@ -862,7 +872,8 @@ export class Federation {
 						console.warn(JSON.stringify({ event: "remote_room_not_filled", server, room_id: room.room_id, error: message(error) }));
 						const filling = this.fillingOf(room.room_id);
 						const next = filling && !holdsLog(error) ? triedAgain(filling, this.now(), error instanceof Refused ? error.answer : undefined) : filling;
-						this.setFilling(room.room_id, next);
+						if (next) this.setFilling(room.room_id, next);
+						else this.filled(room.room_id);
 						this.again(session, (next?.after ?? 0) - this.now());
 						if (!connection.open) break;
 					}
@@ -877,77 +888,89 @@ export class Federation {
 	}
 
 	/**
-	 * Fills in a mirror room: its members and threads from the owner's list,
-	 * then the owner's log from the room's own place in it (MirrorFilling), of
-	 * which it takes, in order, the records of the room and its threads, and
-	 * those of messages it has copied that moved on. Meanwhile the other rooms
-	 * go on: only the taking of what was read is a turn of the connection's
-	 * (holding), and what comes for this room is left to its own reading
-	 * (applyRecord). Once that is where the mirror is, it goes on with them.
+	 * Fills in a mirror room, or some of its threads (MirrorFilling): their
+	 * members, and the mirror threads, from the owner's list, then the owner's
+	 * log from the room's own place in it, of which it takes, in order, their
+	 * records and those of messages it has copied that moved on. Meanwhile the
+	 * others go on: only the taking of what was read is a turn of the
+	 * connection's (holding), and what comes for these is left to this reading
+	 * (applyRecord). Once that is where the mirror is, they go on with the
+	 * others. It asks with `after` alone, as an owner out of most of its day's
+	 * budget refuses `before` with it (Messages.history), and leaves what is
+	 * past the mirror's place to the connection.
 	 */
 	private async fillRoom(server: string, connection: LinkConnection, room: MirrorRoom): Promise<void> {
-		const history = async (filling: MirrorFilling, timeoutMs: number) => {
-			const [after, before] = [String(filling.read + 1), String(this.cursor(server))];
-			return connection.call("history", { after, before, limit: HISTORY_PAGE }, await requestId(`mirror-fill:${room.owner_room}:${after}:${this.now()}`), timeoutMs);
-		};
-		/** Takes a page of the log; false when the room has something else to do first. */
-		const take = async (page: Record<string, unknown>, through: number) => {
-			for (const { kind, record } of pageRecords(page)) {
-				if (!this.fillingOf(room.room_id)?.listed) return false;
-				await this.applyRecord(server, kind, record, room);
-			}
-			const filling = this.fillingOf(room.room_id);
-			if (!filling?.listed) return false;
-			const last = Number(page.last_log_id);
-			this.setFilling(room.room_id, { listed: true, read: page.more === true && last > filling.read ? last : through });
-			return page.more !== true;
-		};
 		for (let filling = this.fillingOf(room.room_id); filling; filling = this.fillingOf(room.room_id)) {
-			const now = filling;
-			if (!now.listed) {
+			const from = this.cursor(server);
+			if (!filling.listed) {
 				const listed = await connection.call("room_list", { filter: "joined", members: true }, await requestId(`mirror-list:${this.now()}`), 30_000);
 				if (!Array.isArray(listed.result?.joined)) throw new Refused("room_list", listed);
-				await connection.holding(() => this.takeRooms(server, room, listed.result!));
+				await connection.holding(() => this.takeRooms(server, room, listed.result!, from));
 				continue;
 			}
-			const through = this.cursor(server);
-			const page = now.read < through ? await history(now, 30_000) : { result: {} };
-			if (!page.result) throw new Refused("history", page);
+			if (filling.read >= from) {
+				this.filled(room.room_id);
+				continue;
+			}
+			const { result: page, ...refused } = await connection.call("history", { after: String(filling.read + 1), limit: HISTORY_PAGE }, await requestId(`mirror-fill:${room.owner_room}:${filling.read}:${this.now()}`), 30_000);
+			if (!page) throw new Refused("history", refused);
 			await connection.holding(async () => {
-				if (!await take(page.result!, Math.max(now.read, through))) return;
-				// What was logged as that was read, so little that the live records wait for it: else a busy owner's log is always ahead.
-				let filling = this.fillingOf(room.room_id)!;
-				if (filling.read < this.cursor(server)) {
-					const rest = await history(filling, 5_000);
-					if (!rest.result || !await take(rest.result, this.cursor(server))) return;
-					filling = this.fillingOf(room.room_id)!;
+				const through = this.cursor(server);
+				for (const { kind, record } of pageRecords(page)) {
+					if (Number(record.log_id) > through) continue;
+					if (!this.fillingOf(room.room_id)?.listed) return;
+					await this.applyRecord(server, kind, record, room);
 				}
-				if (filling.read >= this.cursor(server)) this.setFilling(room.room_id);
+				const now = this.fillingOf(room.room_id);
+				if (!now?.listed) return;
+				// The last page reaches the log's end as the owner had it, whatever rooms the records there are of.
+				const last = Number(page.last_log_id) || 0;
+				const read = page.more === true && last > now.read ? last : Math.max(last, Number(page.latest_log_id) || from);
+				if (read >= through) this.filled(room.room_id);
+				else this.setFilling(room.room_id, { ...(now.threads ? { threads: now.threads } : {}), listed: true, read: Math.max(read, now.read) });
 			});
 		}
 	}
 
 	/**
-	 * The members and threads of a mirror room, from the owner's list of the
-	 * rooms the link is in: the owner's members join it as remote users
-	 * (§4.2.1: as many as the owner lists; a list cut short only adds), and
-	 * each of its threads that has no mirror thread gets one, with its members.
+	 * What the owner's list of the rooms the link is in, asked for when the
+	 * mirror was at `from`, says of a mirror room being filled in: the owner's
+	 * members join it as remote users (§4.2.1: as many as the owner lists; a
+	 * list cut short only adds), and each of its threads that has no mirror
+	 * thread gets one, with its members.
 	 */
-	private async takeRooms(server: string, room: MirrorRoom, listed: Record<string, unknown>): Promise<void> {
+	private async takeRooms(server: string, room: MirrorRoom, listed: Record<string, unknown>, from: number): Promise<void> {
 		const rooms = listed.joined as Array<Record<string, unknown>>;
 		const record = rooms.find((candidate) => candidate.room_id === room.owner_room);
 		if (!record || !this.store.rooms.get(room.room_id, this.now())) return this.stop(server, room.owner_room);
-		await this.joinListed(server, record, listed.users);
+		const kept = () => this.remote.mirror(this.now()).rooms.find((candidate) => candidate.room_id === room.room_id);
+		const only = kept()?.filling?.threads;
+		if (!only) await this.joinListed(server, record, listed.users);
 		for (const thread of rooms) {
-			if (thread.parent_room_id !== room.owner_room) continue;
+			const id = String(thread.room_id);
+			if (thread.parent_room_id !== room.owner_room || (only && !only.includes(id))) continue;
 			// Of one that is here, only its own record can have come before: then no one is in it yet.
-			const local = this.remote.mirror(this.now()).rooms.find((candidate) => candidate.room_id === room.room_id)?.threads[String(thread.room_id)];
+			const local = kept()?.threads[id];
 			if (local && (!this.store.rooms.get(local, this.now()) || this.store.rooms.members([local], 1, this.now()).get(local)?.length)) continue;
 			await this.applyRecord(server, "rooms", thread);
 			await this.joinListed(server, thread, listed.users);
 		}
-		const filling = this.fillingOf(room.room_id);
-		if (filling) this.setFilling(room.room_id, { listed: true, read: filling.read });
+		this.changeRoom(room.room_id, (state) => {
+			if (!state.filling) return;
+			// One that the link has left is waited for no more. One that came to be waited for since the list was asked for is on it, as it was then.
+			const threads = state.filling.threads?.filter((id) => rooms.some((other) => other.room_id === id));
+			if (threads?.length === 0) delete state.filling;
+			else state.filling = { ...(threads ? { threads } : {}), listed: true, read: Math.min(state.filling.read, from) };
+		});
+	}
+
+	/** A mirror room, or its threads that waited, is filled in, or goes on without the rest: a thread that got no mirror thread is left out for a day. */
+	private filled(roomId: string): void {
+		this.changeRoom(roomId, (room) => {
+			if (!room.filling) return false;
+			for (const thread of room.filling.threads ?? []) if (!room.threads[thread]) (room.left_out ??= {})[thread] ??= this.now() + MAX_WAIT_MS;
+			delete room.filling;
+		});
 	}
 
 	/**
@@ -959,18 +982,30 @@ export class Federation {
 		const found = this.localRoom(this.remote.mirror(this.now()), server, ownerRoom);
 		if (!found) return;
 		if (found.roomId === found.mirror.room_id) return this.stop(server, ownerRoom);
-		this.refill(server, ownerRoom, Number.isSafeInteger(logId) ? logId - 1 : undefined);
+		this.refill(found.mirror.room_id, [ownerRoom], Number.isSafeInteger(logId) ? logId - 1 : this.cursor(server));
 		void this.fill(server);
 	}
 
-	/** Has the mirror room of an owner's room, or of a thread whose mirror thread is to be made anew, filled in again: its list, then the log from `read`. */
-	private refill(server: string, ownerRoom: string, read = this.cursor(server)): void {
-		const state = this.remote.mirror(this.now());
-		const mirror = this.localRoom(state, server, ownerRoom)?.mirror;
-		if (!mirror) return;
-		delete mirror.threads[ownerRoom];
-		mirror.filling = { read: Math.min(mirror.filling?.read ?? read, read) };
-		this.remote.setMirror(state, this.now());
+	/** The link was let into a thread just now, so it is tried whether or not it was left out before. */
+	private retryLeftOut(server: string, thread: string): void {
+		const room = this.remote.mirror(this.now()).rooms.find((candidate) => candidate.server === server && candidate.left_out?.[thread] !== undefined);
+		if (room) this.changeRoom(room.room_id, (state) => { delete state.left_out?.[thread]; });
+	}
+
+	/** Has the owner's `threads` of a mirror room, whose mirror threads are to be made (anew), filled in: the owner's list, then the log from `read`. */
+	private refill(roomId: string, threads: string[], read: number): void {
+		this.changeRoom(roomId, (room) => {
+			for (const thread of threads) {
+				delete room.threads[thread];
+				delete room.left_out?.[thread];
+			}
+			const { after, read: had, threads: waiting } = room.filling ?? { read, threads: [] };
+			room.filling = {
+				read: Math.min(had, read), ...(waiting ? { threads: [...new Set([...waiting, ...threads])] } : {}),
+				// These have not failed yet, so they do not wait as long as what has; nor does each ask an owner that said not now.
+				...(after !== undefined ? { after: Math.min(after, this.now() + REFILL_WAIT_MS) } : {}),
+			};
+		});
 	}
 
 	/**
@@ -993,7 +1028,8 @@ export class Federation {
 		let head: number | undefined;
 		for (;;) {
 			const cursor = this.cursor(server);
-			const page = await connection.call("history", { after: String(cursor + 1), ...(head ? { before: String(head + 1) } : {}), limit: HISTORY_PAGE }, await requestId(`mirror-history:${cursor}:${this.now()}`), 30_000);
+			// With `after` alone: an owner out of most of its day's budget refuses `before` with it.
+			const page = await connection.call("history", { after: String(cursor + 1), limit: HISTORY_PAGE }, await requestId(`mirror-history:${cursor}:${this.now()}`), 30_000);
 			if (!page.result) throw new Refused("history", page);
 			head ??= Number(page.result.latest_log_id) || undefined;
 			// The owner's log no longer reaches back to this mirror's place (§4.3.3): it reads from the bound, and what lay between is lost.
@@ -1006,9 +1042,9 @@ export class Federation {
 			for (const { kind, record } of pageRecords(page.result)) await this.applyRecord(server, kind, record);
 			// The last page reaches the log's end, whatever rooms the records there are of.
 			const last = Number(page.result.last_log_id);
-			this.advance(server, page.result.more === true ? last : Math.max(last || 0, head ?? 0));
-			// One that says there is more, but not past what, is not asked for the same page again.
-			if (page.result.more !== true || !(last > cursor)) return;
+			this.advance(server, page.result.more === true ? last : Math.max(last || 0, Number(page.result.latest_log_id) || 0));
+			// What came since the first page comes on the connection too. One that says there is more, but not past what, is not asked for the same page again.
+			if (page.result.more !== true || !(last > cursor) || last >= (head ?? Infinity)) return;
 		}
 	}
 
@@ -1035,6 +1071,7 @@ export class Federation {
 				if (typeof left.room_id === "string") this.stop(server, left.room_id, Number(leaves.find((record) => record.room_id === left.room_id)?.log_id) || undefined);
 			}
 			// First, and not by the cursor: a room record keeps its own older log ID.
+			for (const { room_id: id } of list(params.joined)) if (typeof id === "string") this.retryLeftOut(server, id);
 			for (const room of [...list(params.joined), ...list(params.updated)]) await this.applyRecord(server, "rooms", room);
 			// The link was joined to a thread: its first members come with it (the creator joined before the link).
 			for (const room of list(params.joined)) if (typeof room.parent_room_id === "string") await this.joinListed(server, room, params.users);
@@ -1054,10 +1091,10 @@ export class Federation {
 
 	/**
 	 * One record of the owner's log, written into the mirror. One for a mirror
-	 * room that is being filled in, past where that got to, is left to that
-	 * room's own reading, which `reader` is of: it takes them in order, with
-	 * those before, and leaves the other rooms', but for the messages it has
-	 * copied that moved to them.
+	 * room or thread that is being filled in, past where that got to, is left
+	 * to that reading, which `reader` is of: it takes them in order, with those
+	 * before, and leaves the other rooms', but for the messages that this
+	 * mirror has copied, which may have moved to them.
 	 *
 	 * One that this server refuses, for now or for good, is logged and
 	 * skipped, so that no one record, room or user holds up what is after it.
@@ -1071,9 +1108,9 @@ export class Federation {
 				if (!reader || record.parent_room_id === reader.owner_room || record.room_id === reader.owner_room) await this.copyRoom(server, record);
 				return;
 			}
-			const mirror = typeof record.room_id === "string" ? this.localRoom(this.remote.mirror(this.now()), server, record.room_id)?.mirror : undefined;
-			if (mirror?.filling && mirror.room_id !== reader?.room_id && !(Number(record.log_id) <= mirror.filling.read)) return;
-			if (reader && mirror?.room_id !== reader.room_id && (typeof record.message_id !== "string" || !this.remote.copyOf(server, record.message_id, this.now()))) return;
+			const filled = this.remote.mirror(this.now()).rooms.find((room) => room.server === server && !room.unshared && fills(room, record.room_id));
+			if (filled && filled.room_id !== reader?.room_id && !(Number(record.log_id) <= filled.filling!.read)) return;
+			if (reader && filled?.room_id !== reader.room_id && (typeof record.message_id !== "string" || !this.remote.copyOf(server, record.message_id, this.now()))) return;
 			if (kind === "messages") await this.copyMessage(server, record as unknown as MessageSnapshot);
 			else if (kind === "reactions") await this.copyReactions(server, record);
 			else if (kind === "memberships") await this.copyMembership(server, record);
@@ -1620,21 +1657,30 @@ export class Federation {
 			// As a message's (copyMessage): decided in the mutation that writes it, so a thread has one mirror thread, and a room that stopped gets none.
 			const state = this.remote.mirror(this.now());
 			const mirror = state.rooms.find((room) => room.server === server && room.owner_room === parent && !room.unshared);
-			if (!mirror || mirror.stopped?.includes(ownerThread)) return;
+			if (!mirror || mirror.stopped?.includes(ownerThread) || (mirror.left_out?.[ownerThread] ?? 0) > this.now()) return;
 			const known = mirror.threads[ownerThread];
 			const existing = known ? this.store.rooms.get(known, this.now()) : undefined;
 			// One that history retention here removed is made again once something is said in it (gone).
 			if (known ? !existing : mirror.room_id.startsWith("private_")) return;
 			if (existing && (existing.title ?? "") === fields.title && (existing.description ?? "") === fields.description) return;
-			const result = this.store.messages.mutate({
+			const make = () => this.store.messages.mutate({
 				userId: "~room", ipKey: FEDERATION_IP_KEY, method: "room_set", now: this.now(), system: true,
 				params: known ? { room_id: known, ...fields } : { parent_room_id: mirror.room_id, ...fields },
 				identity: { user_id: "~room" },
 				remote: { room: { server, room_id: ownerThread } },
 			});
+			let result: StoreMutationResult;
+			try {
+				result = make();
+			} catch (error) {
+				// Past a limit on rooms, it is not asked for on every connection.
+				if (!known && error instanceof StoreError && !holdsLog(error)) this.changeRoom(mirror.room_id, (room) => { (room.left_out ??= {})[ownerThread] = this.now() + Math.min(error.retryAfterMs ?? MAX_WAIT_MS, MAX_WAIT_MS); });
+				throw error;
+			}
 			if (!result.room) return;
 			if (!known) {
 				mirror.threads[ownerThread] = result.room.room_id;
+				delete mirror.left_out?.[ownerThread];
 				this.remote.setMirror(state, this.now());
 			}
 			this.host.roomChanged(result.room);
@@ -2025,6 +2071,12 @@ function triedAgain<T extends { tries?: number; after?: number }>(what: T, now: 
 	if (tries >= MAX_TRIES) return undefined;
 	const wait = Math.max((4 ** (tries - 1) - 1) * RETRY_MS, (Number(answer?.error?.data?.retry_after) || 0) * 1_000);
 	return { ...what, tries, after: now + Math.min(wait, MAX_WAIT_MS) };
+}
+
+/** Whether an owner's room is one that `room` is being filled in with (MirrorFilling): itself or a thread of it, one without a mirror thread yet only when waited for by name. */
+function fills(room: MirrorRoom, ownerRoom: unknown): boolean {
+	if (!room.filling || typeof ownerRoom !== "string") return false;
+	return room.filling.threads ? room.filling.threads.includes(ownerRoom) : ownerRoom === room.owner_room || (Object.hasOwn(room.threads, ownerRoom) && !room.stopped?.includes(ownerRoom));
 }
 
 /** A record's log ID as `seen` keeps it. */

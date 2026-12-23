@@ -197,6 +197,8 @@ export class FakeOwner {
 			};
 		}
 		if (method === 'history') {
+			// As one out of most of its day's budget (its `degraded` tier): the newest pages, and what came after a place, alone.
+			if (params.after !== undefined && params.before !== undefined) return { error: { code: -32002, message: 'Loading older history is off while the server is busy', data: { retry_after: 40_000 } } };
 			const matching = this.log.filter(({ record }) => this.rooms.get(record.room_id)?.joined && (!params.room_id || record.room_id === params.room_id) &&
 				Number(record.log_id) >= Number(params.after) && Number(record.log_id) <= Number(params.before ?? Infinity));
 			const page = matching.slice(0, Math.min(params.limit ?? 100, this.pageSize));
