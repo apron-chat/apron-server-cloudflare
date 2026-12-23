@@ -481,7 +481,13 @@ export class RemoteModule {
       this.core.ensureReady();
       this.mirrorCache = this.core.reserved("remoteMirror", { reads: 4 }, false, now, (sql) => sql.metaJson(META_REMOTE_MIRROR, (stored) => {
         const value = stored as Partial<MirrorState>;
-        return Array.isArray(value.rooms) && isPlainObject(value.servers) ? value as MirrorState : undefined;
+        if (!Array.isArray(value.rooms) || !isPlainObject(value.servers)) return undefined;
+        for (const entry of Object.values(value.servers as MirrorState["servers"]) as Array<MirrorServer & { renames?: string[] }>) {
+          // Names yet to send had a list of their own once: they join the queue.
+          for (const user_id of entry.renames ?? []) (entry.memberships ??= []).push({ user_id, id: `${user_id}:name:0` });
+          delete entry.renames;
+        }
+        return value as MirrorState;
       }, { rooms: [], servers: {} }));
     }
     return clone(this.mirrorCache);
