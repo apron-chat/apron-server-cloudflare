@@ -112,6 +112,8 @@ export class FakeOwner {
 	/** The error it answers a method with, in place of doing it. */
 	readonly refuses = new Map<string, Frame>();
 	online = true;
+	/** Whether its list of all rooms leaves out their members, as too long with them (§4.2.1). */
+	brief = false;
 	before: (frame: Frame) => Promise<unknown> | 'close' | undefined = () => undefined;
 	private last = 1_000;
 
@@ -187,13 +189,14 @@ export class FakeOwner {
 		if (method === 'push_register') return { endpoint_id: `wh_${id}` };
 		if (method === 'me') return { you: { user_id: `${params.ext.remote.user_id}@demo.test`, name: params.name } };
 		if (method === 'room_list') {
+			const members = params.members && !(this.brief && !params.room_id);
 			const listed = [...this.rooms.values()].filter((room) => room.joined && (params.room_id ? room.room_id === params.room_id : !params.parent_room_id || room.parent_room_id === params.parent_room_id));
 			return {
-				joined: listed.map(({ members, joined, ...room }) => ({
+				joined: listed.map(({ members: there, joined, ...room }) => ({
 					...room, latest_log_id: String(Math.max(...this.log.filter((entry) => entry.record.room_id === room.room_id).map((entry) => Number(entry.record.log_id)))), history_log_id: '1',
-					...(params.members ? { members: members.map((user_id) => ({ user_id })) } : {}),
+					...(members ? { members: there.map((user_id) => ({ user_id })) } : {}),
 				})),
-				...(params.members ? { users: [...new Set(listed.flatMap((room) => room.members))].map((user_id) => ({ user_id, name: user_id })) } : {}),
+				...(members ? { users: [...new Set(listed.flatMap((room) => room.members))].map((user_id) => ({ user_id, name: user_id })) } : {}),
 			};
 		}
 		if (method === 'history') {

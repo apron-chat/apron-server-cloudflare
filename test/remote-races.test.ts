@@ -35,7 +35,7 @@ const filled = (store: Store) => rooms(store).length > 0 && rooms(store).every((
 /** As the waits of all that failed and is tried again pass. */
 const waited = (store: Store) => {
 	const state = store.remote!.mirror();
-	for (const { filling } of state.rooms) if (filling) delete filling.after;
+	for (const { filling, members } of state.rooms) for (const item of [filling, ...Object.values(members ?? {})]) if (item) delete item.after;
 	for (const { memberships } of Object.values(state.servers)) for (const item of memberships ?? []) delete item.after;
 	store.remote!.setMirror(state);
 };
@@ -273,6 +273,64 @@ it('a thread past this server\'s limit on rooms is not asked for on every connec
 		expect(await reconnect()).toBe('auth,room_list,history,room_list');
 		expect(await reconnect()).toBe('auth,room_list,history');
 	}, {}, { maxThreads: 2, maxThreadsPerUser: 2 });
+});
+
+it('members that the owner\'s list leaves out, or an eviction cut short, are asked for a room at a time, one that fails holding up no other', async () => {
+	await withMirror('members', async (started, state) => {
+		const owner = new FakeOwner();
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		const all = ['carol', 'dave', 'erin'];
+		const local = all.map((id) => `${id}@a.example`);
+		owner.room('ops', { title: 'Ops', members: all });
+		for (const id of ['bad', 't1', 't2', 't3']) owner.room(id, { parent_room_id: 'ops', title: id, members: [...all, ...(id === 't2' ? ['boss@demo.test'] : [])] });
+		// Evicted once the first member of the third thread is joined: nothing after it is written.
+		const change = started.store.rooms.changeMembership.bind(started.store.rooms);
+		let cut = false;
+		vi.spyOn(started.store.rooms, 'changeMembership').mockImplementation((input) => {
+			const result = change(input);
+			if (!cut && input.roomId === rooms(started.store)[0]?.threads.t2) {
+				cut = true;
+				void started.mutation(() => new Promise(() => undefined));
+			}
+			return result;
+		});
+		void connect(started, boss).catch(() => undefined);
+		await eventually('the eviction', () => cut);
+		await sleep(20);
+		const { mirror, store } = started.restart();
+		// The owner's list is too long now, it fails at one thread each time, and takes a few of these requests at a time.
+		owner.brief = true;
+		const asked = () => owner.sent('room_list').map((params) => params.room_id).filter((id) => id !== undefined);
+		const get = owner.refuses.get.bind(owner.refuses);
+		let few = 2;
+		owner.refuses.get = (method) => {
+			const { room_id: id } = owner.requests.at(-1)!.params;
+			if (method !== 'room_list' || id === undefined) return get(method);
+			if (id === 'bad') return { code: -32603, message: 'internal error' };
+			return --few < 0 ? LATER : undefined;
+		};
+		owner.requests.length = 0;
+		owner.post('bad', 'm1', 'in the one it fails at');
+		await mirror.ensure(OWNER);
+		await eventually('the records', () => copy(store, 'm1') && filled(store));
+		await eventually('the limit', () => few < 0);
+		await sleep(20);
+		const before = asked();
+		expect(before.length).toBe(new Set(before).size);
+		few = 100;
+		const left = () => Object.keys(rooms(store)[0].members ?? {});
+		for (let tries = 1; left().length; tries += 1) {
+			waited(store);
+			const had = rooms(store)[0].members!.bad.tries;
+			await mirror.onAlarm(Date.now());
+			await eventually('the rest', () => left().length === 0 || (left().join() === 'bad' && rooms(store)[0].members!.bad.tries !== had));
+			expect(tries).toBeLessThan(12);
+		}
+		const [room] = rooms(store);
+		expect([room.room_id, room.threads.t1, room.threads.t2, room.threads.t3].map((id) => membersOf(store, id))).toEqual([['boss', ...local], local, ['boss', ...local], local]);
+		// Each that it gave is asked for once.
+		expect(asked().filter((id) => id === 't3')).toHaveLength(1);
+	});
 });
 
 it('a mirror room stops for the owner\'s list of the link\'s rooms only if it was there when the list was asked for', async () => {
