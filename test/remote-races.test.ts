@@ -204,6 +204,44 @@ it('a mirror room that stopped keeps its copies as they were when their original
 	});
 });
 
+it('/remote revoke ends a connection that is being made, and undoes nothing else', async () => {
+	await withMirror('revoke-dialing', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store } = started;
+		addUser(state, 'boss', 'Boss', ['admin']);
+		mirrorOps(store, owner.head);
+		const revoke = () => mirror.revoke({}, { id: 'revoke', method: 'command', params: {} } as never, 'general', OWNER);
+		const auth = gate();
+		owner.before = (frame) => (frame.method === 'auth' ? auth.opened : undefined);
+		const dialing = mirror.ensure(OWNER);
+		dialing.catch(() => undefined);
+		await eventually('the sign-in', () => owner.requests.length);
+		await revoke();
+		auth.open();
+		await expect(dialing).rejects.toThrow();
+		await eventually('the close', () => owner.open.size === 0);
+		owner.post('ops', 'm1', 'after the revoke');
+		await sleep(20);
+		expect(copy(store, 'm1')).toBeUndefined();
+	});
+	// What the mirror wrote while the owner's link was signed out here stays: a thread made then has one mirror thread.
+	const signOut = gate();
+	await withMirror('revoke-linked', async ({ mirror, store }, state) => {
+		const owner = new FakeOwner();
+		addUser(state, 'boss', 'Boss', ['admin']);
+		mirrorOps(store, owner.head);
+		store.remote!.createLink({ server: OWNER, name: 'Link', roomId: 'general', now: Date.now(), ipKey: 'ip' });
+		await mirror.ensure(OWNER);
+		const revoking = mirror.revoke({}, { id: 'revoke', method: 'command', params: {} } as never, 'general', OWNER);
+		owner.room('t1', { parent_room_id: 'ops', title: 'Plans' });
+		await eventually('the mirror thread', () => rooms(store)[0].threads.t1);
+		signOut.open();
+		await revoking;
+		expect(server(store).token).toBe('');
+		expect(rooms(store)[0].threads.t1).toBeDefined();
+	}, { forgetLinkTokens: () => signOut.opened });
+});
+
 it('a copy hidden, or a remote user removed, as the owner\'s record of them waits to be written stays so', async () => {
 	await withMirror('hide-race', async (started, state) => {
 		const { mirror, store, mutation } = started;

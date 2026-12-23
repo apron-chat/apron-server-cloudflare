@@ -359,8 +359,7 @@ export class Federation {
 	async revoke(socket: unknown, request: RequestFrame, roomId: string, address: string): Promise<void> {
 		const server = normalizeServerAddress(address);
 		const linkId = server === undefined ? undefined : Object.entries(this.remote.links(this.now())).find(([, link]) => link.server === server)?.[0];
-		const state = this.remote.mirror(this.now());
-		const mirrored = server !== undefined && state.servers[server] !== undefined;
+		const mirrored = server !== undefined && this.remote.mirror(this.now()).servers[server] !== undefined;
 		if (server === undefined || (linkId === undefined && !mirrored)) throw usage(`Nothing is shared with ${address}`.slice(0, 200));
 		const done: string[] = [];
 		if (linkId !== undefined) {
@@ -370,10 +369,8 @@ export class Federation {
 			done.push(`Revoked the link \`${linkId}\` for ${server}: its tokens no longer sign in. Its account, its remote users and their posts stay.`);
 		}
 		if (mirrored) {
-			const session = this.sessions.get(server);
-			session?.connection?.close();
-			state.servers[server].token = "";
-			this.remote.setMirror(state, this.now());
+			this.updateServer(server, (entry) => { entry.token = ""; });
+			this.sessions.get(server)?.connection?.close();
 			done.push(`This server no longer signs in to ${server}; its mirror rooms keep their copies until a new \`/remote connect\`.`);
 		}
 		this.host.notice(socket, roomId, done.join("\n\n"));
@@ -702,6 +699,8 @@ export class Federation {
 		try {
 			const bound = remoteOf(connection.you)?.server;
 			if (!sameAddress(bound, this.host.self)) throw new Error(`the link is bound to ${typeof bound === "string" ? bound : "no server"}`);
+			// `/remote revoke` closes the session's connection, which this was not while it signed in.
+			if (!this.remote.mirror(this.now()).servers[server]?.token) throw new Error("this server no longer signs in to that owner");
 			session.connection = connection;
 			console.log(JSON.stringify({ event: "remote_mirror_connected", server }));
 			await connection.holding(async () => {
