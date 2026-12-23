@@ -1277,12 +1277,22 @@ export class Federation {
 		});
 	}
 
-	/** An owner's membership record: each entry copied, but for one from before the mirror room. */
+	/**
+	 * An owner's membership record: each entry copied, but for one from before
+	 * the mirror room. The link's own leave, of a room still mirrored, is one
+	 * that it came back from while this mirror was away: the owner took this
+	 * server's users out with it, so those in the room here join there again.
+	 */
 	private async copyMembership(server: string, record: Record<string, unknown>): Promise<void> {
 		const target = this.localRoom(this.remote.mirror(this.now()), server, String(record.room_id));
 		if (!target || Number(record.log_id) <= target.mirror.start) return;
+		const link = this.sessions.get(server)?.connection?.you?.user_id;
 		for (const member of (record.members as Array<Record<string, unknown>> | undefined) ?? []) {
-			if (isObject(member.user)) await this.copyMember(server, target.roomId, member.user, member.joined !== false);
+			if (link !== undefined && isObject(member.user) && member.user.user_id === link && member.joined === false) {
+				for (const { user_id } of this.store.rooms.members([target.roomId], REMOTE_MEMBERS_LIMIT, this.now()).get(target.roomId) ?? []) {
+					if (!isRemoteForm(user_id) && !user_id.startsWith("~") && !this.linkServer(user_id)) this.queueChange(server, { user_id, owner_room: String(record.room_id), joined: true });
+				}
+			} else if (isObject(member.user)) await this.copyMember(server, target.roomId, member.user, member.joined !== false);
 		}
 	}
 

@@ -809,6 +809,29 @@ it('a link invited back as its leave is still being followed keeps the room\'s t
 	});
 });
 
+it('a mirror whose link left and came back while it was away joins its users there again', async () => {
+	await withMirror('link-back', async ({ mirror, store }, state) => {
+		const owner = new FakeOwner();
+		mirrorOps(store, owner.head);
+		for (const userId of ['bob', 'dan']) {
+			addUser(state, userId, userId);
+			store.rooms.changeMembership({ userId, roomId: 'general', join: true, ipKey: 'ip', system: true });
+		}
+		await mirror.ensure(OWNER);
+		owner.close();
+		await sleep(5);
+		// The owner takes this server's users out with the link.
+		owner.member('ops', 'link_1', false);
+		owner.member('ops', 'bob@demo.test', false);
+		owner.member('ops', 'link_1', true);
+		expect(owner.sent('room_join')).toEqual([]);
+		await mirror.ensure(OWNER);
+		await eventually('the queue to be sent', () => !server(store).memberships);
+		expect(owner.sent('room_join').map((params) => [params.room_id, params.ext.remote.user_id]).sort()).toEqual([['ops', 'bob'], ['ops', 'dan']]);
+		expect(membersOf(store, 'general')).toEqual(['bob', 'dan']);
+	});
+});
+
 it('a join, or a name, that the owner refuses for now goes again, holding up no one else\'s, and not for ever', async () => {
 	await withMirror('refused-for-now', async ({ mirror, store }, state) => {
 		const owner = new FakeOwner();
