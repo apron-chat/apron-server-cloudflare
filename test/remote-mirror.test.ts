@@ -142,6 +142,7 @@ it('a mirror copies the owner\'s messages with their origin, takes a restore, an
 });
 
 it('a mirror maps an owner\'s users by their remote, and by form only without one', async () => {
+	const announced: string[] = [];
 	await mirrorOf('mirror-form', async (mirror, store, state) => {
 		addUser(state, 'bob', 'Bob');
 		let logId = 2_000;
@@ -172,12 +173,19 @@ it('a mirror maps an owner\'s users by their remote, and by form only without on
 		// A `user` notification renames a remote user here.
 		await mirror.apply(OWNER, { method: 'user', params: { new: { user_id: 'zed@c.example', name: 'Zed Z', ext: { remote: { server: 'wss://c.example/ws', user_id: 'zed' } } } } });
 		expect(store.accounts.get('zed@c.example')?.name).toBe('Zed Z');
+		// A name this server keeps cleaned or cut is no new name with each record, and one it must cut twice loses no message.
+		for (const [name, kept] of [['Dave  D', 'Dave D'], ['D'.repeat(70), 'D'.repeat(64)], ['ﬁ'.repeat(40), 'fi'.repeat(32)]]) {
+			await message(`n1-${kept}`, { user_id: 'dave', name });
+			announced.length = 0;
+			await message(`n2-${kept}`, { user_id: 'dave', name });
+			expect([author(`n1-${kept}`)?.name, author(`n2-${kept}`)?.name, announced]).toEqual([kept, kept, []]);
+		}
 		// Links and system identities are never written.
 		await message('m6', { user_id: 'link_1', name: 'Link', ext: { remote: { server: SELF } } });
 		await message('m7', { user_id: '~server', name: 'Server' });
 		expect(author('m6')).toBeUndefined();
 		expect(author('m7')).toBeUndefined();
-	});
+	}, { userChanged: (userId) => { announced.push(userId); } });
 });
 
 it('a mirror writes no user the owner says it relays from this server: its own users are no one\'s to relay', async () => {

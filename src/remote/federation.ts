@@ -27,6 +27,7 @@ import type { ProtocolError, RequestFrame } from "../protocol";
 import { apronLink } from "../protocol";
 import { base64Decode, verificationResponse, verifyWebhookSignature, WEBHOOK_PUBLIC_KEY_PREFIX } from "../webhook";
 import { isEmojiKey } from "../content/emoji";
+import { cleanName } from "../content/user";
 import { isPlainObject as isObject } from "../content/verdict";
 import {
 	addressAuthority, authorityFitsId, isLinkUser, isRemoteForm, normalizeAddress, normalizeServerAddress, parseInvite, type Remote, remoteIdError, remoteOf,
@@ -966,7 +967,7 @@ export class Federation {
 		try {
 			ensured = this.remote.ensureUser({
 				server: place.server, remoteId: place.remoteId, ...(place.via ? { via: place.via } : {}), peerId: place.peerId,
-				name: fitName(place.name || place.remoteId), now: this.now(), ipKey: FEDERATION_IP_KEY,
+				name: remoteName(place.name) || fitName(place.remoteId), now: this.now(), ipKey: FEDERATION_IP_KEY,
 				candidate: (n) => remoteUserIdCandidate(place.remoteId, place.server, n),
 			});
 		} catch (error) {
@@ -976,17 +977,18 @@ export class Federation {
 		}
 		const user = ensured.user;
 		if (!ensured.created && user.peerId !== place.peerId && (user.via ?? user.server) === (place.via ?? place.server)) this.remote.notePeer(user, place.peerId, this.now());
-		if (place.name && ensured.name !== place.name) await this.rename(user.userId, place.name);
+		const name = remoteName(place.name);
+		if (name && ensured.name !== name) await this.rename(user.userId, name);
 		else if (ensured.changed) this.host.userChanged(user.userId);
 		return { userId: user.userId, remote: { server: user.server, user_id: user.remoteId, ...(user.via ? { via: user.via } : {}) } };
 	}
 
-	/** A remote user's new name, from the owner's records. */
+	/** A remote user's new name (remoteName), from the owner's records. */
 	private async rename(userId: string, name: string): Promise<void> {
 		await this.host.runMutation(async () => {
 			this.store.messages.mutate({
 				userId, tier: "registered", ipKey: FEDERATION_IP_KEY, method: "me", now: this.now(), system: true,
-				params: { name: fitName(name) }, identity: { user_id: userId, tier: "registered" },
+				params: { name }, identity: { user_id: userId, tier: "registered" },
 			});
 			this.host.userChanged(userId);
 		});
@@ -994,12 +996,13 @@ export class Federation {
 
 	/** A `user` notification of the owner: a remote user here that it names takes its new name. */
 	private async profileFrom(server: string, user: Record<string, unknown> | undefined): Promise<void> {
-		if (!user || typeof user.name !== "string" || !user.name) return;
+		const name = typeof user?.name === "string" ? remoteName(user.name) : "";
+		if (!user || !name) return;
 		const place = this.placeOf(server, user);
 		if (!place || "own" in place) return;
 		const known = this.remote.user(place.server, place.remoteId, this.now());
 		if (!known) return;
-		if (this.store.accounts.get(known.userId)?.name !== user.name) await this.rename(known.userId, user.name);
+		if (this.store.accounts.get(known.userId)?.name !== name) await this.rename(known.userId, name);
 	}
 
 	private ownKey(server: string, userId: string): string {
@@ -1817,7 +1820,15 @@ function message(error: unknown): string {
 	return error instanceof Error ? error.message : isProtocolError(error) ? String((error as Record<string, unknown>).message) : String(error);
 }
 
-/** A name cut to 64 code points, as a remote user keeps it. */
+/**
+ * An owner's name for a user as a remote user keeps it: cleaned as this server's own are (which can make it longer),
+ * and at most 64 code points. So a name from a record compares equal to the one it gave.
+ */
+function remoteName(name: string): string {
+	return cleanName(fitName(cleanName(name)));
+}
+
+/** A name cut to 64 code points. */
 function fitName(name: string): string {
 	return [...name].slice(0, 64).join("");
 }
