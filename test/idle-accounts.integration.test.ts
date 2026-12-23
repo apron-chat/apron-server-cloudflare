@@ -97,7 +97,7 @@ it('marks accounts inactive past the cutoff dormant once a day, leaves them out 
 });
 
 it('lists the dormant members of a private room, which clients name for them, and of no other', async () => {
-	await withStore('dormant-private', { dormantAccountMs: 60 * day }, (store, sql, clock) => {
+	await withStore('dormant-private', { dormantAccountMs: 60 * day, memberCacheMs: 60_000 }, (store, sql, clock) => {
 		const now = clock.now;
 		const user = seed(sql, now);
 		user('ada', { created: 90 * day, seen: 0 });

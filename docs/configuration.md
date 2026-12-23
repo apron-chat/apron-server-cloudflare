@@ -1397,7 +1397,7 @@ implementation and recalibrating its resource model.
 | `OG_MEDIA_HOSTS` | Comma-separated hosts whose `og` media (`image`, `video`, `audio`) a link embed keeps, `*.host` for a host's subdomains, a standalone `*` for any host, or empty for none; unset, big platforms' image CDNs (see [Link preview media](#link-preview-media)) |
 | `OG_MEDIA_HOSTS_EXTRA` | Hosts added to `OG_MEDIA_HOSTS` (or its defaults), written the same way; unset, none |
 | `PUSH_DELAY_SECONDS` | Whole seconds, 0 to 60, a message's wake waits before it pushes; unset, the plan's `push.delaySeconds`; `0` pushes at once |
-| `DORMANT_ACCOUNT_DAYS` | Whole days, 0 to 3,650, without activity after which an account is dormant: left out of rooms' member listings, but for private rooms', until it signs in ([Account upkeep](#server-tiers)); push registrations last as long, at least 2 days; unset or `0`, off, and they last the plan's `pushExpiryDays` |
+| `DORMANT_ACCOUNT_DAYS` | Whole days, 0 to 3,650, without activity after which an account is dormant: left out of member listings, except in private rooms, until it signs in ([Account upkeep](#server-tiers)); push registrations last as long, at least 2 days; unset or `0`, off, and they last the plan's `pushExpiryDays` |
 | `DELETE_AFTER_DORMANT_DAYS` | Whole days, 0 to 3,650, an account may stay dormant before the daily upkeep deletes it; unset or `0`, never; needs `DORMANT_ACCOUNT_DAYS` |
 | `ACCOUNT_ID` | The Cloudflare account whose analytics the account-usage stop and the budget guard read; a Wrangler var (see [Editing the deployment budget](#editing-the-deployment-budget)) |
 | `ACCOUNT_ANALYTICS_TOKEN` | Secret: a read-only account analytics token; with `ACCOUNT_ID`, turns the account-usage stop on, and with `METRICS_DATASET` too, `/status`'s active users |
@@ -1502,10 +1502,10 @@ in the last 10 minutes, so evictions cannot cascade.
 
 **Account upkeep.** With `DORMANT_ACCOUNT_DAYS` set (whole days, 0 to
 3,650; unset or 0, dormancy is off), a registered account inactive that long
-is *dormant*: outside private rooms, `room_list` and `room_update` `joined` leave it out of rooms'
-`members` and `users`, as a truncated listing leaves members out
-(PROTOCOL.md §4.2.1), with `member_count` saying how many joined. Nothing of
-it changes: it keeps its passkeys, sessions, tokens, memberships, read
+is *dormant*: outside private rooms, `room_list` and `room_update` `joined`
+leave it out of rooms' `members` and `users`, as a truncated listing leaves
+members out (PROTOCOL.md §4.2.1), with `member_count` saying how many joined.
+Nothing of it changes: it keeps its passkeys, sessions, tokens, memberships, read
 cursors, status and `user_id`, and its next sign-in
 wakes it at once. A listing that names a `user_id` (`room_list` `user_id`)
 still finds it. A private room lists its dormant members too, as clients name
@@ -1521,8 +1521,8 @@ pushes alone, or its bot's activity, is not. An account with a role
 (admins, mods, bots, placeholders), the admin user, a remote user (an `@` in
 its id, extension `ext:remote`) and one connected now are never marked.
 
-Dormancy is stored, so listings cost the same however many accounts are
-dormant: `identities.dormant_ms` (when it was marked) and
+Dormancy is stored, so listings outside private rooms cost the same however
+many accounts are dormant: `identities.dormant_ms` (when it was marked) and
 `memberships.dormant`, with a partial index of the awake memberships
 (`memberships_awake_idx`) that listings read. Once a UTC day the upkeep
 marks (`SqliteStore.markDormant`): it reads every identity once, 2,000 a run

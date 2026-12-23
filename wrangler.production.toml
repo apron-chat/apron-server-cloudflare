@@ -182,8 +182,8 @@ LIMIT_IP_POSTS_PER_DAY = "5000"
 LIMIT_REGISTERED_CONNECTIONS_PER_USER = "8"
 
 # ---- Accounts ----
-# An account inactive for 60 days is dormant: left out of rooms' member
-# listings until it signs in again, so a passkey made during a burst of
+# An account inactive for 60 days is dormant: left out of member listings,
+# except in private rooms, until it signs in again, so a passkey made during a burst of
 # visitors still signs in months later. DELETE_AFTER_DORMANT_DAYS would
 # delete accounts dormant that long; 0 never does. Unset, each is off
 # (docs/configuration.md, Account upkeep). Push registrations last as long

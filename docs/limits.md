@@ -316,7 +316,7 @@ first.
 | Emoji in one user's reaction set on one message | 8 |
 | Room mutes per user | 100 |
 | Webhooks per bot / on the server | 2 / 32 |
-| Registered accounts on the server | 50,000 (an account inactive for `DORMANT_ACCOUNT_DAYS` is dormant, left out of member listings, and removed only with `DELETE_AFTER_DORMANT_DAYS`; device tokens do not expire) |
+| Registered accounts on the server | 50,000 (an account inactive for `DORMANT_ACCOUNT_DAYS` is dormant, left out of member listings except in private rooms, and removed only with `DELETE_AFTER_DORMANT_DAYS`; device tokens do not expire) |
 
 The thread and private-room caps count the rooms started in the last 30 days: they limit how fast rooms are started, not how many exist. A room stops counting 30 days after it was started, or as soon as everyone has left it; posting in, joining or leaving a room never needs a slot, however old. Rooms are kept as long as their history. A room list names every top-level room and the most recently active threads, twice the server's thread limit (200); an older one is still there by its `room_id`. A user may be in at most 1,000 rooms; leave one to join another.
 

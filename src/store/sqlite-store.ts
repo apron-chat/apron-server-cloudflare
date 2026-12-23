@@ -3278,7 +3278,7 @@ export class SqliteStore {
    * `dormantAccountMs` (activity: creation, profile changes and sign-ins,
    * `updated_ms`, noteActive; the last departure, `seen_ms`), with
    * `dormant_ms` on the identity and `dormant` on each membership, so member
-   * listings leave it out (roomMembers). Never one with a role, the admin, a
+   * listings, except in private rooms, leave it out (roomMembers). Never one with a role, the admin, a
    * remote user (an `@` in its id), or one `connected` now. It wakes any
    * marked account that has a role since, or activity that noteActive did
    * not wake (one waking, its `dormant_ms` negative, included). Nothing
@@ -3524,8 +3524,8 @@ export class SqliteStore {
    * Guests' memberships are not stored; the caller adds connected ones.
    *
    * With `skipDormant` and `dormantAccountMs` set, dormant members (markDormant)
-   * of rooms that aren't private are left out, as a truncated listing leaves members out (§4.2.1): the
-   * awake memberships are read from their partial index
+   * of rooms that aren't private are left out, as a truncated listing leaves
+   * members out (§4.2.1): the awake memberships are read from their partial index
    * (MEMBERSHIPS_AWAKE_INDEX), so the dormant ones cost nothing, and
    * `counts` gets the room's count of registered members wherever that is
    * more than it lists, which costs one more read a room. A private room lists
