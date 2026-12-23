@@ -203,6 +203,78 @@ it('a mirror room being filled in keeps its place when the owner refuses for now
 	});
 });
 
+it('threads that come back after retention, or were joined while the mirror was away, hold up only themselves, and are listed once', async () => {
+	await withMirror('threads-back', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store } = started;
+		const bob = addUser(state, 'bob', 'Bob');
+		owner.room('late', { parent_room_id: 'ops', title: 'Late', members: ['carol'], joined: false });
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		const threads = ['t1', 't2', 't3', 't4'];
+		for (const id of threads) owner.room(id, { parent_room_id: 'ops', title: id, members: ['carol', 'dave'] });
+		await eventually('the threads', () => threads.every((id) => rooms(store)[0].threads[id]));
+		// Retention removed three here, and the link is let into another as the mirror is away; the owner lists nothing for now.
+		for (const id of threads.slice(0, 3)) state.storage.sql.exec('DELETE FROM rooms WHERE room_id = ?', rooms(store)[0].threads[id]);
+		owner.close();
+		await sleep(5);
+		owner.rooms.get('late')!.joined = true;
+		owner.pageSize = 2;
+		for (const id of ['late', 't1', 't2']) owner.post(id, `${id}-1`, `back in ${id}`);
+		owner.post('ops', 'm1', 'in the room');
+		const get = owner.refuses.get.bind(owner.refuses);
+		let refused = true;
+		owner.refuses.get = (method) => (refused && method === 'room_list' && owner.requests.at(-1)!.params.members ? LATER : get(method));
+		await mirror.ensure(OWNER);
+		await eventually('the refusal', () => rooms(store)[0].filling?.tries);
+		owner.post('t3', 't3-1', 'back in t3');
+		owner.member('t2', 'dave', false);
+		owner.say('t1', { message_id: 't1-1', body: { text: 'corrected' } });
+		owner.post('t4', 't4-1', 'in one that stayed');
+		owner.post('ops', 'm2', 'in the room, live');
+		await eventually('the room\'s records', () => copy(store, 'm2'));
+		// The room, its other thread and its users' writes go on.
+		expect(texts(store, state, 'm1', 't4-1', 't1-1', 't3-1', 'late-1')).toEqual(['in the room', 'in one that stayed', undefined, undefined, undefined]);
+		expect(await write(mirror, bob, 'message', { room_id: 'general', body: { text: 'hi' } })).toBe('sent');
+		expect(rooms(store)[0].filling!.threads!.sort()).toEqual(['late', 't1', 't2', 't3']);
+		// Once it does, one list brings all of them back, with what was said in them.
+		refused = false;
+		owner.requests.length = 0;
+		waited(store);
+		await mirror.onAlarm(Date.now());
+		await eventually('them', () => filled(store));
+		expect(owner.sent('room_list')).toHaveLength(1);
+		expect(texts(store, state, 't1-1', 't2-1', 't3-1', 'late-1')).toEqual(['corrected', 'back in t2', 'back in t3', 'back in late']);
+		expect(['t1', 't2', 't3', 'late'].map((id) => membersOf(store, rooms(store)[0].threads[id]))).toEqual([['carol@a.example', 'dave@a.example'], ['carol@a.example'], ['carol@a.example', 'dave@a.example'], ['carol@a.example']]);
+		expect(['m1', 'm2', 't4-1'].map((id) => saves(store, state, id))).toEqual([1, 1, 1]);
+	});
+});
+
+it('a thread past this server\'s limit on rooms is not asked for on every connection, and is a day later', async () => {
+	await withMirror('thread-limit', async ({ mirror, store }) => {
+		const owner = new FakeOwner();
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		for (const id of ['t1', 't2', 't3']) owner.room(id, { parent_room_id: 'ops', title: id, members: ['carol'] });
+		await eventually('two threads', () => Object.keys(rooms(store)[0].threads).length === 2);
+		const reconnect = async () => {
+			owner.close();
+			await sleep(5);
+			owner.requests.length = 0;
+			await mirror.ensure(OWNER);
+			await sleep(100);
+			return owner.requests.map((frame) => frame.method).join();
+		};
+		await reconnect();
+		expect(await reconnect()).toBe('auth,room_list,history');
+		const later = store.remote!.mirror();
+		later.rooms[0].left_out!.t3 = Date.now();
+		store.remote!.setMirror(later);
+		expect(await reconnect()).toBe('auth,room_list,history,room_list');
+		expect(await reconnect()).toBe('auth,room_list,history');
+	}, {}, { maxThreads: 2, maxThreadsPerUser: 2 });
+});
+
 it('a mirror room stops for the owner\'s list of the link\'s rooms only if it was there when the list was asked for', async () => {
 	await withMirror('stop-stale-list', async (started, state) => {
 		const owner = new FakeOwner();
