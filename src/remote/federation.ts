@@ -792,6 +792,8 @@ export class Federation {
 	 *   what was logged in them since it was made and this mirror's place in
 	 *   the log has passed. It is seeded once all of that is here: cut off,
 	 *   the next connection does it again.
+	 * - A mirror thread that history retention here removed is made again once
+	 *   its owner's has records to read, and forgotten once that is gone too.
 	 */
 	private async reconcile(server: string, connection: LinkConnection): Promise<void> {
 		const before = this.remote.mirror(this.now()).rooms.filter((room) => room.server === server && !room.unshared);
@@ -825,6 +827,28 @@ export class Federation {
 			stored.seeded = true;
 			this.remote.setMirror(state, this.now());
 		}
+		for (const room of before) if (room.seeded) await this.reconcileThreads(server, room, joined);
+	}
+
+	/** The mirror threads of a mirror room that history retention here removed (reconcile), against the rooms the link is in. */
+	private async reconcileThreads(server: string, room: MirrorRoom, joined: ReadonlyMap<unknown, Record<string, unknown>>): Promise<void> {
+		const cursor = this.remote.mirror(this.now()).servers[server]?.cursor ?? 0;
+		/** Whether the owner's thread has records this mirror has not read. */
+		const unread = (thread: string) => joined.has(thread) && !(Number(joined.get(thread)!.latest_log_id) <= cursor);
+		let here = new Set(this.remote.threadsOf(room.room_id, this.now()));
+		for (const [thread, record] of joined) {
+			if (record.parent_room_id === room.owner_room && unread(String(thread)) && !here.has(room.threads[String(thread)])) await this.applyRecord(server, "rooms", record);
+		}
+		here = new Set(this.remote.threadsOf(room.room_id, this.now()));
+		const state = this.remote.mirror(this.now());
+		const stored = state.rooms.find((other) => other.room_id === room.room_id);
+		// Those the link left, and any that this server would not make again, whose records it then leaves out.
+		const forgotten = Object.keys(stored?.threads ?? {}).filter((thread) => !here.has(stored!.threads[thread]) && (!joined.has(thread) || unread(thread)));
+		if (!stored || !forgotten.length) return;
+		for (const thread of forgotten) delete stored.threads[thread];
+		stored.stopped = stored.stopped?.filter((thread) => !forgotten.includes(thread));
+		if (!stored.stopped?.length) delete stored.stopped;
+		this.remote.setMirror(state, this.now());
 	}
 
 	/**
@@ -1398,13 +1422,19 @@ export class Federation {
 			console.warn(JSON.stringify({ event: "remote_unsent_left_out", server, kind: copy ? "save" : "message", user_id: author.userId, owner_room: snapshot.room_id, message_id: snapshot.message_id, log_id: snapshot.log_id }));
 			return;
 		}
-		if (!same) {
-			this.write(author, {
-				...(copy ? { message_id: copy.messageId } : {}),
-				room_id: roomId,
-				body,
-				...(replyTo && replyTo !== copy?.messageId ? { reply_to: { message_id: replyTo } } : {}),
-			}, server, snapshot);
+		try {
+			if (!same) {
+				this.write(author, {
+					...(copy ? { message_id: copy.messageId } : {}),
+					room_id: roomId,
+					body,
+					...(replyTo && replyTo !== copy?.messageId ? { reply_to: { message_id: replyTo } } : {}),
+				}, server, snapshot);
+			}
+		} catch (error) {
+			// Into a mirror thread that history retention here removed: read again once the next connection made it anew (reconcile).
+			if (error instanceof StoreError && !this.store.rooms.get(roomId, this.now())) throw new StoreError("retry_after", `Mirror thread ${roomId} is no longer here`);
+			throw error;
 		}
 		if (sent) this.dropSent(server, sent.id);
 	}
@@ -1507,9 +1537,12 @@ export class Federation {
 			const state = this.remote.mirror(this.now());
 			const mirror = state.rooms.find((room) => room.server === server && room.owner_room === parent && !room.unshared);
 			if (!mirror || mirror.stopped?.includes(ownerThread)) return;
-			const local = mirror.threads[ownerThread];
+			const known = mirror.threads[ownerThread];
+			const existing = known ? this.store.rooms.get(known, this.now()) : undefined;
+			// One that history retention here removed is made again for what is logged since, not for the thread as it was.
+			if (known && !existing && Number(record.latest_log_id ?? record.log_id) <= (state.servers[server]?.cursor ?? 0)) return;
+			const local = existing ? known : undefined;
 			if (!local && mirror.room_id.startsWith("private_")) return;
-			const existing = local ? this.store.rooms.get(local, this.now()) : undefined;
 			if (existing && (existing.title ?? "") === fields.title && (existing.description ?? "") === fields.description) return;
 			const result = this.store.messages.mutate({
 				userId: "~room", ipKey: FEDERATION_IP_KEY, method: "room_set", now: this.now(), system: true,
