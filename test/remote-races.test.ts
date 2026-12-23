@@ -183,7 +183,8 @@ it('a mirror room being filled in keeps its place when the owner refuses for now
 		owner.post('t1', 'moving', 'to a thread');
 		await mirror.forward({}, boss, { id: 'w1', method: 'message', params: { room_id: 'general', body: { text: 'hi' } } } as never, () => false);
 		expect(texts(store, state, 'gone', 'edited', 'moving')).toEqual(['deleted', 'corrected', 'from the other room']);
-		// The owner lets it read again: from its place, and in the log's order.
+		// The owner lets it read again: from its place, and in the log's order, though retention here removed the thread meanwhile.
+		state.storage.sql.exec('DELETE FROM rooms WHERE room_id = ?', dev.threads.t1);
 		owner.refuses.clear();
 		owner.requests.length = 0;
 		waited(store);
@@ -194,6 +195,7 @@ it('a mirror room being filled in keeps its place when the owner refuses for now
 		// Each as the owner has it now, never as it was before.
 		expect(['gone', 'edited'].map((id) => saves(store, state, id))).toEqual([2, 2]);
 		expect(snapshotOf(state, copy(store, 'moving')!)?.room_id).toBe(rooms(store)[1].threads.t1);
+		expect(rooms(store)[1].threads.t1).not.toBe(dev.threads.t1);
 		expect(owner.open.size).toBe(1);
 	});
 });
