@@ -105,7 +105,7 @@ const since = start.toISOString().slice(0, 19).replace("T", " ");
 try {
 	const rows = await analyticsSql(`SELECT toStartOfDay(timestamp) AS day, blob1 AS event, blob2 AS detail,
 		SUM(_sample_interval) AS points, SUM(_sample_interval * double1) AS value
-		FROM ${dataset} WHERE timestamp >= toDateTime('${since}') AND blob1 NOT IN ('refusal', 'db_bytes', 'slow', 'awake', 'active')
+		FROM ${dataset} WHERE timestamp >= toDateTime('${since}') AND blob1 NOT IN ('refusal', 'db_bytes', 'slow', 'awake', 'active', 'sign_in')
 		GROUP BY day, event, detail ORDER BY day, event, detail FORMAT JSON`);
 	console.log(`\nCounters in ${dataset}, per UTC day (Analytics Engine, unsampled)\n`);
 	if (!rows.length) console.log("(none yet)");
@@ -195,6 +195,26 @@ try {
 	]);
 } catch (error) {
 	console.log(`\nActive users in ${dataset}: unavailable (${error.message}).`);
+}
+
+// Sign-ins by method (src/metrics.ts sign_in), over the report's days: new
+// accounts, logins to one that existed, and sign-ins added to an account.
+try {
+	const rows = await analyticsSql(`SELECT blob2 AS method, blob3 AS outcome, SUM(_sample_interval) AS times, COUNT(DISTINCT blob4) AS users
+		FROM ${dataset} WHERE timestamp >= toDateTime('${since}') AND blob1 = 'sign_in'
+		GROUP BY method, outcome ORDER BY method FORMAT JSON`);
+	const columns = { new: "new accounts", login: "logins", add: "added to an account" };
+	const table = new Map();
+	for (const row of rows) {
+		const entry = table.get(row.method) ?? table.set(row.method, { method: row.method, "new accounts": 0, logins: 0, "users logging in": 0, "added to an account": 0 }).get(row.method);
+		entry[columns[row.outcome] ?? row.outcome] = Number(row.times);
+		if (row.outcome === "login") entry["users logging in"] = Number(row.users);
+	}
+	console.log(`\nSign-ins by method in ${dataset}, over the report's days (kept sessions and tokens that reconnect are not logins)\n`);
+	if (!table.size) console.log("(none yet)");
+	else console.table([...table.values()]);
+} catch (error) {
+	console.log(`\nSign-ins by method in ${dataset}: unavailable (${error.message}).`);
 }
 
 // Refusals (src/refusals.ts): one point holds many repeats, so the count is

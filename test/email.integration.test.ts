@@ -1,6 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { loadConfig, type EmailConfig } from '../src/config';
+import { signInPoints } from './helpers/metrics';
 import { connect as open, exchange, greeting, request, until, type Frame, type Peer } from './helpers/socket';
 
 // Email sign-in (protocol §4.11) end to end, with a stand-in for the `EMAIL`
@@ -154,6 +155,28 @@ it('signs up and signs in by code or link on connections not signed in, once, fo
 	expect((await approve(guest, guests.code)).error).toMatchObject({ code: DENIED, message: expect.stringContaining('on a new connection') });
 	expect((await approve(await signedIn(`busy_${crypto.randomUUID().slice(0, 6)}`), guests.token)).error.code).toBe(DENIED);
 	expect((await approve(await connect(), guests.code, { state: guestState })).result.you.user_id).toMatch(/^member_/);
+});
+
+it('counts sign-ins by method: a new account, a login and an addition, but no resumed session, guest or refusal', async () => {
+	const counted = await signInPoints();
+	const email = address();
+	const proposer = await connect();
+	const mail = await propose(proposer, email, { name: 'Ada' });
+	expect((await approve(proposer, wrongFor(mail.code))).error.code).toBe(DENIED);
+	expect(counted()).toEqual([]);
+	const made = (await approve(proposer, mail.code)).result;
+	const userId: string = made.you.user_id;
+	expect(counted()).toEqual([['email', 'new', userId]]);
+	// A client that kept its session presents it at every connection: not a login.
+	expect((await auth(await connect(), { scheme: 'token', token: made.token })).result.you.user_id).toBe(userId);
+	expect((await auth(await connect(), { scheme: 'guest' })).result.you.user_id).toMatch(/^guest_/);
+	expect(counted()).toHaveLength(1);
+	const again = await connect();
+	expect((await approve(again, (await propose(again, email)).code)).result.you.user_id).toBe(userId);
+	const adder = `adder_${crypto.randomUUID().slice(0, 6)}`;
+	const other = await signedIn(adder);
+	expect((await approve(other, (await propose(other, address())).code)).result.you.user_id).toBe(adder);
+	expect(counted()).toEqual([['email', 'new', userId], ['email', 'login', userId], ['email', 'add', adder]]);
 });
 
 it('cancels a proposal after a few failures from any connections, at once or in turn, and when a new one replaces it', async () => {

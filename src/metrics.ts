@@ -84,6 +84,17 @@ export type MetricEvent =
 	 */
 	| "active"
 	/**
+	 * A credential signed someone in, counted once answered
+	 * (ApronDemoServer.completePasskeySignIn, signInKeyless): its method
+	 * (`passkey`, `email`, `ethereum`, `bluesky` or `invite`, a sign-up
+	 * invite), the outcome (`new` a new account, `login` one that existed, or
+	 * `add` a sign-in added to the account signed in), and the user_id. Not a
+	 * token that a client keeps and presents at each connection (a session,
+	 * or a bot's, invited user's, device's or admin's token), nor a guest:
+	 * `active` counts those. Internal, as `active` is.
+	 */
+	| "sign_in"
+	/**
 	 * A registered user's logged leave of a room (ApronDemoServer.noteLeft),
 	 * which its membership record does not say the cause of (§4.2.2): how
 	 * (`self`: a `room_leave` from one of the user's own connections;

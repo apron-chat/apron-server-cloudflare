@@ -4,6 +4,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { mainnet } from 'viem/chains';
 import { afterEach, expect, it } from 'vitest';
 import { fetchEntry } from '../src/index';
+import { signInPoints } from './helpers/metrics';
 import { connect as open, exchange, greeting, request, type Peer } from './helpers/socket';
 
 // `/oauth/authorize`'s other sign-ins (AUTH_SIWE, AUTH_BLUESKY), on the
@@ -360,6 +361,7 @@ it("never takes the chain's word for an address linked by its key, so the RPC en
 
 it('adds an Ethereum account to a signed-in account, and never another account\'s', async () => {
 	await configure({ siweSignIn: true });
+	const counted = await signInPoints();
 	// An account made with one address.
 	const first = wallet();
 	const app = await client();
@@ -400,6 +402,8 @@ it('adds an Ethereum account to a signed-in account, and never another account\'
 		const signedIn = await redeemOnNewConnection(later, later.code(back.body.redirect));
 		signedIn.peer.close();
 		expect(signedIn.result.you.user_id).toBe(result.you.user_id);
+		// Each is counted (the `sign_in` metric) by its method; the refused ones are not.
+		expect(counted().filter((point) => point[2] === result.you.user_id)).toEqual(['new', 'add', 'login'].map((outcome) => ['ethereum', outcome, result.you.user_id]));
 
 		// `/logins` lists both, and the first can go now that the second signs in.
 		const { skipped } = await exchange(peer, 'list', 'command', { room_id: 'general', body: { text: '/logins list' } });

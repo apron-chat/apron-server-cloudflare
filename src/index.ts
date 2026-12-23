@@ -5160,6 +5160,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async completePasskeySignIn(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame,
 		finished: { identity: { user_id: string; name?: string }; credential?: StoredCredential; external?: string }, signIn: PasskeySignIn,
 		options: { adds: boolean; newAccount: boolean; origin?: string; added?: ExternalKind }): Promise<void> {
+		const method = options.added ?? "passkey";
 		if (options.adds) {
 			// The account's other connections are told, so an unexpected passkey
 			// can be spotted and removed with /logins: first, since a connection
@@ -5176,6 +5177,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (options.adds) {
 			// The connection stays signed in as it was, now with one more passkey.
 			this.reply(socket, request, { you: this.you(latest) });
+			recordMetric(this.runtimeEnv.METRICS, "sign_in", [method, "add", finished.identity.user_id]);
 			this.releaseDeliveries(socket);
 			await this.rescheduleAlarm();
 			return;
@@ -5202,6 +5204,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.registeredRooms(socket, finished.identity.user_id), sessionCredential);
 		this.prepareStatus(socket, stored);
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), token });
+		recordMetric(this.runtimeEnv.METRICS, "sign_in", [method, options.newAccount ? "new" : "login", finished.identity.user_id]);
 		this.releaseDeliveries(socket);
 		this.guestLeaves(socket, attachment, previous, options.newAccount);
 		this.makeRoomFor(socket, finished.identity.user_id);
@@ -6747,6 +6750,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.becomeRegistered(socket, attachment, request, identity, this.liveRoomsOf(identity.userId, socket) ?? identity.rooms, credential);
 		this.prepareStatus(socket, stored);
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), ...(token ? { token } : {}) });
+		if (created) recordMetric(this.runtimeEnv.METRICS, "sign_in", ["invite", "new", identity.userId]);
 		this.releaseDeliveries(socket);
 		this.guestLeaves(socket, attachment, previous, created);
 		this.makeRoomFor(socket, identity.userId);

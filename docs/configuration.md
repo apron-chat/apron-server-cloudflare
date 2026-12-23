@@ -259,7 +259,12 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   across days but not traceable to an address without that secret (no guest
   is recorded without it); count distinct users for daily, weekly and monthly
   active users; the dataset is internal, read only with the account's API
-  token), each registered user's logged leave of a room (`membership_left`:
+  token), sign-ins by method (`sign_in`: `passkey`, `email`, `ethereum`,
+  `bluesky` or `invite`, a sign-up invite; then `new` for a new account,
+  `login` for one that existed or `add` for a sign-in added to an account;
+  and the user_id; not a session or token that a client keeps and presents
+  again at each connection, nor a guest, which `active` counts), each
+  registered user's logged leave of a room (`membership_left`:
   how, `self` for a `room_leave` from one of their own connections,
   `removed` for `/kick` or a `room_leave` with another user's `user_id`, or
   `bot_sweep`; the room_id; the user_id; the remover's user_id, empty
@@ -291,7 +296,9 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   hour awake for 30 minutes or more; the counters from the dataset, each
   day's largest database size, the slow waits by kind, the latest long-awake
   instances, active users who read and who wrote by tier, each day and over
-  the last 7 and 30 days, and the refusals by kind, reason and method. An
+  the last 7 and 30 days, sign-ins by method (new accounts, logins, and
+  sign-ins added to an account), and the refusals by kind, reason and
+  method. An
   admin's `/status` also shows active users (read / wrote) today, over the
   last 7 days and over the last 30, and the day counting began while that is
   within the 30, read back with four small queries through the
