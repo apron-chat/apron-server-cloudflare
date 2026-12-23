@@ -5177,7 +5177,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (options.adds) {
 			// The connection stays signed in as it was, now with one more passkey.
 			this.reply(socket, request, { you: this.you(latest) });
-			recordMetric(this.runtimeEnv.METRICS, "sign_in", [method, "add", finished.identity.user_id]);
+			recordMetric(this.runtimeEnv.METRICS, "sign_in", [method, "add"]);
 			this.releaseDeliveries(socket);
 			await this.rescheduleAlarm();
 			return;
@@ -5204,7 +5204,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.registeredRooms(socket, finished.identity.user_id), sessionCredential);
 		this.prepareStatus(socket, stored);
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), token });
-		recordMetric(this.runtimeEnv.METRICS, "sign_in", [method, options.newAccount ? "new" : "login", finished.identity.user_id]);
+		recordMetric(this.runtimeEnv.METRICS, "sign_in", [method, options.newAccount ? "new" : "login"]);
 		this.releaseDeliveries(socket);
 		this.guestLeaves(socket, attachment, previous, options.newAccount);
 		this.makeRoomFor(socket, finished.identity.user_id);
@@ -5469,8 +5469,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			await this.runtimeEnv.EMAIL!.send({ to, from: { email: this.config.email!.from, name: this.serverTitle() }, ...message });
 		} catch (error) {
 			const reason = String((error as { code?: unknown } | null)?.code ?? "unknown").slice(0, 64);
-			recordMetric(this.runtimeEnv.METRICS, "email_failed", [reason]);
-			console.warn(JSON.stringify({ event: "email_send_failed", code: reason, error: String((error as Error)?.message ?? error).replaceAll(to, "[address]").slice(0, 200) }));
+			recordMetric(this.runtimeEnv.METRICS, "email_failed", [kind, reason]);
+			console.warn(JSON.stringify({ event: "email_send_failed", kind, code: reason, error: String((error as Error)?.message ?? error).replaceAll(to, "[address]").slice(0, 200) }));
 			return reason;
 		}
 		recordMetric(this.runtimeEnv.METRICS, "email", [kind]);
@@ -6750,7 +6750,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.becomeRegistered(socket, attachment, request, identity, this.liveRoomsOf(identity.userId, socket) ?? identity.rooms, credential);
 		this.prepareStatus(socket, stored);
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), ...(token ? { token } : {}) });
-		if (created) recordMetric(this.runtimeEnv.METRICS, "sign_in", ["invite", "new", identity.userId]);
+		if (created) recordMetric(this.runtimeEnv.METRICS, "sign_in", ["invite", "new"]);
 		this.releaseDeliveries(socket);
 		this.guestLeaves(socket, attachment, previous, created);
 		this.makeRoomFor(socket, identity.userId);

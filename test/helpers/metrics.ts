@@ -1,11 +1,29 @@
 import { env, runInDurableObject } from 'cloudflare:test';
+import type { MetricEvent } from '../../src/metrics';
 
-/** Captures the points the object writes from now on; the returned function gives the `sign_in` ones' details (src/metrics.ts). */
-export async function signInPoints(): Promise<() => string[][]> {
-	const blobs: string[][] = [];
-	await runInDurableObject(env.DEMO.getByName('public-demo-v1'), (instance) => {
-		const { runtimeEnv } = instance as unknown as { runtimeEnv: { METRICS?: unknown } };
-		runtimeEnv.METRICS = { writeDataPoint: (point: { blobs: string[] }) => { blobs.push(point.blobs); } };
-	});
-	return () => blobs.filter(([event]) => event === 'sign_in').map((point) => point.slice(1));
+export type MetricPoint = { indexes: string[]; blobs: string[]; doubles: number[] };
+type Metered = { runtimeEnv: { METRICS?: unknown } };
+
+/** A METRICS dataset that keeps what is written to it (src/metrics.ts), for an env a test makes itself. */
+export function metricSink() {
+	const points: MetricPoint[] = [];
+	return {
+		points,
+		of: (event: MetricEvent) => points.filter((point) => point.indexes[0] === event),
+		dataset: { writeDataPoint: (point: MetricPoint) => { points.push(point); } },
+	};
+}
+
+/** Captures the points an object writes from now until `stop`, from inside `runInDurableObject`. */
+export function captureMetrics(instance: unknown) {
+	const { points, of, dataset } = metricSink();
+	(instance as Metered).runtimeEnv.METRICS = dataset;
+	return { points, of, stop: () => { delete (instance as Metered).runtimeEnv.METRICS; } };
+}
+
+/** `captureMetrics` from outside the object: the suites' shared one, or `stub`'s. */
+export async function objectMetrics(stub: DurableObjectStub = env.DEMO.getByName('public-demo-v1')) {
+	let captured!: ReturnType<typeof captureMetrics>;
+	await runInDurableObject(stub, (instance) => { captured = captureMetrics(instance); });
+	return captured;
 }

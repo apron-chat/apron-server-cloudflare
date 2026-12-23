@@ -4,13 +4,13 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, expect, it } from 'vitest';
 import { type Store } from '../src/store';
+import { objectMetrics } from './helpers/metrics';
 import { connect, greeting, request, type Peer } from './helpers/socket';
 
 const stub = () => env.DEMO.getByName('public-demo-v1');
 const unique = (prefix: string) => `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
 let nextIp = 1;
 
-type Point = { indexes: string[]; blobs: string[]; doubles: number[] };
 type Metered = { runtimeEnv: { METRICS?: unknown } };
 
 afterEach(async () => {
@@ -125,11 +125,8 @@ it('fills in the members of every room in a listing that holds more than its nam
 });
 
 it('records what caused each logged leave for operators, and sends it to no client', async () => {
-	const points: Point[] = [];
-	await runInDurableObject(stub(), (instance) => {
-		(instance as unknown as Metered).runtimeEnv.METRICS = { writeDataPoint: (point: Point) => { points.push(point); } };
-	});
-	const left = () => points.filter((point) => point.indexes[0] === 'membership_left').map((point) => point.blobs);
+	const metrics = await objectMetrics();
+	const left = () => metrics.of('membership_left').map((point) => point.blobs);
 	const creatorId = unique('creator');
 	const memberId = unique('member');
 	const creator = await signedIn(creatorId);

@@ -1,7 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { loadConfig, type EmailConfig } from '../src/config';
-import { signInPoints } from './helpers/metrics';
+import { objectMetrics } from './helpers/metrics';
 import { connect as open, exchange, greeting, request, until, type Frame, type Peer } from './helpers/socket';
 
 // Email sign-in (protocol §4.11) end to end, with a stand-in for the `EMAIL`
@@ -158,7 +158,8 @@ it('signs up and signs in by code or link on connections not signed in, once, fo
 });
 
 it('counts sign-ins by method: a new account, a login and an addition, but no resumed session, guest or refusal', async () => {
-	const counted = await signInPoints();
+	const metrics = await objectMetrics();
+	const counted = () => metrics.of('sign_in').map((point) => point.blobs.slice(1));
 	const email = address();
 	const proposer = await connect();
 	const mail = await propose(proposer, email, { name: 'Ada' });
@@ -166,7 +167,7 @@ it('counts sign-ins by method: a new account, a login and an addition, but no re
 	expect(counted()).toEqual([]);
 	const made = (await approve(proposer, mail.code)).result;
 	const userId: string = made.you.user_id;
-	expect(counted()).toEqual([['email', 'new', userId]]);
+	expect(counted()).toEqual([['email', 'new']]);
 	// A client that kept its session presents it at every connection: not a login.
 	expect((await auth(await connect(), { scheme: 'token', token: made.token })).result.you.user_id).toBe(userId);
 	expect((await auth(await connect(), { scheme: 'guest' })).result.you.user_id).toMatch(/^guest_/);
@@ -176,7 +177,7 @@ it('counts sign-ins by method: a new account, a login and an addition, but no re
 	const adder = `adder_${crypto.randomUUID().slice(0, 6)}`;
 	const other = await signedIn(adder);
 	expect((await approve(other, (await propose(other, address())).code)).result.you.user_id).toBe(adder);
-	expect(counted()).toEqual([['email', 'new', userId], ['email', 'login', userId], ['email', 'add', adder]]);
+	expect(counted()).toEqual([['email', 'new'], ['email', 'login'], ['email', 'add']]);
 });
 
 it('cancels a proposal after a few failures from any connections, at once or in turn, and when a new one replaces it', async () => {
@@ -210,11 +211,14 @@ it('cancels a proposal after a few failures from any connections, at once or in 
 	await settled();
 	// A failed send says so, a recipient the mail service blocks apart, and the next proposal works.
 	const unlucky = await connect();
+	const metrics = await objectMetrics();
 	sendFails = 'E_INTERNAL_SERVER_ERROR';
 	expect((await auth(unlucky, { scheme: 'email', email })).error).toMatchObject({ code: -32603, message: 'Email could not be sent, try again later' });
 	sendFails = 'E_RECIPIENT_SUPPRESSED';
 	expect((await auth(unlucky, { scheme: 'email', email })).error).toMatchObject({ code: DENIED, message: expect.stringMatching(/^Email to this address bounced or was reported as spam/) });
 	sendFails = '';
+	// Counted by what the email was for, as one that is sent is, and why it failed.
+	expect(metrics.points.filter((point) => point.blobs[0].startsWith('email')).map((point) => point.blobs)).toEqual([['email_failed', 'sign-in', 'E_INTERNAL_SERVER_ERROR'], ['email_failed', 'sign-in', 'E_RECIPIENT_SUPPRESSED']]);
 	expect((await approve(unlucky, (await propose(unlucky, email)).code)).result.you.user_id).toBeTruthy();
 });
 

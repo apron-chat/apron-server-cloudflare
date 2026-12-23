@@ -17,7 +17,7 @@ export type MetricEvent =
 	| "alarm"
 	/** Pushes delivered: `sent`, `failed` or `gone`, valued by count. */
 	| "push"
-	/** A webhook request (§4.9.4): `verify` or `call`, and the HTTP status (`0` when nothing answered). */
+	/** A webhook request (§4.9.4): `verify`, `call` or `errors` (what a call's answer got wrong), and the HTTP status (`0` when nothing answered). */
 	| "webhook"
 	/** Storage accounting overran (`overrun`, observed), closed on a storage failure (`uncertain`), or reopened (`recovered`); with what happened where known. */
 	| "accounting"
@@ -51,7 +51,7 @@ export type MetricEvent =
 	| "db_bytes"
 	/** An email sent (ApronDemoServer.deliverEmail): a code's (`sign-in`, `sign-up` or `add`), or the notice to an address no longer on its account (`replaced` or `removed`). */
 	| "email"
-	/** One the mail service refused: its error code (`E_ACCOUNT_SUSPENDED`, `E_RECIPIENT_SUPPRESSED`, …), or `unknown`. */
+	/** One the mail service refused: its kind, as `email` has it, and the error code (`E_ACCOUNT_SUSPENDED`, `E_RECIPIENT_SUPPRESSED`, …), or `unknown`. */
 	| "email_failed"
 	/**
 	 * Something took 5 seconds or more (src/stalls.ts): its kind (`handler`,
@@ -87,11 +87,11 @@ export type MetricEvent =
 	 * A credential signed someone in, counted once answered
 	 * (ApronDemoServer.completePasskeySignIn, signInKeyless): its method
 	 * (`passkey`, `email`, `ethereum`, `bluesky` or `invite`, a sign-up
-	 * invite), the outcome (`new` a new account, `login` one that existed, or
-	 * `add` a sign-in added to the account signed in), and the user_id. Not a
-	 * token that a client keeps and presents at each connection (a session,
-	 * or a bot's, invited user's, device's or admin's token), nor a guest:
-	 * `active` counts those. Internal, as `active` is.
+	 * invite) and the outcome (`new` a new account, `login` one that existed,
+	 * or `add` a sign-in added to the account signed in). Not a token that a
+	 * client keeps and presents at each connection (a session, or a bot's,
+	 * invited user's, device's or admin's token), nor a guest: `active`
+	 * counts those. It does not say who.
 	 */
 	| "sign_in"
 	/**

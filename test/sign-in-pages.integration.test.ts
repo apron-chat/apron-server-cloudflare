@@ -1,7 +1,7 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { afterEach, expect, it, vi } from 'vitest';
 import { fetchEntry } from '../src/index';
-import { signInPoints } from './helpers/metrics';
+import { objectMetrics } from './helpers/metrics';
 import { connect as open, greeting, request, type Frame, type Peer } from './helpers/socket';
 import { softPasskey } from './helpers/webauthn';
 
@@ -405,7 +405,7 @@ it('binds codes to their action, client, redirect, verifier and page, once, unti
 });
 
 it('adds a passkey through the page only to the account whose connection began it', async () => {
-	const counted = await signInPoints();
+	const metrics = await objectMetrics();
 	const { peer: owner, userId } = await registerThroughPage('Cy');
 	const { peer: stranger } = await registerThroughPage('Dee');
 	try {
@@ -454,8 +454,8 @@ it('adds a passkey through the page only to the account whose connection began i
 			await greeting(signingIn);
 			expect((await request(signingIn, 'login', 'auth', { scheme: 'webauthn', action: 'login', step: 'finish', ...login.redeem(returned(done.body.redirect!, login)) })).result.you.user_id).toBe(userId);
 		} finally { signingIn.close(); }
-		// Each is counted (the `sign_in` metric) by its method; the denied ones are not.
-		expect(counted().filter((point) => point[2] === userId)).toEqual([['passkey', 'new', userId], ['passkey', 'add', userId], ['passkey', 'login', userId]]);
+		// Each is counted (the `sign_in` metric) by its method, after both new accounts; the denied ones are not.
+		expect(metrics.of('sign_in').map((point) => point.blobs.slice(1))).toEqual(['new', 'new', 'add', 'login'].map((outcome) => ['passkey', outcome]));
 	} finally { owner.close(); stranger.close(); }
 });
 

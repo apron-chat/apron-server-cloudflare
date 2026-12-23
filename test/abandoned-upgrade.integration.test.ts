@@ -1,6 +1,7 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { afterEach, expect, it, vi } from 'vitest';
 import { fetchEntry } from '../src/index';
+import { metricSink } from './helpers/metrics';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -8,17 +9,16 @@ const headers = (ip: string) => ({ Upgrade: 'websocket', Origin: 'http://localho
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 type Runtime = { rescheduleAlarm(): Promise<void> };
-type Point = { blobs: string[] };
 
 /** The object's sockets it has not finished closing, whichever side closed them. */
 const listed = (stub: DurableObjectStub) => runInDurableObject(stub, (_instance, state) => state.getWebSockets().length);
 
 /** An entry Worker's env whose one object is `stub`, and what it writes to METRICS. */
 function entry(stub: DurableObjectStub) {
-	const points: Point[] = [];
+	const { points, dataset } = metricSink();
 	const waited: Promise<unknown>[] = [];
 	const ctx = { waitUntil: (work: Promise<unknown>) => { waited.push(work); } } as unknown as ExecutionContext;
-	const entryEnv = { ...env, DEMO: { getByName: () => stub }, METRICS: { writeDataPoint: (point: Point) => { points.push(point); } } } as unknown as Env;
+	const entryEnv = { ...env, DEMO: { getByName: () => stub }, METRICS: dataset } as unknown as Env;
 	return { points, waited, ctx, entryEnv };
 }
 
