@@ -17,7 +17,7 @@ export interface Started { mirror: Mirror; store: Store; restart: () => Started;
 /** Mirrors OWNER's room `ops` in `general`, read through `cursor`, from `start`. */
 export function mirrorOps(store: Store, cursor = 0, start = 0): void {
 	store.remote!.setMirror({
-		rooms: [{ room_id: 'general', server: OWNER, owner_room: 'ops', start, threads: {}, seeded: true }], servers: { [OWNER]: { token: 't', cursor } },
+		rooms: [{ room_id: 'general', server: OWNER, owner_room: 'ops', start, threads: {} }], servers: { [OWNER]: { token: 't', cursor } },
 	});
 }
 
@@ -139,7 +139,12 @@ export class FakeOwner {
 	}
 
 	post(roomId: string, messageId: string, text: string, from: Frame = { user_id: 'carol', name: 'Carol' }): void {
-		const record = { message_id: messageId, log_id: this.id(), room_id: roomId, from, body: { text } };
+		this.say(roomId, { message_id: messageId, from, body: { text } });
+	}
+
+	/** Logs a message snapshot, Carol's unless `fields` says whose. */
+	say(roomId: string, fields: Frame): void {
+		const record = { log_id: this.id(), room_id: roomId, from: { user_id: 'carol', name: 'Carol' }, ...fields };
 		this.append('messages', record, { method: 'message', params: record });
 	}
 

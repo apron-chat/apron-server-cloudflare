@@ -79,8 +79,11 @@ export const REMOTE_DDL = `
 `;
 
 /** Finds whether `remote_copies` has its columns `seen` and `reactions_seen`, reading no row; and what adds them. */
-const REMOTE_SEEN_PROBE = "SELECT reactions_seen FROM remote_copies WHERE 0";
-const REMOTE_SEEN_DDL = ["seen", "reactions_seen"].map((column) => `ALTER TABLE remote_copies ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+const REMOTE_SEEN_PROBE = "SELECT reactions_seen FROM remote_copies LIMIT 0";
+const REMOTE_SEEN_DDL = [
+  "ALTER TABLE remote_copies ADD COLUMN seen INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE remote_copies ADD COLUMN reactions_seen INTEGER NOT NULL DEFAULT 0",
+];
 
 /** A link account's binding (`_meta` `remote_links`). */
 export interface RemoteLinkRecord {
@@ -105,14 +108,29 @@ export interface MirrorRoom {
   owner_room: string;
   /** The owner's log ID when mirroring began: older records are not copied. */
   start: number;
+  /** Present until the mirror room has all that its owner's has since `start`; it is not kept up with the other rooms' until then. */
+  filling?: MirrorFilling;
   /** The owner's threads of the room that the link joined, each with its mirror thread here. */
   threads: Record<string, string>;
   /** Set once the link left the owner's room, or this server unshared it: it takes no more records or writes. */
   unshared?: true;
-  /** Set once the owner's members and threads are here, with the records since `start` (Federation.reconcile). */
-  seeded?: true;
   /** The owner's threads that the link left: their mirror threads take no more records or writes. */
   stopped?: string[];
+}
+
+/**
+ * How far a mirror room is filled in (Federation.fillRoom), kept as each step
+ * is done, so that a lost connection, a limit of the owner's or an eviction
+ * costs none of them.
+ */
+export interface MirrorFilling {
+  /** Set once the owner's members and threads are here. */
+  listed?: true;
+  /** The room's own place in the owner's log: its records up to it are here. */
+  read: number;
+  /** How often the next step failed, and when it may be tried again (ms). */
+  tries?: number;
+  after?: number;
 }
 
 /** A join or leave of this server's user, or their new name, that the owner has not answered yet. */
@@ -217,8 +235,7 @@ export class RemoteModule {
       sql.rows(REMOTE_SEEN_PROBE);
     } catch (error) {
       if (!/no such column/i.test(error instanceof Error ? error.message : String(error))) throw error;
-      const has = new Set(sql.rows<{ name: string }>("SELECT name FROM pragma_table_info('remote_copies')").map((row) => row.name));
-      for (const ddl of REMOTE_SEEN_DDL) if (![...has].some((name) => ddl.includes(` ${name} `))) sql.exec(ddl);
+      for (const ddl of REMOTE_SEEN_DDL) sql.exec(ddl);
     }
     this.tablesReady = true;
   }

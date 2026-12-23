@@ -340,7 +340,8 @@ hand it privately to an admin of the mirror server, who runs
 `/remote connect <invite>` there. That makes a mirror room with the owner's
 title and description, and its threads, which the admin then adds people to.
 (If the owner goes away part way, the notice says that members and threads are
-still to come; they do once it is back.)
+still to come; they do once it is back.) It shows what is said from then on,
+not what was said before.
 The mirror reads the owner's room through the link and copies it in; its
 users' writes in the mirror room go to the owner, and come back as copies.
 The owner's users appear on the mirror as `carol@owner.example`, with
