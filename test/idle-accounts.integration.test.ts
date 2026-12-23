@@ -1,6 +1,6 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { expect, it } from 'vitest';
-import { MUTE_FOREVER } from '../src/domain';
+import { MUTE_FOREVER, PRIVATE_ROOM_PREFIX } from '../src/domain';
 import { RETIRED_SWEEP_BATCH, type Store, openStore } from '../src/store';
 import { sqliteOf } from "../src/store/open";
 
@@ -93,6 +93,28 @@ it('marks accounts inactive past the cutoff dormant once a day, leaves them out 
 		expect(listed(store, now).members).toContain('muted');
 		// The push candidates, read without skipDormant, still hold the dormant.
 		expect((store.rooms.members(['general'], 100, now).get('general') ?? []).map((member) => member.user_id)).toContain('invited');
+	});
+});
+
+it('lists the dormant members of a private room, which clients name for them, and of no other', async () => {
+	await withStore('dormant-private', { dormantAccountMs: 60 * day }, (store, sql, clock) => {
+		const now = clock.now;
+		const user = seed(sql, now);
+		user('ada', { created: 90 * day, seen: 0 });
+		user('bob', { created: 90 * day, seen: 70 * day });
+		const roomId = `${PRIVATE_ROOM_PREFIX}1`;
+		sql.exec("INSERT INTO rooms (room_id, created_log_id, record_log_id, latest_log_id, fields_json, created_ms, updated_ms, member_count) VALUES (?, 1, 1, 1, '{}', ?, ?, 2)", roomId, now, now);
+		for (const id of ['ada', 'bob']) sql.exec('INSERT INTO memberships (room_id, user_id) VALUES (?, ?)', roomId, id);
+		expect(store.accounts.markDormant(now)).toMatchObject({ slept: 1 });
+		// Listed twice: read, then from the member cache.
+		for (let pass = 0; pass < 2; pass++) {
+			const counts = new Map<string, number>();
+			const members = store.rooms.members([roomId, 'general'], 100, now, counts, false, true);
+			expect(members.get(roomId)?.map((member) => member.user_id)).toEqual(['ada', 'bob']);
+			expect(members.get('general')?.map((member) => member.user_id)).not.toContain('bob');
+			expect(counts.has(roomId)).toBe(false);
+			expect(counts.has('general')).toBe(true);
+		}
 	});
 });
 

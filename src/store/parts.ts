@@ -347,8 +347,8 @@ export interface Rooms {
    * `now` on every call, so a reused row is never more out of date than a
    * fresh read.
    *
-   * With `skipDormant` and `dormantAccountMs` set, dormant members are left
-   * out, as a truncated listing leaves members out (§4.2.1), and `counts`
+   * With `skipDormant` and `dormantAccountMs` set, dormant members of rooms
+   * that aren't private are left out, as a truncated listing leaves members out (§4.2.1), and `counts`
    * gets the room's count wherever that is more than it lists.
    */
   members(roomIds: readonly string[], limit: number, now?: number, counts?: Map<string, number>, withStatus?: boolean, skipDormant?: boolean): Map<string, RoomMember[]>;

@@ -3524,11 +3524,13 @@ export class SqliteStore {
    * Guests' memberships are not stored; the caller adds connected ones.
    *
    * With `skipDormant` and `dormantAccountMs` set, dormant members (markDormant)
-   * are left out, as a truncated listing leaves members out (§4.2.1): the
+   * of rooms that aren't private are left out, as a truncated listing leaves members out (§4.2.1): the
    * awake memberships are read from their partial index
    * (MEMBERSHIPS_AWAKE_INDEX), so the dormant ones cost nothing, and
    * `counts` gets the room's count of registered members wherever that is
-   * more than it lists, which costs one more read a room.
+   * more than it lists, which costs one more read a room. A private room lists
+   * them too: clients name an untitled one for its members, and would show one
+   * left out as gone.
    *
    * With `memberCacheMs`, a room's rows are kept in memory that long and
    * reused, with no SQL and no reservation, until a write to `identities`,
@@ -3551,18 +3553,19 @@ export class SqliteStore {
     if (!ids.length || perRoom === 0) return members;
     const ttl = this.config.memberCacheMs ?? 0;
     const dormantMs = this.config.dormantAccountMs ?? 0;
-    const dormant = skipDormant && dormantMs > 0 && this.dormantColumns();
+    const skipping = skipDormant && dormantMs > 0 && this.dormantColumns();
+    const skips = (roomId: string) => skipping && !isPrivateRoomId(roomId);
     const cached = (roomId: string) => {
       const entry = this.memberCache.get(roomId);
       return entry && entry.generation === this.memberGeneration && entry.perRoom === perRoom && entry.withStatus === withStatus &&
-        entry.skipDormant === dormant && (entry.counted || !counts) && now >= entry.at && now - entry.at < ttl ? entry : undefined;
+        entry.skipDormant === skips(roomId) && (entry.counted || !counts) && now >= entry.at && now - entry.at < ttl ? entry : undefined;
     };
     const missing = ids.filter((roomId) => !cached(roomId));
     if (missing.length) {
       // Each member's status adds its `user_status` row, when it has one:
       // measured at one more read a member at worst. Leaving dormant members
       // out reads the room's count besides.
-      this.reserved("roomMembers", { reads: 8 + missing.length * (4 + (dormant ? 1 : 0) + (withStatus ? 3 : 2) * perRoom) }, false, now, () => {
+      this.reserved("roomMembers", { reads: 8 + missing.length * (4 + (skipping ? 1 : 0) + (withStatus ? 3 : 2) * perRoom) }, false, now, () => {
         const generation = this.memberGeneration;
         if (this.memberCache.size > 2 * this.listedRoomBound) this.memberCache.clear();
         const columns = withStatus
@@ -3570,6 +3573,7 @@ export class SqliteStore {
           : "m.user_id, i.name, i.avatar_url, i.avatar_expires_ms, i.roles_json, i.ext_json";
         const status = withStatus ? " LEFT JOIN user_status s ON s.user_id = m.user_id" : "";
         for (const roomId of missing) {
+          const dormant = skips(roomId);
           const rows = this.rawRows<RawMemberRow>(
             `SELECT ${columns}
              FROM memberships m${dormant ? ` INDEXED BY ${MEMBERSHIPS_AWAKE_INDEX}` : ""} LEFT JOIN identities i ON i.user_id = m.user_id${status}
