@@ -330,6 +330,18 @@ it('members that the owner\'s list leaves out, or an eviction cut short, are ask
 		expect([room.room_id, room.threads.t1, room.threads.t2, room.threads.t3].map((id) => membersOf(store, id))).toEqual([['boss', ...local], local, ['boss', ...local], local]);
 		// Each that it gave is asked for once.
 		expect(asked().filter((id) => id === 't3')).toHaveLength(1);
+		// So are those of a room that it gave no list of at all, once the mirror goes on without.
+		owner.room('dev', { title: 'Dev', members: all });
+		owner.refuses.set('room_list', LATER);
+		await connect({ ...started, mirror }, boss, 'dev');
+		const kept = store.remote!.mirror();
+		Object.assign(kept.rooms[1].filling!, { tries: 9, after: 0 });
+		store.remote!.setMirror(kept);
+		await mirror.onAlarm(Date.now());
+		await eventually('the mirror to give up', () => filled(store));
+		await mirror.onAlarm(Date.now());
+		await eventually('its members', () => !rooms(store)[1].members);
+		expect(membersOf(store, rooms(store)[1].room_id)).toEqual(['boss', ...local]);
 	});
 });
 

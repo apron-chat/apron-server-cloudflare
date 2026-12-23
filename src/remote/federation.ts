@@ -925,11 +925,11 @@ export class Federation {
 				}
 				const now = this.fillingOf(room.room_id);
 				if (!now?.listed) return;
-				// The last page reaches the log's end as the owner had it, whatever rooms the records there are of.
+				// The last page reaches the log's end as the owner had it, `from` included, whatever rooms the records there are of.
 				const last = Number(page.last_log_id) || 0;
-				const read = page.more === true && last > now.read ? last : Math.max(last, Number(page.latest_log_id) || from);
+				const read = page.more === true && last > now.read ? last : Math.max(last, Number(page.latest_log_id) || 0, from);
 				if (read >= through) this.filled(room.room_id);
-				else this.setFilling(room.room_id, { ...(now.threads ? { threads: now.threads } : {}), listed: true, read: Math.max(read, now.read) });
+				else this.setFilling(room.room_id, { ...(now.threads ? { threads: now.threads } : {}), listed: true, read });
 			});
 		}
 	}
@@ -1021,10 +1021,11 @@ export class Federation {
 		});
 	}
 
-	/** A mirror room, or its threads that waited, is filled in, or goes on without the rest: a thread that got no mirror thread is left out for a day. */
+	/** A mirror room, or its threads that waited, is filled in, or goes on without the rest: a thread that got no mirror thread is left out for a day, and a room that was never listed has its members still to ask for. */
 	private filled(roomId: string): void {
 		this.changeRoom(roomId, (room) => {
 			if (!room.filling) return false;
+			if (!room.filling.threads && !room.filling.listed) (room.members ??= {})[room.owner_room] ??= {};
 			for (const thread of room.filling.threads ?? []) if (!room.threads[thread]) (room.left_out ??= {})[thread] ??= this.now() + MAX_WAIT_MS;
 			delete room.filling;
 		});
