@@ -845,8 +845,11 @@ export class Federation {
 			for (const ownerRoom of [room.owner_room, ...Object.keys(room.threads)]) if (!joined.has(ownerRoom)) this.stop(server, ownerRoom);
 			this.checkPrivacy(server, joined.get(room.owner_room));
 			if (room.room_id.startsWith("private_")) continue;
-			const missed = [...joined.values()].filter((thread) => thread.parent_room_id === room.owner_room && !room.threads[String(thread.room_id)] && Number(thread.log_id) <= this.cursor(server))
-				.map((thread) => String(thread.room_id)).filter((id) => !((room.left_out?.[id] ?? 0) > this.now()) && !room.filling?.threads?.includes(id));
+			// As the room is now: a read of the connection before may have made threads since this one asked. One to be listed whole gets its threads so.
+			const now = this.remote.mirror(this.now()).rooms.find((candidate) => candidate.room_id === room.room_id);
+			if (!now || (now.filling && !now.filling.threads && !now.filling.listed)) continue;
+			const missed = [...joined.values()].filter((thread) => thread.parent_room_id === room.owner_room && !now.threads[String(thread.room_id)] && Number(thread.log_id) <= this.cursor(server))
+				.map((thread) => String(thread.room_id)).filter((id) => !((now.left_out?.[id] ?? 0) > this.now()) && !now.filling?.threads?.includes(id));
 			if (missed.length) this.refill(room.room_id, missed, this.cursor(server));
 		}
 	}
@@ -924,7 +927,8 @@ export class Federation {
 					await this.applyRecord(server, kind, record, room);
 				}
 				const now = this.fillingOf(room.room_id);
-				if (!now?.listed) return;
+				// Once the connection is lost, the next one's catch-up may have left records to this reading that are past the page.
+				if (!now?.listed || !connection.open) return;
 				// The last page reaches the log's end as the owner had it, `from` included, whatever rooms the records there are of.
 				const last = Number(page.last_log_id) || 0;
 				const read = page.more === true && last > now.read ? last : Math.max(last, Number(page.latest_log_id) || 0, from);

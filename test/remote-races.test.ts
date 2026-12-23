@@ -203,6 +203,95 @@ it('a mirror room being filled in keeps its place when the owner refuses for now
 	});
 });
 
+it('a room whose filling in outlives its connection misses nothing that the next one reads, and makes no thread twice', async () => {
+	await withMirror('fill-overlap', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store } = started;
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		mirrorOps(store, owner.head);
+		owner.room('dev', { title: 'Dev', members: ['carol'] });
+		for (const id of ['t1', 't2']) owner.room(id, { parent_room_id: 'dev', title: `Thread ${id}`, members: ['carol'] });
+		owner.room('lab', { title: 'Lab', members: ['carol'] });
+		await mirror.ensure(OWNER);
+		/** Holds the server's mutations up, as one that waits for R2 does, from the answer to the first request that `when` holds for. */
+		const stalled = (when: (frame: Frame) => boolean) => {
+			const [asked, held] = [gate(), gate()];
+			owner.before = (frame) => {
+				if (!when(frame)) return undefined;
+				owner.before = () => undefined;
+				void started.mutation(() => held.opened);
+				asked.open();
+				return undefined;
+			};
+			return { asked: asked.opened, release: held.open };
+		};
+
+		// The threads are made while the next connection waits for its list of rooms.
+		const listing = stalled((frame) => frame.method === 'room_list' && !!frame.params.members);
+		void connect(started, boss, 'dev').catch(() => undefined);
+		await listing.asked;
+		await sleep(20);
+		owner.close();
+		await sleep(5);
+		owner.before = (frame) => {
+			if (frame.method !== 'room_list' || frame.params.members) return undefined;
+			owner.before = () => undefined;
+			listing.release();
+			return sleep(20);
+		};
+		await write(mirror, boss, 'message', { room_id: 'general', body: { text: 'hi' } });
+		await eventually('dev is filled in', () => rooms(store).length === 2 && filled(store));
+		expect(state.storage.sql.exec('SELECT room_id FROM rooms WHERE parent_room_id IS NOT NULL').toArray()).toHaveLength(2);
+
+		// A page is written while the next connection reads what came after it.
+		const paging = await new Promise<ReturnType<typeof stalled>>((resolve) => {
+			owner.before = (frame) => {
+				if (frame.method !== 'room_list' || !frame.params.members) return undefined;
+				owner.post('lab', 'lab-1', 'lab 1');
+				resolve(stalled((next) => next.method === 'history'));
+				return undefined;
+			};
+			void connect(started, boss, 'lab').catch(() => undefined);
+		});
+		await paging.asked;
+		await sleep(20);
+		owner.close();
+		await sleep(5);
+		owner.post('lab', 'lab-2', 'lab 2');
+		const wrote = write(mirror, boss, 'message', { room_id: 'general', body: { text: 'hi' } });
+		await eventually('the next catch-up', () => server(store).cursor >= owner.head);
+		paging.release();
+		await wrote;
+		await eventually('lab is filled in', () => filled(store));
+		expect(texts(store, state, 'lab-1', 'lab-2')).toEqual(['lab 1', 'lab 2']);
+	});
+});
+
+it('a room with a thread, whose members the owner never lists, goes on without them', async () => {
+	await withMirror('never-listed', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store } = started;
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		owner.room('t1', { parent_room_id: 'ops', title: 'T', members: ['carol'] });
+		const refused = owner.refuses.get.bind(owner.refuses);
+		owner.refuses.get = (method) => (method === 'room_list' && owner.requests.at(-1)!.params.members ? { code: -32603, message: 'internal error' } : refused(method));
+		await connect(started, boss);
+		owner.post('ops', 'm1', 'hello');
+		const asked = () => owner.sent('room_list').filter((params) => params.members).length;
+		for (let dials = 0; dials < 12 && !filled(store); dials += 1) {
+			owner.close();
+			await sleep(5);
+			const before = asked();
+			await mirror.ensure(OWNER);
+			waited(store);
+			await mirror.onAlarm(Date.now());
+			await eventually('a try', () => filled(store) || asked() > before);
+			await sleep(5);
+		}
+		expect(filled(store)).toBe(true);
+	});
+});
+
 it('threads that come back after retention, or were joined while the mirror was away, hold up only themselves, and are listed once', async () => {
 	await withMirror('threads-back', async (started, state) => {
 		const owner = new FakeOwner();
