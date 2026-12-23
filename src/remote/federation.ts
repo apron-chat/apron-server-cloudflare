@@ -1449,8 +1449,8 @@ export class Federation {
 	 * `reply_to` unchanged is accepted after its target leaves (SPEC.md §4,
 	 * `reply_to`); a new copy is made without it.
 	 */
-	private replyCopy(server: string, original: string | undefined, current: { replyTo?: string } | undefined): string | undefined {
-		if (!original) return undefined;
+	private replyCopy(server: string, original: unknown, current: { replyTo?: string } | undefined): string | undefined {
+		if (typeof original !== "string" || !original) return undefined;
 		const copy = this.remote.copyOf(server, original, this.now())?.messageId;
 		if (copy !== undefined) return copy;
 		const kept = current?.replyTo;
