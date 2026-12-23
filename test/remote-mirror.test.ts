@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import type { MessageSnapshot, Store, StoreConfig } from '../src/store';
+import { type MessageSnapshot, openStore, type Store, type StoreConfig } from '../src/store';
 import type { Federation, FederationHost } from '../src/remote/federation';
 import { LinkConnection } from '../src/remote/link-connection';
 import { wakeKey } from '../src/remote/address';
@@ -260,6 +260,11 @@ it('a mirror sends a rename made while disconnected on its next connection', asy
 	await mirrorOf('mirror-rename', async (mirror, store, state) => {
 		addUser(state, 'bob', 'Bob');
 		await state.storage.put(`remote-own:${OWNER}|bob`, { id: 'bob@demo.test', name: 'Bobby', sent: true });
+		// Queued by an earlier version, which kept names apart, or by this one.
+		const old = JSON.parse(JSON.stringify(store.remote!.mirror()));
+		old.servers[OWNER].renames = ['bob'];
+		store.remote!.setMirror(old);
+		expect(openStore(state, { remote: true }).remote!.mirror().servers[OWNER]).toEqual({ ...old.servers[OWNER], renames: undefined, memberships: [{ user_id: 'bob', id: 'bob:name:0' }] });
 		mirror.onProfile('bob');
 		expect(store.remote!.mirror().servers[OWNER].memberships).toMatchObject([{ user_id: 'bob' }]);
 		const owner = standIn((frame) => (frame.method === 'me' ? { you: { user_id: 'bob@demo.test', name: 'Bob' } } : {}));
