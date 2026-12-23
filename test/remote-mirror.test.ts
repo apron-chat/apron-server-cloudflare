@@ -16,7 +16,7 @@ type Internals = {
 	apply(server: string, frame: Record<string, unknown>): Promise<void>;
 	copyMessage(server: string, snapshot: MessageSnapshot): Promise<void>;
 	copyReactions(server: string, record: Record<string, unknown>): Promise<void>;
-	flushRenames(server: string): Promise<void>;
+	flushQueue(server: string): Promise<void>;
 	mapOut(server: string, request: Record<string, unknown>, ownerRoom: string, client: { userId: string; tier: string; ipKey: string }): Promise<Record<string, any>>;
 	catchUp(server: string, connection: LinkConnection): Promise<void>;
 	noteSent(server: string, sent: { id: string; user_id: string; method: 'message' | 'reactions'; owner_room?: string; message_id?: string; at: number }): void;
@@ -261,14 +261,14 @@ it('a mirror sends a rename made while disconnected on its next connection', asy
 		addUser(state, 'bob', 'Bob');
 		await state.storage.put(`remote-own:${OWNER}|bob`, { id: 'bob@demo.test', name: 'Bobby', sent: true });
 		mirror.onProfile('bob');
-		expect(store.remote!.mirror().servers[OWNER].renames).toEqual(['bob']);
+		expect(store.remote!.mirror().servers[OWNER].memberships).toMatchObject([{ user_id: 'bob' }]);
 		const owner = standIn((frame) => (frame.method === 'me' ? { you: { user_id: 'bob@demo.test', name: 'Bob' } } : {}));
 		try {
 			const connection = await LinkConnection.open(OWNER, 't');
 			mirror.sessions.set(OWNER, { server: OWNER, connection, inflight: 0 });
-			await mirror.flushRenames(OWNER);
+			await mirror.flushQueue(OWNER);
 			expect(owner.requests.filter((frame) => frame.method === 'me').map((frame) => frame.params)).toEqual([{ name: 'Bob', ext: { remote: { user_id: 'bob' } } }]);
-			expect(store.remote!.mirror().servers[OWNER].renames).toBeUndefined();
+			expect(store.remote!.mirror().servers[OWNER].memberships).toBeUndefined();
 			expect(await state.storage.get(`remote-own:${OWNER}|bob`)).toEqual({ id: 'bob@demo.test', name: 'Bob', sent: true });
 			connection.close();
 		} finally { vi.restoreAllMocks(); }

@@ -30,6 +30,12 @@ const texts = (store: Store, state: DurableObjectState, ...originals: string[]) 
 /** How many snapshots of the copies of `original` were logged. */
 const saves = (store: Store, state: DurableObjectState, original: string) =>
 	state.storage.sql.exec<{ record_json: string }>('SELECT record_json FROM records').toArray().filter((row) => JSON.parse(row.record_json).message_id === copy(store, original)).length;
+/** As the waits of all that failed and is tried again pass. */
+const waited = (store: Store) => {
+	const state = store.remote!.mirror();
+	for (const { memberships } of Object.values(state.servers)) for (const item of memberships ?? []) delete item.after;
+	store.remote!.setMirror(state);
+};
 const membersOf = (store: Store, roomId: string) => (store.rooms.members([roomId], 50).get(roomId) ?? []).map((member) => member.user_id).sort();
 /** Runs `/remote connect` for the room as `client`. */
 const connect = (started: Started, client: ReturnType<typeof addUser>, roomId = 'ops') =>
@@ -266,7 +272,7 @@ it('the owner gets the name a user has, however it changes while another is sent
 		};
 		const settled = async (wanted: string) => {
 			await eventually(`the owner to have ${wanted}`, () => name === wanted);
-			await eventually('nothing left to send', () => !server(store).renames);
+			await eventually('nothing left to send', () => !server(store).memberships);
 		};
 		// His first name goes with his first write, and changes as it does.
 		sending = gate();
@@ -290,6 +296,26 @@ it('the owner gets the name a user has, however it changes while another is sent
 		await settled('Bob');
 		rename('Rob');
 		await settled('Rob');
+	});
+});
+
+it('a write goes to an owner that does not take its user\'s name now, and those that wait for the name wait at once', async () => {
+	await withMirror('name-refused', async ({ mirror, store, replies }, state) => {
+		const owner = new FakeOwner();
+		addUser(state, 'bob', 'Bob');
+		mirrorOps(store, owner.head);
+		const say = (id: string) => mirror.forward({}, { userId: 'bob', tier: 'registered', ipKey: 'ip' }, { id, method: 'message', params: { room_id: 'general', body: { text: id } } } as never, () => false);
+		owner.refuses.set('me', LATER);
+		await say('p1');
+		expect(replies).toHaveLength(1);
+		owner.refuses.clear();
+		owner.before = (frame) => (frame.method === 'me' ? new Promise(() => undefined) : undefined);
+		const saying = Promise.allSettled(['p2', 'p3', 'p4'].map(say));
+		await eventually('his name', () => owner.sent('me').length === 2);
+		await sleep(250);
+		owner.close();
+		expect((await saying).map((result) => result.status === 'rejected' && result.reason.name)).toEqual(['retry_after', 'retry_after', 'retry_after']);
+		expect(owner.sent('me')).toHaveLength(2);
 	});
 });
 
@@ -587,33 +613,51 @@ it('a link invited back as its leave is still being followed keeps the room\'s t
 	});
 });
 
-it('a join, or a name, that the owner refuses for now goes again', async () => {
+it('a join, or a name, that the owner refuses for now goes again, holding up no one else\'s, and not for ever', async () => {
 	await withMirror('refused-for-now', async ({ mirror, store }, state) => {
 		const owner = new FakeOwner();
 		mirrorOps(store, owner.head);
 		await mirror.ensure(OWNER);
-		addUser(state, 'bob', 'Bob');
-		const join = () => {
-			const { membership } = store.rooms.changeMembership({ userId: 'bob', roomId: 'general', join: true, ipKey: 'ip', system: true });
+		const join = (userId: string) => {
+			addUser(state, userId, userId);
+			const { membership } = store.rooms.changeMembership({ userId, roomId: 'general', join: true, ipKey: 'ip', system: true });
 			mirror.onRecord({ method: 'membership', params: membership!.params as Record<string, unknown> });
 		};
-		// First his name, which goes before his join, then the join.
-		owner.refuses.set('me', LATER);
-		join();
-		await eventually('the name', () => owner.sent('me').length === 1);
-		await sleep(20);
-		expect(owner.sent('room_join')).toEqual([]);
-		owner.refuses.clear();
-		owner.refuses.set('room_join', LATER);
+		const sent = (method: string) => owner.sent(method).map((params) => params.ext.remote.user_id);
+		// Bob posted all he may there today, so the owner takes neither his name nor his join.
+		let refused = true;
+		const get = owner.refuses.get.bind(owner.refuses);
+		owner.refuses.get = (method) => {
+			const { params } = owner.requests.at(-1)!;
+			return refused && ['me', 'room_join'].includes(method) && params.ext.remote.user_id === 'bob' ? { code: -32002, message: 'Daily posting limit reached', data: { retry_after: 40_000 } } : get(method);
+		};
+		join('bob');
+		join('dan');
+		await eventually('only his to be left', () => sent('room_join').includes('dan') && server(store).memberships?.length === 1);
+		expect(server(store).memberships![0]).toMatchObject({ user_id: 'bob', tries: 1 });
+		expect(server(store).memberships![0].after).toBeGreaterThan(Date.now() + 39_000_000);
+		// Not before the owner's time, whatever sends the queue.
+		join('eve');
+		await eventually('hers', () => sent('room_join').includes('eve'));
+		expect(sent('room_join')).toEqual(['bob', 'dan', 'eve']);
 		// The alarm sends what an open connection left.
+		refused = false;
+		waited(store);
 		await mirror.onAlarm(Date.now());
-		await eventually('the join', () => owner.sent('room_join').length === 1);
-		await sleep(20);
-		expect(server(store).memberships).toHaveLength(1);
-		owner.refuses.clear();
-		await mirror.onAlarm(Date.now());
-		await eventually('the join to be taken', () => !server(store).memberships);
-		expect(owner.sent('me').map((params) => params.name)).toEqual(['Bob', 'Bob']);
-		expect(owner.sent('room_join')).toHaveLength(2);
+		await eventually('his join to be taken', () => !server(store).memberships);
+		expect(sent('me')).toEqual(['bob', 'dan', 'eve', 'bob']);
+		expect(sent('room_join')).toEqual(['bob', 'dan', 'eve', 'bob']);
+		// One that the owner never takes is given up.
+		refused = true;
+		mirror.onRecord({ method: 'membership', params: { room_id: 'general', members: [{ user: { user_id: 'bob' }, joined: true }] } });
+		await eventually('the first try', () => server(store).memberships?.[0].tries === 1);
+		const state8 = store.remote!.mirror();
+		state8.servers[OWNER].memberships![0].tries = 8;
+		store.remote!.setMirror(state8);
+		for (const left of [1, 0]) {
+			waited(store);
+			await mirror.onAlarm(Date.now());
+			await eventually('the next try', () => (left ? server(store).memberships?.[0].tries === 9 : !server(store).memberships));
+		}
 	});
 });
