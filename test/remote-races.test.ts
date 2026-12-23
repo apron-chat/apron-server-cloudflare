@@ -3,7 +3,7 @@ import type { Store } from '../src/store';
 import { StoreError } from '../src/store';
 import { wakeKey } from '../src/remote/address';
 import { importWebhookSigningKey, signWebhook } from '../src/webhook';
-import { addUser, eventually, FakeOwner, inviteTo, mirrorOps, OWNER, snapshotOf, withMirror, type Frame, type Started } from './helpers/mirror';
+import { addUser, eventually, FakeOwner, inviteTo, mirrorOps, OWNER, snapshotOf, withMirror, type Frame, type Mirror, type Started } from './helpers/mirror';
 
 // What a mirror (src/remote/federation.ts) has under way at once, and what
 // stops it halfway: /remote's commands, the owner's records on its
@@ -43,6 +43,9 @@ const membersOf = (store: Store, roomId: string) => (store.rooms.members([roomId
 /** Runs `/remote connect` for the room as `client`. */
 const connect = (started: Started, client: ReturnType<typeof addUser>, roomId = 'ops') =>
 	started.mirror.connect({}, client, { id: `connect-${roomId}`, method: 'command', params: {} } as never, inviteTo(roomId));
+/** A local user's request in a mirror room: `sent`, or how it was refused. */
+const write = (mirror: Mirror, client: ReturnType<typeof addUser>, method: string, params: Frame) =>
+	mirror.forward({}, client, { id: crypto.randomUUID(), method, params } as never, () => false).then(() => 'sent', (error: { name: string }) => error.name);
 
 it('two /remote connects of one room at once make one mirror room, and one long after it stopped reads nothing from between', async () => {
 	await withMirror('connect-twice', async (started, state) => {
@@ -286,6 +289,35 @@ it('a mirror room that stopped keeps its copies as they were when their original
 		expect(texts(store, state, 'm1', 'm2')).toEqual(['public', undefined]);
 		// Nor is there an account here for who writes there.
 		expect(store.accounts.exists('dave@a.example')).toBe(false);
+	});
+});
+
+it('an owner\'s refusal of a write stops a mirror room only when it is surely about that room', async () => {
+	await withMirror('stop-refused', async ({ mirror, store }, state) => {
+		const owner = new FakeOwner();
+		const bob = addUser(state, 'bob', 'Bob');
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		owner.post('ops', 'm1', 'in the wrong room');
+		await mirror.forward({}, bob, { id: 'w1', method: 'message', params: { room_id: 'general', body: { text: 'mine' } } } as never, () => false);
+		const mine = state.storage.sql.exec<{ message_id: string }>("SELECT message_id FROM remote_copies WHERE original_id LIKE 'sent-%'").one().message_id;
+		// Both were moved to a room the link is not in, and this mirror has yet to hear of it.
+		const refused = { code: -32001, message: 'This link is not in that room', data: { ext: { remote: 'not_joined' } } };
+		for (const method of ['message', 'reactions']) owner.refuses.set(method, refused);
+		const m1 = copy(store, 'm1')!;
+		expect(await write(mirror, bob, 'reactions', { message_id: m1, emojis: ['👀'] })).toBe('denied');
+		expect(await write(mirror, bob, 'message', { room_id: 'general', message_id: mine, body: { text: 'edited' } })).toBe('denied');
+		expect(await write(mirror, bob, 'message', { room_id: 'general', message_id: mine, deleted: true })).toBe('denied');
+		expect(rooms(store)[0].unshared).toBeUndefined();
+		// Once it has, the copy takes no reaction, and the owner is not asked.
+		owner.say('ops', { message_id: 'm1', deleted: true });
+		await eventually('the delete', () => texts(store, state, 'm1')[0] === 'deleted');
+		owner.requests.length = 0;
+		expect(await write(mirror, bob, 'reactions', { message_id: m1, emojis: ['👀'] })).toBe('denied');
+		expect(owner.sent('reactions')).toEqual([]);
+		// A new message is about the room it is in.
+		expect(await write(mirror, bob, 'message', { room_id: 'general', body: { text: 'anyone?' } })).toBe('denied');
+		expect(rooms(store)[0].unshared).toBe(true);
 	});
 });
 
