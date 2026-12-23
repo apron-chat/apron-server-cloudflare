@@ -1661,6 +1661,7 @@ export class Federation {
 		if (request.method === "message" && Array.isArray(body?.embeds) && body.embeds.length) {
 			throw { name: "invalid_params", message: `${addressAuthority(server)}, which hosts this room, takes no attachments from this server: post a link instead` } satisfies ProtocolError;
 		}
+		if (request.method === "reactions" && this.remote.message(String(request.params.message_id), this.now())?.deleted) throw { name: "denied", message: "You cannot react to a deleted message" } satisfies ProtocolError;
 		const session = this.session(server);
 		session.inflight += 1;
 		try {
@@ -1684,7 +1685,9 @@ export class Federation {
 			if (answer.error) {
 				// A refusal makes no record; a write that got no answer may have made one, which a later read brings.
 				if (sent && !unanswered(connection, answer)) this.dropSent(server, id);
-				throw this.ownerError(server, mirror.ownerRoom, answer.error, connection);
+				// Of a message that exists, it may be about another room, which the message is in by now: what the owner says of the link's rooms decides.
+				if (remoteReason(answer.error) === "not_joined" && (request.method === "room_set" || (request.method === "message" && params.message_id === undefined))) this.stop(server, mirror.ownerRoom);
+				throw this.ownerError(server, answer.error, connection);
 			}
 			const result = await this.mapResult(server, request, answer.result ?? {}, Date.now() + COPY_WAIT_MS);
 			// The new message's copy is here: its record came, or this was a resend the owner had made already.
@@ -1707,8 +1710,7 @@ export class Federation {
 	}
 
 	/** The owner's error, for the mirror's user: as it is; a closed connection or no answer is `retry_after`. */
-	private ownerError(server: string, ownerRoom: string, error: NonNullable<ReplyFrame["error"]>, connection: LinkConnection): ProtocolError {
-		if (remoteReason(error) === "not_joined") this.stop(server, ownerRoom);
+	private ownerError(server: string, error: NonNullable<ReplyFrame["error"]>, connection: LinkConnection): ProtocolError {
 		if (unanswered(connection, { error })) return unreachable(server);
 		return { name: ERROR_NAMES[error.code] ?? "internal_error", message: (error.message ?? "Owner refused the request").slice(0, 200), ...(error.data ? { data: error.data } : {}) };
 	}
