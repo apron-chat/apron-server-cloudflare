@@ -18,7 +18,7 @@ export interface StoreConfig {
   tiered: boolean;
   /** The share of `historyHotRecords` that each cleanup keeps, in percent (keptHotRecords). */
   cleanupThresholdPercent: number;
-  /** Inactivity past which an account is dormant (markDormant), left out of member listings (roomMembers); 0 for never. */
+  /** Inactivity past which an account is dormant (markDormant), left out of member listings except in private rooms (roomMembers); 0 for never. */
   dormantAccountMs: number;
   /** How long an account may stay dormant before pruneDormantIdentities deletes it; 0 for never. */
   deleteDormantMs: number;

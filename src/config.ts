@@ -195,8 +195,8 @@ export interface RuntimeConfig {
 	pushDelaySeconds: number;
 	/**
 	 * Days without activity after which a registered account is dormant
-	 * (`DORMANT_ACCOUNT_DAYS`): left out of rooms' member listings until it
-	 * signs in again (Store.markDormant, Store.roomMembers). 0, the default,
+	 * (`DORMANT_ACCOUNT_DAYS`): left out of member listings, except in private
+	 * rooms, until it signs in again (Store.markDormant, Store.roomMembers). 0, the default,
 	 * turns dormancy off. Push registrations last as long (pushExpiryDays).
 	 */
 	dormantAccountDays: number;

@@ -14139,7 +14139,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Each room's members as `room_list` and `room_update` `joined` carry them
 	 * (§4.2.1), in `user_id` order with their current objects: the registered
 	 * members stored with the room, at most `roomListMembersPerRoom` per room,
-	 * less the dormant ones (`dormantAccountSeconds`), and every connected
+	 * less the dormant ones (`dormantAccountMs`) outside private rooms, and every connected
 	 * user who has joined it, guests included, whose memberships live in
 	 * their connections. `totals` gets each room's
 	 * `member_count` (§4.2.1) where that leaves members out. Where capability
