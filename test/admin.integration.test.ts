@@ -1355,7 +1355,7 @@ it('removes a thread when the last one in it leaves, with any messages in it', a
 	} finally { bob.close(); guest.close(); }
 });
 
-it('gives member_count where members leaves registered members out, and keeps the stored count current', async () => {
+it('gives member_count whether or not members leaves registered members out, and keeps the stored count current', async () => {
 	const admin = await signedInAdmin();
 	const [carolId, danId] = [unique('carol'), unique('dan')];
 	await registered(carolId);
@@ -1363,10 +1363,10 @@ it('gives member_count where members leaves registered members out, and keeps th
 	try {
 		const roomId = (await request(admin, unique('thread'), 'room_set', { parent_room_id: 'general', title: 'Counted' })).result.room_id;
 		for (const userId of [carolId, danId]) expect((await request(admin, `add-${userId}`, 'room_join', { room_id: roomId, user_id: userId })).result).toEqual({});
-		// Everyone fits: no member_count.
+		// Everyone fits.
 		const full = (await request(admin, 'list-full', 'room_list', { room_id: roomId, members: true })).result.joined[0];
 		expect(full.members).toHaveLength(3);
-		expect(full).not.toHaveProperty('member_count');
+		expect(full.member_count).toBe(3);
 
 		// Listing one registered member per room leaves the unconnected ones out.
 		await setRoomListMembers(1);
@@ -1376,6 +1376,18 @@ it('gives member_count where members leaves registered members out, and keeps th
 		expect(truncated.member_count).toBe(3);
 		const rejoined = await exchange(admin, 'rejoin', 'room_join', { room_id: roomId });
 		expect(rejoined.skipped.find((frame) => frame.method === 'room_update')?.params.joined[0].member_count).toBe(3);
+
+		// A listing too large to carry its members still says how many there are, unless even that doesn't fit.
+		await runInDurableObject(stub(), (instance) => {
+			type Listing = { joined?: Array<Record<string, unknown>>; users?: unknown };
+			const server = instance as unknown as { boundedListing(result: Listing): Listing; config: { limits: { historyMaxResponseBytes: number } } };
+			const listing = (rooms: number, members: number) => ({
+				joined: Array.from({ length: rooms }, (_, i) => ({ room_id: `r${i}`, members: Array.from({ length: members }, (_, j) => ({ user_id: `user-${j}` })), member_count: members })), users: [],
+			});
+			const limit = server.config.limits.historyMaxResponseBytes;
+			expect(server.boundedListing(listing(2, limit / 20))).toEqual({ joined: [{ room_id: 'r0', member_count: limit / 20 }, { room_id: 'r1', member_count: limit / 20 }] });
+			expect(server.boundedListing(listing(Math.ceil(limit / 30), 1)).joined?.[0]).toEqual({ room_id: 'r0' });
+		});
 
 		// Leaves and purges keep the stored count equal to the stored memberships.
 		expect((await request(admin, 'remove-dan', 'room_leave', { room_id: roomId, user_id: danId })).result).toEqual({});

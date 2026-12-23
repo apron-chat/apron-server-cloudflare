@@ -92,7 +92,7 @@ within it:
 - Listings: `room_list` takes `filter`, `parent_room_id`, `room_id`, and
   `user_id`, and with `members: true` lists each room's members (every
   connected one and at most 200 registered ones, 100 with the Free budgets,
-  in `user_id` order, with `member_count` when that leaves some out; with
+  in `user_id` order, with `member_count`, how many joined, always; with
   `user_id`, only that member) and their current objects in `users`, whose
   `roles` list each registered user's roles (`[]` for none), so a lost role
   clears everywhere. It ignores `latest_log_id` and always returns a full
