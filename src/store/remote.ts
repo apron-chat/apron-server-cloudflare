@@ -115,13 +115,17 @@ export interface MirrorRoom {
   stopped?: string[];
 }
 
-/** A join or leave of this server's user that the owner has not answered yet. */
-export interface QueuedMembership {
-  owner_room: string;
+/** A join or leave of this server's user, or their new name, that the owner has not answered yet. */
+export interface QueuedChange {
   user_id: string;
-  joined: boolean;
+  /** The room there and whether they joined it; without both, it is their name alone. */
+  owner_room?: string;
+  joined?: boolean;
   /** The request `id`, fixed when queued, so a resend is the owner's duplicate. */
   id: string;
+  /** How often it was sent without an answer that decides it, and when it may go again (ms). */
+  tries?: number;
+  after?: number;
 }
 
 /**
@@ -154,10 +158,8 @@ export interface MirrorServer {
   /** The owner's webhook for this mirror, once registered: its `endpoint_id`, and the owner's signature keys. */
   endpoint_id?: string;
   keys?: string[];
-  /** Joins and leaves not yet answered, sent on the next connection. */
-  memberships?: QueuedMembership[];
-  /** Users of this server whose new name the owner has not been sent yet. */
-  renames?: string[];
+  /** Joins, leaves and names not yet answered. */
+  memberships?: QueuedChange[];
   /** Writes sent for this server's users whose records have not arrived yet (SentRequest). */
   sent?: SentRequest[];
 }

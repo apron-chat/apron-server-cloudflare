@@ -21,7 +21,7 @@
  * index.ts calls in through a few marked hooks; FederationHost is what
  * this module needs of it.
  */
-import type { Broadcast, MessageSnapshot, MirrorRoom, MirrorServer, MirrorState, Remote as RemoteStore, RemoteUserRecord, RoomRecord, SentRequest, Store, StoreMutationInput, StoreMutationResult } from "../store";
+import type { Broadcast, MessageSnapshot, MirrorRoom, MirrorServer, MirrorState, QueuedChange, Remote as RemoteStore, RemoteUserRecord, RoomRecord, SentRequest, Store, StoreMutationInput, StoreMutationResult } from "../store";
 import { StoreError } from "../store";
 import type { ProtocolError, RequestFrame } from "../protocol";
 import { apronLink } from "../protocol";
@@ -111,8 +111,8 @@ const FORWARD_TIMEOUT_MS = 10_000;
 const COPY_WAIT_MS = 30_000;
 /** The members of a room a link's leave looks through for its remote users. */
 const REMOTE_MEMBERS_LIMIT = 1_000;
-/** Local joins and leaves the queue of one owner keeps while it cannot be reached (the oldest go first). */
-const MAX_QUEUED_MEMBERSHIPS = 200;
+/** Joins, leaves and names the queue of one owner keeps while it cannot be reached (the oldest go first). */
+const MAX_QUEUED = 200;
 /** Writes sent to one owner whose records this mirror waits for (SentRequest; the oldest go first). */
 const MAX_SENT = 200;
 /** Of those, the most of one user's, so one user's writes never push another's out (Go's maxUserGrants). */
@@ -128,6 +128,9 @@ const MIRROR_CHECK_MS = 5 * 60_000;
 /** How long after a connection that ended with something left to read the first of MAX_RETRIES tries comes (again). */
 const RETRY_MS = 1_000;
 const MAX_RETRIES = 4;
+/** How often one queued change may fail before the mirror goes on without it: about a day in all (triedAgain). */
+const MAX_TRIES = 10;
+const MAX_WAIT_MS = 86_400_000;
 /** How long a webhook call waits for the registration it may be of. */
 const REGISTRATION_WAIT_MS = 3_000;
 /** History pages a catch-up reads at a time. */
@@ -323,7 +326,7 @@ export class Federation {
 			session.inflight -= 1;
 			this.touch(server);
 		}
-		void this.flushMemberships(server);
+		void this.flushQueue(server);
 	}
 
 	/**
@@ -742,8 +745,7 @@ export class Federation {
 		}
 		this.touch(server);
 		// Joins, leaves and names that a close cut off go now.
-		void this.flushMemberships(server);
-		void this.flushRenames(server);
+		void this.flushQueue(server);
 		return connection;
 	}
 
@@ -1095,73 +1097,42 @@ export class Federation {
 		if ((await this.ownUser(server, userId))?.id !== ownerId) await this.changeOwnUser(server, userId, { id: ownerId });
 	}
 
+	private readonly naming = new Map<string, Promise<ReplyFrame | undefined>>();
+
 	/**
 	 * Sends this server's user's name to the owner with an act-as `me`, when
 	 * the owner has not had it: before their first write, and after each
-	 * change (`changed`: only if the owner has them at all). One at a time for
-	 * a user, and again until the name sent is the one they have, however it
-	 * changed meanwhile; then it is no longer queued. Each has an `id` of its
-	 * own: with one made from the name, an owner would take a change back to an
-	 * earlier name for a resend. The result's `you` gives their `user_id`
-	 * there. False when the owner did not answer, or not for now (undecided).
+	 * change; and again until the name sent is the one they have, however it
+	 * changed meanwhile. Whoever asks while it is on its way gets that one's
+	 * answer. Each has an `id` of its own: with one made from the name, an
+	 * owner would take a change back to an earlier name for a resend. The
+	 * result's `you` gives their `user_id` there. Its answer, unless the owner
+	 * has the name: an owner that refuses it for good is not asked again.
 	 */
-	private sendProfile(connection: LinkConnection, server: string, userId: string, changed = false): Promise<boolean> {
-		return this.inTurn(`me ${server} ${userId}`, async () => {
+	private sendProfile(connection: LinkConnection, server: string, userId: string): Promise<ReplyFrame | undefined> {
+		const key = this.ownKey(server, userId);
+		const sending = this.naming.get(key) ?? (async () => {
 			for (;;) {
 				const own = await this.ownUser(server, userId);
 				const name = this.store.accounts.get(userId)?.name ?? "";
-				if (own?.sent ? own.name === name : changed) {
-					this.dropRename(server, userId);
-					return true;
-				}
+				if (own?.sent && own.name === name) return undefined;
 				const answer = await connection.call("me", { ...(name ? { name } : {}), ext: { remote: { user_id: userId } } }, await requestId(`${userId}:me:${crypto.randomUUID()}`));
-				if (undecided(connection, answer)) return false;
+				if (undecided(connection, answer)) return answer;
 				const you = answer.result?.you as Record<string, unknown> | undefined;
 				await this.changeOwnUser(server, userId, { ...(typeof you?.user_id === "string" ? { id: you.user_id } : {}), name, sent: true });
 			}
-		});
-	}
-
-	/** Forgets that a user's name waits to be sent (onProfile). */
-	private dropRename(server: string, userId: string): void {
-		if (!this.remote.mirror(this.now()).servers[server]?.renames?.includes(userId)) return;
-		this.updateServer(server, (entry) => {
-			entry.renames = (entry.renames ?? []).filter((id) => id !== userId);
-			if (!entry.renames.length) delete entry.renames;
-		});
+		})().finally(() => this.naming.delete(key));
+		this.naming.set(key, sending);
+		return sending;
 	}
 
 	/** Hook, after this server's user changed their name: each owner that has it gets the new one, now or on its next connection. */
 	onProfile(userId: string): void {
-		const state = this.remote.mirror(this.now());
-		const servers = Object.keys(state.servers);
-		if (!servers.length || isRemoteForm(userId)) return;
-		for (const server of servers) {
-			const entry = state.servers[server];
-			entry.renames = [...(entry.renames ?? []).filter((id) => id !== userId), userId].slice(-MAX_QUEUED_MEMBERSHIPS);
+		if (isRemoteForm(userId)) return;
+		for (const server of this.owners()) {
+			this.queueChange(server, { user_id: userId });
+			void this.flushQueue(server);
 		}
-		this.remote.setMirror(state, this.now());
-		for (const server of servers) void this.flushRenames(server);
-	}
-
-	/** Sends the queued names of one owner on its open connection, one flush at a time. */
-	private flushRenames(server: string): Promise<void> {
-		return this.inTurn(`names ${server}`, async () => {
-			const session = this.sessions.get(server);
-			const connection = session?.connection;
-			if (!session || !connection?.open) return;
-			session.inflight += 1;
-			try {
-				for (const userId of this.remote.mirror(this.now()).servers[server]?.renames ?? []) {
-					if (!await this.sendProfile(connection, server, userId, true)) return;
-				}
-			} finally {
-				session.inflight -= 1;
-				this.touch(server);
-			}
-		}).catch((error) => {
-			console.warn(JSON.stringify({ event: "remote_rename_not_sent", server, error: message(error) }));
-		});
 	}
 
 	// ─────────────────────────── mirror: memberships ───────────────────────────
@@ -1176,7 +1147,7 @@ export class Federation {
 		const byId = new Map(((users as Array<Record<string, unknown>> | undefined) ?? []).map((user) => [user.user_id, user]));
 		for (const member of members as Array<Record<string, unknown>>) await this.copyMember(server, roomId, byId.get(member.user_id) ?? member, true);
 		for (const member of this.store.rooms.members([roomId], 500, this.now()).get(roomId) ?? []) {
-			if (!isRemoteForm(member.user_id) && !this.linkServer(member.user_id)) this.queueMembership(server, ownerRoom, member.user_id, true);
+			if (!isRemoteForm(member.user_id) && !this.linkServer(member.user_id)) this.queueChange(server, { user_id: member.user_id, owner_room: ownerRoom, joined: true });
 		}
 	}
 
@@ -1268,55 +1239,72 @@ export class Federation {
 		for (const member of (record.members as Array<Record<string, unknown>> | undefined) ?? []) {
 			const userId = (member.user as Record<string, unknown> | undefined)?.user_id;
 			if (typeof userId !== "string" || userId.startsWith("~") || isRemoteForm(userId) || this.linkServer(userId)) continue;
-			this.queueMembership(mirror.room.server, mirror.ownerRoom, userId, member.joined !== false);
+			this.queueChange(mirror.room.server, { user_id: userId, owner_room: mirror.ownerRoom, joined: member.joined !== false });
 			queued = true;
 		}
-		if (queued) void this.flushMemberships(mirror.room.server);
+		if (queued) void this.flushQueue(mirror.room.server);
 	}
 
 	/**
-	 * A local join or leave for the owner, kept until the owner answers it:
-	 * a close or an outage only delays it to the next connection. A later
-	 * change of the same user and room replaces it.
+	 * A local join, leave or name for the owner, kept until the owner answers
+	 * it: a close or an outage only delays it to the next connection. A later
+	 * change of the same user, and room, replaces it.
 	 */
-	private queueMembership(server: string, ownerRoom: string, userId: string, joined: boolean): void {
+	private queueChange(server: string, change: Omit<QueuedChange, "id">): void {
 		this.updateServer(server, (entry) => {
-			const id = `${userId}:${joined ? "join" : "leave"}:${ownerRoom}:${this.now()}`;
-			entry.memberships = [...(entry.memberships ?? []).filter((item) => item.owner_room !== ownerRoom || item.user_id !== userId), { owner_room: ownerRoom, user_id: userId, joined, id }]
-				.slice(-MAX_QUEUED_MEMBERSHIPS);
+			const id = `${change.user_id}:${change.owner_room === undefined ? "name" : `${change.joined ? "join" : "leave"}:${change.owner_room}`}:${this.now()}`;
+			entry.memberships = [...(entry.memberships ?? []).filter((item) => item.owner_room !== change.owner_room || item.user_id !== change.user_id), { ...change, id }].slice(-MAX_QUEUED);
 		});
 	}
 
-	/** Sends the queued joins and leaves of one owner, one flush at a time, as work that keeps the connection open. */
-	private flushMemberships(server: string): Promise<void> {
-		return this.inTurn(`memberships ${server}`, () => this.sendMemberships(server)).catch((error) => {
+	/** Puts a queued change back as `next`, behind the others, or without one forgets it; unless another replaced it. */
+	private settleQueued(server: string, id: string, next?: QueuedChange): void {
+		this.updateServer(server, (entry) => {
+			const rest = (entry.memberships ?? []).filter((item) => item.id !== id);
+			if (next && rest.length < (entry.memberships ?? []).length) rest.push(next);
+			if (rest.length) entry.memberships = rest;
+			else delete entry.memberships;
+		});
+	}
+
+	/**
+	 * Sends the queued joins, leaves and names of one owner, one flush at a
+	 * time, as work that keeps the connection open, dialing it for a join or a
+	 * leave. One the owner does not answer, or not for now, goes behind the
+	 * others, and again on a later flush (the next connection, or the alarm)
+	 * once its wait has passed: at most MAX_TRIES times.
+	 */
+	private flushQueue(server: string): Promise<void> {
+		return this.inTurn(`queue ${server}`, async () => {
+			const queued = () => this.remote.mirror(this.now()).servers[server]?.memberships ?? [];
+			const due = queued().filter((item) => !(item.after !== undefined && item.after > this.now()));
+			const session = this.session(server);
+			if (!due.length || (!session.connection?.open && (due.every((item) => item.owner_room === undefined) || !this.owners().includes(server)))) return;
+			session.inflight += 1;
+			try {
+				const connection = await this.ensure(server);
+				for (const item of due) {
+					if (!queued().some((other) => other.id === item.id)) continue;
+					const answer = await this.sendChange(connection, server, item);
+					if (answer?.error) console.warn(JSON.stringify({ event: "remote_membership_refused", server, owner_room: item.owner_room, user_id: item.user_id, tries: (item.tries ?? 0) + 1, error: answer.error.message ?? answer.error.code }));
+					this.settleQueued(server, item.id, answer && undecided(connection, answer) ? triedAgain(item, this.now(), answer) : undefined);
+					if (!connection.open) return;
+				}
+			} finally {
+				session.inflight -= 1;
+				this.touch(server);
+			}
+		}).catch((error) => {
 			console.warn(JSON.stringify({ event: "remote_membership_not_sent", server, error: message(error) }));
 		});
 	}
 
-	private async sendMemberships(server: string): Promise<void> {
-		const queued = () => this.remote.mirror(this.now()).servers[server]?.memberships ?? [];
-		if (!queued().length) return;
-		const session = this.session(server);
-		session.inflight += 1;
-		try {
-			const connection = await this.ensure(server);
-			for (let item = queued()[0]; item; item = queued()[0]) {
-				if (!await this.sendProfile(connection, server, item.user_id)) return;
-				const answer = await connection.call(item.joined ? "room_join" : "room_leave", { room_id: item.owner_room, ext: { remote: { user_id: item.user_id } } }, await requestId(item.id));
-				// Not answered (the connection closed or timed out), or not for now: it and the rest wait for the next connection, or the alarm.
-				if (undecided(connection, answer)) return;
-				if (answer.error) console.warn(JSON.stringify({ event: "remote_membership_refused", server, owner_room: item.owner_room, user_id: item.user_id, error: answer.error.message ?? answer.error.code }));
-				const sent = item;
-				this.updateServer(server, (entry) => {
-					entry.memberships = (entry.memberships ?? []).filter((other) => other.id !== sent.id);
-					if (!entry.memberships.length) delete entry.memberships;
-				});
-			}
-		} finally {
-			session.inflight -= 1;
-			this.touch(server);
-		}
+	/** Sends one queued change: the user's name, if the owner has not had it, before their join or leave; their name alone only to an owner that has them. */
+	private async sendChange(connection: LinkConnection, server: string, item: QueuedChange): Promise<ReplyFrame | undefined> {
+		if (item.owner_room === undefined && !(await this.ownUser(server, item.user_id))?.sent) return undefined;
+		const named = await this.sendProfile(connection, server, item.user_id);
+		if (item.owner_room === undefined || (named && unanswered(connection, named))) return named;
+		return connection.call(item.joined ? "room_join" : "room_leave", { room_id: item.owner_room, ext: { remote: { user_id: item.user_id } } }, await requestId(item.id));
 	}
 
 	// ─────────────────────────── mirror: copies ───────────────────────────
@@ -1611,8 +1599,9 @@ export class Federation {
 				throw unreachable(server);
 			}
 			const userId = client.userId;
-			// The user's remote user has its name on the owner before their first write.
-			if (!await this.sendProfile(connection, server, userId)) throw unreachable(server);
+			// The user's remote user has its name on the owner before their first write, unless the owner does not take it: that is no reason to refuse the write.
+			const named = await this.sendProfile(connection, server, userId);
+			if (named && unanswered(connection, named)) throw unreachable(server);
 			const params = await this.mapOut(server, request, mirror.ownerRoom, client);
 			const id = await requestId(`${userId}:${request.id ?? this.now()}`);
 			// Kept before it goes, so its record writes as the user however soon it comes, also after a restart.
@@ -1854,8 +1843,7 @@ export class Federation {
 			if (!this.sessions.get(server)?.connection?.open) this.wakeUp(server);
 			else {
 				// Joins, leaves and names the owner refused for now.
-				void this.flushMemberships(server);
-				void this.flushRenames(server);
+				void this.flushQueue(server);
 			}
 		}
 		await this.host.wakeAt(now + MIRROR_CHECK_MS);
@@ -1914,6 +1902,19 @@ function isProtocolError(error: unknown): boolean {
 /** Whether the store could not write now (out of its budget or capacity, or unavailable), where any other StoreError refuses what it was given. */
 function unavailable(error: unknown): boolean {
 	return error instanceof StoreError && (error.code === "retry_after" || error.code === "internal_error");
+}
+
+/**
+ * What failed as it is kept for its next try, or undefined after MAX_TRIES:
+ * the first on the next connection, or as soon as this one is visited again,
+ * and each later one after four times as long, but not before the owner's
+ * `retry_after`.
+ */
+function triedAgain<T extends { tries?: number; after?: number }>(what: T, now: number, answer?: ReplyFrame): T | undefined {
+	const tries = (what.tries ?? 0) + 1;
+	if (tries >= MAX_TRIES) return undefined;
+	const wait = Math.max((4 ** (tries - 1) - 1) * RETRY_MS, (Number(answer?.error?.data?.retry_after) || 0) * 1_000);
+	return { ...what, tries, after: now + Math.min(wait, MAX_WAIT_MS) };
 }
 
 /** A record's log ID as `seen` keeps it. */
