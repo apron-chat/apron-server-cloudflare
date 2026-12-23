@@ -110,6 +110,8 @@ export interface MirrorRoom {
   start: number;
   /** Present until the mirror room, or some of its threads, have all that the owner's have since `start`; those are not kept up with the other rooms until then. */
   filling?: MirrorFilling;
+  /** The owner's rooms (this one, or threads of it) whose members the owner's list left out: asked for one by one. */
+  members?: Record<string, { tries?: number; after?: number }>;
   /** The owner's threads that could have no mirror thread here, such as past a limit on rooms, and when that is tried again (ms). */
   left_out?: Record<string, number>;
   /** The owner's threads of the room that the link joined, each with its mirror thread here. */

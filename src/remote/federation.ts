@@ -658,6 +658,7 @@ export class Federation {
 		if (roomId === mirror.room_id) {
 			mirror.unshared = true;
 			delete mirror.filling;
+			delete mirror.members;
 			delete mirror.left_out;
 			if (!here(roomId)) state.rooms = state.rooms.filter((room) => room !== mirror);
 		} else {
@@ -782,9 +783,10 @@ export class Federation {
 		return connection;
 	}
 
-	/** What waits for a connection: the mirror rooms being filled in, and the joins, leaves and names the owner has not answered. */
+	/** What waits for a connection: the mirror rooms being filled in, the members still to ask for, and the joins, leaves and names the owner has not answered. */
 	private attend(server: string): void {
 		void this.fill(server);
+		void this.askMembers(server);
 		void this.flushQueue(server);
 	}
 
@@ -867,7 +869,7 @@ export class Federation {
 				const connection = await this.ensure(server);
 				for (const room of waiting) {
 					try {
-						await this.fillRoom(server, connection, room);
+						await this.fillRoom(server, connection, room).finally(() => void this.askMembers(server));
 					} catch (error) {
 						console.warn(JSON.stringify({ event: "remote_room_not_filled", server, room_id: room.room_id, error: message(error) }));
 						const filling = this.fillingOf(room.room_id);
@@ -937,7 +939,8 @@ export class Federation {
 	 * mirror was at `from`, says of a mirror room being filled in: the owner's
 	 * members join it as remote users (§4.2.1: as many as the owner lists; a
 	 * list cut short only adds), and each of its threads that has no mirror
-	 * thread gets one, with its members.
+	 * thread gets one, with its members. Where the owner leaves the members
+	 * out, as of a long list, they are asked for after (askMembers).
 	 */
 	private async takeRooms(server: string, room: MirrorRoom, listed: Record<string, unknown>, from: number): Promise<void> {
 		const rooms = listed.joined as Array<Record<string, unknown>>;
@@ -945,22 +948,76 @@ export class Federation {
 		if (!record || !this.store.rooms.get(room.room_id, this.now())) return this.stop(server, room.owner_room);
 		const kept = () => this.remote.mirror(this.now()).rooms.find((candidate) => candidate.room_id === room.room_id);
 		const only = kept()?.filling?.threads;
-		if (!only) await this.joinListed(server, record, listed.users);
+		const joins = only ? [] : [record];
 		for (const thread of rooms) {
 			const id = String(thread.room_id);
 			if (thread.parent_room_id !== room.owner_room || (only && !only.includes(id))) continue;
-			// Of one that is here, only its own record can have come before: then no one is in it yet.
-			const local = kept()?.threads[id];
-			if (local && (!this.store.rooms.get(local, this.now()) || this.store.rooms.members([local], 1, this.now()).get(local)?.length)) continue;
+			// Of one that is here, only its own record can have come before: then no one is in it yet, unless an eviction cut its joins short.
+			const [local, joining] = [kept()?.threads[id], kept()?.members?.[id]];
+			if (local && !joining && (!this.store.rooms.get(local, this.now()) || this.store.rooms.members([local], 1, this.now()).get(local)?.length)) continue;
 			await this.applyRecord(server, "rooms", thread);
-			await this.joinListed(server, thread, listed.users);
+			if (kept()?.threads[id]) joins.push(thread);
 		}
+		// Kept as still to join until all have, however many there are.
 		this.changeRoom(room.room_id, (state) => {
+			if (!joins.length) return false;
+			for (const { room_id: id } of joins) (state.members ??= {})[String(id)] ??= {};
+		});
+		for (const joined of joins) await this.joinListed(server, joined, listed.users);
+		this.changeRoom(room.room_id, (state) => {
+			for (const joined of joins) if (Array.isArray(joined.members)) joinedAll(state, String(joined.room_id));
 			if (!state.filling) return;
 			// One that the link has left is waited for no more. One that came to be waited for since the list was asked for is on it, as it was then.
 			const threads = state.filling.threads?.filter((id) => rooms.some((other) => other.room_id === id));
 			if (threads?.length === 0) delete state.filling;
 			else state.filling = { ...(threads ? { threads } : {}), listed: true, read: Math.min(state.filling.read, from) };
+		});
+	}
+
+	/**
+	 * Asks an owner for the members that its lists left out, a room at a time,
+	 * those it failed at the least first, as work that keeps the connection
+	 * open. One that it fails at is passed over, and asked for again later
+	 * (triedAgain); once it says not so fast, the rest wait too. No record
+	 * waits for them.
+	 */
+	private askMembers(server: string): Promise<void> {
+		return this.inTurn(`members ${server}`, async () => {
+			const due = this.remote.mirror(this.now()).rooms.filter((room) => room.server === server && !room.unshared && room.members)
+				.flatMap((room) => Object.entries(room.members!).map(([ownerRoom, item]) => ({ room, ownerRoom, item })))
+				.filter(({ item }) => !((item.after ?? 0) > this.now())).sort((a, b) => (a.item.tries ?? 0) - (b.item.tries ?? 0));
+			if (!due.length) return;
+			const session = this.session(server);
+			session.inflight += 1;
+			try {
+				const connection = await this.ensure(server);
+				for (const { room, ownerRoom, item } of due) {
+					const answer = await connection.call("room_list", { room_id: ownerRoom, members: true }, await requestId(`mirror-members:${ownerRoom}:${this.now()}`), 30_000);
+					if (!connection.open) return;
+					if (answer.error && undecided(connection, answer)) {
+						console.warn(JSON.stringify({ event: "remote_members_not_listed", server, owner_room: ownerRoom, error: answer.error.message ?? answer.error.code }));
+						const next = triedAgain(item, this.now(), answer);
+						this.changeRoom(room.room_id, (state) => {
+							if (next && state.members?.[ownerRoom]) state.members[ownerRoom] = next;
+							else joinedAll(state, ownerRoom);
+						});
+						this.again(session, (next?.after ?? 0) - this.now());
+						if (answer.error.code === -32002) return;
+						continue;
+					}
+					// One that the owner lists no members of, or that the link is no longer in, has none to join.
+					const listed = (Array.isArray(answer.result?.joined) ? answer.result.joined : []).find((other) => isObject(other) && other.room_id === ownerRoom);
+					await connection.holding(async () => {
+						if (listed) await this.joinListed(server, listed as Record<string, unknown>, answer.result!.users);
+						this.changeRoom(room.room_id, (state) => joinedAll(state, ownerRoom));
+					});
+				}
+			} finally {
+				session.inflight -= 1;
+				this.touch(server);
+			}
+		}).catch((error) => {
+			console.warn(JSON.stringify({ event: "remote_members_failed", server, error: message(error) }));
 		});
 	}
 
@@ -1343,7 +1400,13 @@ export class Federation {
 		const byId = new Map(((users as Array<Record<string, unknown>> | undefined) ?? []).map((user) => [user.user_id, user]));
 		const target = this.localRoom(this.remote.mirror(this.now()), server, String(room.room_id));
 		if (!target) return;
+		const leaving = (user: Record<string, unknown>) => {
+			const place = this.placeOf(server, user);
+			return !!place && "own" in place && !!this.remote.mirror(this.now()).servers[server]?.memberships?.some((item) => item.user_id === place.own && item.owner_room === room.room_id && item.joined === false);
+		};
 		for (const member of (room.members as Array<Record<string, unknown>> | undefined) ?? []) {
+			// Who left here meanwhile: the owner has yet to hear of it.
+			if (leaving(byId.get(member.user_id) ?? member)) continue;
 			await this.copyMember(server, target.roomId, byId.get(member.user_id) ?? member, true, target.roomId !== target.mirror.room_id);
 		}
 	}
@@ -2077,6 +2140,12 @@ function triedAgain<T extends { tries?: number; after?: number }>(what: T, now: 
 function fills(room: MirrorRoom, ownerRoom: unknown): boolean {
 	if (!room.filling || typeof ownerRoom !== "string") return false;
 	return room.filling.threads ? room.filling.threads.includes(ownerRoom) : ownerRoom === room.owner_room || (Object.hasOwn(room.threads, ownerRoom) && !room.stopped?.includes(ownerRoom));
+}
+
+/** Has nothing more to join of the members of one of a mirror room's owner rooms. */
+function joinedAll(room: MirrorRoom, ownerRoom: string): void {
+	delete room.members?.[ownerRoom];
+	if (room.members && !Object.keys(room.members).length) delete room.members;
 }
 
 /** A record's log ID as `seen` keeps it. */
