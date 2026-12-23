@@ -416,6 +416,7 @@ it('adds an Ethereum account to a signed-in account, and never another account\'
 });
 
 it('signs in with Bluesky through the account\'s own sign-in server, suggesting its handle for a new account', async () => {
+	const metrics = await objectMetrics();
 	const did = 'did:plc:abcdefghijklmnopqrstuvwx';
 	const pushed: { form?: URLSearchParams; proofs: string[] } = { proofs: [] };
 	let redeemed: URLSearchParams | undefined;
@@ -504,6 +505,23 @@ it('signs in with Bluesky through the account\'s own sign-in server, suggesting 
 	const signedIn = await redeemOnNewConnection(again, again.code(back.headers.get('Location')!));
 	signedIn.peer.close();
 	expect(signedIn.result.you.user_id).toBe(signedUp.result.you.user_id);
+	expect(metrics.of('sign_in').map((point) => point.blobs.slice(1))).toEqual([['bluesky', 'new'], ['bluesky', 'login']]);
+});
+
+it('counts an Ethereum sign-in at the token endpoint as one', async () => {
+	await configure({ siweSignIn: true });
+	const metrics = await objectMetrics();
+	const owner = wallet();
+	const buy = async (app: Awaited<ReturnType<typeof client>>, redirect: string) => (await fetchEntry(new Request(`${ORIGIN}/oauth/token`, {
+		method: 'POST', body: new URLSearchParams({ grant_type: 'authorization_code', ...app.redeem(app.code(redirect)) }).toString(),
+		headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': ip() },
+	}), withSwitches())).status;
+	const app = await client();
+	const made = await signInWithEthereum(app, owner);
+	expect(await buy(app, (await pagePost('/oauth/create', { ticket: made.body.create.ticket, name: 'Ada' })).body.redirect)).toBe(200);
+	const again = await client();
+	expect(await buy(again, (await signInWithEthereum(again, owner)).body.redirect)).toBe(200);
+	expect(metrics.of('sign_in').map((point) => point.blobs.slice(1))).toEqual([['ethereum', 'new'], ['ethereum', 'login']]);
 });
 
 it('refuses an addition\'s code at the token endpoint', async () => {

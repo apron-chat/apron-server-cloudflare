@@ -370,8 +370,9 @@ export function validateDeploymentConfiguration({ development, production: sourc
 	// the URLs it gives out point, must agree, so a change to only one is caught.
 	const origins = customDomains(production).filter((domain) => domain.enabled).map((domain) => `https://${domain.pattern}`);
 	if (!origins.length) throw new Error('Production Wrangler config must have an enabled custom domain in routes');
-	if (vars.PUBLIC_ORIGIN && !origins.includes(vars.PUBLIC_ORIGIN)) {
-		throw new Error(`Production PUBLIC_ORIGIN (${vars.PUBLIC_ORIGIN}) must be the origin of an enabled custom domain in routes (${origins.join(', ')})`);
+	const publicOrigin = String(vars.PUBLIC_ORIGIN ?? '').trim();
+	if (publicOrigin && !origins.includes(publicOrigin)) {
+		throw new Error(`Production PUBLIC_ORIGIN (${publicOrigin}) must be the origin of an enabled custom domain in routes (${origins.join(', ')})`);
 	}
 	if (!packageJson?.scripts?.deploy?.includes('--config wrangler.production.toml')) {
 		throw new Error('The package deploy script must select wrangler.production.toml');

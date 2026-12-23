@@ -265,8 +265,9 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   token), sign-ins by method (`sign_in`: `passkey`, `email`, `ethereum`,
   `bluesky` or `invite`, a sign-up invite; then `new` for a new account,
   `login` for one that existed or `add` for a sign-in added to an account;
-  not who; not a session or token that a client keeps and presents again at
-  each connection, nor a guest, which `active` counts), each registered
+  not who; an `ext:oauth` client's counts when its code buys a token; not a
+  session or token that a client keeps and presents again at each connection,
+  an `/invite-reset` token, nor a guest, which `active` counts), each registered
   user's logged leave of a room (`membership_left`:
   how, `self` for a `room_leave` from one of their own connections,
   `removed` for `/kick` or a `room_leave` with another user's `user_id`, or

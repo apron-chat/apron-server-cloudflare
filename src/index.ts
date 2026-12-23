@@ -6011,7 +6011,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			put: (key, record) => this.putSignInRecord(key, record),
 			read: (key) => this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredUpgrade>(key)),
 			take: (key) => this.takeSignInRecord<StoredUpgrade>(key),
-			addPasskey: (input) => { this.store.credentials.add(input); },
+			addPasskey: (input) => {
+				this.store.credentials.add(input);
+				recordMetric(this.runtimeEnv.METRICS, "sign_in", ["passkey", "add"]);
+			},
 			tellAdded: (userId) => {
 				for (const peer of this.connectionsOf(userId)) {
 					this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: {
@@ -6088,6 +6091,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		};
 		const finished = await this.redeemPasskeyCode(code, repository, ipKey);
 		const token = await this.issueSession(finished.identity.user_id, undefined, nowMs(), handle);
+		// Here, since the client signs in with the token, which is not counted.
+		recordMetric(this.runtimeEnv.METRICS, "sign_in", [code.external?.kind ?? "passkey", code.action === "register" ? "new" : "login"]);
 		await this.rescheduleAlarm();
 		return new Response(JSON.stringify({ access_token: token, token_type: "Bearer", expires_in: this.config.limits.sessionTtlSeconds }), { headers: tokenHeaders() });
 	}

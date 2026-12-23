@@ -141,7 +141,7 @@ test('production is served on a custom domain of its own, any one, which PUBLIC_
 	assert.doesNotThrow(() => check(route, 'https://chat.example.org'));
 	// Unset or empty (uploads and live text off), any custom domain will do.
 	assert.doesNotThrow(() => check(route));
-	assert.doesNotThrow(() => check(route, ''));
+	for (const blank of ['', ' ']) assert.doesNotThrow(() => check(route, blank));
 	// A change to only one of them, or an origin that is not one.
 	assert.throws(() => check(route, 'https://chat.example.com'), /PUBLIC_ORIGIN \(https:\/\/chat\.example\.com\) must be .* \(https:\/\/chat\.example\.org\)/);
 	for (const wrong of ['http://chat.example.org', 'https://chat.example.org/', 'chat.example.org']) assert.throws(() => check(route, wrong), /PUBLIC_ORIGIN/);
@@ -461,11 +461,13 @@ test('Previews need their own domain and DEMO binding, and share no bucket, data
 	assert.throws(() => check(route(previewRoute) + production.replace('binding = "MEDIA"', 'binding = "OTHER"') + previews + '[[previews.r2_buckets]]\nbinding = "MEDIA"\nbucket_name = "apron-media-preview"\n'), /MEDIA bucket/);
 });
 
-test("production's email settings load with its EMAIL binding, and fail the deploy check without it; Previews send none", () => {
+test("production's email settings load with its EMAIL binding, and fail the deploy check without it; Previews send none", (t) => {
 	const source = readFileSync(new URL('../wrangler.production.toml', import.meta.url), 'utf8');
 	const { production, previews } = splitPreviews(source);
+	const { AUTH_EMAIL_FROM, AUTH_EMAIL_SERVER } = wranglerVars(production);
+	if (!AUTH_EMAIL_FROM) return t.skip('this deployment has email sign-in off');
 	const { from, server } = loadConfig(workerEnv(production)).email;
-	assert.deepEqual({ from, server }, { from: 'login@server.apron.chat', server: 'wss://server.apron.chat/' });
+	assert.deepEqual({ from, server }, { from: AUTH_EMAIL_FROM, server: AUTH_EMAIL_SERVER });
 	const unbound = splitPreviews(source.replace('[[send_email]]\nname = "EMAIL"\n', '')).production;
 	assert.throws(() => loadConfig(workerEnv(unbound)), /EMAIL send_email binding/);
 	assert.equal(loadConfig(workerEnv(previews)).email, undefined);

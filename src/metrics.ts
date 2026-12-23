@@ -84,13 +84,14 @@ export type MetricEvent =
 	 */
 	| "active"
 	/**
-	 * A credential signed someone in, counted once answered
-	 * (ApronDemoServer.completePasskeySignIn, signInKeyless): its method
+	 * A credential signed someone in, or was added to an account, counted
+	 * once done (ApronDemoServer.completePasskeySignIn, signInKeyless,
+	 * tokenEndpoint, and legacyPort's new passkey): its method
 	 * (`passkey`, `email`, `ethereum`, `bluesky` or `invite`, a sign-up
 	 * invite) and the outcome (`new` a new account, `login` one that existed,
 	 * or `add` a sign-in added to the account signed in). Not a token that a
 	 * client keeps and presents at each connection (a session, or a bot's,
-	 * invited user's, device's or admin's token), nor a guest: `active`
+	 * invited user's, device's or admin's token, or `/invite-reset`'s), nor a guest: `active`
 	 * counts those. It does not say who.
 	 */
 	| "sign_in"

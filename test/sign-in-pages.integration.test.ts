@@ -697,6 +697,30 @@ it('keeps an external code a connection cannot take for one that can, and names 
 	} finally { for (const target of targets) target.close(); }
 });
 
+it('counts a sign-in at /oauth/token once, as its code buys the token', async () => {
+	await setExternal(true);
+	const metrics = await objectMetrics();
+	const passkey = await softPasskey(ORIGIN);
+	const buy = async (action: 'register' | 'login') => {
+		const library = await client('https://chat.alice.dev/callback', 'https://chat.alice.dev/client.json');
+		const done = await ceremony(library.url(`${ORIGIN}/oauth/authorize`), passkey, { page: 'authorize', action });
+		const form = { grant_type: 'authorization_code', code: returned(done.body.redirect!, library), code_verifier: library.verifier, redirect_uri: library.redirectUri, client_id: library.clientId };
+		const issued = await tokenRequest(form);
+		expect(issued.status).toBe(200);
+		// A used code counts nothing, nor does the token at a connection.
+		expect((await tokenRequest(form)).status).toBe(400);
+		const peer = await connect();
+		try {
+			await greeting(peer);
+			const { access_token: token } = await issued.json() as { access_token: string };
+			expect((await request(peer, 'token', 'auth', { scheme: 'token', token })).result.you.user_id).toBeTruthy();
+		} finally { peer.close(); }
+	};
+	await buy('register');
+	await buy('login');
+	expect(metrics.of('sign_in').map((point) => point.blobs)).toEqual([['sign_in', 'passkey', 'new'], ['sign_in', 'passkey', 'login']]);
+});
+
 it('takes a public client\'s client_id at /oauth/token in the body or with HTTP Basic, and keeps a code it refuses before redeeming', async () => {
 	await setExternal(true);
 	const { peer, passkey, userId } = await registerThroughPage('Ada');

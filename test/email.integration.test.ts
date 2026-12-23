@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from 'cloudflare:test';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { loadConfig, type EmailConfig } from '../src/config';
 import { objectMetrics } from './helpers/metrics';
 import { connect as open, exchange, greeting, request, until, type Frame, type Peer } from './helpers/socket';
@@ -212,6 +212,8 @@ it('cancels a proposal after a few failures from any connections, at once or in 
 	// A failed send says so, a recipient the mail service blocks apart, and the next proposal works.
 	const unlucky = await connect();
 	const metrics = await objectMetrics();
+	const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+	onTestFinished(() => warned.mockRestore());
 	sendFails = 'E_INTERNAL_SERVER_ERROR';
 	expect((await auth(unlucky, { scheme: 'email', email })).error).toMatchObject({ code: -32603, message: 'Email could not be sent, try again later' });
 	sendFails = 'E_RECIPIENT_SUPPRESSED';
@@ -219,6 +221,8 @@ it('cancels a proposal after a few failures from any connections, at once or in 
 	sendFails = '';
 	// Counted by what the email was for, as one that is sent is, and why it failed.
 	expect(metrics.points.filter((point) => point.blobs[0].startsWith('email')).map((point) => point.blobs)).toEqual([['email_failed', 'sign-in', 'E_INTERNAL_SERVER_ERROR'], ['email_failed', 'sign-in', 'E_RECIPIENT_SUPPRESSED']]);
+	const logged = warned.mock.calls.map(([line]) => String(line)).filter((line) => line.includes('email_send_failed')).map((line) => JSON.parse(line));
+	expect(logged).toEqual(['E_INTERNAL_SERVER_ERROR', 'E_RECIPIENT_SUPPRESSED'].map((code) => ({ event: 'email_send_failed', kind: 'sign-in', code, error: 'no route to [address]' })));
 	expect((await approve(unlucky, (await propose(unlucky, email)).code)).result.you.user_id).toBeTruthy();
 });
 

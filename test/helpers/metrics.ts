@@ -1,4 +1,5 @@
 import { env, runInDurableObject } from 'cloudflare:test';
+import { onTestFinished } from 'vitest';
 import type { MetricEvent } from '../../src/metrics';
 
 export type MetricPoint = { indexes: string[]; blobs: string[]; doubles: number[] };
@@ -21,9 +22,10 @@ export function captureMetrics(instance: unknown) {
 	return { points, of, stop: () => { delete (instance as Metered).runtimeEnv.METRICS; } };
 }
 
-/** `captureMetrics` from outside the object: the suites' shared one, or `stub`'s. */
+/** `captureMetrics` from outside the object, the suites' shared one or `stub`'s, until the test ends if not stopped before. */
 export async function objectMetrics(stub: DurableObjectStub = env.DEMO.getByName('public-demo-v1')) {
 	let captured!: ReturnType<typeof captureMetrics>;
 	await runInDurableObject(stub, (instance) => { captured = captureMetrics(instance); });
+	onTestFinished(captured.stop);
 	return captured;
 }

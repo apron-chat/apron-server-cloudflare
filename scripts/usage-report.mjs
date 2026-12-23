@@ -5,7 +5,8 @@
 // (GraphQL analytics, exact), its invocations and those that threw (GraphQL
 // adaptive analytics, sampled at high volume), and the counters in the
 // METRICS Analytics Engine dataset (src/metrics.ts), unsampled, with the
-// refusals (src/refusals.ts) in a table of their own. Hours the object was
+// active users, sign-ins by method, emails and refusals (src/refusals.ts) in
+// tables of their own. Hours the object was
 // awake for half or more are listed, with the slow waits and long-awake
 // instances (src/stalls.ts) that say what it was waiting on.
 //
