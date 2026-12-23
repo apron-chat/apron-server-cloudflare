@@ -1,6 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Store } from '../src/store';
+import { objectMetrics } from "./helpers/metrics";
 import { sqliteOf } from "../src/store/open";
 
 afterEach(() => { vi.restoreAllMocks(); });
@@ -38,14 +39,12 @@ it('closes a connection that never signed in at its next frame past the deadline
 it('tags a sign-in timeout as silent when the connection never sent a frame, and counts closed sockets still listed when awake', async () => {
 	const stub = env.DEMO.getByName(`deadline-silent-${crypto.randomUUID()}`);
 	const peer = await open(stub);
-	const writeDataPoint = vi.fn();
+	const metrics = await objectMetrics(stub);
 	const snapshot = await runInDurableObject(stub, async (instance, state) => {
 		const runtime = instance as unknown as Runtime & {
-			runtimeEnv: { METRICS?: unknown };
 			refusals: { flush(now: number): void };
 			awakeSnapshot(): Record<string, number>;
 		};
-		runtime.runtimeEnv.METRICS = { writeDataPoint };
 		const socket = state.getWebSockets()[0];
 		const attachment = socket.deserializeAttachment();
 		// A socket this object closed and the runtime still lists counts as closing, not pending.
@@ -54,12 +53,12 @@ it('tags a sign-in timeout as silent when the connection never sent a frame, and
 		socket.serializeAttachment({ ...attachment, authDeadline: Date.now() - 1 });
 		const overdue = runtime.awakeSnapshot();
 		await runtime.runAlarm();
-		delete runtime.runtimeEnv.METRICS;
 		return { closing, overdue };
 	});
+	metrics.stop();
 	expect(snapshot.closing).toMatchObject({ sockets: 1, pending: 0, closing: 1, closing_min: 1 });
 	expect(snapshot.overdue).toMatchObject({ sockets: 1, pending: 1, overdue: 1, closing: 0, closing_min: 0 });
-	expect(writeDataPoint).toHaveBeenCalledWith({ indexes: ['refusal'], blobs: ['refusal', 'close', '1008 Authentication timed out', 'silent'], doubles: [1] });
+	expect(metrics.points).toContainEqual({ indexes: ['refusal'], blobs: ['refusal', 'close', '1008 Authentication timed out', 'silent'], doubles: [1] });
 	expect(await peer.closed).toEqual({ code: 1008, reason: 'Authentication timed out' });
 });
 
@@ -72,16 +71,15 @@ it('does not tag a sign-in timeout as silent when the connection sent a frame', 
 	}));
 	peer.socket.send(JSON.stringify({ id: 'early', method: 'no_such_method', params: {} }));
 	await answered;
-	const writeDataPoint = vi.fn();
+	const metrics = await objectMetrics(stub);
 	await runInDurableObject(stub, async (instance, state) => {
-		const runtime = instance as unknown as Runtime & { runtimeEnv: { METRICS?: unknown } };
-		runtime.runtimeEnv.METRICS = { writeDataPoint };
+		const runtime = instance as unknown as Runtime;
 		const socket = state.getWebSockets()[0];
 		socket.serializeAttachment({ ...socket.deserializeAttachment(), authDeadline: Date.now() - 1 });
 		await runtime.runAlarm();
-		delete runtime.runtimeEnv.METRICS;
 	});
-	expect(writeDataPoint).toHaveBeenCalledWith({ indexes: ['refusal'], blobs: ['refusal', 'close', '1008 Authentication timed out', ''], doubles: [1] });
+	metrics.stop();
+	expect(metrics.points).toContainEqual({ indexes: ['refusal'], blobs: ['refusal', 'close', '1008 Authentication timed out', ''], doubles: [1] });
 	expect(await peer.closed).toEqual({ code: 1008, reason: 'Authentication timed out' });
 });
 

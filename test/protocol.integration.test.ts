@@ -4,6 +4,7 @@ import { DEFAULT_LIMITS, UPLOAD_POLICY } from '../src/budget';
 import { canonicalizeIp, hashIpKey } from '../src/ip';
 import { recordMetric } from '../src/metrics';
 import { RefusalMeter } from '../src/refusals';
+import { objectMetrics } from './helpers/metrics';
 import { connect as open, exchange, greeting, reply, request, until, type ConnectOptions, type Frame, type Peer } from './helpers/socket';
 import { sqliteIn } from './helpers/store';
 
@@ -1042,24 +1043,22 @@ it('never closes the connection whose frame starts a sweep as stale, though it l
 
 it('counts refusals for the refusal metric: errors by name and known method, and policy closes by code and reason', async () => {
 	const peer = await connect();
-	const metrics = (instance: unknown) => (instance as { runtimeEnv: { METRICS?: unknown } }).runtimeEnv;
 	try {
 		await authenticate(peer);
-		const writeDataPoint = vi.fn();
+		const metrics = await objectMetrics();
 		await runInDurableObject(env.DEMO.getByName('public-demo-v1'), (instance) => {
-			metrics(instance).METRICS = { writeDataPoint };
 			// A fresh meter, so each key's first refusal is written at once whatever ran before.
 			// The same writer the object builds, through the real recordMetric.
-			(instance as unknown as { refusals: RefusalMeter }).refusals = new RefusalMeter((kind, reason, detail, count) => recordMetric(metrics(instance).METRICS as AnalyticsEngineDataset | undefined, 'refusal', [kind, reason, detail], count));
+			(instance as unknown as { refusals: RefusalMeter }).refusals = new RefusalMeter((kind, reason, detail, count) => recordMetric((instance as unknown as { runtimeEnv: { METRICS?: AnalyticsEngineDataset } }).runtimeEnv.METRICS, 'refusal', [kind, reason, detail], count));
 		});
 		expect((await request(peer, 'unknown', 'no_such_method', {})).error.code).toBe(-32601);
 		const closed = new Promise<number>((resolve) => peer.socket.addEventListener('close', (event) => resolve(event.code)));
 		peer.socket.send('x'.repeat(DEFAULT_LIMITS.maxFrameBytes + 1));
 		expect(await closed).toBe(1009);
-		await runInDurableObject(env.DEMO.getByName('public-demo-v1'), (instance) => { delete metrics(instance).METRICS; });
+		metrics.stop();
 		// The method is the client's own text, so an unknown one is only `other`.
-		expect(writeDataPoint).toHaveBeenCalledWith({ indexes: ['refusal'], blobs: ['refusal', 'error', 'unsupported', 'other'], doubles: [1] });
-		expect(writeDataPoint).toHaveBeenCalledWith({ indexes: ['refusal'], blobs: ['refusal', 'close', '1009 Frame exceeds the maximum size', ''], doubles: [1] });
+		expect(metrics.points).toContainEqual({ indexes: ['refusal'], blobs: ['refusal', 'error', 'unsupported', 'other'], doubles: [1] });
+		expect(metrics.points).toContainEqual({ indexes: ['refusal'], blobs: ['refusal', 'close', '1009 Frame exceeds the maximum size', ''], doubles: [1] });
 	} finally { vi.restoreAllMocks(); peer.close(); }
 });
 
@@ -1082,11 +1081,10 @@ it('tells a connection that never pinged why, then closes it as stale once unpin
 		// is stale.
 		vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
 		const log = vi.spyOn(console, 'log');
-		const writeDataPoint = vi.fn();
-		await runInDurableObject(env.DEMO.getByName('public-demo-v1'), (instance) => { (instance as unknown as { runtimeEnv: { METRICS?: unknown } }).runtimeEnv.METRICS = { writeDataPoint }; });
+		const metrics = await objectMetrics();
 		const listed = (await request(carol, 'list', 'room_list', { room_id: 'general', members: true })).result.joined[0].members.map((member: { user_id: string }) => member.user_id);
-		await runInDurableObject(env.DEMO.getByName('public-demo-v1'), (instance) => { delete (instance as unknown as { runtimeEnv: { METRICS?: unknown } }).runtimeEnv.METRICS; });
-		expect(writeDataPoint).toHaveBeenCalledWith({ indexes: ['stale_close'], blobs: ['stale_close', 'unpinged', 'http://localhost:5173'], doubles: [1] });
+		metrics.stop();
+		expect(metrics.points).toContainEqual({ indexes: ['stale_close'], blobs: ['stale_close', 'unpinged', 'http://localhost:5173'], doubles: [1] });
 		expect(listed).toContain(carolId.user_id);
 		expect(listed).not.toContain(bobId.user_id);
 		const notice = await until(bob, (frame) => frame.method === 'message' && frame.params?.from?.user_id === '~private' && String(frame.params?.body?.text).startsWith('Did not receive'));

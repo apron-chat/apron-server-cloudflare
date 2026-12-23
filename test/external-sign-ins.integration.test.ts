@@ -4,6 +4,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { mainnet } from 'viem/chains';
 import { afterEach, expect, it } from 'vitest';
 import { fetchEntry } from '../src/index';
+import { objectMetrics } from './helpers/metrics';
 import { connect as open, exchange, greeting, request, type Peer } from './helpers/socket';
 
 // `/oauth/authorize`'s other sign-ins (AUTH_SIWE, AUTH_BLUESKY), on the
@@ -360,6 +361,7 @@ it("never takes the chain's word for an address linked by its key, so the RPC en
 
 it('adds an Ethereum account to a signed-in account, and never another account\'s', async () => {
 	await configure({ siweSignIn: true });
+	const metrics = await objectMetrics();
 	// An account made with one address.
 	const first = wallet();
 	const app = await client();
@@ -400,6 +402,8 @@ it('adds an Ethereum account to a signed-in account, and never another account\'
 		const signedIn = await redeemOnNewConnection(later, later.code(back.body.redirect));
 		signedIn.peer.close();
 		expect(signedIn.result.you.user_id).toBe(result.you.user_id);
+		// Each is counted (the `sign_in` metric) by its method, after both new accounts; the refused ones are not.
+		expect(metrics.of('sign_in').map((point) => point.blobs.slice(1))).toEqual(['new', 'new', 'add', 'login'].map((outcome) => ['ethereum', outcome]));
 
 		// `/logins` lists both, and the first can go now that the second signs in.
 		const { skipped } = await exchange(peer, 'list', 'command', { room_id: 'general', body: { text: '/logins list' } });
@@ -412,6 +416,7 @@ it('adds an Ethereum account to a signed-in account, and never another account\'
 });
 
 it('signs in with Bluesky through the account\'s own sign-in server, suggesting its handle for a new account', async () => {
+	const metrics = await objectMetrics();
 	const did = 'did:plc:abcdefghijklmnopqrstuvwx';
 	const pushed: { form?: URLSearchParams; proofs: string[] } = { proofs: [] };
 	let redeemed: URLSearchParams | undefined;
@@ -500,6 +505,23 @@ it('signs in with Bluesky through the account\'s own sign-in server, suggesting 
 	const signedIn = await redeemOnNewConnection(again, again.code(back.headers.get('Location')!));
 	signedIn.peer.close();
 	expect(signedIn.result.you.user_id).toBe(signedUp.result.you.user_id);
+	expect(metrics.of('sign_in').map((point) => point.blobs.slice(1))).toEqual([['bluesky', 'new'], ['bluesky', 'login']]);
+});
+
+it('counts an Ethereum sign-in at the token endpoint as one', async () => {
+	await configure({ siweSignIn: true });
+	const metrics = await objectMetrics();
+	const owner = wallet();
+	const buy = async (app: Awaited<ReturnType<typeof client>>, redirect: string) => (await fetchEntry(new Request(`${ORIGIN}/oauth/token`, {
+		method: 'POST', body: new URLSearchParams({ grant_type: 'authorization_code', ...app.redeem(app.code(redirect)) }).toString(),
+		headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': ip() },
+	}), withSwitches())).status;
+	const app = await client();
+	const made = await signInWithEthereum(app, owner);
+	expect(await buy(app, (await pagePost('/oauth/create', { ticket: made.body.create.ticket, name: 'Ada' })).body.redirect)).toBe(200);
+	const again = await client();
+	expect(await buy(again, (await signInWithEthereum(again, owner)).body.redirect)).toBe(200);
+	expect(metrics.of('sign_in').map((point) => point.blobs.slice(1))).toEqual([['ethereum', 'new'], ['ethereum', 'login']]);
 });
 
 it('refuses an addition\'s code at the token endpoint', async () => {

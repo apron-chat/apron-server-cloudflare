@@ -5,6 +5,7 @@ import { PAGE_CHALLENGE_TTL_MS, PAGE_PREPARED_FRESH_MS } from '../src/oauth';
 import { PAGE_HELPERS } from '../src/sign-in-page';
 import { firstKind, passkeysForRpId, SINCE_KEY } from '../src/legacy-passkeys';
 import { loadConfig, type RuntimeConfig } from '../src/config';
+import { objectMetrics } from './helpers/metrics';
 import { connect as open, greeting, request, until, type Peer } from './helpers/socket';
 import { softPasskey } from './helpers/webauthn';
 
@@ -143,6 +144,7 @@ it('signs in on the passkey page with a passkey made for the legacy RP ID, then 
 	const { passkey, userId, peer } = await legacyAccount(true);
 	try {
 		await rpIds('chat.localhost', 'localhost');
+		const metrics = await objectMetrics();
 
 		// The page offers the older passkey, and has the next screen ready.
 		const { app, query, url } = await loginQuery(NEW);
@@ -181,6 +183,8 @@ it('signs in on the passkey page with a passkey made for the legacy RP ID, then 
 		const told = await until(peer, (frame) => frame.method === 'message' && frame.params?.from?.user_id === '~private');
 		expect(told.frame.params.body.text).toBe('A passkey was added to your account on the passkey page. If it wasn\'t you, remove it with `/logins`.');
 		expect(await redeem(NEW, added.body.redirect!, app)).toBe(userId);
+		// Counted as the addition and the sign-in it is.
+		expect(metrics.of('sign_in').map((point) => point.blobs)).toEqual([['sign_in', 'passkey', 'add'], ['sign_in', 'passkey', 'login']]);
 
 		// The token is used up.
 		expect((await begin(NEW, { query, upgrade: token })).status).toBe(400);

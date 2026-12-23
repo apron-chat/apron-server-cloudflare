@@ -7,6 +7,7 @@ import {
 } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { DEFAULT_LIMITS } from "../src/budget";
+import { objectMetrics } from "./helpers/metrics";
 import { connect as open, greeting } from "./helpers/socket";
 import { sqliteIn } from "./helpers/store";
 
@@ -338,9 +339,8 @@ it("keeps what other events changed on a connection while a passkey ceremony awa
 
 it("records the database's size from a full alarm, at most once an hour, and never from a light one", async () => {
 	const stub = env.DEMO.getByName("public-demo-v1");
-	type Metered = { runtimeEnv: { METRICS?: unknown }; databaseSizeRecordedAt: number };
-	const calls: Array<{ indexes: string[]; blobs: string[]; doubles: number[] }> = [];
-	const sizes = () => calls.filter((point) => point.indexes[0] === "db_bytes");
+	const metrics = await objectMetrics(stub);
+	const sizes = () => metrics.of("db_bytes");
 	const alarmAt = async (cleanupMs: number) => {
 		await runInDurableObject(stub, async (instance, state) => {
 			state.storage.sql.exec("UPDATE maintenance SET next_cleanup_ms = ? WHERE id = 1", cleanupMs);
@@ -353,10 +353,8 @@ it("records the database's size from a full alarm, at most once an hour, and nev
 	const peer = await pendingSocket();
 	try {
 		await runInDurableObject(stub, async (instance) => {
-			const metered = instance as unknown as Metered;
-			metered.runtimeEnv.METRICS = { writeDataPoint: (point: (typeof calls)[number]) => { calls.push(point); } };
 			// Other suites' alarms may have recorded it within the hour.
-			metered.databaseSizeRecordedAt = -Infinity;
+			(instance as unknown as { databaseSizeRecordedAt: number }).databaseSizeRecordedAt = -Infinity;
 		});
 		// A light alarm (status and connection deadlines only): nothing.
 		await alarmAt(Date.now() + 3_600_000);
@@ -370,7 +368,7 @@ it("records the database's size from a full alarm, at most once an hour, and nev
 		await alarmAt(0);
 		expect(sizes()).toHaveLength(1);
 	} finally {
-		await runInDurableObject(stub, async (instance) => { delete (instance as unknown as Metered).runtimeEnv.METRICS; });
+		metrics.stop();
 		await peer.close();
 	}
 });

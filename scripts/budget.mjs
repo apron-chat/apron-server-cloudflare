@@ -366,8 +366,13 @@ export function validateDeploymentConfiguration({ development, production: sourc
 		throw new Error(`Production Worker must not bind static assets other than ${WALLETCONNECT_ASSETS} (scripts/wallet-connect.mjs)`);
 	}
 	if (production.assets !== undefined && production.build?.command !== WALLETCONNECT_BUILD) throw new Error(`Production static assets need [build] command = "${WALLETCONNECT_BUILD}"`);
-	if (!customDomains(production).some((domain) => domain.pattern === 'server.apron.chat' && domain.enabled)) {
-		throw new Error('Production Wrangler config must use the server custom domain');
+	// The server's own domain, whichever it is: a route and PUBLIC_ORIGIN, where
+	// the URLs it gives out point, must agree, so a change to only one is caught.
+	const origins = customDomains(production).filter((domain) => domain.enabled).map((domain) => `https://${domain.pattern}`);
+	if (!origins.length) throw new Error('Production Wrangler config must have an enabled custom domain in routes');
+	const publicOrigin = String(vars.PUBLIC_ORIGIN ?? '').trim();
+	if (publicOrigin && !origins.includes(publicOrigin)) {
+		throw new Error(`Production PUBLIC_ORIGIN (${publicOrigin}) must be the origin of an enabled custom domain in routes (${origins.join(', ')})`);
 	}
 	if (!packageJson?.scripts?.deploy?.includes('--config wrangler.production.toml')) {
 		throw new Error('The package deploy script must select wrangler.production.toml');

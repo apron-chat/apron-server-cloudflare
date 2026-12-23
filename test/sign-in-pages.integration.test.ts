@@ -1,6 +1,7 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { afterEach, expect, it, vi } from 'vitest';
 import { fetchEntry } from '../src/index';
+import { objectMetrics } from './helpers/metrics';
 import { connect as open, greeting, request, type Frame, type Peer } from './helpers/socket';
 import { softPasskey } from './helpers/webauthn';
 
@@ -404,6 +405,7 @@ it('binds codes to their action, client, redirect, verifier and page, once, unti
 });
 
 it('adds a passkey through the page only to the account whose connection began it', async () => {
+	const metrics = await objectMetrics();
 	const { peer: owner, userId } = await registerThroughPage('Cy');
 	const { peer: stranger } = await registerThroughPage('Dee');
 	try {
@@ -452,6 +454,8 @@ it('adds a passkey through the page only to the account whose connection began i
 			await greeting(signingIn);
 			expect((await request(signingIn, 'login', 'auth', { scheme: 'webauthn', action: 'login', step: 'finish', ...login.redeem(returned(done.body.redirect!, login)) })).result.you.user_id).toBe(userId);
 		} finally { signingIn.close(); }
+		// Each is counted (the `sign_in` metric) by its method, after both new accounts; the denied ones are not.
+		expect(metrics.of('sign_in').map((point) => point.blobs.slice(1))).toEqual(['new', 'new', 'add', 'login'].map((outcome) => ['passkey', outcome]));
 	} finally { owner.close(); stranger.close(); }
 });
 
@@ -691,6 +695,30 @@ it('keeps an external code a connection cannot take for one that can, and names 
 		const member = await redeem(other, unnamed.app.redeem(unnamed.code));
 		expect(member.result.you).toMatchObject({ user_id: expect.stringMatching(/^member_\d{4}$/), name: 'Member' });
 	} finally { for (const target of targets) target.close(); }
+});
+
+it('counts a sign-in at /oauth/token once, as its code buys the token', async () => {
+	await setExternal(true);
+	const metrics = await objectMetrics();
+	const passkey = await softPasskey(ORIGIN);
+	const buy = async (action: 'register' | 'login') => {
+		const library = await client('https://chat.alice.dev/callback', 'https://chat.alice.dev/client.json');
+		const done = await ceremony(library.url(`${ORIGIN}/oauth/authorize`), passkey, { page: 'authorize', action });
+		const form = { grant_type: 'authorization_code', code: returned(done.body.redirect!, library), code_verifier: library.verifier, redirect_uri: library.redirectUri, client_id: library.clientId };
+		const issued = await tokenRequest(form);
+		expect(issued.status).toBe(200);
+		// A used code counts nothing, nor does the token at a connection.
+		expect((await tokenRequest(form)).status).toBe(400);
+		const peer = await connect();
+		try {
+			await greeting(peer);
+			const { access_token: token } = await issued.json() as { access_token: string };
+			expect((await request(peer, 'token', 'auth', { scheme: 'token', token })).result.you.user_id).toBeTruthy();
+		} finally { peer.close(); }
+	};
+	await buy('register');
+	await buy('login');
+	expect(metrics.of('sign_in').map((point) => point.blobs)).toEqual([['sign_in', 'passkey', 'new'], ['sign_in', 'passkey', 'login']]);
 });
 
 it('takes a public client\'s client_id at /oauth/token in the body or with HTTP Basic, and keeps a code it refuses before redeeming', async () => {

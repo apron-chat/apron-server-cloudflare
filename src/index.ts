@@ -5160,6 +5160,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async completePasskeySignIn(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame,
 		finished: { identity: { user_id: string; name?: string }; credential?: StoredCredential; external?: string }, signIn: PasskeySignIn,
 		options: { adds: boolean; newAccount: boolean; origin?: string; added?: ExternalKind }): Promise<void> {
+		const method = options.added ?? "passkey";
 		if (options.adds) {
 			// The account's other connections are told, so an unexpected passkey
 			// can be spotted and removed with /logins: first, since a connection
@@ -5176,6 +5177,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (options.adds) {
 			// The connection stays signed in as it was, now with one more passkey.
 			this.reply(socket, request, { you: this.you(latest) });
+			recordMetric(this.runtimeEnv.METRICS, "sign_in", [method, "add"]);
 			this.releaseDeliveries(socket);
 			await this.rescheduleAlarm();
 			return;
@@ -5202,6 +5204,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.registeredRooms(socket, finished.identity.user_id), sessionCredential);
 		this.prepareStatus(socket, stored);
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), token });
+		recordMetric(this.runtimeEnv.METRICS, "sign_in", [method, options.newAccount ? "new" : "login"]);
 		this.releaseDeliveries(socket);
 		this.guestLeaves(socket, attachment, previous, options.newAccount);
 		this.makeRoomFor(socket, finished.identity.user_id);
@@ -5466,8 +5469,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			await this.runtimeEnv.EMAIL!.send({ to, from: { email: this.config.email!.from, name: this.serverTitle() }, ...message });
 		} catch (error) {
 			const reason = String((error as { code?: unknown } | null)?.code ?? "unknown").slice(0, 64);
-			recordMetric(this.runtimeEnv.METRICS, "email_failed", [reason]);
-			console.warn(JSON.stringify({ event: "email_send_failed", code: reason, error: String((error as Error)?.message ?? error).replaceAll(to, "[address]").slice(0, 200) }));
+			recordMetric(this.runtimeEnv.METRICS, "email_failed", [kind, reason]);
+			console.warn(JSON.stringify({ event: "email_send_failed", kind, code: reason, error: String((error as Error)?.message ?? error).replaceAll(to, "[address]").slice(0, 200) }));
 			return reason;
 		}
 		recordMetric(this.runtimeEnv.METRICS, "email", [kind]);
@@ -6008,7 +6011,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			put: (key, record) => this.putSignInRecord(key, record),
 			read: (key) => this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredUpgrade>(key)),
 			take: (key) => this.takeSignInRecord<StoredUpgrade>(key),
-			addPasskey: (input) => { this.store.credentials.add(input); },
+			addPasskey: (input) => {
+				this.store.credentials.add(input);
+				recordMetric(this.runtimeEnv.METRICS, "sign_in", ["passkey", "add"]);
+			},
 			tellAdded: (userId) => {
 				for (const peer of this.connectionsOf(userId)) {
 					this.deliverTo(peer, { method: "message", params: { from: { ...PRIVATE_IDENTITY }, body: {
@@ -6085,6 +6091,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		};
 		const finished = await this.redeemPasskeyCode(code, repository, ipKey);
 		const token = await this.issueSession(finished.identity.user_id, undefined, nowMs(), handle);
+		// Here, since the client signs in with the token, which is not counted.
+		recordMetric(this.runtimeEnv.METRICS, "sign_in", [code.external?.kind ?? "passkey", code.action === "register" ? "new" : "login"]);
 		await this.rescheduleAlarm();
 		return new Response(JSON.stringify({ access_token: token, token_type: "Bearer", expires_in: this.config.limits.sessionTtlSeconds }), { headers: tokenHeaders() });
 	}
@@ -6747,6 +6755,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.becomeRegistered(socket, attachment, request, identity, this.liveRoomsOf(identity.userId, socket) ?? identity.rooms, credential);
 		this.prepareStatus(socket, stored);
 		this.reply(socket, request, { you: this.you(connectionAttachment(socket) ?? attachment), ...(token ? { token } : {}) });
+		if (created) recordMetric(this.runtimeEnv.METRICS, "sign_in", ["invite", "new"]);
 		this.releaseDeliveries(socket);
 		this.guestLeaves(socket, attachment, previous, created);
 		this.makeRoomFor(socket, identity.userId);

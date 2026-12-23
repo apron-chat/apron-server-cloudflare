@@ -1,13 +1,13 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, expect, it, vi } from 'vitest';
 import { type Store } from '../src/store';
+import { objectMetrics, type MetricPoint } from './helpers/metrics';
 import { connect, greeting, request, type Peer } from './helpers/socket';
 
 const stub = () => env.DEMO.getByName('public-demo-v1');
 const unique = (prefix: string) => `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
 let nextIp = 1;
 
-type Point = { indexes: string[]; blobs: string[]; doubles: number[] };
 type Metered = { runtimeEnv: { METRICS?: unknown } };
 
 afterEach(async () => {
@@ -16,12 +16,9 @@ afterEach(async () => {
 });
 
 /** Captures the points the object writes from now on; the returned function gives the `active` ones. */
-async function activePoints(): Promise<() => Point[]> {
-	const points: Point[] = [];
-	await runInDurableObject(stub(), (instance) => {
-		(instance as unknown as Metered).runtimeEnv.METRICS = { writeDataPoint: (point: Point) => { points.push(point); } };
-	});
-	return () => points.filter((point) => point.indexes[0] === 'active');
+async function activePoints(): Promise<() => MetricPoint[]> {
+	const metrics = await objectMetrics();
+	return () => metrics.of('active');
 }
 
 /** A registered user, signed in on a new connection. */

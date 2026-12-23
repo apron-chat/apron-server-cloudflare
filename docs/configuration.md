@@ -221,7 +221,10 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   The request stops come long before this one; it is a backstop.
 - **Metrics.** Logs are sampled, so rare events can be missed and totals are
   estimates. The production config also binds a Workers Analytics Engine
-  dataset, `METRICS` (`apron_server_metrics`), and `src/metrics.ts` writes one
+  dataset, `METRICS` (`apron_server_metrics`; a dataset belongs to the account
+  and its points don't say which server wrote them, so give each server in an
+  account a name of its own, in `METRICS_DATASET` too, and pass it to
+  `npm run usage:report` as `--dataset`), and `src/metrics.ts` writes one
   unsampled data point per event worth counting: stale connections closed
   (`stale_close`: `pinged` or `unpinged`, and the origin), upgrades whose
   client hung up before the answer (`upgrade_abandoned`: the entry Worker
@@ -259,7 +262,13 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   across days but not traceable to an address without that secret (no guest
   is recorded without it); count distinct users for daily, weekly and monthly
   active users; the dataset is internal, read only with the account's API
-  token), each registered user's logged leave of a room (`membership_left`:
+  token), sign-ins by method (`sign_in`: `passkey`, `email`, `ethereum`,
+  `bluesky` or `invite`, a sign-up invite; then `new` for a new account,
+  `login` for one that existed or `add` for a sign-in added to an account;
+  not who; an `ext:oauth` client's counts when its code buys a token; not a
+  session or token that a client keeps and presents again at each connection,
+  an `/invite-reset` token, nor a guest, which `active` counts), each registered
+  user's logged leave of a room (`membership_left`:
   how, `self` for a `room_leave` from one of their own connections,
   `removed` for `/kick` or a `room_leave` with another user's `user_id`, or
   `bot_sweep`; the room_id; the user_id; the remover's user_id, empty
@@ -291,7 +300,10 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   hour awake for 30 minutes or more; the counters from the dataset, each
   day's largest database size, the slow waits by kind, the latest long-awake
   instances, active users who read and who wrote by tier, each day and over
-  the last 7 and 30 days, and the refusals by kind, reason and method. An
+  the last 7 and 30 days, sign-ins by method (new accounts, logins, and
+  sign-ins added to an account), emails sent and failed by kind, and the
+  refusals by kind, reason and
+  method. An
   admin's `/status` also shows active users (read / wrote) today, over the
   last 7 days and over the last 30, and the day counting began while that is
   within the 30, read back with four small queries through the
@@ -588,7 +600,8 @@ removed, is outside these limits, at most one for each email that added an
 address. The bill cap's estimate does not count emails.
 
 A send that fails is logged as `email_send_failed` and counted in the
-`email_failed` metric (`npm run usage:report`), each with Cloudflare's error
+`email_failed` metric (`npm run usage:report`), each with what the email was
+for (`sign-in`, `sign-up`, `add`, `replaced` or `removed`) and Cloudflare's error
 code, such as `E_DAILY_LIMIT_EXCEEDED` or `E_ACCOUNT_SUSPENDED`. After a spam
 report, or a bounce from a mailbox that doesn't exist, Cloudflare stops
 mailing that address until you lift it

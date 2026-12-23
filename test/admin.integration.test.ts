@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ACCOUNT_USAGE_POLICY, DEFAULT_LIMITS } from '../src/budget';
 import { type Store } from '../src/store';
 import { connect as open, exchange, request, until, type Frame, type Peer } from './helpers/socket';
+import { objectMetrics } from './helpers/metrics';
 import { softPasskey } from './helpers/webauthn';
 import { testBrowser } from './helpers/webpush';
 import { sqliteIn } from './helpers/store';
@@ -1658,6 +1659,7 @@ it('/invite-code mints a sign-up token that creates a user per use, each with it
 	const admin = await signedInAdmin();
 	const peers: Peer[] = [];
 	const fresh = async () => { const peer = await connect(); peers.push(peer); await peer.next(); return peer; };
+	const metrics = await objectMetrics();
 	try {
 		const minted = await command(admin, 'invite', '/invite-code 2');
 		expect(minted.frame.result).toEqual({});
@@ -1682,6 +1684,8 @@ it('/invite-code mints a sign-up token that creates a user per use, each with it
 		expect((await request(ada, 'post', 'message', { room_id: 'general', body: { text: 'hi from an invite' } })).result.message_id).toBeDefined();
 		const again = await fresh();
 		expect((await request(again, 'auth', 'auth', { scheme: 'token', token: signedUp.result.token })).result.you.user_id).toBe(adaId);
+		// The sign-up counts as a new account (the `sign_in` metric), and the kept token's sign-in as none.
+		expect(metrics.of('sign_in').map((point) => point.blobs.slice(1))).toEqual([['invite', 'new']]);
 
 		// A second use makes another user; the third finds the invite used up.
 		const second = await fresh();

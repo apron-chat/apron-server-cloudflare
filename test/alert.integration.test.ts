@@ -1,6 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { LiveText, Store } from '../src/store';
+import { captureMetrics } from './helpers/metrics';
 import { connect, request } from './helpers/socket';
 import { DEFAULT_LIMITS } from '../src/budget';
 import { recordMetric } from '../src/metrics';
@@ -81,12 +82,11 @@ it('posts the alert though registration is closed and the admin user does not ex
 		const store = (instance as unknown as Runtime).store;
 		expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM identities WHERE user_id = 'admin'").one().count).toBe(0);
 		store.ops.config.registeredAccounts = 0;
-		const writeDataPoint = vi.fn();
-		(instance as unknown as { runtimeEnv: { METRICS?: unknown } }).runtimeEnv.METRICS = { writeDataPoint };
+		const metrics = captureMetrics(instance);
 		await (instance as unknown as { notifyAdmins(text: string): Promise<void> }).notifyAdmins('**Budget stop is on.**');
-		delete (instance as unknown as { runtimeEnv: { METRICS?: unknown } }).runtimeEnv.METRICS;
+		metrics.stop();
 		// No admin but the sender: nobody mentioned, nothing pushed.
-		expect(writeDataPoint).toHaveBeenCalledWith({ indexes: ['admins_notified'], blobs: ['admins_notified', 'not_pushed'], doubles: [0] });
+		expect(metrics.points).toContainEqual({ indexes: ['admins_notified'], blobs: ['admins_notified', 'not_pushed'], doubles: [0] });
 		const [latest] = state.storage.sql.exec<{ record_json: string }>("SELECT record_json FROM records WHERE room_id = 'general' AND kind = 'message' ORDER BY log_id DESC LIMIT 1").toArray();
 		expect(JSON.parse(latest.record_json)).toMatchObject({ from: { user_id: 'admin' }, body: { text: '**Budget stop is on.**', format: 'markdown' } });
 	});
@@ -97,9 +97,8 @@ it('counts alarms and accounting changes in METRICS, and logs why accounting clo
 	const stub = env.DEMO.getByName('metrics-counters');
 	const error = vi.spyOn(console, 'error');
 	const points = await runInDurableObject(stub, async (instance, state) => {
-		const runtime = instance as unknown as Runtime & { runtimeEnv: { METRICS?: { writeDataPoint(point: unknown): void } }; alarm(): Promise<void> };
-		const writeDataPoint = vi.fn();
-		runtime.runtimeEnv.METRICS = { writeDataPoint };
+		const runtime = instance as unknown as Runtime & { alarm(): Promise<void> };
+		const metrics = captureMetrics(runtime);
 		// An alarm with nothing but status work, then one with cleanup due.
 		state.storage.sql.exec('UPDATE maintenance SET next_cleanup_ms = ? WHERE id = 1', Date.now() + 3_600_000);
 		sqliteOf(runtime.store).forgetCleanupDue();
@@ -114,8 +113,8 @@ it('counts alarms and accounting changes in METRICS, and logs why accounting clo
 		sqliteOf(runtime.store).getRoomState();
 		state.storage.sql.exec('DROP TRIGGER fail_budget_reservation');
 		sqliteOf(runtime.store).getRoomState();
-		delete runtime.runtimeEnv.METRICS;
-		return writeDataPoint.mock.calls.map(([point]) => (point as { blobs: string[] }).blobs);
+		metrics.stop();
+		return metrics.points.map((point) => point.blobs);
 	});
 	// Only the full alarm records the database's size.
 	// The accounting change carries what failed: the log line saying so may be sampled away.
@@ -138,8 +137,7 @@ it('counts a slow alarm in METRICS with what it waited on, and an instance kept 
 				stalls: StallMeter;
 			};
 			const runtime = instance as unknown as Stalled;
-			const writeDataPoint = vi.fn();
-			runtime.runtimeEnv.METRICS = { writeDataPoint };
+			const metrics = captureMetrics(runtime);
 			// The usage reading takes 7 seconds of a full alarm.
 			state.storage.sql.exec('UPDATE maintenance SET next_cleanup_ms = 0 WHERE id = 1');
 			sqliteOf(runtime.store).forgetCleanupDue();
@@ -148,8 +146,8 @@ it('counts a slow alarm in METRICS with what it waited on, and an instance kept 
 			// An instance 16 minutes old reports itself awake at its next event.
 			runtime.stalls = new StallMeter((event, details, values) => recordMetric(runtime.runtimeEnv.METRICS, event, details, values), () => Date.now(), Date.now() - 16 * 60_000);
 			await runtime.alarm();
-			delete runtime.runtimeEnv.METRICS;
-			return writeDataPoint.mock.calls.map(([point]) => point as { blobs: string[]; doubles: number[] });
+			metrics.stop();
+			return metrics.points;
 		});
 		const slow = points.filter((point) => point.blobs[0] === 'slow');
 		expect(slow).toContainEqual({ indexes: ['slow'], blobs: ['slow', 'analytics', ''], doubles: [1, expect.any(Number), expect.any(Number)] });
