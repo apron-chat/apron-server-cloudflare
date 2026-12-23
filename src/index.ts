@@ -6343,7 +6343,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		} satisfies StoredNewAccount);
 		await this.rescheduleAlarm();
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
-		const name = found && [...found].length <= maxNameCodePoints && utf8Bytes(found) <= maxNameBytes ? found : "";
+		const suggested = cleanName(found);
+		const name = [...suggested].length <= maxNameCodePoints && utf8Bytes(suggested) <= maxNameBytes ? suggested : "";
 		return { create: { ticket, kind: who.kind, name, ...(userId ? { userId } : {}) } satisfies NewAccountView };
 	}
 
@@ -6351,7 +6352,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async createAccount(body: Record<string, unknown>, origin: string, ipKey: string): Promise<Response> {
 		const ticket = typeof body.ticket === "string" && /^nt_[A-Za-z0-9_-]{43}$/.test(body.ticket) ? body.ticket : undefined;
 		if (!ticket) return pageJson(400, { error: "The request was not understood." });
-		const name = typeof body.name === "string" ? body.name.trim() : "";
+		// Cleaned as every display name is; one that shows nothing is none.
+		const name = typeof body.name === "string" ? cleanName(body.name) : "";
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
 		if (!name) return pageJson(400, { error: "Enter a display name." });
 		if ([...name].length > maxNameCodePoints || utf8Bytes(name) > maxNameBytes) return pageJson(400, { error: `Names are at most ${maxNameCodePoints} characters. Choose a shorter one.` });
