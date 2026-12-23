@@ -109,6 +109,8 @@ export class FakeOwner {
 	/** The params of its `server` frame. */
 	server: Frame = {};
 	pageSize = 100;
+	/** The error it answers a method with, in place of doing it. */
+	readonly refuses = new Map<string, Frame>();
 	online = true;
 	before: (frame: Frame) => Promise<unknown> | 'close' | undefined = () => undefined;
 	private last = 1_000;
@@ -164,7 +166,8 @@ export class FakeOwner {
 
 	private async answer(socket: WebSocket, frame: Frame): Promise<void> {
 		this.requests.push(frame);
-		const result = this.result(socket, frame);
+		const refused = this.refuses.get(frame.method);
+		const result = refused ? { error: refused } : this.result(socket, frame);
 		const wait = this.before(frame);
 		if (wait === 'close') return socket.close(1001, 'going away');
 		if (wait) await wait;

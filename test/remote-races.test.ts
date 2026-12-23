@@ -16,6 +16,8 @@ function gate(): { opened: Promise<void>; open: () => void } {
 	let open!: () => void;
 	return { opened: new Promise((resolve) => { open = resolve; }), open: () => open() };
 }
+/** An owner's refusal for now, as past a limit. */
+const LATER = { code: -32002, message: 'Too many requests', data: { retry_after: 5 } };
 const rooms = (store: Store) => store.remote!.mirror().rooms;
 const server = (store: Store) => store.remote!.mirror().servers[OWNER];
 const copy = (store: Store, original: string) => store.remote!.copyOf(OWNER, original)?.messageId;
@@ -360,12 +362,10 @@ it('a catch-up that the owner cuts off is read again from where it stopped, what
 		mirrorOps(store, owner.head);
 		owner.post('ops', 'm1', 'm1');
 		// The owner refuses the page, such as past a limit, on a connection that stays: the mirror is not connected, so it reads again.
-		const result = (owner as unknown as { result(socket: WebSocket, frame: Frame): Frame }).result.bind(owner);
-		const refusing = vi.spyOn(owner as unknown as { result(socket: WebSocket, frame: Frame): Frame }, 'result')
-			.mockImplementation((socket, frame) => (frame.method === 'history' ? { error: { code: -32002, message: 'Too many pages', data: { retry_after: 5 } } } : result(socket, frame)));
-		await expect(mirror.ensure(OWNER)).rejects.toThrow(/Too many pages/);
+		owner.refuses.set('history', LATER);
+		await expect(mirror.ensure(OWNER)).rejects.toThrow(/Too many requests/);
 		await eventually('the close', () => owner.open.size === 0);
-		refusing.mockRestore();
+		owner.refuses.clear();
 		await mirror.ensure(OWNER);
 		expect(texts(store, state, 'm1')).toEqual(['m1']);
 	});
@@ -563,5 +563,36 @@ it('a link invited back as its leave is still being followed keeps the room\'s t
 		await invite();
 		await sleep(20);
 		expect(joined()).toEqual(shared);
+	});
+});
+
+it('a join, or a name, that the owner refuses for now goes again', async () => {
+	await withMirror('refused-for-now', async ({ mirror, store }, state) => {
+		const owner = new FakeOwner();
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		addUser(state, 'bob', 'Bob');
+		const join = () => {
+			const { membership } = store.rooms.changeMembership({ userId: 'bob', roomId: 'general', join: true, ipKey: 'ip', system: true });
+			mirror.onRecord({ method: 'membership', params: membership!.params as Record<string, unknown> });
+		};
+		// First his name, which goes before his join, then the join.
+		owner.refuses.set('me', LATER);
+		join();
+		await eventually('the name', () => owner.sent('me').length === 1);
+		await sleep(20);
+		expect(owner.sent('room_join')).toEqual([]);
+		owner.refuses.clear();
+		owner.refuses.set('room_join', LATER);
+		// The alarm sends what an open connection left.
+		await mirror.onAlarm(Date.now());
+		await eventually('the join', () => owner.sent('room_join').length === 1);
+		await sleep(20);
+		expect(server(store).memberships).toHaveLength(1);
+		owner.refuses.clear();
+		await mirror.onAlarm(Date.now());
+		await eventually('the join to be taken', () => !server(store).memberships);
+		expect(owner.sent('me').map((params) => params.name)).toEqual(['Bob', 'Bob']);
+		expect(owner.sent('room_join')).toHaveLength(2);
 	});
 });
