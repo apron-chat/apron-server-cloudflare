@@ -125,6 +125,11 @@ const MAX_SENT_PER_USER = 64;
 const SENT_TTL_MS = 7 * 86_400_000;
 /** While anything is mirrored, the alarm reads every owner this often, in case a webhook call was lost. */
 const MIRROR_CHECK_MS = 5 * 60_000;
+/** How long after a connection that ended with something left to read the first of MAX_RETRIES tries comes (again). */
+const RETRY_MS = 1_000;
+const MAX_RETRIES = 4;
+/** How long a webhook call waits for the registration it may be of. */
+const REGISTRATION_WAIT_MS = 3_000;
 /** History pages a catch-up reads at a time. */
 const HISTORY_PAGE = 100;
 /** The IP key the server's own federation writes are charged to (they are `system` writes, which no posting limit counts). */
@@ -157,6 +162,13 @@ interface Session {
 	idle?: ReturnType<typeof setTimeout>;
 	/** Without a webhook from the owner, the mirror stays connected (the recipe). */
 	stay?: boolean;
+	/** The webhook's registration under way: its calls can come before the `endpoint_id` that verifies them. */
+	registering?: Promise<unknown>;
+	/** The newest log ID an owner's webhook call named that this mirror may not have read (wake), or 0. */
+	due: number;
+	/** The next try after a connection that ended with something left to read (again), and how many were made since one was read to its end. */
+	retry?: ReturnType<typeof setTimeout>;
+	tries: number;
 }
 
 /** Where a user object of an owner's lives here: this server's own user, or a remote user's key. */
@@ -640,6 +652,7 @@ export class Federation {
 		if (room) {
 			room.unshared = true;
 			this.remote.setMirror(state, this.now());
+			this.touch(server);
 			console.log(JSON.stringify({ event: "remote_mirror_stopped", server, owner_room: ownerRoom, room_id: room.room_id }));
 			return;
 		}
@@ -663,7 +676,7 @@ export class Federation {
 	private session(server: string): Session {
 		let session = this.sessions.get(server);
 		if (!session) {
-			session = { server, inflight: 0 };
+			session = { server, inflight: 0, due: 0, tries: 0 };
 			this.sessions.set(server, session);
 		}
 		return session;
@@ -681,7 +694,13 @@ export class Federation {
 		if (session.connecting) return session.connecting;
 		if (session.connection?.open) return session.connection;
 		if (!this.host.mayDial()) throw new Error("this server is paused or out of capacity");
-		session.connecting ??= this.dial(session).finally(() => { session.connecting = undefined; });
+		session.connecting = this.dial(session).then((connection) => {
+			session.tries = 0;
+			return connection;
+		}).finally(() => { session.connecting = undefined; }).catch((error) => {
+			this.again(session);
+			throw error;
+		});
 		return session.connecting;
 	}
 
@@ -694,6 +713,7 @@ export class Federation {
 			onFrame: (frame) => this.onFrame(session, frame),
 			onClose: (closed) => {
 				if (session.connection === closed) session.connection = undefined;
+				if (!session.connecting) this.again(session);
 				console.log(JSON.stringify({ event: "remote_mirror_closed", server }));
 			},
 		});
@@ -705,9 +725,13 @@ export class Federation {
 			session.connection = connection;
 			console.log(JSON.stringify({ event: "remote_mirror_connected", server }));
 			await connection.holding(async () => {
-				session.stay = !await this.registerWebhook(server, connection);
+				const registering = session.registering = this.registerWebhook(server, connection);
+				session.stay = !await registering.finally(() => { session.registering = undefined; });
+				const due = session.due;
 				await this.reconcile(server, connection);
 				await this.catchUp(server, connection);
+				// Read, and any later call's record is live or in the log still.
+				if (session.due === due) session.due = 0;
 			});
 		} catch (error) {
 			// Not read to its end: a mirror that took live records now would go past what it did not read.
@@ -870,12 +894,16 @@ export class Federation {
 		const cursor = this.remote.mirror(this.now()).servers[server]?.cursor ?? 0;
 		const records: Array<{ kind: string; record: Record<string, unknown> }> = [];
 		let joined: Array<Record<string, unknown>> = [];
+		let newest = 0;
 		if (frame.method === "message") records.push({ kind: "messages", record: params });
 		else if (frame.method === "reactions") records.push({ kind: "reactions", record: params });
 		else if (frame.method === "room_update") {
 			joined = (params.joined as Array<Record<string, unknown>> | undefined) ?? [];
 			// First, and not by the cursor: a room record keeps its own older log ID.
-			for (const room of [...joined, ...(params.updated as Array<Record<string, unknown>> | undefined) ?? []]) await this.applyRecord(server, "rooms", room);
+			for (const room of [...joined, ...(params.updated as Array<Record<string, unknown>> | undefined) ?? []]) {
+				await this.applyRecord(server, "rooms", room);
+				newest = Math.max(newest, Number(room.log_id) || 0);
+			}
 			for (const record of (params.memberships as Array<Record<string, unknown>> | undefined) ?? []) records.push({ kind: "memberships", record });
 			for (const left of (params.left as Array<Record<string, unknown>> | undefined) ?? []) {
 				if (typeof left.room_id === "string") this.stop(server, left.room_id);
@@ -888,11 +916,14 @@ export class Federation {
 		await this.seedThreads(server, joined, params.users);
 		for (const { kind, record } of records) {
 			const logId = Number(record.log_id);
+			newest = Math.max(newest, logId || 0);
 			// What a catch-up read already.
 			if (Number.isFinite(logId) && logId <= cursor) continue;
 			await this.applyRecord(server, kind, record, true);
 			if (Number.isFinite(logId)) this.advance(server, logId);
 		}
+		const session = this.sessions.get(server);
+		if (session && newest >= session.due) session.due = 0;
 	}
 
 	/**
@@ -1681,18 +1712,37 @@ export class Federation {
 
 	// ─────────────────────────── mirror: waking ───────────────────────────
 
-	/** Keeps an owner's connection while it works, and closes it after the linger with nothing in flight. */
+	/** Keeps an owner's connection while it works, and closes it after the linger with nothing in flight, or with nothing mirrored there. */
 	private touch(server: string): void {
 		const session = this.sessions.get(server);
 		if (!session) return;
 		if (session.idle !== undefined) clearTimeout(session.idle);
 		session.idle = undefined;
-		if (session.stay || this.host.lingerMs <= 0) return;
+		if ((session.stay || this.host.lingerMs <= 0) && this.owners().includes(server)) return;
 		session.idle = setTimeout(() => {
 			session.idle = undefined;
 			if (session.inflight > 0 || session.connection?.busy || session.connecting) return this.touch(server);
 			session.connection?.close();
 		}, this.host.lingerMs);
+	}
+
+	/**
+	 * After a connection to an owner ended, or could not be made: dials again
+	 * in a moment where something waits for it: a record the owner's webhook
+	 * called for that did not come (`due`), a new mirror room not filled in, or
+	 * live records, without a webhook. A few times, each after twice as long;
+	 * then the alarm tries.
+	 */
+	private again(session: Session): void {
+		const { server } = session;
+		const state = this.remote.mirror(this.now());
+		const waiting = session.stay || session.due > (state.servers[server]?.cursor ?? 0) || state.rooms.some((room) => room.server === server && !room.unshared && !room.seeded);
+		if (!waiting || session.retry !== undefined || session.tries >= MAX_RETRIES || !this.owners().includes(server)) return;
+		session.retry = setTimeout(() => {
+			session.retry = undefined;
+			if (this.owners().includes(server)) this.wakeUp(server);
+		}, RETRY_MS * 2 ** session.tries);
+		session.tries += 1;
 	}
 
 	/**
@@ -1710,13 +1760,13 @@ export class Federation {
 			if (state.servers[candidate].token && await wakeKey(candidate) === key && state.rooms.some((room) => room.server === candidate && !room.unshared)) server = candidate;
 		}
 		if (server === undefined) return new Response(null, { status: 410 });
-		const entry = state.servers[server];
+		// The registration's result can come after its verification, and changes the `endpoint_id` and maybe the keys that sign it.
+		const session = this.session(server);
+		if (session.registering) await withTimeout(session.registering, REGISTRATION_WAIT_MS).catch(() => undefined);
+		const entry = this.remote.mirror(this.now()).servers[server];
 		const keys = (entry.keys ?? []).map((text) => base64Decode(text.slice(WEBHOOK_PUBLIC_KEY_PREFIX.length))).filter((bytes): bytes is Uint8Array<ArrayBuffer> => bytes?.byteLength === 32);
 		const challenge = headers.get("webhook-challenge");
-		let endpointId = entry.endpoint_id;
-		// A verification can come before the registration's result does: wait for it a moment.
-		for (let tries = 0; challenge !== null && tries < 30 && this.remote.mirror(this.now()).servers[server]?.endpoint_id === undefined; tries += 1) await new Promise((resolve) => setTimeout(resolve, 100));
-		endpointId = this.remote.mirror(this.now()).servers[server]?.endpoint_id ?? endpointId;
+		const endpointId = entry.endpoint_id;
 		if (!keys.length || endpointId === undefined) {
 			// Registered before the keys were kept: a call still wakes the mirror, which registers again.
 			if (challenge === null) this.wakeUp(server);
@@ -1730,8 +1780,9 @@ export class Federation {
 			// Answered with the newest key, one of those the owner's check accepts.
 			return new Response(null, { status: 200, headers: { "webhook-challenge-response": await verificationResponse(keys[0], endpointId, challenge) } });
 		}
-		// A connected mirror has the records live (as Go's server: the call is ignored).
-		if (!this.sessions.get(server)?.connection?.open) this.wakeUp(server);
+		// A connected mirror has the records live, or notes that it is owed them, should its connection end first (again).
+		session.due = Math.max(session.due, calledThrough(body));
+		if (!session.connection?.open) this.wakeUp(server);
 		return new Response(null, { status: 204 });
 	}
 
@@ -1848,6 +1899,16 @@ function pageRecords(result: Record<string, unknown>): Array<{ kind: string; rec
 		for (const record of (result[kind] as Array<Record<string, unknown>> | undefined) ?? []) records.push({ kind, record });
 	}
 	return records.sort((a, b) => Number(a.record.log_id) - Number(b.record.log_id) || Number(b.kind === "rooms") - Number(a.kind === "rooms"));
+}
+
+/** The log ID an owner's thin webhook call says its log reaches (§4.9.4 `latest_log_id`), or 0. */
+function calledThrough(body: string): number {
+	try {
+		const latest = Number((JSON.parse(body) as { params?: { latest_log_id?: unknown } } | null)?.params?.latest_log_id);
+		return Number.isSafeInteger(latest) ? latest : 0;
+	} catch {
+		return 0;
+	}
 }
 
 /** A `history` result's effective lower bound (§4.3.3): `history_log_id`, or `latest_log_id + 1` when that is null; undefined when unreadable. */

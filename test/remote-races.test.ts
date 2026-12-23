@@ -436,3 +436,66 @@ it('a page read again after an eviction logs nothing twice', async () => {
 		expect(['m1', 'm2', 'm3'].map((id) => saves(again.store, state, id))).toEqual([1, 1, 1]);
 	});
 });
+
+it('an owner\'s call that a connected mirror leaves to its connection is made good if the connection ends first', async () => {
+	const key = await importWebhookSigningKey('whsk_AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=');
+	await withMirror('call-ignored', async ({ mirror, store }, state) => {
+		const owner = new FakeOwner();
+		owner.server = { push: { webhook: { signature_keys: [key.publicText] } } };
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		const call = async (logId: number, headers: Record<string, string> = {}, id = server(store).endpoint_id!) => {
+			const body = JSON.stringify({ method: 'webhook', params: { latest_log_id: String(logId) } });
+			const at = Math.floor(Date.now() / 1_000);
+			return mirror.wake(await wakeKey(OWNER), new Headers({ 'webhook-id': 'msg_1', 'webhook-timestamp': String(at), 'webhook-signature': await signWebhook([key], id, 'msg_1', at, body), ...headers }), body);
+		};
+		// The record is logged, and its call comes, as the mirror closes to sleep: the record itself never does.
+		const frames = owner.open;
+		const sockets = [...frames];
+		frames.clear();
+		owner.post('ops', 'm1', 'just before it slept');
+		expect((await call(owner.head)).status).toBe(204);
+		expect(copy(store, 'm1')).toBeUndefined();
+		for (const socket of sockets) frames.add(socket);
+		await eventually('the mirror to read it all the same', () => copy(store, 'm1'));
+		expect(texts(store, state, 'm1')).toEqual(['just before it slept']);
+
+		// The owner checks a webhook registered anew before the registration's result is here: the check waits for it.
+		owner.close();
+		await sleep(5);
+		const registering = gate();
+		let asked = '';
+		owner.before = (frame) => {
+			if (frame.method !== 'push_register') return undefined;
+			asked = `wh_${frame.id}`;
+			return registering.opened;
+		};
+		const dialing = mirror.ensure(OWNER);
+		await eventually('the registration', () => asked);
+		const checking = call(owner.head, { 'webhook-challenge': 'Y2hhbGxlbmdl' }, asked);
+		await sleep(20);
+		registering.open();
+		expect((await checking).status).toBe(200);
+		await dialing;
+	}, { lingerMs: 100 });
+});
+
+it('a mirror without a webhook stays connected, dials again when the owner closes, and not once it mirrors nothing there', async () => {
+	await withMirror('stay', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store } = started;
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		await sleep(60);
+		expect(owner.open.size).toBe(1);
+		owner.close();
+		owner.post('ops', 'm1', 'while it was closed');
+		await eventually('the next connection', () => copy(store, 'm1'));
+		await mirror.unshare({}, boss, { id: 'unshare', method: 'command', params: {} } as never, 'general');
+		expect(owner.sent('room_leave')).toEqual([{ room_id: 'ops' }]);
+		await eventually('the close', () => owner.open.size === 0);
+		await sleep(60);
+		expect(owner.open.size).toBe(0);
+	}, { lingerMs: 20 });
+});
