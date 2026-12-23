@@ -100,12 +100,6 @@ test('deployment configuration isolates development and protects production sele
 	}), /preview/);
 	assert.throws(() => validateDeploymentConfiguration({
 		development: 'name = "apron-cloudflare-demo-dev"\n',
-		production: 'name = "apron-cloudflare-demo"\nworkers_dev = false\npreview_urls = false\nroutes = [{ pattern = "other.example", custom_domain = true }]\n',
-		packageJson,
-		workflow,
-	}), /custom domain/);
-	assert.throws(() => validateDeploymentConfiguration({
-		development: 'name = "apron-cloudflare-demo-dev"\n',
 		production: 'name = "apron-cloudflare-demo"\nworkers_dev = false\npreview_urls = false\nroutes = [{ pattern = "server.apron.chat", custom_domain = true }]\n',
 		packageJson: { scripts: { deploy: 'wrangler deploy' } },
 		workflow,
@@ -134,6 +128,25 @@ test('deployment configuration isolates development and protects production sele
 		packageJson,
 		workflow: '      - run: npx wrangler deploy\n',
 	}), /deploy workflow/);
+});
+
+test('production is served on a custom domain of its own, any one, which PUBLIC_ORIGIN names', () => {
+	const packageJson = { scripts: { deploy: 'npm run budget:check && wrangler deploy --config wrangler.production.toml' } };
+	const check = (route, publicOrigin) => validateDeploymentConfiguration({
+		development: 'name = "chat-dev"\n',
+		production: `name = "chat"\nworkers_dev = false\npreview_urls = false\n${route ? `routes = [{ ${route} }]\n` : ''}${publicOrigin === undefined ? '' : `[vars]\nPUBLIC_ORIGIN = "${publicOrigin}"\n`}`,
+		packageJson, workflow: '      - run: npm run deploy\n',
+	});
+	const route = 'pattern = "chat.example.org", custom_domain = true';
+	assert.doesNotThrow(() => check(route, 'https://chat.example.org'));
+	// Unset or empty (uploads and live text off), any custom domain will do.
+	assert.doesNotThrow(() => check(route));
+	assert.doesNotThrow(() => check(route, ''));
+	// A change to only one of them, or an origin that is not one.
+	assert.throws(() => check(route, 'https://chat.example.com'), /PUBLIC_ORIGIN \(https:\/\/chat\.example\.com\) must be .* \(https:\/\/chat\.example\.org\)/);
+	for (const wrong of ['http://chat.example.org', 'https://chat.example.org/', 'chat.example.org']) assert.throws(() => check(route, wrong), /PUBLIC_ORIGIN/);
+	// No custom domain that serves production.
+	for (const none of ['', 'pattern = "chat.example.org/*", zone_name = "example.org"', `${route}, enabled = false`]) assert.throws(() => check(none), /enabled custom domain/);
 });
 
 test('a plan that bills past its included usage requires the budget guard cron and zone', () => {

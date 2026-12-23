@@ -221,7 +221,10 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   The request stops come long before this one; it is a backstop.
 - **Metrics.** Logs are sampled, so rare events can be missed and totals are
   estimates. The production config also binds a Workers Analytics Engine
-  dataset, `METRICS` (`apron_server_metrics`), and `src/metrics.ts` writes one
+  dataset, `METRICS` (`apron_server_metrics`; a dataset belongs to the account
+  and its points don't say which server wrote them, so give each server in an
+  account a name of its own, in `METRICS_DATASET` too, and pass it to
+  `npm run usage:report` as `--dataset`), and `src/metrics.ts` writes one
   unsampled data point per event worth counting: stale connections closed
   (`stale_close`: `pinged` or `unpinged`, and the origin), upgrades whose
   client hung up before the answer (`upgrade_abandoned`: the entry Worker
