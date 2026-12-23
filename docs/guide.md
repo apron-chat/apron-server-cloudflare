@@ -173,7 +173,7 @@ changes; keep your list current from `room_update` rather than polling. A
 registered user's joins and leaves are logged membership records; a guest's
 are not, so `room_list` always answers with a full listing. `members` lists
 every connected member and a capped page of registered members, in `user_id`
-order, with `member_count` when the page is full. Registered users carry
+order, with `member_count`, how many joined. Registered users carry
 `roles` (`admin`, `mod`, `threader`, `bot`, `friend`, labels an admin gave
 with `/role`, or `[]` for none) in `users` and `you`. See
 [SPEC section 4](../SPEC.md#memberships).

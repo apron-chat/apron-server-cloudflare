@@ -2217,7 +2217,7 @@ type StoredStatus = { choice: StatusChoice; seen?: number };
 
 /**
  * A room in a listing, with `members` when asked for (§4.2.1), and
- * `member_count` when `members` leaves some out.
+ * `member_count`, how many joined, whether or not `members` leaves some out.
  */
 type ListedRoom = RoomRecord & { members?: Array<{ user_id: string }>; member_count?: number };
 
@@ -11277,8 +11277,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			for (const room of listed) {
 				const list = members.get(room.room_id) ?? [];
 				room.members = list.map((member) => ({ user_id: member.user_id }));
-				const total = totals.get(room.room_id);
-				if (total !== undefined) room.member_count = total;
+				room.member_count = totals.get(room.room_id)!;
 				for (const member of list) users.set(member.user_id, member);
 			}
 			result.users = sortedUsers(users.values());
@@ -11327,17 +11326,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/**
 	 * Keeps a listing near the history response cap: `joined` is never
 	 * truncated, and its rooms' client fields are at most roomMetadataMinBytes
-	 * each plus roomMetadataTotalBytes together, so past the cap `members`,
-	 * `member_count`, and `users` are left out and the rooms are sent whole.
+	 * each plus roomMetadataTotalBytes together, so past the cap `members`
+	 * and `users` are left out and the rooms are sent whole, with how many are
+	 * in each (`member_count`).
 	 */
 	private boundedListing(result: ListingResult): ListingResult {
 		const limit = this.config.limits.historyMaxResponseBytes;
 		const fits = () => utf8Bytes(jsonString(result)) + 1_024 <= limit;
 		if (fits()) return result;
-		for (const room of [...(result.joined ?? []), ...(result.not_joined ?? [])]) {
-			delete room.members;
-			delete room.member_count;
-		}
+		const rooms = [...(result.joined ?? []), ...(result.not_joined ?? [])];
+		for (const room of rooms) delete room.members;
 		delete result.users;
 		return result;
 	}
@@ -14147,7 +14145,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * less the dormant ones (`dormantAccountMs`) outside private rooms, and every connected
 	 * user who has joined it, guests included, whose memberships live in
 	 * their connections. `totals` gets each room's
-	 * `member_count` (§4.2.1) where that leaves members out. Where capability
+	 * `member_count` (§4.2.1): those listed, and any that leaves out. Where capability
 	 * `status` is advertised, each carries its `status` (withStatus); with
 	 * presence on, the stored members are read with the status they chose. `lister`: the connection the listing
 	 * is for (see withStatus).
@@ -14171,9 +14169,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// ones, lists only some of them: the total is every stored member and
 			// every connected guest.
 			const registered = counts.get(roomId);
-			if (totals && registered !== undefined) {
+			if (registered === undefined) totals?.set(roomId, users.size);
+			else if (totals) {
 				const guests = (connected.get(roomId) ?? []).filter((member) => member.user_id.startsWith("guest_")).length;
-				if (registered + guests > users.size) totals.set(roomId, registered + guests);
+				totals.set(roomId, Math.max(users.size, registered + guests));
 			}
 		}
 		if (!this.config.push) return members;
@@ -14208,19 +14207,18 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * A `room_update` `joined` for one room (§4.2.3): its record with its
 	 * `members` as bare `{user_id}`, and `users`, their current objects.
 	 * `joiner` is added to the members read before the join, and to `total`,
-	 * their `member_count` when those leave some out.
+	 * their `member_count`, which may be more than them; without it, they are all.
 	 */
 	private joinedUpdate(room: RoomRecord, members: readonly PublicUser[] = [], joiner?: PublicUser, total?: number, membership?: Broadcast): Record<string, unknown> {
 		const users = new Map(members.map((member) => [member.user_id, member]));
-		const count = total === undefined ? undefined : total + (joiner && !users.has(joiner.user_id) ? 1 : 0);
+		const count = total === undefined ? 0 : total + (joiner && !users.has(joiner.user_id) ? 1 : 0);
 		if (joiner) users.set(joiner.user_id, joiner);
 		// Members not listed by membersOf (the joiner, a thread's creator) are
 		// connected: their status is what others were told.
 		const unlisted = [...users.values()].filter((user) => user.status === undefined);
 		for (const user of this.withStatus(unlisted, new Map())) users.set(user.user_id, user);
 		const sorted = sortedUsers(users.values());
-		const listed: ListedRoom = { ...room, members: sorted.map((member) => ({ user_id: member.user_id })) };
-		if (count !== undefined && count > sorted.length) listed.member_count = count;
+		const listed: ListedRoom = { ...room, members: sorted.map((member) => ({ user_id: member.user_id })), member_count: Math.max(count, sorted.length) };
 		return { method: "room_update", params: { joined: [listed], ...(membership ? { memberships: [membership.params] } : {}), users: sorted } };
 	}
 

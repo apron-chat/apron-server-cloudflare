@@ -527,7 +527,7 @@ it('creates threads with room_set, delivers only to joined rooms, and moves mess
 		};
 		// `joined` carries the members, bare, and their current objects in
 		// `users`; a guest's join is not logged, so no membership follows.
-		expect(created.skipped).toEqual([{ method: 'room_update', params: { joined: [{ ...room, members: [{ user_id: aliceId.user_id }] }], users: [{ ...aliceId, status: 'online' }] } }]);
+		expect(created.skipped).toEqual([{ method: 'room_update', params: { joined: [{ ...room, members: [{ user_id: aliceId.user_id }], member_count: 1 }], users: [{ ...aliceId, status: 'online' }] } }]);
 		expect((await until(bob, (frame) => frame.method === 'room_update')).frame).toEqual({ method: 'room_update', params: { updated: [room] } });
 
 		// Posting does not require joining, and a poster who has not joined
@@ -575,7 +575,7 @@ it('creates threads with room_set, delivers only to joined rooms, and moves mess
 
 		// Joining: `joined`, with the members after the join, before `{}`.
 		const members = [aliceId, bobId].sort((a, b) => a.user_id < b.user_id ? -1 : 1);
-		const joinedRoom = { ...room, latest_log_id: followed.log_id, members: members.map((member) => ({ user_id: member.user_id })) };
+		const joinedRoom = { ...room, latest_log_id: followed.log_id, members: members.map((member) => ({ user_id: member.user_id })), member_count: 2 };
 		// `users` are current objects, with each one's status (§4.5).
 		const online = members.map((member) => ({ ...member, status: 'online' }));
 		const joined = await exchange(bob, 'join', 'room_join', { room_id: roomId });
@@ -877,7 +877,7 @@ it('lists rooms by filter, most recently active first, with members on request, 
 		expect(mine.users).toEqual(expect.arrayContaining([{ ...aliceId, status: 'online' }, { ...bobId, status: 'online' }]));
 		const userIds = mine.users.map((user: { user_id: string }) => user.user_id);
 		expect(userIds).toEqual([...new Set(userIds)].sort());
-		expect(general.member_count).toBeUndefined();
+		expect(general.member_count).toBe(general.members.length);
 
 		// Bob's threads: joined `newer`, and `older` to browse. Without
 		// `members`, neither members nor users.
