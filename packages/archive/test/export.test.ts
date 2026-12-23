@@ -58,6 +58,28 @@ describe("exportArchive", () => {
 		}
 	});
 
+	it("writes a thread's move in the thread's own records only, and none of a thread no longer listed", async () => {
+		const move = (stored: string): ChatRecord => ({ room_id: stored, log_id: 30, commit_ms: 30, kind: "room", record_json: JSON.stringify({ room_id: "20", log_id: "30", parent_room_id: "later", title: "Thread" }) });
+		const created: ChatRecord = { room_id: "20", log_id: 20, commit_ms: 20, kind: "room", record_json: JSON.stringify({ room_id: "20", log_id: "20", parent_room_id: "general", title: "Thread" }) };
+		const listed: ArchivedRoom[] = [{ listing: { room_id: "general" }, joined: false }, { listing: { room_id: "later" }, joined: false }, { listing: { room_id: "20", parent_room_id: "later" }, joined: false }];
+		// The source serves the move in the thread's history and in both parents', as a server does.
+		const source = memorySource(listed, [message(10, "general", "ada"), created, move("general"), move("later"), move("20")], users);
+		const all = readArchive((await exported(source)).text);
+		expect(all.records.filter((record) => record.kind === "room").map((record) => `${record.log_id}@${record.room_id}`)).toEqual(["20@20", "30@20"]);
+		// A thread deleted since (its listing gone) leaves no record behind in its parents.
+		const gone = readArchive((await exported(memorySource(listed.slice(0, 2), [message(10, "general", "ada"), move("general"), move("later")], users))).text);
+		expect(gone.records.filter((record) => record.kind === "room")).toEqual([]);
+	});
+
+	it("leaves out a thread's move made after the listings were read, whose parent may not be listed", async () => {
+		const own = (log: number, parent: string, title: string): ChatRecord => ({ room_id: "20", log_id: log, commit_ms: log, kind: "room", record_json: JSON.stringify({ room_id: "20", log_id: String(log), parent_room_id: parent, title }) });
+		const listed: ArchivedRoom[] = [{ listing: { room_id: "general", log_id: "1" }, joined: false }, { listing: { room_id: "20", log_id: "25", parent_room_id: "general" }, joined: false }];
+		// Listed at 25; then retitled, moved to a new room, retitled there, and posted in.
+		const source = memorySource(listed, [own(20, "general", "Thread"), own(25, "general", "Threads"), own(27, "general", "Newer"), own(30, "40", "Newer"), own(32, "40", "Newest"), message(35, "20", "ada")], users);
+		const all = readArchive((await exported(source)).text);
+		expect(all.records.map((record) => `${record.log_id}@${record.room_id}`)).toEqual(["20@20", "25@20", "27@20", "35@20"]);
+	});
+
 	it("writes the header, every room's listing, then records with the users each page names first", async () => {
 		const source = memorySource(rooms, records, users);
 		const { text, report } = await exported(source, { header: { server: "wss://here" }, exportedAt: "2026-01-01T00:00:00.000Z" });
