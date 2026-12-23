@@ -22,7 +22,6 @@ type Internals = {
 	flushRenames(server: string): Promise<void>;
 	mapOut(server: string, request: Record<string, unknown>, ownerRoom: string, client: { userId: string; tier: string; ipKey: string }): Promise<Record<string, any>>;
 	catchUp(server: string, connection: LinkConnection): Promise<void>;
-	reread(server: string, ownerRoom: string, start: number, readTo: number): Promise<void>;
 	noteSent(server: string, sent: { id: string; user_id: string; method: 'message' | 'reactions'; owner_room?: string; message_id?: string; at: number }): void;
 	sessions: Map<string, unknown>;
 } & Pick<Federation, 'forward' | 'onProfile' | 'ensure' | 'wake' | 'syncLinks'>;
@@ -317,23 +316,6 @@ it('a mirror reads from the owner\'s history bound once it has passed its place'
 			connection.close();
 		} finally { vi.restoreAllMocks(); }
 	}, {}, 10);
-});
-
-it('a mirror reads again the records of a new mirror room that it read before the room existed', async () => {
-	await mirrorOf('mirror-reread', async (mirror, store, state) => {
-		const owner = standIn(() => ({
-			latest_log_id: '60', history_log_id: '1', first_log_id: '20', last_log_id: '20', more: false,
-			messages: [{ message_id: '20', log_id: '20', room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, body: { text: 'missed' } }],
-		}));
-		try {
-			const connection = await LinkConnection.open(OWNER, 't');
-			mirror.sessions.set(OWNER, { server: OWNER, connection, inflight: 0 });
-			await mirror.reread(OWNER, 'ops', 10, 50);
-			expect(owner.requests.filter((frame) => frame.method === 'history').map((frame) => frame.params)).toEqual([{ room_id: 'ops', after: '11', before: '50', limit: 100 }]);
-			expect(snapshotOf(state, store.remote!.copyOf(OWNER, '20')!.messageId)?.body?.text).toBe('missed');
-			connection.close();
-		} finally { vi.restoreAllMocks(); }
-	}, {}, 50, 10);
 });
 
 it('a mirror whose owner closes during the sign-in fails the dial with the owner\'s reason', async () => {

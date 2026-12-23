@@ -33,6 +33,158 @@ const membersOf = (store: Store, roomId: string) => (store.rooms.members([roomId
 const connect = (started: Started, client: ReturnType<typeof addUser>, roomId = 'ops') =>
 	started.mirror.connect({}, client, { id: `connect-${roomId}`, method: 'command', params: {} } as never, inviteTo(roomId));
 
+it('two /remote connects of one room at once make one mirror room, and one long after it stopped reads nothing from between', async () => {
+	await withMirror('connect-twice', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store } = started;
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		const results = await Promise.allSettled([connect(started, boss), connect(started, boss)]);
+		expect(results.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+		expect(rooms(store)).toHaveLength(1);
+		await mirror.unshare({}, boss, { id: 'unshare', method: 'command', params: {} } as never, rooms(store)[0].room_id);
+		owner.close();
+		await sleep(5);
+		for (let n = 0; n < 5; n += 1) owner.post('ops', `between-${n}`, 'unread');
+		const from = owner.head;
+		owner.requests.length = 0;
+		await connect(started, boss);
+		expect(owner.sent('history').map((params) => Number(params.after)).filter((after) => after <= from)).toEqual([]);
+		expect(rooms(store).map((room) => room.unshared)).toEqual([true, undefined]);
+	});
+});
+
+it('a room connected while the mirror reads its owner live misses nothing of the room and its threads', async () => {
+	await withMirror('connect-live', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store } = started;
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		owner.room('dev', { title: 'Dev', members: ['carol', 'dave'] });
+		owner.room('t1', { parent_room_id: 'dev', title: 'Plans', members: ['carol', 'dave'] });
+		owner.post('t1', 'old', 'from before the connect');
+		owner.post('dev', 'older', 'also');
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		// As each listing of the connect is on its way, the owner goes on: what it logs reaches the live connection first.
+		let n = 0;
+		owner.before = (frame) => {
+			if (frame.method !== 'room_list') return undefined;
+			n += 1;
+			owner.post('dev', `dev-${n}`, 'in the room');
+			owner.post('t1', `t1-${n}`, 'in its thread');
+			if (n === 1) owner.member('t1', 'dave', false);
+			owner.post('ops', `ops-${n}`, 'elsewhere');
+			return sleep(20);
+		};
+		await connect(started, boss, 'dev');
+		owner.before = () => undefined;
+		owner.post('t1', 'last', 'after');
+		await eventually('the last record', () => copy(store, 'last'));
+		expect(n).toBeGreaterThan(0);
+		const wanted = Array.from({ length: n }, (_, i) => [`dev-${i + 1}`, `t1-${i + 1}`, `ops-${i + 1}`]).flat();
+		expect(wanted.filter((id) => !copy(store, id))).toEqual([]);
+		// Each once, and nothing from before.
+		expect(wanted.map((id) => saves(store, state, id))).toEqual(wanted.map(() => 1));
+		expect([copy(store, 'old'), copy(store, 'older')]).toEqual([undefined, undefined]);
+		const [, dev] = rooms(store);
+		expect(membersOf(store, dev.threads.t1)).toEqual(['carol@a.example']);
+		expect(membersOf(store, dev.room_id)).toEqual(['boss', 'carol@a.example', 'dave@a.example']);
+		expect(store.remote!.threadsOf(dev.room_id)).toEqual([dev.threads.t1]);
+	});
+});
+
+it('a connection lost during /remote connect leaves no mirror room, or one that says what is missing and gets it', async () => {
+	await withMirror('connect-dropped', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store, notices } = started;
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		owner.room('t1', { parent_room_id: 'ops', title: 'Plans', members: ['carol'] });
+		// The owner goes as it is asked for each thing in turn: whatever was, Boss is not told that all is there.
+		const asked: string[] = [];
+		for (let drop = 1; !rooms(store).some((room) => room.seeded); drop += 1) {
+			let n = 0;
+			owner.before = (frame) => { asked[n] = frame.method; return ++n === drop ? 'close' : undefined; };
+			const made = rooms(store).length > 0;
+			const before = notices.length;
+			const error = made ? undefined : await connect(started, boss).then(() => undefined, (reason: { message: string }) => reason.message);
+			if (made) await mirror.ensure(OWNER).catch(() => undefined);
+			else if (error !== undefined) expect(rooms(store)).toEqual([]);
+			else if (!rooms(store)[0].threads.t1) expect(notices.slice(before).join()).toMatch(/come once a\.example can be reached/);
+			expect(drop).toBeLessThan(20);
+		}
+		expect(rooms(store)).toHaveLength(1);
+		expect(store.rooms.get(rooms(store)[0].threads.t1)?.title).toBe('Plans');
+		expect(membersOf(store, rooms(store)[0].threads.t1)).toEqual(['carol@a.example']);
+	});
+});
+
+it('a mirror room whose /remote connect an eviction cut short gets its members and threads on the next start', async () => {
+	let made: () => void = () => undefined;
+	await withMirror('connect-evicted', async (started, state) => {
+		const owner = new FakeOwner();
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		owner.room('t1', { parent_room_id: 'ops', title: 'Plans', members: ['carol'] });
+		// Evicted as the room is made: nothing after it is written.
+		made = () => { void started.mutation(() => new Promise(() => undefined)); };
+		void connect(started, boss).catch(() => undefined);
+		await eventually('the mirror room', () => rooms(started.store).length);
+		await sleep(20);
+		const { mirror, store } = started.restart();
+		owner.post('t1', 'm1', 'meanwhile');
+		await mirror.ensure(OWNER);
+		const [room] = rooms(store);
+		expect(membersOf(store, room.room_id)).toEqual(['boss', 'carol@a.example']);
+		expect(membersOf(store, room.threads.t1)).toEqual(['carol@a.example']);
+		expect(texts(store, state, 'm1')).toEqual(['meanwhile']);
+	}, { roomCreated: () => made() });
+});
+
+it('a mirror room stops for the owner\'s list of the link\'s rooms only if it was there when the list was asked for', async () => {
+	await withMirror('stop-stale-list', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store } = started;
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		mirrorOps(store, owner.head);
+		// The list goes out before the owner shares `dev`, and arrives after this server mirrors it.
+		const list = gate();
+		let listed = false;
+		owner.before = (frame) => {
+			if (frame.method !== 'room_list' || listed) return undefined;
+			listed = true;
+			return list.opened;
+		};
+		const dialing = mirror.ensure(OWNER);
+		await eventually('the list', () => listed);
+		owner.room('dev', { title: 'Dev', members: ['carol'] });
+		const connecting = connect(started, boss, 'dev');
+		await eventually('the mirror room', () => rooms(store).length === 2);
+		list.open();
+		await Promise.all([dialing, connecting]);
+		expect(rooms(store).map((room) => room.unshared)).toEqual([undefined, undefined]);
+		owner.post('dev', 'm1', 'still here');
+		await eventually('its records', () => copy(store, 'm1'));
+
+		// The link taken out of a room and put back while the mirror was away: it is in the room, so the mirror room goes on.
+		owner.close();
+		await sleep(5);
+		owner.member('dev', 'link_1', false);
+		owner.member('dev', 'link_1', true);
+		owner.post('dev', 'm2', 'shared again');
+		await mirror.ensure(OWNER);
+		expect(rooms(store)[1].unshared).toBeUndefined();
+		expect(texts(store, state, 'm2')).toEqual(['shared again']);
+
+		// Left while it was away, it stops, and its threads with it; a thread made as it stops is not made.
+		owner.room('t1', { parent_room_id: 'dev', title: 'Plans', members: ['carol'] });
+		await eventually('the thread', () => rooms(store)[1].threads.t1);
+		owner.close();
+		await sleep(5);
+		owner.member('dev', 'link_1', false);
+		await mirror.ensure(OWNER);
+		expect(rooms(store)[1].unshared).toBe(true);
+		expect(mirror.mirrorOf(rooms(store)[1].threads.t1)?.stopped).toBe(true);
+	});
+});
+
 it('a mirror room that stopped keeps its copies as they were when their originals change', async () => {
 	await withMirror('stopped-copies', async ({ mirror, store }, state) => {
 		const owner = new FakeOwner();
