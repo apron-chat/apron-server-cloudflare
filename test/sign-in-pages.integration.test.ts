@@ -1,5 +1,6 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { afterEach, expect, it, vi } from 'vitest';
+import { LobbyRooms } from '../src/lobby-rooms';
 import { fetchEntry } from '../src/index';
 import { objectMetrics } from './helpers/metrics';
 import { connect as open, greeting, request, type Frame, type Peer } from './helpers/socket';
@@ -34,7 +35,7 @@ async function setExternal(on: boolean): Promise<void> {
 async function setAccess(access: 'public' | 'lobby' | 'private'): Promise<void> {
 	await runInDurableObject(stub(), (instance) => {
 		const server = instance as unknown as { config: Record<string, unknown>; lobbyReady: boolean; applyAccess(): void };
-		server.config = { ...server.config, access, lobbyRoom: 'lobby', guestPosting: access === 'public' };
+		server.config = { ...server.config, access, lobbyRooms: new LobbyRooms('lobby'), guestPosting: access === 'public' };
 		server.lobbyReady = false;
 		server.applyAccess();
 	});

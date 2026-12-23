@@ -11,6 +11,7 @@
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
+import { LobbyRooms } from "../../src/lobby-rooms";
 import type { HistoryChain } from "../../src/history/chain";
 import { buildHistoryChain, historyLayout } from "../../src/history/config";
 import type { HistorySchedule } from "../../src/history/schedule";
@@ -348,7 +349,7 @@ it("with a lobby, finds no message below the hot floor outside it for a waiting 
 		});
 		// The poster is a member: with a lobby, a user with no account is a guest, who sees only the lobby.
 		runtime.store.accounts.createInvited({ userId: "p", name: "p", now: Date.now(), ipKey: "ip" });
-		runtime.store.lifecycle.setAccess({ lobbyRoom: "lobby", waitingRefused: false });
+		runtime.store.lifecycle.setAccess({ lobby: new LobbyRooms("lobby"), waitingRefused: false });
 		runtime.store.rooms.ensureLobby("lobby");
 		runtime.store.accounts.register({
 			userId: "waiter", name: "Waiter", userHandle: "h-waiter", now: Date.now(), ipKey: "ip-waiter",
