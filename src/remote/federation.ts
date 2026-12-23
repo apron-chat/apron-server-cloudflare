@@ -801,12 +801,12 @@ export class Federation {
 		const before = this.remote.mirror(this.now()).rooms.filter((room) => room.server === server && !room.unshared);
 		const unseeded = before.filter((room) => !room.seeded);
 		const listed = await connection.call("room_list", { filter: "joined", ...(unseeded.length ? { members: true } : {}) }, await requestId(`mirror-joined:${this.now()}`), 30_000);
-		if (listed.error || !listed.result) {
+		if (listed.error || !Array.isArray(listed.result?.joined)) {
 			if (unseeded.length || unanswered(connection, listed)) throw new Error(`room_list: ${listed.error?.message ?? "no result"}`);
 			console.warn(JSON.stringify({ event: "remote_rooms_not_listed", server, error: listed.error?.message ?? listed.error?.code }));
 			return;
 		}
-		const rooms = (listed.result.joined as Array<Record<string, unknown>> | undefined) ?? [];
+		const rooms = listed.result.joined as Array<Record<string, unknown>>;
 		const joined = new Map(rooms.map((room) => [room.room_id, room]));
 		for (const room of before) {
 			if (!joined.has(room.owner_room)) this.stop(server, room.owner_room);
@@ -1103,7 +1103,7 @@ export class Federation {
 	 * changed meanwhile; then it is no longer queued. Each has an `id` of its
 	 * own: with one made from the name, an owner would take a change back to an
 	 * earlier name for a resend. The result's `you` gives their `user_id`
-	 * there. False when the owner did not answer (a closed connection).
+	 * there. False when the owner did not answer, or not for now (undecided).
 	 */
 	private sendProfile(connection: LinkConnection, server: string, userId: string, changed = false): Promise<boolean> {
 		return this.inTurn(`me ${server} ${userId}`, async () => {
@@ -1115,7 +1115,7 @@ export class Federation {
 					return true;
 				}
 				const answer = await connection.call("me", { ...(name ? { name } : {}), ext: { remote: { user_id: userId } } }, await requestId(`${userId}:me:${crypto.randomUUID()}`));
-				if (answer.error && unanswered(connection, answer)) return false;
+				if (undecided(connection, answer)) return false;
 				const you = answer.result?.you as Record<string, unknown> | undefined;
 				await this.changeOwnUser(server, userId, { ...(typeof you?.user_id === "string" ? { id: you.user_id } : {}), name, sent: true });
 			}
@@ -1304,8 +1304,8 @@ export class Federation {
 			for (let item = queued()[0]; item; item = queued()[0]) {
 				if (!await this.sendProfile(connection, server, item.user_id)) return;
 				const answer = await connection.call(item.joined ? "room_join" : "room_leave", { room_id: item.owner_room, ext: { remote: { user_id: item.user_id } } }, await requestId(item.id));
-				// No answer (the connection closed or timed out): the rest wait for the next connection.
-				if (answer.error && unanswered(connection, answer)) return;
+				// Not answered (the connection closed or timed out), or not for now: it and the rest wait for the next connection, or the alarm.
+				if (undecided(connection, answer)) return;
 				if (answer.error) console.warn(JSON.stringify({ event: "remote_membership_refused", server, owner_room: item.owner_room, user_id: item.user_id, error: answer.error.message ?? answer.error.code }));
 				const sent = item;
 				this.updateServer(server, (entry) => {
@@ -1841,8 +1841,12 @@ export class Federation {
 		const servers = this.owners();
 		if (!servers.length) return;
 		for (const server of servers) {
-			if (this.sessions.get(server)?.connection?.open) continue;
-			this.wakeUp(server);
+			if (!this.sessions.get(server)?.connection?.open) this.wakeUp(server);
+			else {
+				// Joins, leaves and names the owner refused for now.
+				void this.flushMemberships(server);
+				void this.flushRenames(server);
+			}
 		}
 		await this.host.wakeAt(now + MIRROR_CHECK_MS);
 	}
@@ -1955,6 +1959,11 @@ function lowerBound(result: Record<string, unknown>): number | undefined {
 /** Whether a request's error is the connection's own (closed, or no answer in time), not the owner's answer. */
 function unanswered(connection: LinkConnection, answer: ReplyFrame): boolean {
 	return !connection.open || (answer.error?.code === -32603 && /^no answer to |^not connected|closed|failed/.test(answer.error?.message ?? ""));
+}
+
+/** Whether a request may be sent again: it got no answer, or an error that says not now (`retry_after`, `internal_error`). */
+function undecided(connection: LinkConnection, answer: ReplyFrame): boolean {
+	return answer.error !== undefined && (unanswered(connection, answer) || answer.error.code === -32002 || answer.error.code === -32603);
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
