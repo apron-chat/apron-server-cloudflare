@@ -145,6 +145,7 @@ export class LinkConnection {
 		const mine = this.reads.then(async () => {
 			this.held ??= [];
 			await this.settled();
+			if (!this.open) throw new Error(this.closedReason);
 			await read();
 			for (let frame = this.held.shift(); frame; frame = this.held.shift()) {
 				if (!this.open) throw new Error(this.closedReason);
