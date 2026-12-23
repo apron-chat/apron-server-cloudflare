@@ -5448,8 +5448,8 @@ export class SqliteStore {
          latest_log_id = excluded.latest_log_id`,
       messageId, roomId, logId, from.user_id,
     );
-    // A mirror's new copy notes its original (ext:remote), so the owner's later records find it.
-    if (copy && !previous && this.config.remote) this.remote.noteCopy(this.sqlHandle, messageId, input.remote!.copy!.server, input.remote!.copy!.message_id);
+    // A mirror's copy notes its original (ext:remote), so the owner's later records find it, and how new the snapshot it took is.
+    if (copy && this.config.remote) this.remote.noteCopy(this.sqlHandle, messageId, input.remote!.copy!, previous !== null);
     const broadcasts: Broadcast[] = [{
       method: "message", params: clone(snapshot) as unknown as Record<string, unknown>, rooms: moved ? [current.room_id, roomId] : [roomId],
     }];

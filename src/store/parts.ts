@@ -1215,8 +1215,10 @@ export interface Remote {
   notePeer(user: RemoteUserRecord, peerId: string, now?: number): void;
   /** Whether another user removed `userId` from `roomId`. */
   left(userId: string, roomId: string, now?: number): boolean;
-  /** The copy here of `server`'s message `originalId`, or undefined. */
-  copyOf(server: string, originalId: string, now?: number): { messageId: string; hidden: boolean } | undefined;
+  /** The copy here of `server`'s message `originalId`, with the `log_id` there of the snapshot and of the reactions record it has (0: not known), or undefined. */
+  copyOf(server: string, originalId: string, now?: number): { messageId: string; hidden: boolean; seen: number; reactionsSeen: number } | undefined;
+  /** Notes that a copy has its original's snapshot, or with `reactions` its reactions record, of `logId`, where nothing written says so. */
+  noteSeen(messageId: string, logId: number, reactions?: boolean, now?: number): void;
   /** The original of a copy here, or undefined. */
   originalOf(messageId: string, now?: number): { server: string; originalId: string; hidden: boolean } | undefined;
   /** A retained message's room now, its author, whether it is deleted, its body and the message it replies to, whoever may see it, or undefined. */

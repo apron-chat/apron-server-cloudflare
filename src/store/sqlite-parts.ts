@@ -298,6 +298,7 @@ export function sqliteRemote(sqlite: SqliteStore): Remote {
     notePeer: (user, peerId, now) => remote.notePeer(user, peerId, now),
     left: (userId, roomId, now) => remote.left(userId, roomId, now),
     copyOf: (server, originalId, now) => remote.copyOf(server, originalId, now),
+    noteSeen: (messageId, logId, reactions, now) => remote.noteSeen(messageId, logId, reactions, now),
     originalOf: (messageId, now) => remote.originalOf(messageId, now),
     message: (messageId, now) => remote.message(messageId, now),
     reactionSet: (messageId, userId, now) => sqlite.remoteReactionSet(messageId, userId, now),

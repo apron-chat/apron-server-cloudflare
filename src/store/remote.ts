@@ -16,9 +16,13 @@
  *   carry.
  * - `remote_copies`: each copy a mirror wrote, by its `message_id`, with the
  *   server it was copied from and the original's `message_id` (a tombstone
- *   has no `ext`, so this is how a later snapshot finds its copy), and
- *   whether an admin or a moderator here hid it. A row goes with its copy's
- *   current state when history retention discards it (forgetCopy).
+ *   has no `ext`, so this is how a later snapshot finds its copy),
+ *   whether an admin or a moderator here hid it, and the owner's `log_id` of
+ *   the latest snapshot (`seen`) and reactions record (`reactions_seen`) it
+ *   took, so that one read again, or late, changes nothing (columns added
+ *   where an object's table is from before them, which older code ignores).
+ *   A row goes with its copy's current state when history retention discards
+ *   it (forgetCopy).
  * - `remote_copy_embeds`: for a copy whose owner's embeds have `embed_id`s,
  *   which of this server's `embed_id`s each of them is on the copy (a JSON
  *   object, owner's to this server's), so the owner's later save keeps,
@@ -58,7 +62,9 @@ export const REMOTE_DDL = `
     message_id TEXT PRIMARY KEY,
     server TEXT NOT NULL,
     original_id TEXT NOT NULL,
-    hidden INTEGER NOT NULL DEFAULT 0
+    hidden INTEGER NOT NULL DEFAULT 0,
+    seen INTEGER NOT NULL DEFAULT 0,
+    reactions_seen INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;
   CREATE UNIQUE INDEX IF NOT EXISTS remote_copies_original_idx ON remote_copies (server, original_id);
   CREATE TABLE IF NOT EXISTS remote_copy_embeds (
@@ -71,6 +77,10 @@ export const REMOTE_DDL = `
     PRIMARY KEY (user_id, room_id)
   ) WITHOUT ROWID;
 `;
+
+/** Finds whether `remote_copies` has its columns `seen` and `reactions_seen`, reading no row; and what adds them. */
+const REMOTE_SEEN_PROBE = "SELECT reactions_seen FROM remote_copies WHERE 0";
+const REMOTE_SEEN_DDL = ["seen", "reactions_seen"].map((column) => `ALTER TABLE remote_copies ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
 
 /** A link account's binding (`_meta` `remote_links`). */
 export interface RemoteLinkRecord {
@@ -201,6 +211,13 @@ export class RemoteModule {
   ensureTables(sql: Sql): void {
     if (this.tablesReady) return;
     sql.exec(REMOTE_DDL);
+    try {
+      sql.rows(REMOTE_SEEN_PROBE);
+    } catch (error) {
+      if (!/no such column/i.test(error instanceof Error ? error.message : String(error))) throw error;
+      const has = new Set(sql.rows<{ name: string }>("SELECT name FROM pragma_table_info('remote_copies')").map((row) => row.name));
+      for (const ddl of REMOTE_SEEN_DDL) if (![...has].some((name) => ddl.includes(` ${name} `))) sql.exec(ddl);
+    }
     this.tablesReady = true;
   }
 
@@ -329,12 +346,14 @@ export class RemoteModule {
   // ---- copies ----
 
   /** The copy here of the original `originalId` copied from `server`, hidden or not, or undefined: one indexed read. */
-  copyOf(server: string, originalId: string, now = this.core.clock.now()): { messageId: string; hidden: boolean } | undefined {
+  copyOf(server: string, originalId: string, now = this.core.clock.now()): { messageId: string; hidden: boolean; seen: number; reactionsSeen: number } | undefined {
     this.core.ensureReady();
     return this.core.reserved("remoteCopy", { reads: 4 }, false, now, (sql) => {
       this.ensureTables(sql);
-      const row = sql.rows<{ message_id: string; hidden: number }>("SELECT message_id, hidden FROM remote_copies WHERE server = ? AND original_id = ? LIMIT 1", server, originalId)[0];
-      return row ? { messageId: row.message_id, hidden: row.hidden !== 0 } : undefined;
+      const row = sql.rows<{ message_id: string; hidden: number; seen: number; reactions_seen: number }>(
+        "SELECT message_id, hidden, seen, reactions_seen FROM remote_copies WHERE server = ? AND original_id = ? LIMIT 1", server, originalId,
+      )[0];
+      return row ? { messageId: row.message_id, hidden: row.hidden !== 0, seen: row.seen, reactionsSeen: row.reactions_seen } : undefined;
     });
   }
 
@@ -348,10 +367,19 @@ export class RemoteModule {
     });
   }
 
-  /** Notes a new copy, within the commit's transaction. */
-  noteCopy(sql: Sql, messageId: string, server: string, originalId: string): void {
+  /** Notes a copy as its owner's snapshot at `seen` made it or, with `saved`, changed it, within the commit's transaction. */
+  noteCopy(sql: Sql, messageId: string, copy: { server: string; message_id: string; seen?: number }, saved: boolean): void {
     this.ensureTables(sql);
-    sql.exec("INSERT OR IGNORE INTO remote_copies (message_id, server, original_id) VALUES (?, ?, ?)", messageId, server, originalId);
+    if (!saved) sql.exec("INSERT OR IGNORE INTO remote_copies (message_id, server, original_id, seen) VALUES (?, ?, ?, ?)", messageId, copy.server, copy.message_id, copy.seen ?? 0);
+    else if (copy.seen !== undefined) sql.exec("UPDATE remote_copies SET seen = ? WHERE message_id = ?", copy.seen, messageId);
+  }
+
+  /** Notes that a copy took its owner's snapshot, or with `reactions` its reactions record, of `logId`, where no commit of the copy's does (noteCopy). */
+  noteSeen(messageId: string, logId: number, reactions = false, now = this.core.clock.now()): void {
+    this.core.reserved("remoteSeen", { reads: 4, writes: 4 }, false, now, (sql) => {
+      this.ensureTables(sql);
+      sql.exec(`UPDATE remote_copies SET ${reactions ? "reactions_seen" : "seen"} = ? WHERE message_id = ?`, logId, messageId);
+    });
   }
 
   /**

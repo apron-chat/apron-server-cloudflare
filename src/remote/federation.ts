@@ -1366,26 +1366,29 @@ export class Federation {
 	 * A message snapshot of the owner: a new snapshot of its copy (made on
 	 * the first), as its author here, with `ext.remote` the original's; one
 	 * whose author is not its copy's changes nothing (left out, and logged).
-	 * Nothing marks a snapshot seen but the copy it makes or changes, so one
-	 * left out keeps no later record out (as Go's mirror does not take it as
-	 * seen): only the place in the owner's log moves past it, as Go's does. A
-	 * move out of the mirrored rooms deletes the copy, and a later snapshot
-	 * restores it; a copy hidden here takes nothing more, nor does a remote
+	 * One no newer than the one the copy has (`seen`) changes nothing: the
+	 * owner's log can be read twice, and a room's again once another's was.
+	 * One left out is not seen, so it keeps no other out (as in Go's mirror):
+	 * only the place in the owner's log moves past it. A move out of the
+	 * mirrored rooms deletes the copy, and is not seen either: it may be a
+	 * move to a thread that is not here yet, as its mirror room is still being
+	 * filled in, whose reading brings it back there. A later snapshot of a
+	 * deleted message restores it; a copy hidden here takes nothing more, nor does a remote
 	 * user removed from the room here. One by this server's own user is
 	 * written only when it deletes the user's copy (moderation on the
 	 * owner), or when this mirror sent the write that made it (its
 	 * SentRequest): an edit, a restore, a move, a change of format or
 	 * mentions alike. Only the author saves a message there, so any other
 	 * is the owner writing as this server's user (the recipe's
-	 * Attribution), and is left out; one that changes nothing (a record
-	 * read again) is not logged.
+	 * Attribution), and is left out; one that changes nothing is not logged.
 	 */
 	private async copyMessage(server: string, snapshot: MessageSnapshot): Promise<void> {
 		const original = snapshot.message_id;
 		if (typeof original !== "string") return;
 		const target = () => this.localRoom(this.remote.mirror(this.now()), server, snapshot.room_id);
 		const room = target();
-		if (room ? Number(snapshot.log_id) <= room.mirror.start : !this.remote.copyOf(server, original, this.now())) return;
+		const copy = this.remote.copyOf(server, original, this.now());
+		if (copy ? Number(snapshot.log_id) <= copy.seen : !room || Number(snapshot.log_id) <= room.mirror.start) return;
 		const author = await this.localUser(server, snapshot.from as unknown as Record<string, unknown>);
 		if (!author) return;
 		const body = await this.mapIn(server, snapshot.body);
@@ -1396,7 +1399,7 @@ export class Federation {
 	/** Writes an owner's snapshot of a message (copyMessage) as `body` in the mirror room `roomId`, if any, within the caller's mutation. */
 	private writeCopy(server: string, snapshot: MessageSnapshot, author: { userId: string; remote?: Remote }, body: Record<string, unknown>, roomId: string | undefined): void {
 		const copy = this.remote.copyOf(server, snapshot.message_id, this.now());
-		if (copy?.hidden) return;
+		if (copy?.hidden || Number(snapshot.log_id) <= (copy?.seen ?? 0)) return;
 		const current = copy ? this.remote.message(copy.messageId, this.now()) : undefined;
 		// A copy changes only as its author here (Go's changeCopy): an owner's snapshot of it from anyone else, even a moderator
 		// here, is left out. The owner's moderator's delete keeps its author's `from`, so it passes.
@@ -1408,7 +1411,7 @@ export class Federation {
 			if (!copy || !current || current.deleted) return;
 			// Out of the rooms mirrored, it goes from here too; but a mirror room that stopped keeps its copies as they were.
 			if (!snapshot.deleted && this.mirrorOf(current.roomId)?.stopped) return;
-			this.write(author, { message_id: copy.messageId, room_id: current.roomId, deleted: true }, server, snapshot);
+			this.write(author, { message_id: copy.messageId, room_id: current.roomId, deleted: true }, server, snapshot, !snapshot.deleted);
 			return;
 		}
 		if (!copy && this.remote.left(author.userId, roomId, this.now())) return;
@@ -1425,7 +1428,8 @@ export class Federation {
 			return;
 		}
 		try {
-			if (!same) {
+			if (same) this.remote.noteSeen(copy!.messageId, seenId(snapshot.log_id) ?? copy!.seen);
+			else {
 				this.write(author, {
 					...(copy ? { message_id: copy.messageId } : {}),
 					room_id: roomId,
@@ -1457,8 +1461,8 @@ export class Federation {
 		return kept !== undefined && !this.remote.originalOf(kept, this.now()) ? kept : undefined;
 	}
 
-	/** Writes a copy, or its delete, within the caller's mutation. */
-	private write(author: { userId: string; remote?: Remote }, params: Record<string, unknown>, server: string, original: MessageSnapshot): void {
+	/** Writes a copy, or its delete, within the caller's mutation; `moved`: a delete for a move out of the mirrored rooms, which is not seen. */
+	private write(author: { userId: string; remote?: Remote }, params: Record<string, unknown>, server: string, original: MessageSnapshot, moved = false): void {
 		const name = this.store.accounts.get(author.userId)?.name;
 		// The copy's origin: the owner's room and message, its time, and the author's ID when it is a user of the owner.
 		const own = author.remote && sameAddress(author.remote.server, server) && author.remote.via === undefined;
@@ -1469,7 +1473,7 @@ export class Federation {
 		const input: StoreMutationInput = {
 			userId: author.userId, tier: "registered", ipKey: FEDERATION_IP_KEY, method: "message", now: this.now(), system: true, params,
 			identity: { user_id: author.userId, ...(name ? { name } : {}), tier: "registered" },
-			remote: { message: remote, copy: { server, message_id: original.message_id }, ...(author.remote ? { user: author.remote as Record<string, unknown> } : {}) },
+			remote: { message: remote, copy: { server, message_id: original.message_id, ...(moved ? {} : { seen: seenId(original.log_id) }) }, ...(author.remote ? { user: author.remote as Record<string, unknown> } : {}) },
 		};
 		const result = this.store.messages.mutate(input);
 		for (const record of result.broadcasts) this.host.broadcastRecord(record);
@@ -1484,24 +1488,28 @@ export class Federation {
 	private async copyReactions(server: string, record: Record<string, unknown>): Promise<void> {
 		if (typeof record.message_id !== "string") return;
 		const original = record.message_id;
-		if (!this.remote.copyOf(server, original, this.now())) return;
+		const logId = Number(record.log_id);
+		const known = this.remote.copyOf(server, original, this.now());
+		if (!known || logId <= known.reactionsSeen) return;
+		const sets: Array<{ user: { userId: string; remote?: Remote }; emojis: string[] }> = [];
 		for (const set of (record.reactions as Array<Record<string, unknown>> | undefined) ?? []) {
 			const user = await this.localUser(server, set.from as Record<string, unknown> | undefined);
-			if (!user) continue;
-			const emojis = (Array.isArray(set.emojis) ? set.emojis : []).filter((emoji): emoji is string => typeof emoji === "string");
-			// As a message's (copyMessage): decided in the mutation that writes it.
-			await this.host.runMutation(async () => {
-				const copy = this.remote.copyOf(server, original, this.now());
-				if (!copy || copy.hidden) return;
-				const room = this.remote.message(copy.messageId, this.now())?.roomId;
-				if (room && this.remote.left(user.userId, room, this.now())) return;
+			if (user) sets.push({ user, emojis: (Array.isArray(set.emojis) ? set.emojis : []).filter((emoji): emoji is string => typeof emoji === "string") });
+		}
+		// As a message's (copyMessage): decided in the mutation that writes them, all in one.
+		await this.host.runMutation(async () => {
+			const copy = this.remote.copyOf(server, original, this.now());
+			if (!copy || copy.hidden) return;
+			const room = this.remote.message(copy.messageId, this.now())?.roomId;
+			for (const { user, emojis } of sets) {
+				if (room && this.remote.left(user.userId, room, this.now())) continue;
 				const sent = user.remote === undefined ? this.findSent(server, (entry) => entry.method === "reactions" && entry.user_id === user.userId && entry.message_id === original) : undefined;
 				if (user.remote === undefined && !sent) {
-					// The set as it is here again (a record that carries every set, or one read again) is no change.
+					// The set as it is here again (a record that carries every set) is no change.
 					if (!sameSet(this.remote.reactionSet(copy.messageId, user.userId, this.now()), emojis)) {
 						console.warn(JSON.stringify({ event: "remote_unsent_left_out", server, kind: "reactions", user_id: user.userId, message_id: original, log_id: record.log_id }));
 					}
-					return;
+					continue;
 				}
 				try {
 					const result = this.store.messages.mutate({
@@ -1517,8 +1525,10 @@ export class Federation {
 					if (!(error instanceof StoreError) || unavailable(error)) throw error;
 				}
 				if (sent) this.dropSent(server, sent.id);
-			});
-		}
+			}
+			const seen = seenId(record.log_id);
+			if (seen !== undefined) this.remote.noteSeen(copy.messageId, seen, true);
+		});
 	}
 
 	/**
@@ -1904,6 +1914,12 @@ function isProtocolError(error: unknown): boolean {
 /** Whether the store could not write now (out of its budget or capacity, or unavailable), where any other StoreError refuses what it was given. */
 function unavailable(error: unknown): boolean {
 	return error instanceof StoreError && (error.code === "retry_after" || error.code === "internal_error");
+}
+
+/** A record's log ID as `seen` keeps it. */
+function seenId(logId: unknown): number | undefined {
+	const value = Number(logId);
+	return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 function message(error: unknown): string {
