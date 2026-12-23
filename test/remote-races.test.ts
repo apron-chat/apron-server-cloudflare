@@ -541,3 +541,27 @@ it('an owner\'s thread has one mirror thread, made again if retention here remov
 		expect(rooms(store)[0].stopped).toBeUndefined();
 	});
 });
+
+it('a link invited back as its leave is still being followed keeps the room\'s threads and its remote users', async () => {
+	await withMirror('leave-back', async ({ mirror, store }, state) => {
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		const there = 'wss://m.example/ws';
+		const now = Date.now();
+		const threads = ['One', 'Two', 'Three'].map((title) => store.messages.mutate({
+			userId: '~room', ipKey: 'ip', method: 'room_set', now, system: true, params: { parent_room_id: 'general', title }, identity: { user_id: '~room' },
+		}).room!.room_id);
+		const invite = () => mirror.invite({}, boss, { id: 'invite', method: 'command', params: {} } as never, 'general', there);
+		await invite();
+		const link = Object.keys(store.remote!.links())[0];
+		const zed = store.remote!.ensureUser({ server: there, remoteId: 'zed', name: 'Zed', now, ipKey: 'ip', candidate: () => 'zed@m.example' }).user.userId;
+		store.rooms.changeMembership({ userId: zed, roomId: 'general', join: true, ipKey: 'ip', system: true });
+		const joined = () => ['general', ...threads].map((room) => membersOf(store, room));
+		const shared = [[link, zed].sort(), [link], [link], [link]];
+		expect(joined()).toEqual(shared);
+		const left = store.rooms.changeMembership({ userId: link, roomId: 'general', join: false, ipKey: 'ip', system: true });
+		mirror.onRecord({ method: 'membership', params: left.membership!.params as Record<string, unknown> });
+		await invite();
+		await sleep(20);
+		expect(joined()).toEqual(shared);
+	});
+});
