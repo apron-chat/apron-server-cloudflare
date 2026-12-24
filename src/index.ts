@@ -4486,8 +4486,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const kind = this.frameKind(view);
 		const emoji = closed ? undefined : this.emojiCatalogUrl();
 		// A user the lobby holds, or anyone before sign-in while it is open, reads the lobby's description.
-		const home = this.lobby()?.home;
-		const general = closed ? undefined : kind === "lobby" && home !== undefined ? this.roomDescription(home) : this.generalDescription();
+		const lobbyRoom = this.lobby()?.defaultRoom;
+		const general = closed ? undefined : kind === "lobby" && lobbyRoom !== undefined ? this.roomDescription(lobbyRoom) : this.generalDescription();
 		const server = originOfEndpoint(endpoint);
 		const external = this.config.externalSignIn && server !== undefined && this.pageServes(server);
 		const externalWays = external ? this.externalWays(server) : [];
@@ -5118,8 +5118,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			attachment.name = `Guest ${number}`.slice(0, Math.min(this.config.limits.maxNameCodePoints, this.config.limits.maxNameBytes));
 			delete attachment.ext;
 			// A new guest has joined the default room (§3.4): the lobby, where there is one.
-			const home = this.lobby()?.home;
-			attachment.rooms = home !== undefined ? [home] : [...DEFAULT_JOINED_ROOMS];
+			const lobbyRoom = this.lobby()?.defaultRoom;
+			attachment.rooms = lobbyRoom !== undefined ? [lobbyRoom] : [...DEFAULT_JOINED_ROOMS];
 			delete attachment.lobby;
 			delete attachment.listedJoined;
 			writeAttachment(socket, attachment);
@@ -7730,8 +7730,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const describedBefore = request.params.room_id === ROOM_ID ? this.serverMetadata().description : undefined;
 			// The lobby's description is the `welcome` and description of the
 			// frames the lobby's views get (serverAnnouncement): read before a save of it.
-			const home = this.lobby()?.home;
-			const homeBefore = home !== undefined && request.params.room_id === home ? this.roomDescription(home) : undefined;
+			const lobbyRoom = this.lobby()?.defaultRoom;
+			const lobbyBefore = lobbyRoom !== undefined && request.params.room_id === lobbyRoom ? this.roomDescription(lobbyRoom) : undefined;
 			let result: StoreMutationResult | undefined;
 			// ext:remote hook: a new thread of a room links share carries their links from its creation.
 			const parentId = request.params.room_id === undefined && typeof request.params.parent_room_id === "string" ? request.params.parent_room_id : undefined;
@@ -7767,7 +7767,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 					// A new `general` description that is the server's: every
 					// connection gets a new `server` frame with it.
 					if (room.room_id === ROOM_ID && this.serverMetadata({ description: room.description }).description !== describedBefore) this.announceServer();
-					else if (room.room_id === home && room.description !== homeBefore) this.announceServer();
+					else if (room.room_id === lobbyRoom && room.description !== lobbyBefore) this.announceServer();
 				}
 			}
 			this.reply(socket, request, result.result);
@@ -12255,7 +12255,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// `you` to the guest, `new` with the role to those who share the lobby.
 			this.announceUser(null, this.current(state), state.rooms ?? []);
 			for (const peer of peers) {
-				this.deliverTo(peer, { method: "message", params: { room_id: this.lobby()?.home, from: { ...PRIVATE_IDENTITY }, body: {
+				this.deliverTo(peer, { method: "message", params: { room_id: this.lobby()?.defaultRoom, from: { ...PRIVATE_IDENTITY }, body: {
 					text: `${welcomer} welcomed you. Register to finish joining; until you do, closing this page ends your visit.`, format: "markdown",
 				} } });
 			}
@@ -12338,7 +12338,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (general && change?.changed) this.announceJoiner(userId, ROOM_ID);
 		for (const peer of peers) {
 			// In the lobby, where it was (`general` where there is none: `private`).
-			this.deliverTo(peer, { method: "message", params: { room_id: this.lobby()?.home ?? ROOM_ID, from: { ...PRIVATE_IDENTITY }, body: { text: `${welcomer} welcomed you in.`, format: "markdown" } } });
+			this.deliverTo(peer, { method: "message", params: { room_id: this.lobby()?.defaultRoom ?? ROOM_ID, from: { ...PRIVATE_IDENTITY }, body: { text: `${welcomer} welcomed you in.`, format: "markdown" } } });
 		}
 		return true;
 	}
@@ -15125,7 +15125,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const lobby = this.lobby();
 		if (!lobby) return { waiting: false, ...(guest?.rooms ? { rooms: guest.rooms } : {}) };
 		if (guest?.lobby === "welcomed") return { waiting: false, rooms: [...(guest.rooms ?? []), ...DEFAULT_JOINED_ROOMS] };
-		return { waiting: true, rooms: guest?.rooms ?? [lobby.home] };
+		return { waiting: true, rooms: guest?.rooms ?? [lobby.defaultRoom] };
 	}
 
 	/** The refusal of a guest or a sign-up where selfSignUp says no. */
@@ -15200,9 +15200,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		writeAttachment(socket, latest);
 	}
 
-	/** The room a request without `room_id` is in (§3.5): `general`, or the lobby's home for a user the lobby holds. */
+	/** The room a request without `room_id` is in (§3.5): `general`, or the lobby's default room for a user the lobby holds. */
 	private defaultRoom(attachment: ConnectionAttachment): string {
-		return this.restricted(attachment) ? this.lobby()!.home : ROOM_ID;
+		return this.restricted(attachment) ? this.lobby()!.defaultRoom : ROOM_ID;
 	}
 
 	/**

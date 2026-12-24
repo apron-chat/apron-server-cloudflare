@@ -369,8 +369,8 @@ describe('configuration policy boundaries', () => {
 	});
 
 	it('takes ACCESS, public by default, with LOBBY_ROOM read only for a lobby, and guests who post there but never in private', () => {
-		expect(config()).toMatchObject({ access: 'public', lobbyRooms: { home: 'lobby', ids: ['lobby'] } });
-		expect(config({ ACCESS: 'lobby', LOBBY_ROOM: 'front-door' })).toMatchObject({ access: 'lobby', lobbyRooms: { home: 'front-door', ids: ['front-door'] }, guestPosting: true });
+		expect(config()).toMatchObject({ access: 'public', lobbyRooms: { defaultRoom: 'lobby', ids: ['lobby'] } });
+		expect(config({ ACCESS: 'lobby', LOBBY_ROOM: 'front-door' })).toMatchObject({ access: 'lobby', lobbyRooms: { defaultRoom: 'front-door', ids: ['front-door'] }, guestPosting: true });
 		expect(config({ ACCESS: 'lobby', GUEST_POSTING: 'false' }).guestPosting).toBe(false);
 		expect(config({ ACCESS: 'private', GUEST_POSTING: 'true' })).toMatchObject({ access: 'private', guestPosting: false });
 		expect(() => config({ ACCESS: 'secret' })).toThrow(/ACCESS must be public, lobby or private/);
