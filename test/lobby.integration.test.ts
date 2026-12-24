@@ -292,6 +292,12 @@ describe('lobby mode', () => {
 			expect(await lobbyLog(member, guestId)).toEqual([true, false]);
 			expect(await lobbyLog(member, accountId)).toEqual([true]);
 		};
+		/** The `user` changes of `guestId` a connection is told as it lists its rooms (a first `joined` listing). */
+		const toldAgain = async (peer: Peer, guestId: string) => {
+			expect((await request(peer, unique('list'), 'room_list', { filter: 'joined' })).result.joined).toBeDefined();
+			const { skipped } = await exchange(peer, unique('ping'), 'me', {});
+			return skipped.filter((frame) => frame.method === 'user' && frame.params.old?.user_id === guestId);
+		};
 		try {
 			expect((await request(member, 'join', 'room_join', { room_id: 'lobby' })).result).toEqual({});
 			// With a passkey, an account that waits.
@@ -305,6 +311,8 @@ describe('lobby mode', () => {
 			// Its own connection is told too, after its result, so its client shows the guest's posts as the account's.
 			const own = await until(first.peer, (frame) => frame.method === 'user' && frame.params.old !== undefined);
 			expect(own.frame.params).toMatchObject({ new: { user_id: you.user_id, roles: ['waiting'] }, old: { user_id: firstId } });
+			// Once: listing its rooms as the account doesn't tell it again, as it does those who connect later (below).
+			expect(await toldAgain(first.peer, firstId)).toEqual([]);
 			first.peer.close();
 
 			// With an invite, a member, in the lobby and general.
@@ -320,6 +328,8 @@ describe('lobby mode', () => {
 			const joinedIn = (roomId: string) => (frame: Frame) => membership(accountId, true)(frame) && frame.params.memberships[0].room_id === roomId;
 			expect((await until(second.peer, joinedIn('general'))).skipped.some(joinedIn('lobby'))).toBe(true);
 			await seesRename(secondId, accountId, []);
+			expect((await until(second.peer, (frame) => frame.method === 'user' && frame.params.old?.user_id === secondId)).frame.params.new.user_id).toBe(accountId);
+			expect(await toldAgain(second.peer, secondId)).toEqual([]);
 			expect((await request(second.peer, 'general', 'history', { room_id: 'general' })).result).toBeDefined();
 			second.peer.close();
 
