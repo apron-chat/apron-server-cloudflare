@@ -750,9 +750,11 @@ work in every mode, as the way in from outside.
     shared with other servers"), and links and remote users do not join it.
     Links and remote users are members, as in every mode, and rooms shared
     with other servers are rooms like any other: guests and waiting accounts
-    do not see them. A `LOBBY_ROOM` naming a shared or mirrored room (a
-    former lobby shared while the server was public) stops the server from
-    starting until it is unshared or changed.
+    do not see them. A `LOBBY_ROOM` naming a room shared with other servers
+    (a former lobby shared while the server was public) is unshared when the
+    server starts, and its mirrors are told it no longer mirrors; one naming
+    a mirror of another server's room keeps newcomers out until it is
+    changed.
 - **`private`**: only members see anything, and **nobody gets in without an
   admin's token invite** (`/invite-code` or `/invite-token`). No
   self-directed scheme makes an account: there are no guests (`guest` is
