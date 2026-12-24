@@ -27,7 +27,7 @@ import { isRemoteForm } from "../remote/address";
 /** The `user_id`s a new remote user tries, past its own, before it is refused (SqliteStore.ensureRemoteUser). */
 const MAX_REMOTE_ID_CANDIDATES = 16;
 import type {
-  AccountingGuard, Broadcast, DormantMember, MovedIdentity, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
+  AccountingGuard, Broadcast, LobbyRefusal, DormantMember, MovedIdentity, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
   MessageSnapshot, MutationMethod, OlderReference, OlderReferenceQuery, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
   StoreMutationResult, Tier,
 } from "./types";
@@ -4424,27 +4424,52 @@ export class SqliteStore {
 
   /**
    * Why `roomId` cannot be the lobby (`LOBBY_ROOM`), else null: `general`
-   * or a private room; a new lobby past MAX_LOBBY_ROOMS; or a room shared
-   * with or mirrored from another server (ext:remote: `ext.remote` names a
-   * server or links), as a former lobby shared while the server was public
-   * would be, which the lobby never is. A configuration error: the server
-   * does not start with it (ApronDemoServer.applyAccess). A few reads.
+   * or a private room; a new lobby past MAX_LOBBY_ROOMS (which bounds the
+   * top-level rooms, MAX_TOP_LEVEL_ROOMS, as each lobby stays outside the
+   * created-room caps for good); or a room shared with or mirrored from
+   * another server (ext:remote: `ext.remote` names links or a server), as a
+   * former lobby shared while the server was public would be, which the
+   * lobby never is. The runtime makes the links leave a `shared` one at
+   * start (lobbyLinks), and while any other stands takes no newcomers
+   * (ApronDemoServer.applyAccess). A few reads.
    */
-  lobbyRoomRefusal(roomId: string, now = this.clock.now()): string | null {
+  lobbyRoomRefusal(roomId: string, now = this.clock.now()): LobbyRefusal | null {
     this.ensureReady();
-    if (isPrivateRoomId(roomId) || roomId === ROOM_ID) return "LOBBY_ROOM must be a public room other than general";
-    return this.reserved("lobbyRoomRefusal", { reads: 8 }, false, now, () => {
+    if (isPrivateRoomId(roomId) || roomId === ROOM_ID) return { reason: "room", message: "LOBBY_ROOM must be a public room other than general" };
+    return this.reserved("lobbyRoomRefusal", { reads: 8 }, false, now, (): LobbyRefusal | null => {
       const known = this.lobbyRoomIds();
       if (!known.includes(roomId) && known.length >= MAX_LOBBY_ROOMS) {
-        return `Lobby room limit reached: Server has had ${MAX_LOBBY_ROOMS} lobby rooms (${known.join(", ")}); set LOBBY_ROOM to one of them`;
+        return { reason: "limit", message: `Lobby room limit reached: Server has had ${MAX_LOBBY_ROOMS} lobby rooms (${known.join(", ")}); set LOBBY_ROOM to one of them` };
       }
       const row = this.roomRow(roomId);
       const ext = row ? parseJson<{ ext?: unknown }>(row.fields_json, {}).ext : undefined;
       const remote = isPlainObject(ext) && isPlainObject(ext.remote) ? ext.remote : undefined;
-      if (remote && (remote.server !== undefined || (Array.isArray(remote.links) && remote.links.length > 0))) {
-        return `LOBBY_ROOM ${roomId} is shared with or mirrored from another server; run /remote unshare in it with ACCESS=public first, or set another LOBBY_ROOM`;
+      if (remote?.server !== undefined) {
+        return { reason: "mirror", message: `LOBBY_ROOM ${roomId} is a mirror of another server's room; set another LOBBY_ROOM` };
+      }
+      if (remote && Array.isArray(remote.links) && remote.links.length > 0) {
+        return { reason: "shared", message: `LOBBY_ROOM ${roomId} is shared with another server` };
       }
       return null;
+    });
+  }
+
+  /**
+   * Rooms.lobbyLinks: the links in `roomId` and its threads (a scan of the
+   * threads, at most the thread cap), each with the room, by one lookup per
+   * link and room. Links are at most MAX_LINKS.
+   */
+  lobbyLinks(roomId: string, now = this.clock.now()): Array<{ roomId: string; userId: string }> {
+    this.ensureReady();
+    const cap = this.config.maxThreads + 1;
+    return this.reserved("lobbyLinks", { reads: 16 + 2 * cap + 2 * MAX_LINKS * (cap + 1) }, false, now, () => {
+      const links = Object.keys(this.remote.readLinks(this.sqlHandle));
+      if (!links.length) return [];
+      const rooms = [roomId, ...this.rawRows<{ room_id: string }>(`SELECT room_id FROM rooms WHERE ${roomKind(1)} AND parent_room_id = ? LIMIT ?`, roomId, cap).map((row) => row.room_id)];
+      return this.rawRows<{ room_id: string; user_id: string }>(
+        "SELECT room_id, user_id FROM memberships WHERE room_id IN (SELECT value FROM json_each(?)) AND user_id IN (SELECT value FROM json_each(?))",
+        JSON.stringify(rooms), JSON.stringify(links),
+      ).map((row) => ({ roomId: row.room_id, userId: row.user_id }));
     });
   }
 
@@ -4461,7 +4486,7 @@ export class SqliteStore {
   ensureLobbyRoom(roomId: string, now = this.clock.now()): RoomRecord | null {
     this.ensureReady();
     const refusal = this.lobbyRoomRefusal(roomId, now);
-    if (refusal !== null) throw new StoreError("invalid_params", refusal, { data: { reason: "lobby_room" } });
+    if (refusal !== null) throw new StoreError("invalid_params", refusal.message, { data: { reason: "lobby_room", refusal: refusal.reason } });
     if (this.reserved("ensureLobbyRoom", { reads: 8 }, false, now, () => this.lobbyRoomIds().includes(roomId) && this.roomRow(roomId) !== null)) return null;
     this.assertAccounting();
     const beforeReads = this.observed.reads;

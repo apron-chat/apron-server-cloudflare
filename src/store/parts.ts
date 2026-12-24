@@ -24,7 +24,7 @@ import type { StoreConfig } from "./config";
 import type { LobbyRooms } from "../lobby-rooms";
 import type {
   Broadcast, DormantMember, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, MovedIdentity, OlderReferenceQuery, OverrunNotice, PendingHistory, PendingUpload,
-  PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
+  LobbyRefusal, PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
   StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored, UploadFinish, UploadWrite,
 } from "./types";
 
@@ -438,8 +438,14 @@ export interface Rooms {
    * room caps for good (as every lobby the object had); its record when made.
    */
   ensureLobby(roomId: string, now?: number): RoomRecord | null;
-  /** Why `roomId` cannot be the lobby (`LOBBY_ROOM`: general, past the lobby room limit, or shared with another server), else null. */
-  lobbyRefusal(roomId: string, now?: number): string | null;
+  /**
+   * Why `roomId` cannot be the lobby (`LOBBY_ROOM`), else null: `room`, general or a private room; `limit`, past the
+   * lobby room limit; `shared`, shared with other servers from here (`ext.remote.links`), which lobbyLinks says how to
+   * undo; `mirror`, a mirror of another server's room.
+   */
+  lobbyRefusal(roomId: string, now?: number): LobbyRefusal | null;
+  /** The links (ext:remote) in `roomId` or its threads, each with the room it is in: what a former lobby shared while the server was public holds. */
+  lobbyLinks(roomId: string, now?: number): Array<{ roomId: string; userId: string }>;
   /**
    * A guest's join or leave of the lobby, logged for its members (§4.2.2);
    * null when the room is gone. With `ipKey`, charged as one post

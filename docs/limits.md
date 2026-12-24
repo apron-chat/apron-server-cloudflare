@@ -168,12 +168,18 @@ signs in counts as one of its posts, as its own `room_join` does: past the
 guests' limits it still comes in, but the lobby's members don't see it
 arrive or leave.
 
-The operator, not a client, sees one more refusal: a `LOBBY_ROOM` past the
-object's 4 lobby rooms ("Lobby room limit reached: Server has had 4 lobby
-rooms (…); set LOBBY_ROOM to one of them"), or naming a room shared with or
-mirrored from another server ("LOBBY_ROOM <room> is shared with or mirrored
-from another server; …"), is a configuration error: the server does not
-start with it.
+A `LOBBY_ROOM` the server can't use as the lobby, past the object's 4 lobby
+rooms ("Lobby room limit reached: Server has had 4 lobby rooms (…); set
+LOBBY_ROOM to one of them") or naming a mirror of another server's room
+("LOBBY_ROOM <room> is a mirror of another server's room; …"), is logged as
+an error (`lobby_room_refused`) each time the server starts, and until it is
+fixed nobody new comes in: members are served as ever, while guests, new
+accounts and waiting accounts are refused ("Public Lobby is unavailable
+until an admin fixes the server's lobby setting; ask for an invite link"),
+and the `server` frame offers no guests, as for a closed lobby. A former
+lobby shared with other servers while the server was public is unshared
+when the server starts (logged as `lobby_room_unshared`): each link leaves
+it and its threads, which tells its mirror, and it is the lobby again.
 
 ## Requests
 

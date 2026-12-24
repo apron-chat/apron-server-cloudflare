@@ -27,6 +27,7 @@ const unique = (prefix: string) => `${prefix}_${crypto.randomUUID().slice(0, 8)}
 type Runtime = {
 	config: Record<string, unknown>;
 	lobbyReady: boolean;
+	lobbyUnsharing: Promise<void> | undefined;
 	toggles: Map<string, boolean | undefined>;
 	topLevelRooms: string[] | undefined;
 	applyAccess(): void;
@@ -37,7 +38,7 @@ type Runtime = {
 
 /** Puts the running object in `access` mode, with the lobby open, of the room `lobby` and any `others`, and the admin token set. */
 async function setAccess(access: 'public' | 'lobby' | 'private', others: string[] = []): Promise<void> {
-	await runInDurableObject(stub(), (instance) => {
+	await runInDurableObject(stub(), async (instance) => {
 		const server = instance as unknown as Runtime;
 		server.config = { ...server.config, access, lobbyRooms: new LobbyRooms('lobby', others), guestPosting: access !== 'private', adminToken: ADMIN_TOKEN };
 		server.lobbyReady = false;
@@ -45,6 +46,7 @@ async function setAccess(access: 'public' | 'lobby' | 'private', others: string[
 		server.store.server.setToggle('lobby', undefined);
 		server.topLevelRooms = undefined;
 		server.applyAccess();
+		await server.lobbyUnsharing;
 	});
 }
 
@@ -857,11 +859,40 @@ describe('lobby mode', () => {
 		} finally { peer.close(); waiter.close(); admin.close(); }
 	});
 
-	it('never shares the lobby: /remote invite there is denied, and links do not join it', async () => {
+	it('never shares the lobby: one shared while the server was public is unshared at start, /remote invite there is denied, and links do not join it', async () => {
 		await setAccess('lobby');
+		await setAccess('public');
 		const admin = await signedInAdmin();
 		let link: Peer | undefined;
+		let former: Peer | undefined;
 		try {
+			// Shared, with a thread, while the server is public; lobby mode again makes the link leave both, which
+			// tells its mirror, and the rooms drop it: the lobby takes newcomers, and doesn't stop the server.
+			await request(admin, unique('join-lobby'), 'room_join', { room_id: 'lobby' });
+			const side = (await request(admin, unique('former-thread'), 'room_set', { parent_room_id: 'lobby', title: 'Shared once' })).result.room_id as string;
+			const shared = await command(admin, 'invite-former', '/remote invite ws://127.0.0.1:8098/ws', 'lobby');
+			expect(shared.frame.result).toEqual({});
+			former = await connect(null);
+			await former.next();
+			await former.next();
+			const formerAuth = await request(former, 'auth', 'auth', { scheme: 'token', token: shared.notice!.params.body.text.match(/&token=(apron_invite_[A-Za-z0-9_-]{43})/)![1] });
+			expect(formerAuth.error, JSON.stringify(formerAuth)).toBeUndefined();
+			const formerId = formerAuth.result.you.user_id as string;
+			const sharedRooms = async () => ((await request(admin, unique('list'), 'room_list', { filter: 'joined' })).result.joined as Array<{ room_id: string; ext?: { remote?: { links?: string[] } } }>)
+				.filter((room) => room.room_id === 'lobby' || room.room_id === side).map((room) => [room.room_id, room.ext?.remote?.links ?? []]);
+			expect((await sharedRooms()).sort()).toEqual([['lobby', ['ws://127.0.0.1:8098/ws']], [side, ['ws://127.0.0.1:8098/ws']]].sort());
+			await setAccess('lobby');
+			const leftRooms = new Set<string>();
+			await until(former, (frame) => {
+				for (const room of frame.method === 'room_update' ? frame.params.left ?? [] : []) leftRooms.add(room.room_id);
+				return leftRooms.has('lobby') && leftRooms.has(side);
+			});
+			expect((await sharedRooms()).sort()).toEqual([['lobby', []], [side, []]].sort());
+			expect(await lobbyLog(admin, formerId)).toEqual([true, false]);
+			const newcomer = await guest();
+			expect(newcomer.auth.result.you.roles).toEqual(['guest']);
+			newcomer.peer.close();
+
 			const refusal = { code: -32001, message: "Public Lobby can't be shared with other servers" };
 			expect((await command(admin, 'invite-lobby', '/remote invite ws://127.0.0.1:8097/ws', 'lobby')).frame.error).toEqual(refusal);
 			const thread = (await request(admin, unique('lobby-thread'), 'room_set', { parent_room_id: 'lobby', title: 'Side' })).result.room_id as string;
@@ -883,7 +914,7 @@ describe('lobby mode', () => {
 			expect((await request(admin, unique('add'), 'room_join', { room_id: 'lobby', user_id: linkId })).error).toEqual(refused);
 			// Other rooms it joins as before.
 			expect((await request(link, 'join-general', 'room_join', { room_id: 'general' })).result).toEqual({});
-		} finally { link?.close(); admin.close(); }
+		} finally { link?.close(); former?.close(); admin.close(); }
 	});
 
 	it('lists /welcome and /lobby in ext:command_list exactly to those who may run them, in each mode', async () => {

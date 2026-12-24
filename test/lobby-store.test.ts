@@ -1,10 +1,11 @@
 import { env, runInDurableObject } from 'cloudflare:test';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { PUSH_POLICY } from '../src/budget';
 import { WAKE_SCOPES } from '../src/domain';
 import { LobbyRooms } from '../src/lobby-rooms';
 import type { Store } from '../src/store';
 import { sqliteOf } from '../src/store/open';
+import { connect, request } from './helpers/socket';
 import { type TestClock, withStore } from './helpers/store';
 
 /**
@@ -101,7 +102,7 @@ it('gives a waiting account no role in the lobby; one given while the server is 
 	});
 });
 
-it('keeps every lobby room it had outside the created-room caps, up to four', async () => {
+it('keeps every lobby room it had outside the created-room caps, up to four, which bound the top-level rooms', async () => {
 	await withStore('lobby-rooms', {}, (store) => {
 		const counted = () => [
 			(sqliteOf(store) as unknown as { createdTopLevelRooms(): number }).createdTopLevelRooms(),
@@ -113,36 +114,77 @@ it('keeps every lobby room it had outside the created-room caps, up to four', as
 		for (const room of ['front', 'third', 'fourth']) store.rooms.ensureLobby(room);
 		expect(counted()).toEqual([0, 0]);
 		expect(() => store.rooms.ensureLobby('fifth')).toThrow(/4 lobby rooms/);
-		expect(store.rooms.lobbyRefusal('fifth')).toMatch(/^Lobby room limit reached/);
+		expect(store.rooms.lobbyRefusal('fifth')).toMatchObject({ reason: 'limit', message: expect.stringMatching(/^Lobby room limit reached/) });
 		expect(store.rooms.lobbyRefusal('third')).toBeNull();
 	});
 });
 
-it('refuses a former lobby shared with another server while the server was public, and fails to start with it', async () => {
-	const object = env.DEMO.getByName(`lobby-shared-${crypto.randomUUID()}`);
-	await runInDurableObject(object, (instance) => {
-		const runtime = instance as unknown as { config: Record<string, unknown>; lobbyReady: boolean; store: Store; applyAccess(): void; assertLobbyRoom(): void };
-		const { store } = runtime;
-		store.lifecycle.setAccess({ lobby: new LobbyRooms('front'), waitingRefused: false });
-		store.rooms.ensureLobby('front');
-		// Public again, an admin shares it (ext:remote writes the links it has).
-		store.lifecycle.setAccess(PUBLIC);
-		store.messages.mutate({
-			userId: '~room', ipKey: 'federation', method: 'room_set', now: Date.now(), system: true,
-			params: { room_id: 'front' }, identity: { user_id: '~room' }, remote: { room: { links: ['wss://other.example/ws'] } },
-		});
-		expect(store.rooms.lobbyRefusal('front')).toMatch(/^LOBBY_ROOM front is shared with or mirrored from another server/);
-		store.lifecycle.setAccess({ lobby: new LobbyRooms('front'), waitingRefused: false });
-		expect(() => store.rooms.ensureLobby('front')).toThrow(/shared with or mirrored/);
-		// The object neither starts nor serves with it: a configuration error.
-		runtime.config = { ...runtime.config, access: 'lobby', lobbyRooms: new LobbyRooms('front') };
+it('takes no newcomers, and serves members, while LOBBY_ROOM is past the lobby room limit or a mirror, as logged', async () => {
+	const object = env.DEMO.getByName(`lobby-refused-${crypto.randomUUID()}`);
+	type Runtime = {
+		config: Record<string, unknown>; lobbyReady: boolean; lobbyRefused: string | undefined; store: Store;
+		checkLobbyRooms(): void; applyAccess(): void; selfSignUp(): boolean; issueSession(userId: string, origin: string, now: number): Promise<string>;
+	};
+	/** As the object starts with `lobby` as LOBBY_ROOM (the constructor's check). */
+	const restart = (runtime: Runtime, lobby: string) => {
+		runtime.config = { ...runtime.config, access: 'lobby', lobbyRooms: new LobbyRooms(lobby) };
 		runtime.lobbyReady = false;
-		expect(() => runtime.assertLobbyRoom()).toThrow(expect.objectContaining({ name: 'ConfigError', message: expect.stringMatching(/shared with or mirrored/) }));
-		expect(() => runtime.applyAccess()).toThrow(expect.objectContaining({ name: 'ConfigError' }));
-		expect(runtime.lobbyReady).toBe(false);
-		// Another lobby room is fine.
-		runtime.config = { ...runtime.config, lobbyRooms: new LobbyRooms('lobby') };
-		runtime.applyAccess();
-		expect(runtime.lobbyReady).toBe(true);
-	});
+		runtime.lobbyRefused = undefined;
+		runtime.checkLobbyRooms();
+	};
+	const errors = vi.spyOn(console, 'error');
+	try {
+		const [memberToken, waiterToken] = await runInDurableObject(object, async (instance) => {
+			const runtime = instance as unknown as Runtime;
+			const { store } = runtime;
+			for (const room of ['lobby', 'front', 'third', 'fourth']) {
+				store.lifecycle.setAccess({ lobby: new LobbyRooms(room), waitingRefused: false });
+				store.rooms.ensureLobby(room);
+			}
+			const clock = { value: Date.now() } as TestClock;
+			register(store, clock, 'member');
+			register(store, clock, 'waiter', true);
+			// Once it had four, a fifth no longer stops the object (it did, as a configuration error).
+			restart(runtime, 'fifth');
+			expect(runtime.lobbyRefused).toMatch(/^Lobby room limit reached: Server has had 4 lobby rooms/);
+			return [await runtime.issueSession('member', 'http://localhost:5173', Date.now()), await runtime.issueSession('waiter', 'http://localhost:5173', Date.now())];
+		});
+		const unavailable = "Public Lobby is unavailable until an admin fixes the server's lobby setting; ask for an invite link";
+		const open = async () => {
+			const peer = await connect({ ip: 'l'.repeat(22), stub: object });
+			const server = await peer.next();
+			await peer.next();
+			return { peer, server };
+		};
+		// Newcomers get the closed lobby's server frame, and are refused: guests and waiting accounts.
+		const { peer: newcomer, server } = await open();
+		try {
+			expect(server.params.auth).not.toContain('guest');
+			expect((await request(newcomer, 'guest', 'auth', { scheme: 'guest' })).error).toEqual({ code: -32601, message: unavailable });
+			expect((await request(newcomer, 'waiter', 'auth', { scheme: 'token', token: waiterToken })).error).toEqual({ code: -32001, message: unavailable });
+		} finally { newcomer.close(); }
+		expect(errors).toHaveBeenCalledWith(expect.stringContaining('"event":"lobby_room_refused","room_id":"fifth"'));
+		// Members sign in and see their rooms as ever.
+		const { peer: member } = await open();
+		try {
+			expect((await request(member, 'member', 'auth', { scheme: 'token', token: memberToken })).result.you.user_id).toBe('member');
+			expect((await request(member, 'list', 'room_list', { filter: 'joined' })).result.joined.map((room: { room_id: string }) => room.room_id)).toContain('general');
+		} finally { member.close(); }
+		// A mirror of another server's room as the lobby is refused the same way; a lobby room it had is fine.
+		await runInDurableObject(object, (instance) => {
+			const runtime = instance as unknown as Runtime;
+			runtime.store.messages.mutate({
+				userId: '~room', ipKey: 'federation', method: 'room_set', now: Date.now(), system: true,
+				params: { room_id: 'front' }, identity: { user_id: '~room' }, remote: { room: { server: 'wss://other.example/ws', room_id: 'theirs' } },
+			});
+			const mirror = "LOBBY_ROOM front is a mirror of another server's room; set another LOBBY_ROOM";
+			expect(runtime.store.rooms.lobbyRefusal('front')).toEqual({ reason: 'mirror', message: mirror });
+			restart(runtime, 'front');
+			runtime.applyAccess();
+			expect([runtime.lobbyRefused, runtime.lobbyReady, runtime.selfSignUp()]).toEqual([mirror, true, false]);
+			restart(runtime, 'third');
+			runtime.applyAccess();
+			expect([runtime.lobbyRefused, runtime.lobbyReady, runtime.selfSignUp()]).toEqual([undefined, true, true]);
+		});
+	} finally { errors.mockRestore(); }
 });

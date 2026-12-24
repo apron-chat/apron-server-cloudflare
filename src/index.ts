@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { emailCode, emailInbox, emailLink, emailLinkToken, emailMessage, emailRemovedNotice, isEmailCode, normalizeEmail, parseEmailLinkToken, validEmailState, type EmailMessage, type EmailPurpose } from "./email";
 import { AuthError, AuthTooLargeError, candidateUserIdFor, MEMBER_NAME, UnknownCredentialError, WebAuthnService, type ChallengeRecord, type CredentialRepository } from "./auth";
 import type { LobbyRooms } from "./lobby-rooms";
-import { ConfigError, isAllowedOrigin, loadConfig, MAX_SERVER_DESCRIPTION_BYTES, pushExpiryDays, pushHostAllowed, validServerDescription, validServerTitle, type RuntimeConfig, type ServerMetadata } from "./config";
+import { isAllowedOrigin, loadConfig, MAX_SERVER_DESCRIPTION_BYTES, pushExpiryDays, pushHostAllowed, validServerDescription, validServerTitle, type RuntimeConfig, type ServerMetadata } from "./config";
 import { ACCOUNT_USAGE_POLICY, ADMISSION_BUDGET, PLAN, MAX_REACTION_EMOJIS_PER_USER, IDLE_CHANGES_PER_CONNECTION_MINUTE, MAX_FRAME_LEASE, MAX_LOBBY_ROOMS, MAX_PENDING_WAKES, MAX_PUSH_CANDIDATES, MAX_ROOM_METADATA_TOTAL_LIMIT, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, thresholdRecords, DEGRADE_SHARE, EXHAUSTED_SHARE } from "./budget";
 import { MAX_LISTING_MEMBERS } from "@apron/archive";
 import { type ImportReport, importArchive } from "./history/archive/import";
@@ -1113,6 +1113,10 @@ const INVITE_ONLY = "Server is invite-only. Ask an admin for an invite link";
 const OWNER_WAITING = "Bots of accounts waiting in the lobby can't sign in until an admin or mod welcomes their owner in";
 /** The refusal of a guest or a sign-up while the lobby is closed (`/lobby close`), as the protocol's recipe and the Go server word it. */
 const LOBBY_CLOSED = "The Public Lobby is closed. Ask for an invite link.";
+/** The refusal of newcomers while a LOBBY_ROOM the store refuses stands (lobbyRefused). */
+const LOBBY_UNAVAILABLE = "Public Lobby is unavailable until an admin fixes the server's lobby setting; ask for an invite link";
+/** The ipKey of the server's own changes as it unshares a former lobby (unshareLobby): charged to no one. */
+const LOBBY_UNSHARE_IP_KEY = "lobby-unshare";
 /** The refusal of `/remote invite` in the lobby or one of its threads (ext:remote, `ACCESS=lobby`). */
 const LOBBY_NOT_SHARED = "Public Lobby can't be shared with other servers";
 /** Who may run `/welcome <user_id>` and `/lobby`: admins and mods. */
@@ -3645,6 +3649,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/** Whether the lobby room is known to exist (applyAccess). */
 	private lobbyReady = false;
 	/**
+	 * Why the lobby takes no newcomers now (`ACCESS=lobby`): the words of a
+	 * LOBBY_ROOM the store refuses (applyAccess). Guests, sign-ups and
+	 * waiting accounts are refused while it stands (selfSignUp,
+	 * becomeRegistered); members are served as ever.
+	 */
+	private lobbyRefused: string | undefined;
+	/** The links leaving the former lobbies shared while the server was public (unshareLobby), one after another; settled once they have. */
+	private lobbyUnsharing: Promise<void> | undefined;
+	/** The lobby rooms unshareLobby has unshared since the start, or tried to. */
+	private readonly lobbyUnshared = new Set<string>();
+	/**
 	 * Live texts this instance holds, by the id in their `url`: in memory
 	 * only, so an evicted or redeployed instance loses them, and the next one
 	 * ends them (recoverLiveTexts). Bounded by the policy's `concurrent`.
@@ -3885,15 +3900,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.accountUsage.restore(this.store.ops.accountUsageSnapshot());
 			try { this.attackPauseRecord = parseAttackPause(this.store.admission.attackPause()); } catch { /* read at the first event instead */ }
 			this.applyAccess(false);
-			// A LOBBY_ROOM the store refuses stops the object as a bad setting does.
-			if (this.config.access === "lobby") this.assertLobbyRoom();
+			// A LOBBY_ROOM the store refuses keeps newcomers out from the first event.
+			if (this.config.access === "lobby") this.checkLobbyRooms();
 		}
 	}
 
 	async fetch(request: Request): Promise<Response> {
 		this.stalls.event(() => this.awakeSnapshot());
-		// The lobby room, once per start or wake (ACCESS=lobby).
+		// The lobby room, once per start or wake (ACCESS=lobby), after the links
+		// leave one shared while the server was public (unshareLobby).
 		if (this.config.access === "lobby" && !this.lobbyReady) this.applyAccess();
+		if (this.lobbyUnsharing) await this.lobbyUnsharing;
 		// A live text streams for minutes by design: its requests are counted
 		// in flight while the object answers them, not timed (a reader's
 		// stream outlives its request: `live` in the awake snapshot counts it).
@@ -5117,9 +5134,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const params = request.params;
 		const scheme = requiredString(params, "scheme");
 		if (scheme === "guest") {
-			// No guests where nobody comes in by themselves (`private`, a closed lobby).
-			if (!this.selfSignUp()) throw { name: "unsupported", message: this.closedRefusal() } satisfies ProtocolError;
+			// No guests where nobody comes in by themselves (`private`, a closed lobby, or one refused: applyAccess says).
 			this.applyAccess();
+			if (!this.selfSignUp()) throw { name: "unsupported", message: this.closedRefusal() } satisfies ProtocolError;
 			// A requested `name` or `user_id` is not honored: guests are
 			// `guest_<n>` from a server-wide counter, never reissued, with a
 			// generated name they keep (§3.2 lets the server assign identity).
@@ -6959,6 +6976,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// `/rename` meanwhile must not leave this connection signed in as it.
 		if (!this.store.accounts.exists(identity.userId)) throw { name: "denied", message: "That account changed; try again" } satisfies ProtocolError;
 		if (this.config.access === "lobby") this.applyAccess();
+		// Nor where the lobby is refused (lobbyRefused): it waits for the setting to be fixed.
+		if (identity.waiting && this.lobbyRefused !== undefined && this.store.accounts.isWaiting(identity.userId)) throw { name: "denied", message: LOBBY_UNAVAILABLE } satisfies ProtocolError;
 		if (attachment.reads) this.flushReads(attachment, nowMs());
 		attachment.tier = "registered";
 		attachment.userId = identity.userId;
@@ -12244,9 +12263,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (set === undefined) {
 			// Read from what is stored: one that cannot be read refuses the command.
 			this.readToggle("lobby");
-			this.sendNotice(socket, roomId, this.lobbyOpen()
+			this.sendNotice(socket, roomId, (this.lobbyOpen()
 				? "The Public Lobby is **open**: anyone may come in as a guest or make an account. `/lobby close` closes it."
-				: "The Public Lobby is **closed**: no new guests or accounts; waiting accounts still see it. `/lobby open` opens it.");
+				: "The Public Lobby is **closed**: no new guests or accounts; waiting accounts still see it. `/lobby open` opens it.") + this.lobbyRefusedNote());
 			this.reply(socket, request, {});
 			return;
 		}
@@ -12289,10 +12308,15 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 		}
 		this.announceServer();
-		this.sendNotice(socket, roomId, open
+		this.sendNotice(socket, roomId, (open
 			? "The Public Lobby is now **open**: anyone may come in as a guest or make an account, and see it. What was posted there while it was closed is public again."
-			: "The Public Lobby is now **closed**: no new guests or accounts, and the guests who were here were disconnected. Waiting accounts still see it, and can still be welcomed.");
+			: "The Public Lobby is now **closed**: no new guests or accounts, and the guests who were here were disconnected. Waiting accounts still see it, and can still be welcomed.") + this.lobbyRefusedNote());
 		this.reply(socket, request, {});
+	}
+
+	/** What `/lobby` adds while a LOBBY_ROOM the store refuses keeps newcomers out (lobbyRefused), else nothing. */
+	private lobbyRefusedNote(): string {
+		return this.lobbyRefused === undefined ? "" : `\n\nNobody new comes in now, waiting accounts included, until the server's lobby setting is fixed: ${this.lobbyRefused}.`;
 	}
 
 	/**
@@ -15216,7 +15240,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * while it is open; in `private`, never: only invite links let people in.
 	 */
 	private selfSignUp(): boolean {
-		return this.config.access === "public" || this.lobbyOpen();
+		return this.config.access === "public" || (this.lobbyOpen() && this.lobbyRefused === undefined);
 	}
 
 	/**
@@ -15238,7 +15262,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/** The refusal of a guest or a sign-up where selfSignUp says no. */
 	private closedRefusal(): string {
-		return this.config.access === "private" ? INVITE_ONLY : LOBBY_CLOSED;
+		if (this.config.access === "private") return INVITE_ONLY;
+		return this.lobbyRefused === undefined ? LOBBY_CLOSED : LOBBY_UNAVAILABLE;
 	}
 
 	/**
@@ -15319,40 +15344,106 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * missing. The constructor only tells the store, and checks the rooms
 	 * (assertLobbyRoom); the first request after a start or wake makes sure
 	 * of them, and a refused write (an exhausted budget) is tried again
-	 * at the next. A LOBBY_ROOM the store refuses for good
-	 * (Rooms.lobbyRefusal) is a ConfigError, which fails the request.
+	 * at the next. A LOBBY_ROOM the store refuses (Rooms.lobbyRefusal) is
+	 * logged as an error, and keeps newcomers out (lobbyRefused) while
+	 * members are served as ever: past the lobby room limit, which bounds
+	 * the top-level rooms, or a mirror of another server's room, until the
+	 * setting is fixed; shared with other servers while the server was
+	 * public, until its links have left (unshareLobby), as the Go server
+	 * unshares it at start. Never does it show newcomers another room.
 	 */
 	private applyAccess(ensure = true): void {
 		const lobby = this.lobby();
 		this.store.lifecycle.setAccess({ lobby: lobby ?? null, waitingRefused: this.config.access === "private" });
 		if (!lobby || this.lobbyReady || !ensure) return;
 		try {
+			let refused: string | undefined;
 			for (const roomId of lobby.ids) {
-				const made = this.store.rooms.ensureLobby(roomId, nowMs());
+				let made: RoomRecord | null;
+				try {
+					made = this.store.rooms.ensureLobby(roomId, nowMs());
+				} catch (error) {
+					if (!(error instanceof StoreError && error.data?.reason === "lobby_room")) throw error;
+					refused ??= error.message;
+					// Once per start: links that did not leave leave it refused.
+					if (error.data.refusal === "shared" && !this.lobbyUnshared.has(roomId)) {
+						this.lobbyUnshared.add(roomId);
+						this.lobbyUnsharing = this.unshareLobby(roomId, this.lobbyUnsharing);
+					} else console.error(JSON.stringify({ event: "lobby_room_refused", room_id: roomId, reason: error.message }));
+					continue;
+				}
 				this.noteRoom(roomId, true);
 				this.topLevelRooms = undefined;
 				if (made) console.log(JSON.stringify({ event: "lobby_room_created", room_id: roomId }));
 			}
+			this.lobbyRefused = refused;
 			this.lobbyReady = true;
 		} catch (error) {
-			if (error instanceof StoreError && error.data?.reason === "lobby_room") throw new ConfigError(error.message);
 			console.warn(JSON.stringify({ event: "lobby_room_failed", reason: errorToProtocol(error).message }));
 		}
 	}
 
 	/**
 	 * At the start (`ACCESS=lobby`): a LOBBY_ROOM the store refuses
-	 * (Rooms.lobbyRefusal: past the lobby room limit, or shared with
-	 * another server) throws a ConfigError, so the object serves nothing
-	 * with it, as with a bad setting. A read the budget refuses now is left
-	 * to the first request's ensureLobby.
+	 * (Rooms.lobbyRefusal) keeps newcomers out (lobbyRefused) from the first
+	 * event; the first request's applyAccess logs it, and unshares one shared
+	 * while the server was public. A read the budget refuses now is left to
+	 * that.
 	 */
-	private assertLobbyRoom(): void {
-		let refusal: string | null = null;
+	private checkLobbyRooms(): void {
 		try {
-			for (const roomId of this.config.lobbyRooms.ids) refusal ??= this.store.rooms.lobbyRefusal(roomId, nowMs());
-		} catch { /* checked again by ensureLobby */ }
-		if (refusal !== null) throw new ConfigError(refusal);
+			for (const roomId of this.config.lobbyRooms.ids) this.lobbyRefused ??= this.store.rooms.lobbyRefusal(roomId, nowMs())?.message;
+		} catch { /* checked again by applyAccess */ }
+	}
+
+	/**
+	 * A lobby room shared with other servers while the server was public
+	 * (`ext.remote.links`; applyAccess): each link leaves it and its threads,
+	 * a logged leave of the server's own (as `/remote unshare` there), which
+	 * tells its mirror the room no longer mirrors it, and the rooms drop the
+	 * links; then the lobby is made sure of again, and takes newcomers if
+	 * nothing else refuses it. Logged. A step that fails leaves the lobby
+	 * refused until the next start tries again.
+	 */
+	private async unshareLobby(roomId: string, before: Promise<void> | undefined): Promise<void> {
+		await before;
+		try {
+			const members = this.store.rooms.lobbyLinks(roomId, nowMs());
+			for (const member of members) {
+				await this.runMutation(async () => { this.changeMemberNow({ userId: member.userId, roomId: member.roomId, join: false, ipKey: LOBBY_UNSHARE_IP_KEY, system: true }); });
+			}
+			const rooms = [...new Set([roomId, ...members.map((member) => member.roomId)])];
+			for (const room of rooms) await this.dropLinks(room);
+			console.warn(JSON.stringify({ event: "lobby_room_unshared", room_id: roomId, links: [...new Set(members.map((member) => member.userId))] }));
+		} catch (error) {
+			console.error(JSON.stringify({ event: "lobby_room_refused", room_id: roomId, reason: `Could not unshare it: ${errorToProtocol(error).message}` }));
+		}
+		this.lobbyReady = false;
+		this.applyAccess();
+	}
+
+	/**
+	 * Takes `links` out of a room's `ext.remote` (unshareLobby), a server
+	 * save logged as a room record, as federation's syncLinks does once
+	 * no link is in it; nothing when it has none.
+	 */
+	private async dropLinks(roomId: string): Promise<void> {
+		await this.runMutation(async () => {
+			const room = this.store.rooms.get(roomId, nowMs());
+			const current = room ? remoteOf(room) : undefined;
+			if (!room || !Array.isArray(current?.links) || !current.links.length) return;
+			const { links: _links, ...rest } = current;
+			void _links;
+			const result = this.store.messages.mutate({
+				userId: "~room", ipKey: LOBBY_UNSHARE_IP_KEY, method: "room_set", now: nowMs(), system: true,
+				params: { room_id: roomId }, identity: { user_id: "~room" },
+				remote: { room: Object.keys(rest).length ? rest : null },
+			});
+			if (result.room) {
+				this.noteRoom(result.room.room_id, result.room);
+				this.deliver(roomUpdate("updated", result.room), [result.room.room_id, ...(result.room.parent_room_id !== undefined ? [result.room.parent_room_id] : [])]);
+			}
+		});
 	}
 
 	/** Whether a room exists, from the cache or one bounded lookup. */
