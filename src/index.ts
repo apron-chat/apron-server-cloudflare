@@ -135,6 +135,7 @@ import {
 	PUSH_ID_PATTERN,
 	ROLE_PATTERN,
 	GUEST_ROLE,
+	COMPUTED_ROLES,
 	WAITING_TIER,
 	ROOM_ID,
 	seenStands,
@@ -5130,6 +5131,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// The lobby's members see the guest arrive (guestLobbyChange), a join
 			// charged as its own `room_join` would be.
 			await this.guestLobbyChange(socket, connectionAttachment(socket) ?? attachment, this.defaultRoom(attachment), true, true);
+			this.announceNewcomer(attachment.userId!, [this.defaultRoom(attachment)]);
 			await this.rescheduleAlarm();
 			return;
 		}
@@ -5373,6 +5375,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		recordMetric(this.runtimeEnv.METRICS, "sign_in", [method, options.newAccount ? "new" : "login"]);
 		this.releaseDeliveries(socket);
 		await this.guestLeaves(socket, attachment, previous, options.newAccount);
+		// A guest's new account is announced with `old` (guestLeaves); one made on a connection that was no guest, as a newcomer.
+		if (options.newAccount && !previous?.userId) this.announceNewcomer(finished.identity.user_id, connectionAttachment(socket)?.rooms ?? []);
 		this.makeRoomFor(socket, finished.identity.user_id);
 		this.afterSignIn(socket, stored);
 		this.refreshAvatar(finished.identity.user_id);
@@ -6270,6 +6274,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 				handle = input.userHandle;
 				const identity = this.store.accounts.register({ ...input, ...place });
 				for (const record of identity.broadcasts) this.broadcastRecord(record);
+				// No connection to read it from: the account as it was made.
+				if (place.waiting) this.announceNewcomer(identity.userId, identity.rooms, userObject(storedFacts({ ...identity, roles: this.storedRoles(identity) }), "current"));
 				return { user_id: identity.userId, name: identity.name };
 			},
 			updateCredentialCounter: (credentialId, counter) => this.store.credentials.updateCounter(credentialId, counter),
@@ -7821,6 +7827,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.sendToUser(identity.user_id, this.joinedUpdate(known, before.get(roomId), joiner, totals.get(roomId)));
 			this.announceJoiner(identity.user_id, roomId);
 			await this.guestLobbyChange(socket, connectionAttachment(socket) ?? { ...attachment, rooms: [...current, roomId] }, roomId, true);
+			this.announceNewcomer(identity.user_id, [roomId]);
 			this.reply(socket, request, {});
 			return;
 		}
@@ -7831,7 +7838,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// get it with the room and its members (§4.2.2).
 			if (change.membership) this.broadcastRecord(change.membership, identity.user_id);
 			this.sendToUser(identity.user_id, this.joinedUpdate(change.room ?? known, before.get(roomId), joiner, totals.get(roomId), change.membership));
-			if (change.changed) this.announceJoiner(identity.user_id, roomId);
+			if (change.changed) {
+				this.announceJoiner(identity.user_id, roomId);
+				this.announceNewcomer(identity.user_id, [roomId]);
+			}
 			this.reply(socket, request, {});
 		});
 	}
@@ -7898,6 +7908,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 					if (stored) this.webhookRoomChange(userId, this.joinedUpdate(change.room ?? room, before.get(room.room_id), { user_id: userId, name: stored.name, roles: this.storedRoles(stored) }, totals.get(room.room_id), change.membership));
 				}
 				this.announceJoiner(userId, room.room_id);
+				this.announceNewcomer(userId, [room.room_id]);
 			}
 			this.reply(socket, request, {});
 		});
@@ -9227,6 +9238,30 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const status = snapshot.shown.get(userId);
 		if (status === undefined) return;
 		this.deliver({ method: "user", params: { new: { user_id: userId, ...shownFields(status, snapshot.seen.get(userId)) } } }, [roomId], (state) => state.userId !== userId);
+	}
+
+	/**
+	 * In lobby mode, after a user the lobby holds (a guest, welcomed or not,
+	 * or a waiting account) comes into `rooms`, those of them in the lobby or
+	 * its threads: their other members get `user` `new` with its current
+	 * object (§3.3.3), whose display roles the membership, a recorded object,
+	 * does not carry (§3.3.1), so they see at once who it is. From its
+	 * connection, else `user` (an account made with no connection), else for
+	 * an account with none connected its stored one (one read); nothing for
+	 * a member, nor outside lobby mode.
+	 */
+	private announceNewcomer(userId: string, rooms: readonly string[], user?: PublicUser): void {
+		if (!this.lobby()) return;
+		const shared = rooms.filter((roomId) => this.inLobby(roomId));
+		if (!shared.length) return;
+		let shown = user;
+		if (!shown) {
+			const state = this.connectionsOf(userId).map((peer) => connectionAttachment(peer)).find((candidate) => !!candidate);
+			if (state) shown = this.restricted(state) ? this.current(state) ?? undefined : undefined;
+			else if (!isGuestId(userId)) shown = this.userOf(userId, "current")?.user;
+		}
+		if (!shown?.roles?.some((role) => COMPUTED_ROLES.includes(role))) return;
+		this.deliver({ method: "user", params: { new: shown } }, shared, (state) => state.userId !== userId);
 	}
 
 	/**
