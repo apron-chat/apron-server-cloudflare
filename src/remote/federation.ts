@@ -648,8 +648,12 @@ export class Federation {
 	 * forgotten; so are the joins and leaves the owner has not answered.
 	 * `logId` is where in the owner's log the link left, if known:
 	 * a mirror room that starts after that is of a room it came back to.
+	 * With `why`, the stopped room or thread, if still here, is told so in
+	 * a logged `~room` notice (stoppedNotice), as the Go server's mirror tells
+	 * it: `owner`, the owner stopped sharing it with this server; `private`,
+	 * the owner's room became private while this one is public.
 	 */
-	private stop(server: string, ownerRoom: string, logId = Infinity): void {
+	private stop(server: string, ownerRoom: string, logId = Infinity, why?: "owner" | "private"): void {
 		const state = this.remote.mirror(this.now());
 		const here = (roomId: string) => !!this.store.rooms.get(roomId, this.now());
 		const found = this.localRoom(state, server, ownerRoom, true);
@@ -676,6 +680,36 @@ export class Federation {
 		this.remote.setMirror(state, this.now());
 		this.touch(server);
 		console.log(JSON.stringify({ event: roomId === mirror.room_id ? "remote_mirror_stopped" : "remote_mirror_thread_stopped", server, owner_room: ownerRoom, room_id: roomId }));
+		if (why && here(roomId)) {
+			const what = roomId === mirror.room_id ? "room" : "thread";
+			this.stoppedNotice(roomId, why === "owner"
+				? `This ${what} no longer mirrors ${addressAuthority(server)}, which stopped sharing it with this server.`
+				: `This ${what} no longer mirrors ${addressAuthority(server)}: the room there became private, and this one is public.`);
+		}
+	}
+
+	/**
+	 * Posts `text` in a mirror room or thread that stopped (stop) as a
+	 * `~room` notice (Appendix A.1: logged, to every member), named for the
+	 * room as the Go server names it, so its members see why it takes no
+	 * more writes. In a mutation of its own, queued after the one that may be
+	 * running; a failure is logged and tells nobody, as a mirror that stops
+	 * keeps going.
+	 */
+	private stoppedNotice(roomId: string, text: string): void {
+		void this.host.runMutation(async () => {
+			try {
+				const room = this.store.rooms.get(roomId, this.now());
+				if (!room) return;
+				const result = this.store.messages.mutate({
+					userId: "~room", ipKey: FEDERATION_IP_KEY, method: "message", now: this.now(), system: true,
+					params: { room_id: roomId, body: { text } }, identity: { user_id: "~room", name: room.title },
+				});
+				for (const record of result.broadcasts) this.host.broadcastRecord(record);
+			} catch (error) {
+				console.warn(JSON.stringify({ event: "remote_mirror_notice_failed", room_id: roomId, error: message(error) }));
+			}
+		}).catch(() => undefined);
 	}
 
 	/** How far a mirror room is filled in, while it is not (fillRoom). */
@@ -842,7 +876,7 @@ export class Federation {
 		const joined = new Map((listed.result.joined as Array<Record<string, unknown>>).map((room) => [room.room_id, room]));
 		for (const room of before) {
 			if (this.localRoom(this.remote.mirror(this.now()), server, room.owner_room)?.mirror.room_id !== room.room_id) continue;
-			for (const ownerRoom of [room.owner_room, ...Object.keys(room.threads)]) if (!joined.has(ownerRoom)) this.stop(server, ownerRoom);
+			for (const ownerRoom of [room.owner_room, ...Object.keys(room.threads)]) if (!joined.has(ownerRoom)) this.stop(server, ownerRoom, Infinity, "owner");
 			this.checkPrivacy(server, joined.get(room.owner_room));
 			if (room.room_id.startsWith("private_")) continue;
 			// As the room is now: a read of the connection before may have made threads since this one asked. One to be listed whole gets its threads so.
@@ -949,7 +983,7 @@ export class Federation {
 	private async takeRooms(server: string, room: MirrorRoom, listed: Record<string, unknown>, from: number): Promise<void> {
 		const rooms = listed.joined as Array<Record<string, unknown>>;
 		const record = rooms.find((candidate) => candidate.room_id === room.owner_room);
-		if (!record || !this.store.rooms.get(room.room_id, this.now())) return this.stop(server, room.owner_room);
+		if (!record || !this.store.rooms.get(room.room_id, this.now())) return this.stop(server, room.owner_room, Infinity, "owner");
 		const kept = () => this.remote.mirror(this.now()).rooms.find((candidate) => candidate.room_id === room.room_id);
 		const only = kept()?.filling?.threads;
 		const joins = only ? [] : [record];
@@ -1081,7 +1115,7 @@ export class Federation {
 		const mirror = this.remote.mirror(this.now()).rooms.find((candidate) => candidate.server === server && candidate.owner_room === room.room_id && !candidate.unshared);
 		if (mirror && !mirror.room_id.startsWith("private_")) {
 			console.warn(JSON.stringify({ event: "remote_mirror_privacy_changed", server, owner_room: room.room_id, room_id: mirror.room_id }));
-			this.stop(server, room.room_id);
+			this.stop(server, room.room_id, Infinity, "private");
 		}
 	}
 
@@ -1130,7 +1164,7 @@ export class Federation {
 			const link = this.sessions.get(server)?.connection?.you?.user_id;
 			const leaves = memberships.filter((record) => list(record.members).some((member) => member.joined === false && link !== undefined && isObject(member.user) && member.user.user_id === link));
 			for (const left of [...leaves, ...list(params.left)]) {
-				if (typeof left.room_id === "string") this.stop(server, left.room_id, Number(leaves.find((record) => record.room_id === left.room_id)?.log_id) || undefined);
+				if (typeof left.room_id === "string") this.stop(server, left.room_id, Number(leaves.find((record) => record.room_id === left.room_id)?.log_id) || undefined, "owner");
 			}
 			// First, and not by the cursor: a room record keeps its own older log ID.
 			for (const { room_id: id } of list(params.joined)) if (typeof id === "string") this.retryLeftOut(server, id);
@@ -1810,7 +1844,7 @@ export class Federation {
 				// A refusal makes no record; a write that got no answer may have made one, which a later read brings.
 				if (sent && !unanswered(connection, answer)) this.dropSent(server, id);
 				// Of a message that exists, it may be about another room, which the message is in by now: what the owner says of the link's rooms decides.
-				if (remoteReason(answer.error) === "not_joined" && (request.method === "room_set" || (request.method === "message" && params.message_id === undefined))) this.stop(server, mirror.ownerRoom);
+				if (remoteReason(answer.error) === "not_joined" && (request.method === "room_set" || (request.method === "message" && params.message_id === undefined))) this.stop(server, mirror.ownerRoom, Infinity, "owner");
 				throw this.ownerError(server, answer.error, connection);
 			}
 			const result = await this.mapResult(server, request, answer.result ?? {}, Date.now() + COPY_WAIT_MS);
