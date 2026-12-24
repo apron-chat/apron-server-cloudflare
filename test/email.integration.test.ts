@@ -392,8 +392,11 @@ it('keeps to the access mode: a new address waits in the lobby, and makes no acc
 		expect(schemes).not.toContain('guest');
 		expect(signup).toEqual(['token']);
 		expect((await signIn(member)).result.token).toBeTruthy();
-		// The proposal's result is any other's, so that it tells nobody who has an account.
-		for (const email of [stranger, newcomer]) expect((await signIn(email)).error).toMatchObject({ code: DENIED, message: expect.stringContaining('invite-only') });
+		// The proposal's result is any other's, so that it tells nobody who has an account: approved, an address with no
+		// account is refused as invite-only, and the waiting account lobby mode left is told it waits to be welcomed in,
+		// as at any sign-in (SPEC.md, Access modes; the Go server's meaning), only to whoever got the address's code.
+		expect((await signIn(stranger)).error).toMatchObject({ code: DENIED, message: expect.stringContaining('invite-only') });
+		expect((await signIn(newcomer)).error).toEqual({ code: DENIED, message: 'Your account is waiting for an admin or mod to welcome you in' });
 	} finally {
 		await setAccess('public');
 	}
