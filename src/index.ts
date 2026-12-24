@@ -7403,12 +7403,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/**
 	 * Profile update (§3.3): a given field replaces its value, an omitted one
-	 * is unchanged, and an empty one removes it. Only registered users may
-	 * change their name, and a bot only to one with "bot" in it
-	 * (BOT_NAME_PATTERN); `name: ""` removes it, so the user falls back to
-	 * `user_id`. With uploads, `avatar: ""` removes a registered user's
-	 * avatar; a new one comes only through `/avatar` (§4.8.7), so other values
-	 * are declined. `ext` (§4.13) merges one level deep into the user's kept
+	 * is unchanged, and an empty one removes it. Registered users may change
+	 * their name, a bot only to one with "bot" in it (BOT_NAME_PATTERN), and
+	 * guests only where they post (renameGuest); `name: ""` removes it, so
+	 * the user falls back to `user_id` and a guest to "Guest <n>". With
+	 * uploads, `avatar: ""` removes a registered user's avatar; a new one
+	 * comes only through `/avatar` (§4.8.7), so other values are declined.
+	 * `ext` (§4.13) merges one level deep into the user's kept
 	 * one, at most MAX_USER_EXT_BYTES after the merge (else `too_large`); only
 	 * registered users keep one, so a guest's `ext` with keys is `denied`, and
 	 * `"ext": {}` changes nothing. `roles` is not settable (§3.3) and is
