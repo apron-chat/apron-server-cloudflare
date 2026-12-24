@@ -463,7 +463,9 @@ describe('lobby mode', () => {
 					const named = JSON.parse(JSON.stringify(params).replaceAll('"general"', JSON.stringify(roomId)).replaceAll(JSON.stringify(messageId), JSON.stringify(message)));
 					const frame = await request(other, method, method, named);
 					unknownRoom(frame);
-					said.push(frame.error.message);
+					// The mark that keeps it from counting (store-error.ts, unknownRoom) is the server's own: not sent.
+					expect(frame.error).not.toHaveProperty('unknown');
+					said.push(JSON.stringify(frame.error));
 				}
 				expect(other.closed()).toBeUndefined();
 				return said;
