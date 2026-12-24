@@ -91,6 +91,7 @@ export function sqliteRooms(sqlite: SqliteStore): Rooms {
     chargeGuestMembership: (input) => sqlite.chargeGuestMembership(input),
     ensureLobby: (roomId, now) => sqlite.ensureLobbyRoom(roomId, now),
     lobbyRefusal: (roomId, now) => sqlite.lobbyRoomRefusal(roomId, now),
+    lobbyLinks: (roomId, now) => sqlite.lobbyLinks(roomId, now),
     logGuestMembership: (input) => sqlite.logGuestMembership(input),
     removeEmptyThread: (roomId, now) => sqlite.removeEmptyThread(roomId, now),
     memberCount: (roomId, now) => sqlite.roomMemberCount(roomId, now),

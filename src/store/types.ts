@@ -548,3 +548,9 @@ export interface PushClaim {
   /** Subscriptions left out by the daily server or sender allowance. */
   skipped: number;
 }
+
+/** Why a room cannot be the lobby (Rooms.lobbyRefusal): its kind, and the words that say so. */
+export interface LobbyRefusal {
+  reason: "room" | "limit" | "shared" | "mirror";
+  message: string;
+}
