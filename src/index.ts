@@ -11636,6 +11636,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (id !== attachment.userId) this.deliverTo(socket, { method: "user", params: { new: {}, old: { user_id: id } } });
 			}
 			this.resendRenames(socket, attachment, changes.renamed);
+		} else if (exempt && attachment.tier === "registered" && this.lobby()) {
+			// A first listing with no records kept, in lobby mode: each guest's
+			// change into an account still kept (Accounts.noteGuestAccount), whose
+			// records, unlike a `/rename`'s, keep the guest's id, so what it
+			// posted in the lobby shows as the account's (§3.3.3), as resuming
+			// tells it. The newest MAX_RENAMES_RESENT changes, and only where
+			// the user shares a room with the account now (resendRenames).
+			let renamed: Array<{ from: string; to: string | null }> = [];
+			try { renamed = this.store.accounts.renamedSince(0, MAX_RENAMES_RESENT).filter(({ from }) => isGuestId(from)); } catch { /* a refused read leaves them untold */ }
+			this.resendRenames(socket, attachment, renamed);
 		}
 		if (result.joined?.length) this.sendReadCursors(socket, attachment, result.joined.map((room) => room.room_id));
 	}

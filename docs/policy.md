@@ -690,7 +690,10 @@ work in every mode, as the way in from outside.
     is allowed), else the author of the message it replies to, so
     `/welcome` sent in reply to a guest's introduction welcomes them. A
     guest that has since registered is welcomed as the account it made,
-    named either way. A connected guest becomes **welcomed**: it gets `user`
+    named either way. Members who connect after a guest registered are
+    told, as they list their rooms, which account it became (`user` `new`
+    with `old`, where they share a room with the account), so they can
+    tell who wrote what the guest posted. A connected guest becomes **welcomed**: it gets `user`
     `you` with the roles `guest` and `welcomed`, and a `~private` notice ("@<welcomer>
     welcomed you. Register to finish joining; until you do, closing this
     page ends your visit."); registering on that connection then
