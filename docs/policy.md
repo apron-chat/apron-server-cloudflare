@@ -724,6 +724,12 @@ work in every mode, as the way in from outside.
     logged, and before the rename links the two. The join when a guest
     comes in counts as one of its posts, as its own `room_join` does; past
     the guests' posting limit it comes in unlogged, and leaves unlogged.
+  - When a guest or a waiting account comes into the lobby or one of its
+    threads, those already there get `user` `new` with its roles
+    (`guest`, `guest` and `welcomed`, or `waiting`) right after its join,
+    so they see who it is at once. The join itself, like a message's
+    `from`, carries no roles: clients keep the roles from `new`, and lose
+    them when a later `new` clears them.
   - Messages do not move into or out of the lobby, and a reply in the
     lobby names only the lobby's messages. A waiting account acts on no
     role and its bot stays out until it is welcomed; `waiting` and

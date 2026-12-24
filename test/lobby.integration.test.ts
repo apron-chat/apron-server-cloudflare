@@ -351,27 +351,51 @@ describe('lobby mode', () => {
 		} finally { await guestPostsPerMinute(limit); member.close(); }
 	});
 
-	it('logs a guest\'s every join and leave of the lobby once: signing in, by itself, kicked, and with its connection', async () => {
+	it('logs a guest\'s every join and leave of the lobby once, and shows who joins a room of it as a guest or waiting, live', async () => {
 		await setAccess('lobby');
 		const admin = await signedInAdmin();
+		/** The membership of `userId`'s join, then at once `user` `new` with its display roles (a membership's user is a recorded object, which carries none). */
+		const joinsAs = async (userId: string, roles: string[], logged = true) => {
+			if (logged) await until(admin, membership(userId, true));
+			const told = await admin.next();
+			expect(told, JSON.stringify(told)).toMatchObject({ method: 'user', params: { new: { user_id: userId, name: expect.any(String), roles } } });
+			expect(told.params.old).toBeUndefined();
+		};
 		try {
 			expect((await request(admin, 'join', 'room_join', { room_id: 'lobby' })).result).toEqual({});
 			const { peer, auth } = await guest();
 			const guestId = auth.result.you.user_id;
-			await until(admin, membership(guestId, true));
+			await joinsAs(guestId, ['guest']);
 			expect((await request(peer, 'leave', 'room_leave', { room_id: 'lobby' })).result).toEqual({});
 			await until(admin, membership(guestId, false));
 			expect((await request(peer, 'rejoin', 'room_join', { room_id: 'lobby' })).result).toEqual({});
-			await until(admin, membership(guestId, true));
+			await joinsAs(guestId, ['guest']);
 			const kicked = await command(admin, 'kick', `/kick ${guestId}`, 'lobby');
 			expect(kicked.frame.result).toEqual({});
 			if (!kicked.skipped.some(membership(guestId, false))) await until(admin, membership(guestId, false));
 			await until(peer, (frame) => frame.method === 'room_update' && !!frame.params.left);
+			// Welcomed, it shows so when it comes back.
+			expect((await command(admin, 'welcome', `/welcome ${guestId}`, 'lobby')).frame.result).toEqual({});
 			expect((await request(peer, 'back', 'room_join', { room_id: 'lobby' })).result).toEqual({});
-			await until(admin, membership(guestId, true));
+			await joinsAs(guestId, ['guest', 'welcomed']);
+			// A thread of the lobby: a guest's join there is not logged, but those in it are told who it is.
+			const threadId = (await request(admin, 'thread', 'room_set', { parent_room_id: 'lobby', title: 'Introductions' })).result.room_id;
+			expect((await request(peer, 'thread-join', 'room_join', { room_id: threadId })).result).toEqual({});
+			await joinsAs(guestId, ['guest', 'welcomed'], false);
 			peer.close();
 			await until(admin, membership(guestId, false));
 			expect(await lobbyLog(admin, guestId)).toEqual([true, false, true, false, true, false]);
+			// An account a passkey makes on a connection that was no guest waits, and shows so as it starts in the lobby.
+			const fresh = await connect();
+			try {
+				await fresh.next();
+				await fresh.next();
+				const { you } = (await registerPasskey(fresh, 'register')).finished.result;
+				expect(you.roles).toEqual(['waiting']);
+				await joinsAs(you.user_id, ['waiting']);
+				expect((await request(fresh, 'thread-join', 'room_join', { room_id: threadId })).result).toEqual({});
+				await joinsAs(you.user_id, ['waiting']);
+			} finally { fresh.close(); }
 		} finally { admin.close(); }
 	});
 
@@ -528,7 +552,9 @@ describe('lobby mode', () => {
 			expect(you.frame.params.you.ext.permissions).toEqual({});
 			const notice = await until(peer, (frame) => frame.method === 'message' && frame.params.from.user_id === '~private');
 			expect(notice.frame.params.body.text).toBe('@admin welcomed you. Register to finish joining; until you do, closing this page ends your visit.');
-			// Who shares the lobby sees the role.
+			// Who shares the lobby saw it come in as a guest, and sees the role.
+			const arrived = await until(watcher.peer, (frame) => frame.method === 'user' && frame.params.new?.user_id === guestId);
+			expect(arrived.frame.params.new.roles).toEqual(['guest']);
 			const seen = await until(watcher.peer, (frame) => frame.method === 'user' && frame.params.new?.user_id === guestId);
 			expect(seen.frame.params.new.roles).toEqual(['guest', 'welcomed']);
 			const { finished } = await registerPasskey(peer, 'register');
