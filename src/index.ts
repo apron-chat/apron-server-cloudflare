@@ -32,7 +32,7 @@ import { TEXT_CONTENT_TYPE, TEXT_TYPES, sniffText } from "./content/media/text";
 import { emojiIdentity, isEmojiKey, MAX_EMOJI_BYTES, MAX_EMOJI_NAME_CHARS, qualifyEmoji } from "./content/emoji";
 import { liveInputLimit, liveResultEmbed, uploadResultEmbed } from "./content/embeds";
 import { MAX_USER_EXT_BYTES, cleanName, clientUserExt, mergeExt, userExtFits, withoutRemoteExt } from "./content/user";
-import { EMPTY_MESSAGE, limitData } from "./store-error";
+import { EMPTY_MESSAGE, limitData, unknownParentRoom, unknownRoom } from "./store-error";
 import { ADMIN_USER_ID, BOT_ID_PREFIX, externalUserId, isBotId } from "./user-ids";
 import { looksLikeUploadToken, signUploadToken, verifyUploadToken } from "./upload-token";
 import { AUTH_SECRET_BYTES, base64UrlDecode, base64UrlEncode, sendWebPush, validP256PublicKey, type VapidKeys } from "./webpush";
@@ -2097,18 +2097,6 @@ function internalErrorMessage(reason: unknown): string {
 	return "Server temporarily unavailable";
 }
 
-/**
- * Whether an error answers a room or message named as one that does not
- * exist (or is no longer kept): what every path says of a room the user may
- * not see (sees) and its messages, the same words as of a missing one.
- */
-function answersAsUnknown(error: ProtocolError): boolean {
-	if (error.name !== "invalid_params") return false;
-	return error.message === "Unknown room" || error.message === "Unknown parent_room_id"
-		|| error.message.endsWith(" refers to a message that is unknown or no longer kept")
-		|| error.message === "This message has been archived and is now read-only" || error.message === "This message is outside of the server's saved history";
-}
-
 function errorToProtocol(error: unknown): ProtocolError {
 	if (error instanceof AuthTooLargeError) return { name: "too_large", message: error.message };
 	if (error instanceof AuthError) {
@@ -2119,6 +2107,7 @@ function errorToProtocol(error: unknown): ProtocolError {
 		return {
 			name: error.code,
 			message: error.message,
+			...(error.unknown ? { unknown: true as const } : {}),
 			...(error.retryAfterMs !== undefined
 				? { data: { ...error.data, retry_after: retryAfterSeconds(error.retryAfterMs) } }
 				: error.data ? { data: error.data } : {}),
@@ -7849,7 +7838,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.noteRoom(roomId, known);
 		// Only a private room's members see it: to anyone else, joining it or
 		// adding someone to it is a join of a room that does not exist.
-		if (!known || !this.sees(attachment, roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+		if (!known || !this.sees(attachment, roomId)) throw unknownRoom();
 		if (target !== undefined && target !== identity.user_id) {
 			// Guests and waiting accounts add nobody.
 			if (this.restricted(attachment)) throw { name: "denied", message: LOBBY_ROOMS_DENIED } satisfies ProtocolError;
@@ -7979,7 +7968,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.assertMayWrite(attachment);
 		const roomId = requiredString(request.params, "room_id");
 		const target = optionalUserId(request.params);
-		if (!this.roomExists(roomId) || !this.sees(attachment, roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+		if (!this.roomExists(roomId) || !this.sees(attachment, roomId)) throw unknownRoom();
 		if (target !== undefined && target !== identity.user_id) {
 			this.assertMayManage(attachment, target, roomId, false);
 			if (!this.store.accounts.exists(target) && !this.connectionsOf(target).length) {
@@ -8323,7 +8312,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Clearing a room's mute needs no room: one that was removed can still be unmuted.
 		// A private room the user is not in is unknown, as everywhere.
 		if (roomId !== null && untilMs !== null && (!this.roomExists(roomId) || !this.sees(attachment, roomId))) {
-			throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+			throw unknownRoom();
 		}
 		// Each change writes rows: past `mutesPerUserMinute` a user's changes
 		// are refused. Only an applied change counts: a refused or failed one
@@ -11603,7 +11592,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const room = this.store.rooms.get(roomId, now);
 			this.noteRoom(roomId, room);
 			// A private room the user is not in is as unknown as one that does not exist.
-			if (!room || !this.sees(attachment, roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+			if (!room || !this.sees(attachment, roomId)) throw unknownRoom();
 			candidates = [room];
 		} else {
 			// The public rooms, and the private ones the user is in: nobody else
@@ -11618,7 +11607,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (identity.tier === "registered" && !restricted) rooms.push(...this.store.rooms.privateOf(identity.user_id, now));
 			// A parent is a top-level room, which the listing always names, so
 			// it is found the same whatever the filter.
-			if (parent !== undefined && !rooms.some((room) => room.room_id === parent)) throw { name: "invalid_params", message: "Unknown parent_room_id" } satisfies ProtocolError;
+			if (parent !== undefined && !rooms.some((room) => room.room_id === parent)) throw unknownParentRoom();
 			// `joined` is never truncated (§4.2.1): a joined thread past the ones
 			// the listing names (the most recently active) is read by its room_id.
 			if (filter !== "not_joined") {
@@ -12074,7 +12063,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const body = objectParam(params, "body");
 		if (!body) throw { name: "invalid_params", message: "Command needs a body" } satisfies ProtocolError;
 		const text = optionalString(body, "text") ?? "";
-		if (!this.roomExists(roomId) || !this.sees(attachment, roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+		if (!this.roomExists(roomId) || !this.sees(attachment, roomId)) throw unknownRoom();
 		await dispatchCommand(ApronDemoServer.commandTable, { socket, attachment, request, roomId, runtime: this }, attachment, text, body, {
 			fail: (error) => this.fail(socket, request, error),
 			protocolOf: errorToProtocol,
@@ -13908,7 +13897,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private assertLinkIn(socket: WebSocketConnection, attachment: ConnectionAttachment, roomId: string): void {
 		const current = connectionAttachment(socket) ?? attachment;
-		if (!this.roomExists(roomId) || !this.sees(current, roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+		if (!this.roomExists(roomId) || !this.sees(current, roomId)) throw unknownRoom();
 		if (!(current.rooms ?? []).includes(roomId)) throw { name: "denied", message: "This link is not in that room, so its remote users may not act there", data: NOT_JOINED } satisfies ProtocolError;
 	}
 
@@ -13942,7 +13931,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const parentId = roomId === undefined ? optionalString(params, "parent_room_id") : this.store.rooms.get(roomId, nowMs())?.parent_room_id;
 		// A resend's result is the store's alone (§1.2): none of the checks or the join before it.
 		if (!actor.replay) {
-			if (roomId !== undefined && !this.roomExists(roomId)) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+			if (roomId !== undefined && !this.roomExists(roomId)) throw unknownRoom();
 			if (parentId === undefined) throw { name: "denied", message: "Remote users of a link may only create and save threads" } satisfies ProtocolError;
 			this.assertLinkIn(socket, attachment, parentId);
 			if (roomId !== undefined) this.assertLinkIn(socket, attachment, roomId);
@@ -14021,7 +14010,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private changeMemberNow(change: MemberChange & { link?: string }): boolean {
 		const room = this.store.rooms.get(change.roomId, nowMs());
-		if (!room) throw { name: "invalid_params", message: "Unknown room" } satisfies ProtocolError;
+		if (!room) throw unknownRoom();
 		const totals = new Map<string, number>();
 		const before = change.join ? this.membersOf([change.roomId], totals) : undefined;
 		const result = this.store.rooms.changeMembership({
@@ -15847,10 +15836,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!state || state.closing) return;
 		// A link relays other servers' content, whose refusals are not its own misbehavior: only malformed frames count (ext:remote).
 		if ((error.name === "invalid_params" || error.name === "too_large") && this.remote && this.isLinkConnection(state)) return;
-		// The lobby answers every room outside it as one that does not exist, and its messages likewise, so a client it holds
-		// gets that for every room it knew before or follows a link to: no misbehavior. Not counted, whether or not the room
-		// exists, so that counting can't tell a hidden room from a missing one.
-		if (this.restricted(state) && answersAsUnknown(error)) return;
+		// The lobby answers every room outside it as one that does not exist, and its messages likewise (store-error.ts,
+		// unknownRoom), so a client it holds gets that for every room it knew before or follows a link to: no misbehavior.
+		// Not counted, whether or not the room exists, so that counting can't tell a hidden room from a missing one.
+		if (this.restricted(state) && error.unknown) return;
 		state.policyViolations = [...state.policyViolations.filter(time => time > nowMs() - 60_000), nowMs()];
 		if (state.policyViolations.length >= this.config.limits.policyViolationsBeforeClose) this.closePolicy(socket, state, 1008, "Repeated policy violations");
 		else writeAttachment(socket, state);

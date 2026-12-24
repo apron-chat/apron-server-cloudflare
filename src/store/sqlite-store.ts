@@ -65,7 +65,7 @@ import {
   BOOTSTRAP_ROW_RESERVATION, DEGRADE_SHARE, listedThreads, MAX_MEMBERSHIPS_PER_USER, MAX_PRIVATE_MEMBERSHIPS_PER_USER,
   SEEN_WRITE_GRANULARITY_MS, thresholdRecords,
 } from "../budget";
-import { EMPTY_MESSAGE, StoreError } from "../store-error";
+import { EMPTY_MESSAGE, StoreError, unknownMessage, unknownParentRoom, unknownRoom } from "../store-error";
 import {
   BOT_MODERATOR_ROLES, BOT_NAME_PATTERN, BOT_NAME_RULE, DEFAULT_JOINED_ROOMS, isPrivateRoomId, isProtocolId, MAX_CREATED_ROOMS,
   isExternalCredentialId, MAX_LISTED_USER_ROOMS, MAX_PASSKEYS_PER_USER, MAX_ROLES_PER_USER, MAX_ROOM_MUTES_PER_USER, MAX_USER_ROOMS, MODERATOR_ROLES,
@@ -1840,7 +1840,7 @@ export class SqliteStore {
   /** The room record for `general` (or another room); throws when missing. */
   getRoomState(roomId = ROOM_ID): RoomRecord {
     const room = this.getRoom(roomId);
-    if (!room) throw new StoreError("invalid_params", "Unknown room");
+    if (!room) throw unknownRoom();
     return room;
   }
 
@@ -4295,11 +4295,11 @@ export class SqliteStore {
   unknownMessage(messageId: string, floor = this.logState().history_floor): StoreError {
     const created = parseLogId(messageId);
     if (created !== undefined && created < floor) {
-      return new StoreError("invalid_params", created >= this.publishedFloor()
+      return unknownMessage("message_id", created >= this.publishedFloor()
         ? "This message has been archived and is now read-only"
         : "This message is outside of the server's saved history");
     }
-    return new StoreError("invalid_params", "message_id refers to a message that is unknown or no longer kept");
+    return unknownMessage("message_id");
   }
 
   /**
@@ -5161,7 +5161,7 @@ export class SqliteStore {
         // it: nobody joins one by themselves (PRIVATE_ROOM_PREFIX).
         // The server's own change (ext:remote: a mirror's copy of an owner's membership) needs no one's view of the room.
         const room = privateJoin && !input.system ? this.visibleRoomRow(input.roomId, input.actorId ?? input.userId) : this.roomRow(input.roomId);
-        if (!room) throw new StoreError("invalid_params", "Unknown room");
+        if (!room) throw unknownRoom();
         const member = this.rawRows("SELECT user_id FROM memberships WHERE room_id = ? AND user_id = ? LIMIT 1", input.roomId, input.userId).length > 0;
         if (member === input.join) return { rooms: this.userRooms(input.userId, input.join ? input.roomId : undefined), changed: false };
         // The lobby is never shared with other servers (ext:remote, `ACCESS=lobby`): links and remote users don't join it or its threads.
@@ -5302,7 +5302,7 @@ export class SqliteStore {
       const target = options.anyRoom
         ? this.currentMessage(messageId, floor)
         : this.visibleMessage(messageId, options.viewer, floor) ?? this.olderTarget(messageId, options.viewer, options.older);
-      if (!target) throw new StoreError("invalid_params", `${field} refers to a message that is unknown or no longer kept`);
+      if (!target) throw unknownMessage(field);
       if (isPrivateRoomId(target.room_id) && target.room_id !== options.roomId) throw new StoreError("denied", `${field} refers to a message in a private room. Replies must be kept in the same private room`);
       // From the lobby, a reply refers only to the lobby's messages (`ACCESS=lobby`).
       if (this.access.lobby !== null && target.room_id !== options.roomId && this.inLobbyId(options.roomId) && !this.inLobbyId(target.room_id)) {
@@ -5420,7 +5420,7 @@ export class SqliteStore {
     const moving = current !== null && current.author_id !== input.userId && !editor && !moderatorDelete;
     if (moving && (current.room_id === roomId || !this.isModerator(input.userId))) throw new StoreError("denied", "Only the original author may edit this message");
     // Posting needs no join, except in a private room, which only its members see. A copy goes where its room is.
-    if (!(copy ? this.roomRow(roomId) : this.visibleRoomRow(roomId, input.userId))) throw new StoreError("invalid_params", "Unknown room");
+    if (!(copy ? this.roomRow(roomId) : this.visibleRoomRow(roomId, input.userId))) throw unknownRoom();
     // A private room's messages stay in it, and no other room's come in.
     if (current !== null && current.room_id !== roomId && (isPrivateRoomId(current.room_id) || isPrivateRoomId(roomId))) {
       throw new StoreError("denied", "Messages cannot be moved into or out of a private room");
@@ -6045,7 +6045,7 @@ export class SqliteStore {
       } else {
         if (typeof parentId !== "string" || parentId.length === 0) throw new StoreError("invalid_params", "parent_room_id must be a non-empty string");
         const parent = this.visibleRoomRow(parentId, input.userId);
-        if (!parent) throw new StoreError("invalid_params", "Unknown parent_room_id");
+        if (!parent) throw unknownParentRoom();
         if (parent.parent_room_id !== null) throw new StoreError("denied", "Threads cannot be nested on this server");
         if (isPrivateRoomId(parentId)) throw new StoreError("denied", "Private rooms cannot have threads on this server");
         parentRoomId = parentId;
@@ -6079,7 +6079,7 @@ export class SqliteStore {
         fields_json: fieldsJson, created_ms: context.commitMs, updated_ms: context.commitMs, member_count: 0,
       };
     } else {
-      if (!existing) throw new StoreError("invalid_params", "Unknown room");
+      if (!existing) throw unknownRoom();
       // ext:remote's own saves (a room's links, a mirror thread following its owner's) are the server's.
       const serverSave = input.system === true && remoteRoom !== undefined;
       if (!serverSave && existing.room_id === ROOM_ID) {
@@ -6339,7 +6339,7 @@ export class SqliteStore {
       // checked first, so a hidden room answers as a missing one does.
       return this.reserved("commitMutation", { reads: 8 }, false, operationNow, () => {
         const roomId = input.params.room_id === undefined ? ROOM_ID : input.params.room_id;
-        if (typeof roomId !== "string" || !this.visibleRoomRow(roomId, input.userId)) throw new StoreError("invalid_params", "Unknown room");
+        if (typeof roomId !== "string" || !this.visibleRoomRow(roomId, input.userId)) throw unknownRoom();
         throw new StoreError("invalid_params", EMPTY_MESSAGE);
       });
     }
