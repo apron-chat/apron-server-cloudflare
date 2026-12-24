@@ -347,9 +347,10 @@ it('a thread past this server\'s limit on rooms is not asked for on every connec
 		for (const id of ['t1', 't2', 't3']) owner.room(id, { parent_room_id: 'ops', title: id, members: ['carol'] });
 		await eventually('two threads', () => Object.keys(rooms(store)[0].threads).length === 2);
 		const reconnect = async () => {
+			// Cleared first: the mirror's own redial after the close may dial before ensure does.
+			owner.requests.length = 0;
 			owner.close();
 			await sleep(5);
-			owner.requests.length = 0;
 			await mirror.ensure(OWNER);
 			await sleep(100);
 			return owner.requests.map((frame) => frame.method).join();
