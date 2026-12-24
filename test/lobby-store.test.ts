@@ -5,7 +5,7 @@ import { WAKE_SCOPES } from '../src/domain';
 import { LobbyRooms } from '../src/lobby-rooms';
 import type { Store } from '../src/store';
 import { sqliteOf } from '../src/store/open';
-import { connect, request } from './helpers/socket';
+import { connect, exchange, request } from './helpers/socket';
 import { type TestClock, withStore } from './helpers/store';
 
 /**
@@ -143,6 +143,7 @@ it('takes no newcomers, and serves members, while LOBBY_ROOM is past the lobby r
 			}
 			const clock = { value: Date.now() } as TestClock;
 			register(store, clock, 'member');
+			store.accounts.setRole({ userId: 'member', role: 'mod', now: clock.value });
 			register(store, clock, 'waiter', true);
 			// Once it had four, a fifth no longer stops the object (it did, as a configuration error).
 			restart(runtime, 'fifth');
@@ -169,6 +170,19 @@ it('takes no newcomers, and serves members, while LOBBY_ROOM is past the lobby r
 		try {
 			expect((await request(member, 'member', 'auth', { scheme: 'token', token: memberToken })).result.you.user_id).toBe('member');
 			expect((await request(member, 'list', 'room_list', { filter: 'joined' })).result.joined.map((room: { room_id: string }) => room.room_id)).toContain('general');
+			// `/lobby` says it is unavailable, never open: what open or closed does waits for the setting's fix.
+			const lobby = async (text: string) => {
+				const { frame, skipped } = await exchange(member, `lobby-${crypto.randomUUID()}`, 'command', { room_id: 'general', body: { text } });
+				expect(frame.result, JSON.stringify(frame)).toEqual({});
+				return skipped.filter((sent) => sent.method === 'message' && sent.params.from.user_id === '~private').map((sent) => sent.params.body.text as string).join('\n');
+			};
+			const said = [await lobby('/lobby'), await lobby('/lobby close'), await lobby('/lobby close'), await lobby('/lobby'), await lobby('/lobby open')];
+			for (const text of said) {
+				expect(text).toMatch(/^The Public Lobby is \*\*unavailable\*\* until the server's lobby setting is fixed: nobody new comes in, waiting accounts included/);
+				expect(text).toContain('Lobby room limit reached');
+				expect(text).not.toMatch(/is( now| already)? \*\*(open|closed)\*\*[:.]|anyone may come in/);
+			}
+			expect(said.map((text) => /Once it is, the Public Lobby is \*\*(open|closed)\*\*/.exec(text)?.[1])).toEqual(['open', 'closed', 'closed', 'closed', 'open']);
 		} finally { member.close(); }
 		// A mirror of another server's room as the lobby is refused the same way; a lobby room it had is fine.
 		await runInDurableObject(object, (instance) => {

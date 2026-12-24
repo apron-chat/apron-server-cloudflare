@@ -12263,9 +12263,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (set === undefined) {
 			// Read from what is stored: one that cannot be read refuses the command.
 			this.readToggle("lobby");
-			this.sendNotice(socket, roomId, (this.lobbyOpen()
-				? "The Public Lobby is **open**: anyone may come in as a guest or make an account. `/lobby close` closes it."
-				: "The Public Lobby is **closed**: no new guests or accounts; waiting accounts still see it. `/lobby open` opens it.") + this.lobbyRefusedNote());
+			const open = this.lobbyOpen();
+			this.sendNotice(socket, roomId, this.lobbyRefused !== undefined
+				? this.lobbyRefusedText(`Once it is, the Public Lobby is **${open ? "open" : "closed"}**; ${open ? "`/lobby close` closes it" : "`/lobby open` opens it"}.`)
+				: open
+					? "The Public Lobby is **open**: anyone may come in as a guest or make an account. `/lobby close` closes it."
+					: "The Public Lobby is **closed**: no new guests or accounts; waiting accounts still see it. `/lobby open` opens it.");
 			this.reply(socket, request, {});
 			return;
 		}
@@ -12290,7 +12293,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const was = this.lobbyOpen();
 		// `open` or `close` when it is so already changes nothing.
 		if (open === was) {
-			this.sendNotice(socket, roomId, `The Public Lobby is already **${open ? "open" : "closed"}**.`);
+			this.sendNotice(socket, roomId, this.lobbyRefused !== undefined
+				? this.lobbyRefusedText(`Once it is, the Public Lobby is **${open ? "open" : "closed"}**, as it already was set.`)
+				: `The Public Lobby is already **${open ? "open" : "closed"}**.`);
 			this.reply(socket, request, {});
 			return;
 		}
@@ -12308,15 +12313,22 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 		}
 		this.announceServer();
-		this.sendNotice(socket, roomId, (open
-			? "The Public Lobby is now **open**: anyone may come in as a guest or make an account, and see it. What was posted there while it was closed is public again."
-			: "The Public Lobby is now **closed**: no new guests or accounts, and the guests who were here were disconnected. Waiting accounts still see it, and can still be welcomed.") + this.lobbyRefusedNote());
+		this.sendNotice(socket, roomId, this.lobbyRefused !== undefined
+			? this.lobbyRefusedText(`Once it is, the Public Lobby is **${open ? "open" : "closed"}**, as now set.`)
+			: open
+				? "The Public Lobby is now **open**: anyone may come in as a guest or make an account, and see it. What was posted there while it was closed is public again."
+				: "The Public Lobby is now **closed**: no new guests or accounts, and the guests who were here were disconnected. Waiting accounts still see it, and can still be welcomed.");
 		this.reply(socket, request, {});
 	}
 
-	/** What `/lobby` adds while a LOBBY_ROOM the store refuses keeps newcomers out (lobbyRefused), else nothing. */
-	private lobbyRefusedNote(): string {
-		return this.lobbyRefused === undefined ? "" : `\n\nNobody new comes in now, waiting accounts included, until the server's lobby setting is fixed: ${this.lobbyRefused}.`;
+	/**
+	 * What `/lobby` says while a LOBBY_ROOM the store refuses keeps newcomers
+	 * out (lobbyRefused): that the lobby is unavailable, which open or closed
+	 * does not change, and why; then `then`, what the setting does once the
+	 * server's is fixed.
+	 */
+	private lobbyRefusedText(then: string): string {
+		return `The Public Lobby is **unavailable** until the server's lobby setting is fixed: nobody new comes in, waiting accounts included, and members are served as ever. ${this.lobbyRefused}.\n\n${then}`;
 	}
 
 	/**
