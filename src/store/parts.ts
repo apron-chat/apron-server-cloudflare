@@ -21,9 +21,10 @@ import type { ExportPort, HistoryHead, RestorePort } from "../history/tier";
 import type { LiveKind } from "../live-text";
 import type { StatusChoice } from "../presence";
 import type { StoreConfig } from "./config";
+import type { LobbyRooms } from "../lobby-rooms";
 import type {
   Broadcast, DormantMember, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, MovedIdentity, OlderReferenceQuery, OverrunNotice, PendingHistory, PendingUpload,
-  PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
+  ChangesSince, LobbyRefusal, PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
   StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored, UploadFinish, UploadWrite,
 } from "./types";
 
@@ -60,8 +61,27 @@ export interface Accounts {
    * rewrote it to them.
    */
   retiredInto(userIds: readonly string[]): string[];
-  /** What a client resuming from log position `after` is told again: removedSince and renamedSince, read together. */
-  changesSince(after: number, removals: number, renames: number): { removed: string[]; renamed: Array<{ from: string; to: string | null }> };
+  /**
+   * In lobby mode, keeps that a guest's connection made the account `userId`
+   * (META_GUEST_ACCOUNT_PREFIX): a change at the log head in a range of its
+   * own (META_GUEST_AT_PREFIX), which guestLinksSince then lists, and
+   * guestAccount reads.
+   */
+  noteGuestAccount(guestId: string, userId: string): void;
+  /** The account a guest became (noteGuestAccount), as it stands now (later changes followed), or null: none kept, or gone. */
+  guestAccount(guestId: string): string | null;
+  /**
+   * The guests' changes into accounts (noteGuestAccount) at or after log
+   * position `after`, not yet freed, newest first, at most `limit`, as
+   * renamedSince lists `/rename`s.
+   */
+  guestLinksSince(after: number, limit: number): Array<{ from: string; to: string | null }>;
+  /**
+   * What a client resuming from log position `after` is told again:
+   * removedSince, renamedSince and guestLinksSince, read together, each
+   * under its own limit.
+   */
+  changesSince(after: number, removals: number, renames: number, guests: number): ChangesSince;
   /**
    * Whether a `user_id` may not be issued: an identity has it, `/rename`
    * retired it, or `/purge` or the dormant prune retired it and it is not yet
@@ -83,14 +103,21 @@ export interface Accounts {
     ipKey: string;
     /** The rooms the new identity starts in, such as the guest's it replaces. */
     rooms?: readonly string[];
+    /** A self sign-up in the lobby (`ACCESS=lobby`): the account waits there (tier `waiting`) until welcomed. */
+    waiting?: boolean;
   }): StoredIdentity & { broadcasts: Broadcast[] };
+  /** `/welcome` of a waiting account: it becomes a member, in one identity row update; false when it was not waiting. */
+  admitWaiting(userId: string, now?: number): boolean;
+  /** Whether `userId` waits in the lobby: a waiting account where the server has a lobby (Lifecycle.setAccess). */
+  isWaiting(userId: string, now?: number): boolean;
   /**
    * `/invite-token`: a registered user with no passkey, who signs in with a
    * bearer token an admin hands out. The `user_id` must be free: no identity
    * has it and `/rename` never retired it. Charged as a registration, and
-   * starts in `general` like any other identity.
+   * starts in `general` like any other identity, or with `rooms` in those
+   * that exist (a guest's it replaces, and `general`).
    */
-  createInvited(input: { userId: string; name: string; now: number; ipKey: string }): { broadcasts: Broadcast[] };
+  createInvited(input: { userId: string; name: string; now: number; ipKey: string; rooms?: readonly string[] }): { broadcasts: Broadcast[] };
   /**
    * The admin user that `APRON_ADMIN_TOKEN` signs in as: a registered identity with
    * no credential, created on first use like a bot, against the same caps.
@@ -418,6 +445,25 @@ export interface Rooms {
    */
   chargeGuestMembership(input: { ipKey: string; now?: number }): void;
   /**
+   * Makes a room of the lobby (`ACCESS=lobby`) if it is missing, outside the
+   * room caps for good (as every lobby the object had); its record when made.
+   */
+  ensureLobby(roomId: string, now?: number): RoomRecord | null;
+  /**
+   * Why `roomId` cannot be the lobby (`LOBBY_ROOM`), else null: `room`, general or a private room; `limit`, past the
+   * lobby room limit; `shared`, shared with other servers from here (`ext.remote.links`), which lobbyLinks says how to
+   * undo; `mirror`, a mirror of another server's room.
+   */
+  lobbyRefusal(roomId: string, now?: number): LobbyRefusal | null;
+  /** The links (ext:remote) in `roomId` or its threads, each with the room it is in: what a former lobby shared while the server was public holds. */
+  lobbyLinks(roomId: string, now?: number): Array<{ roomId: string; userId: string }>;
+  /**
+   * A guest's join or leave of the lobby, logged for its members (§4.2.2);
+   * null when the room is gone. With `ipKey`, charged as one post
+   * (chargeGuestMembership), in the same transaction.
+   */
+  logGuestMembership(input: { roomId: string; userId: string; name?: string; joined: boolean; now?: number; ipKey?: string }): Broadcast | null;
+  /**
    * Removes a thread or private room that has emptied (§4.2.2): no registered member is
    * left in it, so the last to leave frees its slot instead of leaving it
    * until its log expires, whatever messages it holds. The caller checks
@@ -458,6 +504,8 @@ export interface Messages {
    * for an unknown or expired message.
    */
   author(messageId: string, now?: number): string | null;
+  /** The author of a retained message `viewerId` may see, else null (`/welcome` in reply). */
+  visibleAuthor(messageId: string, viewerId: string, now?: number): string | null;
   /**
    * Whether a post's `reply_to` (`query.messageId`) needs the tiers below to check: the head no longer holds the
    * message, but the history it publishes still reaches it (from the published floor up to the hot floor), so
@@ -662,6 +710,8 @@ export interface Admission {
    * interleave two reservations.
    */
   reserveGuestNumbers(count: number, now?: number): { first: number; limit: number };
+  /** A guest's display name, cleaned and checked as a member's and charged as a `me` is; the name as kept. */
+  checkGuestName(input: { name: string; ipKey: string; now?: number }): string;
   /** Charges processed frames to the daily ceiling and the IP's limit; `retry_after` past either. */
   reserveFrames(input: { ipKey: string; now: number; count?: number }): void;
   /** Charges a connection's admission to the daily ceiling and the IP's limit; `retry_after` past either. */
@@ -793,6 +843,12 @@ export interface Ops {
 export interface Lifecycle {
   /** Initializes schema once. Calling this on every hibernation wake is safe. */
   initialize(): void;
+  /**
+   * The access mode (`ACCESS`): the lobby's rooms while there is one, else
+   * null (guests and waiting accounts then see only them), and whether
+   * waiting accounts are refused altogether (`private`).
+   */
+  setAccess(access: { lobby: LobbyRooms | null; waitingRefused: boolean }): void;
   /** Whether stored data is from a schema that is not upgraded in place (resetStorage wipes it). */
   requiresReset(): boolean;
   /**
@@ -1185,8 +1241,10 @@ export interface Remote {
   notePeer(user: RemoteUserRecord, peerId: string, now?: number): void;
   /** Whether another user removed `userId` from `roomId`. */
   left(userId: string, roomId: string, now?: number): boolean;
-  /** The copy here of `server`'s message `originalId`, or undefined. */
-  copyOf(server: string, originalId: string, now?: number): { messageId: string; hidden: boolean } | undefined;
+  /** The copy here of `server`'s message `originalId`, with the `log_id` there of the snapshot and of the reactions record it has (0: not known), or undefined. */
+  copyOf(server: string, originalId: string, now?: number): { messageId: string; hidden: boolean; seen: number; reactionsSeen: number } | undefined;
+  /** Notes that a copy has its original's snapshot, or with `reactions` its reactions record, of `logId`, where nothing written says so. */
+  noteSeen(messageId: string, logId: number, reactions?: boolean, now?: number): void;
   /** The original of a copy here, or undefined. */
   originalOf(messageId: string, now?: number): { server: string; originalId: string; hidden: boolean } | undefined;
   /** A retained message's room now, its author, whether it is deleted, its body and the message it replies to, whoever may see it, or undefined. */

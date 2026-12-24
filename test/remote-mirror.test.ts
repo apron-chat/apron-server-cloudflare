@@ -1,74 +1,40 @@
-import { env, runInDurableObject } from 'cloudflare:test';
 import { expect, it, vi } from 'vitest';
-import { openStore, type MessageSnapshot, type Store, type StoreConfig } from '../src/store';
-import { Federation, type FederationHost } from '../src/remote/federation';
+import { type MessageSnapshot, openStore, type Store, type StoreConfig } from '../src/store';
+import type { Federation, FederationHost } from '../src/remote/federation';
 import { LinkConnection } from '../src/remote/link-connection';
 import { wakeKey } from '../src/remote/address';
 import { importWebhookSigningKey, signWebhook, checkVerificationResponse } from '../src/webhook';
 import { LIVE_TEXT_POLICY, UPLOAD_POLICY } from '../src/budget';
+import { addUser, eventually, mirrorOps, OWNER, SELF, snapshotOf, type Started, withMirror } from './helpers/mirror';
 
 // The mirror's side of extension `ext:remote` (src/remote/federation.ts),
 // against a stand-in owner: the copies, users, threads and memberships it
 // writes, what it sends, and its webhook. The interop harness runs it
 // against real owners.
 
-const OWNER = 'ws://a.example/ws';
-const SELF = 'wss://demo.test/ws';
-
 type Internals = {
 	apply(server: string, frame: Record<string, unknown>): Promise<void>;
 	copyMessage(server: string, snapshot: MessageSnapshot): Promise<void>;
 	copyReactions(server: string, record: Record<string, unknown>): Promise<void>;
-	flushRenames(server: string): Promise<void>;
+	flushQueue(server: string): Promise<void>;
 	mapOut(server: string, request: Record<string, unknown>, ownerRoom: string, client: { userId: string; tier: string; ipKey: string }): Promise<Record<string, any>>;
-	catchUp(session: unknown, connection: LinkConnection): Promise<void>;
-	reread(server: string, ownerRoom: string, start: number, readTo: number): Promise<void>;
+	catchUp(server: string, connection: LinkConnection): Promise<void>;
 	noteSent(server: string, sent: { id: string; user_id: string; method: 'message' | 'reactions'; owner_room?: string; message_id?: string; at: number }): void;
 	sessions: Map<string, unknown>;
 } & Pick<Federation, 'forward' | 'onProfile' | 'ensure' | 'wake' | 'syncLinks'>;
 
-/**
- * A fresh store in its own object with ext:remote on, mirroring OWNER's
- * room `ops` into `general`, and the mirror over it. `restart()` gives a
- * new store and mirror over the same storage, as a new instance has them.
- */
-async function mirrorOf<T>(
+/** A mirror over a fresh store (withMirror), mirroring OWNER's room `ops` into `general`. */
+function mirrorOf<T>(
 	name: string,
 	fn: (mirror: Internals, store: Store, state: DurableObjectState, restart: () => { mirror: Internals; store: Store }) => Promise<T>,
 	host: Partial<FederationHost> = {}, cursor = 0, start = 0, config: Partial<StoreConfig> = {},
 ): Promise<T> {
-	return runInDurableObject(env.DEMO.getByName(`${name}-${crypto.randomUUID()}`), async (_instance, state) => {
-		const make = () => {
-			const store = openStore(state, { ...config, remote: true });
-			const full: FederationHost = {
-				store, self: SELF, lingerMs: 60_000, storage: state.storage,
-				runMutation: (fn) => fn(), broadcastRecord: () => undefined, roomChanged: () => undefined, roomCreated: () => undefined,
-				changeMemberNow: (change) => store.rooms.changeMembership({ ...change, now: Date.now() }).changed,
-				reply: () => undefined, notice: () => undefined, userChanged: () => undefined,
-				mintLinkToken: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
-				wakeAt: async () => undefined, pushFor: () => undefined, reactionsFor: () => undefined, mayDial: () => true, olderOriginal: async () => undefined,
-				...host,
-			};
-			return { mirror: new Federation(full) as unknown as Internals, store };
-		};
-		const { mirror, store } = make();
-		store.lifecycle.initialize();
-		store.remote!.setMirror({ rooms: [{ room_id: 'general', server: OWNER, owner_room: 'ops', start, threads: {} }], servers: { [OWNER]: { token: 't', cursor } } });
-		return fn(mirror, store, state, make);
-	});
-}
-
-function addUser(state: DurableObjectState, userId: string, name: string, roles: string[] = []): void {
-	const now = Date.now();
-	state.storage.sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES (?, '', ?, 'registered', ?, ?, ?)", userId, name, now, now, JSON.stringify(roles));
-}
-
-/** A message's latest snapshot, as stored. */
-function snapshotOf(state: DurableObjectState, messageId: string): MessageSnapshot | undefined {
-	const row = state.storage.sql.exec<{ record_json: string }>(
-		'SELECT r.record_json FROM message_state m JOIN records r ON r.room_id = m.room_id AND r.log_id = m.latest_log_id WHERE m.message_id = ?', messageId,
-	).toArray()[0];
-	return row ? JSON.parse(row.record_json) as MessageSnapshot : undefined;
+	const internals = ({ mirror, store }: Started) => ({ mirror: mirror as unknown as Internals, store });
+	return withMirror(name, (started, state) => {
+		mirrorOps(started.store, cursor, start);
+		const { mirror, store } = internals(started);
+		return fn(mirror, store, state, () => internals(started.restart()));
+	}, host, config);
 }
 
 /**
@@ -143,6 +109,7 @@ it('a mirror copies the owner\'s messages with their origin, takes a restore, an
 });
 
 it('a mirror maps an owner\'s users by their remote, and by form only without one', async () => {
+	const announced: string[] = [];
 	await mirrorOf('mirror-form', async (mirror, store, state) => {
 		addUser(state, 'bob', 'Bob');
 		let logId = 2_000;
@@ -173,12 +140,19 @@ it('a mirror maps an owner\'s users by their remote, and by form only without on
 		// A `user` notification renames a remote user here.
 		await mirror.apply(OWNER, { method: 'user', params: { new: { user_id: 'zed@c.example', name: 'Zed Z', ext: { remote: { server: 'wss://c.example/ws', user_id: 'zed' } } } } });
 		expect(store.accounts.get('zed@c.example')?.name).toBe('Zed Z');
+		// A name this server keeps cleaned or cut is no new name with each record, and one it must cut twice loses no message.
+		for (const [name, kept] of [['Dave  D', 'Dave D'], ['D'.repeat(70), 'D'.repeat(64)], ['ﬁ'.repeat(40), 'fi'.repeat(32)]]) {
+			await message(`n1-${kept}`, { user_id: 'dave', name });
+			announced.length = 0;
+			await message(`n2-${kept}`, { user_id: 'dave', name });
+			expect([author(`n1-${kept}`)?.name, author(`n2-${kept}`)?.name, announced]).toEqual([kept, kept, []]);
+		}
 		// Links and system identities are never written.
 		await message('m6', { user_id: 'link_1', name: 'Link', ext: { remote: { server: SELF } } });
 		await message('m7', { user_id: '~server', name: 'Server' });
 		expect(author('m6')).toBeUndefined();
 		expect(author('m7')).toBeUndefined();
-	});
+	}, { userChanged: (userId) => { announced.push(userId); } });
 });
 
 it('a mirror writes no user the owner says it relays from this server: its own users are no one\'s to relay', async () => {
@@ -282,19 +256,54 @@ it('a mirror stops only the mirror thread of an owner thread that the link left'
 	});
 });
 
+it('a mirror tells the members of a room or thread whose owner stopped sharing it, in a logged ~room notice', async () => {
+	const broadcasts: Array<Record<string, any>> = [];
+	await mirrorOf('mirror-stopped-notice', async (mirror, store, state) => {
+		await mirror.apply(OWNER, { method: 'room_update', params: { updated: [{ room_id: '5000', parent_room_id: 'ops', title: 'Plans', log_id: '5000' }] } });
+		const thread = store.remote!.mirror().rooms[0].threads['5000'];
+		/** The ~room notices logged in `roomId`, oldest first. */
+		const logged = (roomId: string) => state.storage.sql.exec<{ record_json: string }>("SELECT record_json FROM records WHERE room_id = ? AND kind = 'message' ORDER BY log_id", roomId).toArray()
+			.map((row) => JSON.parse(row.record_json)).filter((record) => record.from?.user_id === '~room').map((record) => [record.from.name, record.body.text]);
+		/** Those, once `count` of them are (each is posted in a mutation of its own, queued after the record's). */
+		const notices = async (roomId: string, count = 1) => {
+			await eventually(`${count} notices in ${roomId}`, () => logged(roomId).length >= count, 1_000).catch(() => undefined);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			return logged(roomId);
+		};
+		// The owner took the link out of its thread: only the mirror thread stops, and says so.
+		await mirror.apply(OWNER, { method: 'room_update', params: { left: [{ room_id: '5000' }] } });
+		expect(await notices(thread)).toEqual([['Plans', 'This thread no longer mirrors a.example, which stopped sharing it with this server.']]);
+		expect(await notices('general', 0)).toEqual([]);
+		// Then out of its room.
+		await mirror.apply(OWNER, { method: 'room_update', params: { left: [{ room_id: 'ops' }] } });
+		expect(store.remote!.mirror().rooms[0].unshared).toBe(true);
+		expect(await notices('general')).toEqual([['General', 'This room no longer mirrors a.example, which stopped sharing it with this server.']]);
+		// Its members get it as any message.
+		expect(broadcasts.some((record) => record.method === 'message' && record.params.room_id === 'general' && record.params.from.user_id === '~room')).toBe(true);
+		// Told once: another leave of a room already stopped says nothing more.
+		await mirror.apply(OWNER, { method: 'room_update', params: { left: [{ room_id: 'ops' }] } });
+		expect(await notices('general', 2)).toHaveLength(1);
+	}, { broadcastRecord: (record) => { broadcasts.push(record as unknown as Record<string, any>); } });
+});
+
 it('a mirror sends a rename made while disconnected on its next connection', async () => {
 	await mirrorOf('mirror-rename', async (mirror, store, state) => {
 		addUser(state, 'bob', 'Bob');
 		await state.storage.put(`remote-own:${OWNER}|bob`, { id: 'bob@demo.test', name: 'Bobby', sent: true });
+		// Queued by an earlier version, which kept names apart, or by this one.
+		const old = JSON.parse(JSON.stringify(store.remote!.mirror()));
+		old.servers[OWNER].renames = ['bob'];
+		store.remote!.setMirror(old);
+		expect(openStore(state, { remote: true }).remote!.mirror().servers[OWNER]).toEqual({ ...old.servers[OWNER], renames: undefined, memberships: [{ user_id: 'bob', id: 'bob:name:0' }] });
 		mirror.onProfile('bob');
-		expect(store.remote!.mirror().servers[OWNER].renames).toEqual(['bob']);
+		expect(store.remote!.mirror().servers[OWNER].memberships).toMatchObject([{ user_id: 'bob' }]);
 		const owner = standIn((frame) => (frame.method === 'me' ? { you: { user_id: 'bob@demo.test', name: 'Bob' } } : {}));
 		try {
 			const connection = await LinkConnection.open(OWNER, 't');
 			mirror.sessions.set(OWNER, { server: OWNER, connection, inflight: 0 });
-			await mirror.flushRenames(OWNER);
+			await mirror.flushQueue(OWNER);
 			expect(owner.requests.filter((frame) => frame.method === 'me').map((frame) => frame.params)).toEqual([{ name: 'Bob', ext: { remote: { user_id: 'bob' } } }]);
-			expect(store.remote!.mirror().servers[OWNER].renames).toBeUndefined();
+			expect(store.remote!.mirror().servers[OWNER].memberships).toBeUndefined();
 			expect(await state.storage.get(`remote-own:${OWNER}|bob`)).toEqual({ id: 'bob@demo.test', name: 'Bob', sent: true });
 			connection.close();
 		} finally { vi.restoreAllMocks(); }
@@ -311,29 +320,12 @@ it('a mirror reads from the owner\'s history bound once it has passed its place'
 		});
 		try {
 			const connection = await LinkConnection.open(OWNER, 't');
-			await mirror.catchUp({ server: OWNER, inflight: 0 }, connection);
+			await mirror.catchUp(OWNER, connection);
 			expect(afters).toEqual(['11', '500']);
 			expect(store.remote!.mirror().servers[OWNER].cursor).toBe(600);
 			connection.close();
 		} finally { vi.restoreAllMocks(); }
 	}, {}, 10);
-});
-
-it('a mirror reads again the records of a new mirror room that it read before the room existed', async () => {
-	await mirrorOf('mirror-reread', async (mirror, store, state) => {
-		const owner = standIn(() => ({
-			latest_log_id: '60', history_log_id: '1', first_log_id: '20', last_log_id: '20', more: false,
-			messages: [{ message_id: '20', log_id: '20', room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, body: { text: 'missed' } }],
-		}));
-		try {
-			const connection = await LinkConnection.open(OWNER, 't');
-			mirror.sessions.set(OWNER, { server: OWNER, connection, inflight: 0 });
-			await mirror.reread(OWNER, 'ops', 10, 50);
-			expect(owner.requests.filter((frame) => frame.method === 'history').map((frame) => frame.params)).toEqual([{ room_id: 'ops', after: '11', before: '51', limit: 100 }]);
-			expect(snapshotOf(state, store.remote!.copyOf(OWNER, '20')!.messageId)?.body?.text).toBe('missed');
-			connection.close();
-		} finally { vi.restoreAllMocks(); }
-	}, {}, 50, 10);
 });
 
 it('a mirror whose owner closes during the sign-in fails the dial with the owner\'s reason', async () => {

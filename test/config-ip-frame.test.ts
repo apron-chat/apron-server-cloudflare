@@ -291,9 +291,9 @@ describe('configuration policy boundaries', () => {
 		expect(config().limits.threads).toBe(DEFAULT_LIMITS.threads);
 		expect(config({ LIMIT_THREADS: '250', LIMIT_THREADS_PER_USER: '50' }).limits).toMatchObject({ threads: 250, threadsPerUser: 50 });
 		// At the default room metadata limits a worst-case listing, the caller's
-		// private rooms and the joined rooms read by id included, fits up to 513 threads.
-		expect(config({ LIMIT_THREADS: '513' }).limits.threads).toBe(513);
-		expect(() => config({ LIMIT_THREADS: '514' })).toThrow(/threads \(the thread limit\) is too large for a room listing/);
+		// private rooms, the lobby rooms and the joined rooms read by id included, fits up to 509 threads.
+		expect(config({ LIMIT_THREADS: '509' }).limits.threads).toBe(509);
+		expect(() => config({ LIMIT_THREADS: '510' })).toThrow(/threads \(the thread limit\) is too large for a room listing/);
 		// Smaller room fields leave a listing room for more threads.
 		expect(config({ LIMIT_THREADS: '1000', LIMIT_ROOM_METADATA_BYTES: '512', LIMIT_ROOM_METADATA_MIN_BYTES: '128', LIMIT_ROOM_METADATA_TOTAL_BYTES: '65536' }).limits.threads).toBe(1000);
 		expect(() => config({ LIMIT_THREADS_PER_USER: String(DEFAULT_LIMITS.threads + 1) })).toThrow(/threadsPerUser must be between 1 and the thread limit/);
@@ -366,6 +366,18 @@ describe('configuration policy boundaries', () => {
 		expect(config({ GUEST_POSTING: 'false' }).guestPosting).toBe(false);
 		expect(() => config({ ACTIVITY: 'maybe' })).toThrow(ConfigError);
 		expect(() => config({ GUEST_POSTING: '1' })).toThrow(ConfigError);
+	});
+
+	it('takes ACCESS, public by default, with LOBBY_ROOM read only for a lobby, and guests who post there but never in private', () => {
+		expect(config()).toMatchObject({ access: 'public', lobbyRooms: { defaultRoom: 'lobby', ids: ['lobby'] } });
+		expect(config({ ACCESS: 'lobby', LOBBY_ROOM: 'front-door' })).toMatchObject({ access: 'lobby', lobbyRooms: { defaultRoom: 'front-door', ids: ['front-door'] }, guestPosting: true });
+		expect(config({ ACCESS: 'lobby', GUEST_POSTING: 'false' }).guestPosting).toBe(false);
+		expect(config({ ACCESS: 'private', GUEST_POSTING: 'true' })).toMatchObject({ access: 'private', guestPosting: false });
+		expect(() => config({ ACCESS: 'secret' })).toThrow(/ACCESS must be public, lobby or private/);
+		for (const room of ['general', 'private_1', '123', 'Lobby', 'a'.repeat(33)]) {
+			expect(() => config({ ACCESS: 'lobby', LOBBY_ROOM: room }), room).toThrow(/LOBBY_ROOM/);
+		}
+		for (const access of ['public', 'private']) expect(config({ ACCESS: access, LOBBY_ROOM: 'general' }).lobbyRooms.ids, access).toEqual(['lobby']);
 	});
 
 	it('leaves dormancy and its deletes off unless DORMANT_ACCOUNT_DAYS and DELETE_AFTER_DORMANT_DAYS set them, in whole days', () => {

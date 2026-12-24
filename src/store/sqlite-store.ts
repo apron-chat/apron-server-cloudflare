@@ -12,6 +12,7 @@
  */
 
 import { defaultStoreConfig, type StoreConfig } from "./config";
+import type { LobbyRooms } from "../lobby-rooms";
 import type { Sql, StoreCore, TransactionJournal } from "./core";
 import { RoomCapsModule } from "./room-caps";
 import { HistoryModule } from "./history-log";
@@ -26,7 +27,7 @@ import { isRemoteForm } from "../remote/address";
 /** The `user_id`s a new remote user tries, past its own, before it is refused (SqliteStore.ensureRemoteUser). */
 const MAX_REMOTE_ID_CANDIDATES = 16;
 import type {
-  AccountingGuard, Broadcast, DormantMember, MovedIdentity, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
+  AccountingGuard, Broadcast, ChangesSince, LobbyRefusal, DormantMember, MovedIdentity, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
   MessageSnapshot, MutationMethod, OlderReference, OlderReferenceQuery, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
   StoreMutationResult, Tier,
 } from "./types";
@@ -47,7 +48,8 @@ import {
   META_ACCOUNT_USAGE, META_ACCOUNTING_GUARD, META_ACCOUNTING_UNSAFE, META_ANNOUNCED_TIER, META_BOT_SWEEP, META_EFFECTIVE_NOW, META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN,
   META_GUEST_NUMBER_MARK, META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_PUBLISHED,
   META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_DORMANT_CURSOR, META_DORMANT_DAY, META_IDLE_PRUNE_DAY, META_IDLE_PRUNED, META_PURGE_ROOMS,
-  META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_AT_PREFIX, META_RENAMED_NEWEST, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
+  META_GUEST_ACCOUNT_PREFIX, META_GUEST_AT_PREFIX, META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_AT_PREFIX, META_RENAMED_NEWEST, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
+  META_LOBBY_ROOM, parseLobbyRooms,
 } from "./meta";
 import {
   ACCOUNTING_UNCERTAIN, BREAKER_ALERT_ONLY, BREAKER_EXEMPT, BREAKER_MS, BREAKER_OVERRUNS, BREAKER_WINDOW_MS, DEGRADED, emptyGuard,
@@ -63,11 +65,12 @@ import {
   BOOTSTRAP_ROW_RESERVATION, DEGRADE_SHARE, listedThreads, MAX_MEMBERSHIPS_PER_USER, MAX_PRIVATE_MEMBERSHIPS_PER_USER,
   SEEN_WRITE_GRANULARITY_MS, thresholdRecords,
 } from "../budget";
-import { EMPTY_MESSAGE, StoreError } from "../store-error";
+import { EMPTY_MESSAGE, StoreError, unknownMessage, unknownParentRoom, unknownRoom } from "../store-error";
 import {
   BOT_MODERATOR_ROLES, BOT_NAME_PATTERN, BOT_NAME_RULE, DEFAULT_JOINED_ROOMS, isPrivateRoomId, isProtocolId, MAX_CREATED_ROOMS,
   isExternalCredentialId, MAX_LISTED_USER_ROOMS, MAX_PASSKEYS_PER_USER, MAX_ROLES_PER_USER, MAX_ROOM_MUTES_PER_USER, MAX_USER_ROOMS, MODERATOR_ROLES,
   PRIVATE_ROOM_PREFIX, ROLE_PATTERN, ROOM_CREATOR_ROLES, ROOM_ID, type StoredCredential, type StoredIdentity, UNCLAIMED_ROLE,
+  COMPUTED_ROLES, LOBBY_ROOMS_DENIED, LOBBY_TITLE, MAX_LOBBY_ROOMS, MAX_TOP_LEVEL_ROOMS, WAITING_TIER,
 } from "../domain";
 import { ADMIN_USER_ID, restorableUserId } from "../user-ids";
 import {
@@ -84,7 +87,7 @@ import {
   type ArchivedRoom, type ArchivedUser, type MembershipDrops, parseLogId, renamedRecord, type ReplayedMembership, replayRecords, roomClientFields, type RoomListing,
 } from "@apron/archive";
 import { WEBHOOK_LIMITS } from "../webhook";
-import { clientUserExt, MAX_USER_EXT_BYTES, mergeExt, recordedUser, userExtFits, withoutRemoteExt } from "../content/user";
+import { cleanName, clientUserExt, MAX_USER_EXT_BYTES, mergeExt, recordedUser, userExtFits, withoutRemoteExt } from "../content/user";
 import { isEmptyBody, type MessageBody } from "../content/body";
 import { hasAppend, messageContent, sharesText, withEditedBy } from "../content/snapshot";
 import { liveResultEmbed, terminalOg, uploadResultEmbed, uploadTitle } from "../content/embeds";
@@ -261,6 +264,10 @@ export class SqliteStore {
     maintenanceRow: () => this.maintenanceRow(),
     retainedEmbed: (messageId, embedId) => this.retainedEmbed(messageId, embedId),
     visibleRoomRow: (roomId, userId) => this.visibleRoomRow(roomId, userId),
+    lobby: () => this.access.lobby,
+    waitingRefused: () => this.access.waitingRefused,
+    restrictedViewer: (userId) => this.restrictedViewer(userId),
+    lobbyRoomIds: () => this.lobbyRoomIds(),
     messageReference: (value, field, floor, options) => this.messageReference(value, field, floor, options),
     commitLivePost: (input, effective, entry) => this.commitLivePost(input, effective, entry),
     rewriteEmbed: (message, snapshot, embedId, replacement, now, text) => this.rewriteEmbed(message, snapshot, embedId, replacement, now, text),
@@ -268,6 +275,17 @@ export class SqliteStore {
     limitRow: (scope, key, now) => this.limitRow(scope, key, now),
     updateLimitRow: (row, updates, now, weight) => this.updateLimitRow(row, updates, now, weight),
   };
+  /**
+   * The access mode as the runtime sets it (Lifecycle.setAccess): the
+   * lobby's rooms while the server has one (`ACCESS=lobby`), else null; then
+   * guests and waiting accounts (WAITING_TIER) see only them and their threads
+   * (visibleRoomRow), post under the guests' limits (chargePosting), and
+   * wake for nothing else (push claim). `waitingRefused` (`ACCESS=private`):
+   * no push wakes a waiting account. With neither, a waiting account is a member.
+   */
+  readonly access: { lobby: LobbyRooms | null; waitingRefused: boolean } = { lobby: null, waitingRefused: false };
+  /** The lobby rooms' `room_id`s as `_meta` keeps them (META_LOBBY_ROOM), once read. */
+  private lobbyRoomMeta: string[] | undefined;
   /** The core the implementation modules run over (core.ts). */
   readonly core: StoreCore = this.makeCore();
   /** Room caps: the counts of rooms and memberships a creation, join or restore is checked against (room-caps.ts). */
@@ -986,7 +1004,7 @@ export class SqliteStore {
             i.created_ms AS identity_created_ms, i.updated_ms AS identity_updated_ms,
             EXISTS (SELECT 1 FROM memberships m WHERE m.room_id = ? AND m.user_id = c.user_id) AS in_general
          FROM credentials c JOIN identities i ON i.user_id = c.user_id
-         WHERE i.tier = 'registered' AND i.user_id <> ?
+         WHERE i.tier IN ('registered', 'waiting') AND i.user_id <> ?
          ORDER BY c.updated_ms DESC, c.credential_id LIMIT ?`,
         // `admin` holds no sign-in; should one exist, a reset does not carry it.
         ROOM_ID, ADMIN_USER_ID, MAX_CARRIED_PASSKEYS,
@@ -1009,8 +1027,9 @@ export class SqliteStore {
         // A sign-in holder is never a bot, so a stray `bot` role is not carried.
         const roles = parseRoles(row.roles_json).filter((role) => role !== "bot");
         this.rawExec(
-          "INSERT OR IGNORE INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES (?, ?, ?, 'registered', ?, ?, ?)",
-          row.user_id, row.user_handle, row.name, row.identity_created_ms, row.identity_updated_ms, JSON.stringify(roles),
+          "INSERT OR IGNORE INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          // A waiting account stays one (WAITING_TIER).
+          row.user_id, row.user_handle, row.name, row.tier === WAITING_TIER ? WAITING_TIER : "registered", row.identity_created_ms, row.identity_updated_ms, JSON.stringify(roles),
         );
         this.rawExec(
           `INSERT OR IGNORE INTO credentials
@@ -1723,7 +1742,7 @@ export class SqliteStore {
     const newest = (kind: 0 | 1 | 2, limit: number) => this.rawRows<RawRoomRow>(
       `SELECT ${ROOM_COLUMNS} FROM rooms WHERE ${roomKind(kind)} ORDER BY latest_log_id DESC LIMIT ?`, limit,
     );
-    const rows = [...newest(0, MAX_CREATED_ROOMS + 1), ...newest(1, this.listedThreadCount)];
+    const rows = [...newest(0, MAX_TOP_LEVEL_ROOMS), ...newest(1, this.listedThreadCount)];
     if (withPrivate) rows.push(...newest(2, LISTED_PRIVATE_ROOMS));
     return rows.sort((a, b) => integerColumn(a.created_log_id) - integerColumn(b.created_log_id) || (a.room_id < b.room_id ? -1 : 1));
   }
@@ -1821,7 +1840,7 @@ export class SqliteStore {
   /** The room record for `general` (or another room); throws when missing. */
   getRoomState(roomId = ROOM_ID): RoomRecord {
     const room = this.getRoom(roomId);
-    if (!room) throw new StoreError("invalid_params", "Unknown room");
+    if (!room) throw unknownRoom();
     return room;
   }
 
@@ -1985,15 +2004,21 @@ export class SqliteStore {
 
   /**
    * What a client resuming from log position `after` is told again: the
-   * removals (removedSince, at most `removals`) and the `user_id` changes
-   * (renamedSince, at most `renames`) since, under one reservation.
+   * removals (removedSince, at most `removals`), the `user_id` changes
+   * (renamedSince, at most `renames`) and guests' changes into accounts
+   * (guestLinksSince, at most `guests`, apart: never crowding out the
+   * others) since, under one reservation.
    */
-  changesSince(after: number, removals: number, renames: number, now = this.clock.now()): { removed: string[]; renamed: Array<{ from: string; to: string | null }> } {
+  changesSince(after: number, removals: number, renames: number, guests = 0, now = this.clock.now()): ChangesSince {
     this.ensureReady();
-    const told = this.renamedKept(after) ? renames : 0;
-    return this.reserved("changesSince", { reads: 16 + 3 * removals + told * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => (
-      { removed: this.removedRows(after, removals), renamed: told ? this.renamedRows(after, told) : [] }
-    ));
+    const kept = this.renamedKept(after);
+    const told = kept ? renames : 0;
+    const linked = kept ? guests : 0;
+    return this.reserved("changesSince", { reads: 16 + 3 * removals + (told + linked) * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => ({
+      removed: this.removedRows(after, removals),
+      renamed: told ? this.changeRows(META_RENAMED_AT_PREFIX, after, told) : [],
+      guests: linked ? this.changeRows(META_GUEST_AT_PREFIX, after, linked) : [],
+    }));
   }
 
   /**
@@ -2009,7 +2034,20 @@ export class SqliteStore {
   renamedSince(after: number, limit: number, now = this.clock.now()): Array<{ from: string; to: string | null }> {
     this.ensureReady();
     if (!this.renamedKept(after)) return [];
-    return this.reserved("renamedSince", { reads: 16 + limit * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => this.renamedRows(after, limit));
+    return this.reserved("renamedSince", { reads: 16 + limit * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => this.changeRows(META_RENAMED_AT_PREFIX, after, limit));
+  }
+
+  /**
+   * In lobby mode, each guest's change into an account (noteGuestAccount) at
+   * or after log position `after`, not yet freed, newest first, at most
+   * `limit`: a range read of the `guest_at:` keys, and for each the account
+   * as it stands now, as renamedSince reads it (null where it is gone). A
+   * client's request, so charged as one.
+   */
+  guestLinksSince(after: number, limit: number, now = this.clock.now()): Array<{ from: string; to: string | null }> {
+    this.ensureReady();
+    if (!this.renamedKept(after)) return [];
+    return this.reserved("guestLinksSince", { reads: 16 + limit * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => this.changeRows(META_GUEST_AT_PREFIX, after, limit));
   }
 
   /** AccountStore.moreChangesDue: the last dueRetiredUserIds freed a full batch of `user_id` changes, and more may be due. */
@@ -2022,20 +2060,59 @@ export class SqliteStore {
     return this.renamedNewest >= 0 && this.renamedNewest >= after;
   }
 
-  /** renamedSince within a reservation the caller holds. */
-  private renamedRows(after: number, limit: number): Array<{ from: string; to: string | null }> {
-    const start = META_RENAMED_AT_PREFIX.length;
+  /** renamedSince (`prefix` META_RENAMED_AT_PREFIX) or guestLinksSince (META_GUEST_AT_PREFIX) within a reservation the caller holds. */
+  private changeRows(prefix: string, after: number, limit: number): Array<{ from: string; to: string | null }> {
+    const start = prefix.length;
     return this.rawRows<{ key: string; value: string }>(
-      "SELECT key, value FROM _meta WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?", renamedAtKey(after, ""), META_RENAMED_AT_PREFIX.slice(0, -1) + ";", limit,
+      "SELECT key, value FROM _meta WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?", positionKey(prefix, after, ""), prefix.slice(0, -1) + ";", limit,
     ).flatMap((row) => {
-      let current = row.value;
-      for (let step = 0; ; step++) {
-        const next = this.metaValue(META_RENAMED_PREFIX + current);
-        if (next === "") break;
-        if (step === MAX_RENAME_CHAIN) return [];
-        current = next;
-      }
-      return [{ from: row.key.slice(row.key.indexOf(":", start) + 1), to: this.identityRow(current) ? current : null }];
+      const current = this.currentUserId(row.value);
+      if (current === undefined) return [];
+      return [{ from: row.key.slice(row.key.indexOf(":", start) + 1), to: current }];
+    });
+  }
+
+  /**
+   * The `user_id` that `userId` stands for now, its later changes followed
+   * (`renamed:`, at most MAX_RENAME_CHAIN; past them undefined), or null
+   * where that account is gone. Within a reservation the caller holds.
+   */
+  private currentUserId(userId: string): string | null | undefined {
+    let current = userId;
+    for (let step = 0; ; step++) {
+      const next = this.metaValue(META_RENAMED_PREFIX + current);
+      if (next === "") break;
+      if (step === MAX_RENAME_CHAIN) return undefined;
+      current = next;
+    }
+    return this.identityRow(current) ? current : null;
+  }
+
+  /**
+   * AccountStore.noteGuestAccount: `guest_account:<guestId>` and its
+   * `guest_at:` entry at the log head, which a client that saw the log up
+   * to here and missed the change is told again (guestLinksSince). Two
+   * rows, and the newest change's position.
+   */
+  noteGuestAccount(guestId: string, userId: string, now = this.clock.now()): void {
+    this.ensureReady();
+    if (!guestId.startsWith("guest_") || !userId || userId.startsWith("guest_")) throw new StoreError("invalid_params", "Guest account change needs a guest and an account");
+    this.reserved("noteGuestAccount", { reads: 8, writes: 12 }, false, now, () => this.transaction(() => {
+      this.writeMeta(META_GUEST_ACCOUNT_PREFIX + guestId, userId);
+      const position = this.logState().last_log_id;
+      this.writeMeta(positionKey(META_GUEST_AT_PREFIX, position, guestId), userId);
+      // Set before the commit: rolled back, it is newer than any kept, which reads for nothing.
+      this.renamedNewest = Math.max(this.renamedNewest, position);
+      this.writeMeta(META_RENAMED_NEWEST, String(this.renamedNewest));
+    }));
+  }
+
+  /** AccountStore.guestAccount: one `_meta` read, and those of currentUserId. */
+  guestAccount(guestId: string, now = this.clock.now()): string | null {
+    this.ensureReady();
+    return this.reserved("guestAccount", { reads: 8 + 2 * MAX_RENAME_CHAIN }, false, now, () => {
+      const userId = this.metaValue(META_GUEST_ACCOUNT_PREFIX + guestId);
+      return userId === "" ? null : this.currentUserId(userId) ?? null;
     });
   }
 
@@ -2356,7 +2433,7 @@ export class SqliteStore {
             if (!parent || parent.parent_room_id !== null || isPrivateRoomId(parent.room_id)) {
               throw new StoreError("invalid_params", `Thread parent must be a public top-level room here: restore ${parentRoomId} first`.slice(0, 200));
             }
-          } else if (this.rawRows(`SELECT room_id FROM rooms WHERE ${roomKind(0)} LIMIT ?`, MAX_CREATED_ROOMS + 1).length > MAX_CREATED_ROOMS) {
+          } else if (this.createdTopLevelRooms() >= MAX_CREATED_ROOMS) {
             throw new StoreError("denied", "Room limit reached: Server is not accepting more top-level rooms", { data: { reason: "room_limit" } });
           }
           if (!slot("public")) throw new StoreError("denied", this.caps.publicRoomLimitMessage(), { data: { reason: "thread_limit" } });
@@ -2546,7 +2623,7 @@ export class SqliteStore {
    * Room IDs order the private rooms (a user is in at most
    * maxPrivateMembershipsPerUser) and `general` before the others, which are
    * log IDs: the newest rooms by creation. The user's top-level rooms (at
-   * most MAX_CREATED_ROOMS + 1, the oldest IDs) are always among them, read
+   * most MAX_TOP_LEVEL_ROOMS, the oldest IDs) are always among them, read
    * apart from the kind index, and so is `include`, a room just joined
    * however old: a connection is delivered to the rooms listed here. An
    * older thread is still theirs, read by its room_id. The join with `rooms`
@@ -2565,7 +2642,7 @@ export class SqliteStore {
       `SELECT t.room_id AS room_id, t.created_log_id AS created_log_id FROM (
          SELECT room_id, created_log_id FROM rooms WHERE ${roomKind(0)} LIMIT ?
        ) t JOIN memberships m ON m.room_id = t.room_id AND m.user_id = ?`,
-      MAX_CREATED_ROOMS + 1, userId,
+      MAX_TOP_LEVEL_ROOMS, userId,
     ));
     if (include !== undefined) {
       rows.push(...this.rawRows<{ room_id: string; created_log_id: number }>(
@@ -2585,7 +2662,7 @@ export class SqliteStore {
    * each an index entry and a membership lookup; and a room just joined.
    */
   private userRoomsReads(): number {
-    return 16 + 3 * (MAX_USER_ROOMS + MAX_PURGE_ROOMS) + 3 * (MAX_CREATED_ROOMS + 1);
+    return 16 + 3 * (MAX_USER_ROOMS + MAX_PURGE_ROOMS) + 3 * MAX_TOP_LEVEL_ROOMS;
   }
 
   /** Whether an identity has this `user_id` now, one indexed read. */
@@ -2702,7 +2779,8 @@ export class SqliteStore {
     // Whether or not ext:remote is on: a link's sign-ins act for its peer's users, and a remote user's id names its server.
     if (this.remoteHolder(from) || this.remoteHolder(to)) throw new StoreError("denied", "Links and remote users have a fixed user_id");
     const identity = this.identityRow(from);
-    if (!identity || (identity.tier !== "registered" && identity.tier !== "bot")) throw new StoreError("invalid_params", `${from} is not a registered user`.slice(0, 200));
+    // A waiting account (ACCESS=lobby) is an account: it may be renamed or merged, and keeps its tier.
+    if (!identity || (identity.tier !== "registered" && identity.tier !== WAITING_TIER && identity.tier !== "bot")) throw new StoreError("invalid_params", `${from} is not a registered user`.slice(0, 200));
     const kind = (row: RawIdentityRow) => row.tier === "bot" ? "owner bot" : parseRoles(row.roles_json).includes("bot") ? "bot" : "person";
     const target = from === to ? identity : this.identityRow(to);
     if (from === to) throw new StoreError("invalid_params", "Accounts can't be merged into themselves");
@@ -2715,7 +2793,11 @@ export class SqliteStore {
       // A bot by role keeps its user_id; an owner's bot moves only to another owner's bot ID, with its owner.
       if (kind(identity) === "bot" || (identity.tier === "bot") !== to.startsWith(BOT_PREFIX)) throw new StoreError("denied", "Bot user_id is fixed");
     } else {
-      if (target.tier !== "registered" && target.tier !== "bot") throw new StoreError("invalid_params", `${to} is not a registered user`.slice(0, 200));
+      // Their account would wait with it, in `public` once lobby mode returns; there, nothing welcomes one.
+      if (target.tier === WAITING_TIER && identity.tier !== WAITING_TIER) {
+        throw new StoreError("denied", (this.memberRow(target) ? `${to} signed up in the lobby and was never welcomed; merge it into ${from} instead` : `${to} is waiting in the lobby; /welcome them first`).slice(0, 200));
+      }
+      if (target.tier !== "registered" && target.tier !== WAITING_TIER && target.tier !== "bot") throw new StoreError("invalid_params", `${to} is not a registered user`.slice(0, 200));
       if (kind(identity) !== kind(target)) throw new StoreError("denied", "Bots merge only into bots of their kind, and people only into people");
       const over = (what: (limit: number) => string, limit: number, total: number) => {
         if (total > limit) throw new StoreError("denied", `${what(limit)}: merging ${from} into ${to} would make ${total}`.slice(0, 200));
@@ -3400,12 +3482,14 @@ export class SqliteStore {
   dueRetiredUserIds(now = this.clock.now()): string[] {
     this.ensureReady();
     const end = META_PURGED_PREFIX.slice(0, -1) + ";";
-    // The `user_id` changes kept, freed with them: read only while any is (renamedNewest).
+    // The `user_id` changes kept, and guests' changes into accounts, freed with them: read only while any is (renamedNewest).
     const kept = this.renamedNewest >= 0;
-    const changes = kept ? 2 * RETIRED_SWEEP_BATCH : 0;
+    const changes = kept ? 4 * RETIRED_SWEEP_BATCH : 0;
     let cleared = false;
     let full = false;
-    const due = this.reserved("dueRetiredUserIds", { reads: 16 + 4 * this.config.registeredAccounts + changes, writes: 8 + 4 * RETIRED_SWEEP_BATCH + changes + (kept ? 1 : 0) }, true, now, () => this.transaction(() => {
+    // With each guest's change freed, its account link (META_GUEST_ACCOUNT_PREFIX).
+    const links = kept ? RETIRED_SWEEP_BATCH : 0;
+    const due = this.reserved("dueRetiredUserIds", { reads: 16 + 4 * this.config.registeredAccounts + changes + links, writes: 8 + 4 * RETIRED_SWEEP_BATCH + changes + links + (kept ? 1 : 0) }, true, now, () => this.transaction(() => {
       const state = this.logState();
       const legacy = this.rawRows<{ key: string }>(
         "SELECT key FROM _meta WHERE key >= ? AND key < ? AND CAST(value AS INTEGER) <= 1 LIMIT ?", META_PURGED_PREFIX, end, RETIRED_SWEEP_BATCH,
@@ -3414,20 +3498,27 @@ export class SqliteStore {
       // The published floor: records in the tiers below may still name them.
       const floor = this.publishedFloor();
       const below = floor > state.last_log_id ? Number.MAX_SAFE_INTEGER : floor - RETIRED_MARKER_MARGIN;
-      // `user_id` changes the floor has passed: a client resuming from before one rebuilds (renamedSince).
-      const passed = kept ? this.rawRows<{ key: string }>("SELECT key FROM _meta WHERE key >= ? AND key < ? ORDER BY key LIMIT ?",
-        renamedAtKey(0, ""), renamedAtKey(Math.max(0, below), ""), RETIRED_SWEEP_BATCH).map((row) => row.key) : [];
+      // `user_id` changes, and guests' changes into accounts, the floor has passed: a client resuming from before one
+      // rebuilds (renamedSince, guestLinksSince). Each range at most a batch.
+      const passedOf = (prefix: string) => kept ? this.rawRows<{ key: string }>("SELECT key FROM _meta WHERE key >= ? AND key < ? ORDER BY key LIMIT ?",
+        positionKey(prefix, 0, ""), positionKey(prefix, Math.max(0, below), ""), RETIRED_SWEEP_BATCH).map((row) => row.key) : [];
+      const renames = passedOf(META_RENAMED_AT_PREFIX);
+      const linked = passedOf(META_GUEST_AT_PREFIX);
+      const passed = [...renames, ...linked];
       if (passed.length) this.rawExec("DELETE FROM _meta WHERE key IN (SELECT value FROM json_each(?))", JSON.stringify(passed));
-      // Every one freed (the newest among those passed, all in one batch): none is kept.
-      if (kept && passed.length < RETIRED_SWEEP_BATCH && this.renamedNewest < below) {
+      // A guest's change into an account goes with its link (META_GUEST_ACCOUNT_PREFIX): nothing kept names the guest now.
+      const guests = linked.map((key) => key.slice(META_GUEST_AT_PREFIX.length + 17));
+      if (guests.length) this.rawExec("DELETE FROM _meta WHERE key IN (SELECT ? || value FROM json_each(?))", META_GUEST_ACCOUNT_PREFIX, JSON.stringify(guests));
+      // Every one freed (the newest among those passed, each range in one batch): none is kept.
+      if (kept && renames.length < RETIRED_SWEEP_BATCH && linked.length < RETIRED_SWEEP_BATCH && this.renamedNewest < below) {
         this.writeMeta(META_RENAMED_NEWEST, null);
         cleared = true;
       }
       // More left than one batch: an id is freed only below the changes still kept, or one issued again would be
       // told as the account a change before it went to. The rest go on later runs.
-      full = passed.length === RETIRED_SWEEP_BATCH;
-      const last = full ? passed[passed.length - 1] : undefined;
-      const free = last === undefined ? below : Number(last.slice(META_RENAMED_AT_PREFIX.length, META_RENAMED_AT_PREFIX.length + 16));
+      const lastOf = (prefix: string, keys: string[]) => keys.length === RETIRED_SWEEP_BATCH ? Number(keys[keys.length - 1].slice(prefix.length, prefix.length + 16)) : below;
+      full = renames.length === RETIRED_SWEEP_BATCH || linked.length === RETIRED_SWEEP_BATCH;
+      const free = Math.min(lastOf(META_RENAMED_AT_PREFIX, renames), lastOf(META_GUEST_AT_PREFIX, linked));
       return this.rawRows<{ key: string }>(
         "SELECT key FROM _meta WHERE key >= ? AND key < ? AND CAST(value AS INTEGER) > 1 AND CAST(value AS INTEGER) < ? ORDER BY CAST(value AS INTEGER) LIMIT ?",
         META_PURGED_PREFIX, end, free, RETIRED_SWEEP_BATCH,
@@ -3509,6 +3600,8 @@ export class SqliteStore {
         ...(avatar ? { avatar } : {}),
         ...(ext ? { ext } : {}),
         ...(seen !== undefined ? { seen } : {}),
+        // The mark is the account's, whatever the mode: the runtime decides what it means.
+        ...(row.tier === WAITING_TIER ? { waiting: true } : {}),
       };
     });
   }
@@ -3569,8 +3662,8 @@ export class SqliteStore {
         const generation = this.memberGeneration;
         if (this.memberCache.size > 2 * this.listedRoomBound) this.memberCache.clear();
         const columns = withStatus
-          ? "m.user_id, i.name, i.avatar_url, i.avatar_expires_ms, i.roles_json, i.ext_json, i.seen_ms, s.status"
-          : "m.user_id, i.name, i.avatar_url, i.avatar_expires_ms, i.roles_json, i.ext_json";
+          ? "m.user_id, i.tier, i.name, i.avatar_url, i.avatar_expires_ms, i.roles_json, i.ext_json, i.seen_ms, s.status"
+          : "m.user_id, i.tier, i.name, i.avatar_url, i.avatar_expires_ms, i.roles_json, i.ext_json";
         const status = withStatus ? " LEFT JOIN user_status s ON s.user_id = m.user_id" : "";
         for (const roomId of missing) {
           const dormant = skips(roomId);
@@ -3602,7 +3695,7 @@ export class SqliteStore {
           const avatar = liveAvatar(row, now);
           const ext = parseUserExt(row.ext_json);
           return {
-            user_id: row.user_id, name: row.name ?? "", ...(avatar ? { avatar } : {}), roles: parseRoles(row.roles_json),
+            user_id: row.user_id, name: row.name ?? "", ...(avatar ? { avatar } : {}), roles: this.shownRoles(row.roles_json, row.tier),
             ...(ext ? { ext } : {}),
             ...(withStatus ? statusColumns(row) : {}),
           };
@@ -3620,10 +3713,10 @@ export class SqliteStore {
     return this.reserved("roomMember", { reads: 8 + (withStatus ? 3 : 2) }, false, now, () => {
       const row = this.rawRows<RawMemberRow>(
         withStatus
-          ? `SELECT m.user_id, i.name, i.avatar_url, i.avatar_expires_ms, i.roles_json, i.ext_json, i.seen_ms, s.status
+          ? `SELECT m.user_id, i.tier, i.name, i.avatar_url, i.avatar_expires_ms, i.roles_json, i.ext_json, i.seen_ms, s.status
              FROM memberships m LEFT JOIN identities i ON i.user_id = m.user_id LEFT JOIN user_status s ON s.user_id = m.user_id
              WHERE m.room_id = ? AND m.user_id = ? LIMIT 1`
-          : `SELECT m.user_id, i.name, i.avatar_url, i.avatar_expires_ms, i.roles_json, i.ext_json FROM memberships m LEFT JOIN identities i ON i.user_id = m.user_id
+          : `SELECT m.user_id, i.tier, i.name, i.avatar_url, i.avatar_expires_ms, i.roles_json, i.ext_json FROM memberships m LEFT JOIN identities i ON i.user_id = m.user_id
              WHERE m.room_id = ? AND m.user_id = ? LIMIT 1`,
         roomId, userId,
       )[0];
@@ -3631,7 +3724,7 @@ export class SqliteStore {
       const avatar = liveAvatar(row, now);
       const ext = this.userExt(row.user_id, row.ext_json);
       return {
-        user_id: row.user_id, name: row.name ?? "", ...(avatar ? { avatar } : {}), roles: parseRoles(row.roles_json),
+        user_id: row.user_id, name: row.name ?? "", ...(avatar ? { avatar } : {}), roles: this.shownRoles(row.roles_json, row.tier),
         ...(ext ? { ext } : {}),
         ...(withStatus ? statusColumns(row) : {}),
       };
@@ -3714,9 +3807,9 @@ export class SqliteStore {
         if (used + adding > this.config.maxPrivateRooms) return `this archive would add ${adding} recently created private rooms, but there is room for ${Math.max(0, this.config.maxPrivateRooms - used)} more (${used} of ${this.config.maxPrivateRooms})`;
       }
       if (topLevel.length) {
-        const used = this.rawRows(`SELECT room_id FROM rooms WHERE ${roomKind(0)} LIMIT ?`, MAX_CREATED_ROOMS + 2).length;
-        // restoreRoom refuses a top-level room once more than MAX_CREATED_ROOMS are here before it.
-        if (used + topLevel.length - 1 > MAX_CREATED_ROOMS) return `this archive would add ${topLevel.length} top-level rooms, but there is room for ${Math.max(0, MAX_CREATED_ROOMS + 1 - used)} more (room_limit)`;
+        const used = this.createdTopLevelRooms();
+        // restoreRoom refuses a top-level room once MAX_CREATED_ROOMS are here before it.
+        if (used + topLevel.length > MAX_CREATED_ROOMS) return `this archive would add ${topLevel.length} top-level rooms, but there is room for ${Math.max(0, MAX_CREATED_ROOMS - used)} more (room_limit)`;
       }
       if (publics.length) {
         const used = this.caps.recentRoomCount(this.sqlHandle, "public", now);
@@ -3840,6 +3933,12 @@ export class SqliteStore {
     ipKey: string;
     /** The rooms the new identity starts in, such as the guest's it replaces. */
     rooms?: readonly string[];
+    /**
+     * A self sign-up in the lobby: the account waits there (WAITING_TIER)
+     * until welcomed. Where newcomers are restricted (setAccess) it must be
+     * said either way, so a sign-up that never asked can't make a member.
+     */
+    waiting?: boolean;
   }): StoredIdentity & { broadcasts: Broadcast[] } {
     this.ensureReady();
     const { credential } = input;
@@ -3857,6 +3956,7 @@ export class SqliteStore {
     const reservation = this.reserveCost("registerIdentity", { reads: 128 + 6 * starting.length, writes: 64 + 8 * starting.length, registrations: 1 }, false, input.now);
     try {
       if (!input.userId || !input.userHandle || !input.ipKey) throw new StoreError("invalid_params", "Registration identity is incomplete");
+      if (input.waiting === undefined && (this.access.lobby !== null || this.access.waitingRefused)) throw new StoreError("denied", "Registration must say whether the account waits in the lobby");
       ensureText(input.name, "name", this.config.maxNameBytes);
       if ([...input.name].length > this.config.maxNameCodePoints) throw new StoreError("too_large", "name is too long");
       ensureText(credential.credentialId, "credential_id", 16 * 1024);
@@ -3883,10 +3983,11 @@ export class SqliteStore {
         const joined = this.existingRooms(starting);
         const publicKeyMetadata = credentialMetadata(credential);
         this.rawExec(
-          "INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms) VALUES (?, ?, ?, 'registered', ?, ?)",
+          "INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?)",
           input.userId,
           input.userHandle,
           input.name,
+          input.waiting ? WAITING_TIER : "registered",
           effective,
           effective,
         );
@@ -3922,6 +4023,7 @@ export class SqliteStore {
           credentialCount: 1,
           rooms: joined,
           roles: [],
+          ...(input.waiting ? { waiting: true } : {}),
           broadcasts,
         });
       });
@@ -3957,7 +4059,7 @@ export class SqliteStore {
       const effective = this.effectiveNow(input.now);
       return this.transaction(() => {
         const identity = this.identityRow(input.userId);
-        if (!identity || identity.tier !== "registered" || parseRoles(identity.roles_json).includes("bot")) throw new StoreError("denied", credential.external ? "Only a registered user can add a sign-in" : "Only a registered user can add a passkey");
+        if (!this.accountRow(identity) || parseRoles(identity.roles_json).includes("bot")) throw new StoreError("denied", credential.external ? "Only a registered user can add a sign-in" : "Only a registered user can add a passkey");
         if (identity.user_id === ADMIN_USER_ID) throw new StoreError("denied", "Admin user signs in with APRON_ADMIN_TOKEN only");
         if (this.credentialValue(credential.credentialId)) throw new StoreError("denied", alreadyRegistered(credential));
         for (const id of input.replaces ?? []) this.rawExec("DELETE FROM credentials WHERE credential_id = ? AND user_id = ?", id, input.userId);
@@ -4188,7 +4290,14 @@ export class SqliteStore {
    */
   private visibleMessage(messageId: string, userId: string, floor?: number): RawMessageRow | null {
     const row = this.currentMessage(messageId, floor);
-    return row && isPrivateRoomId(row.room_id) && !this.isMember(row.room_id, userId) ? null : row;
+    if (!row) return null;
+    if (isPrivateRoomId(row.room_id) && !this.isMember(row.room_id, userId)) return null;
+    // A restricted viewer sees only the lobby's messages (sees).
+    if (this.access.lobby !== null && this.restrictedViewer(userId)) {
+      const room = this.roomRow(row.room_id);
+      if (!room || !this.inLobby(room)) return null;
+    }
+    return row;
   }
 
   /**
@@ -4209,11 +4318,11 @@ export class SqliteStore {
   unknownMessage(messageId: string, floor = this.logState().history_floor): StoreError {
     const created = parseLogId(messageId);
     if (created !== undefined && created < floor) {
-      return new StoreError("invalid_params", created >= this.publishedFloor()
+      return unknownMessage("message_id", created >= this.publishedFloor()
         ? "This message has been archived and is now read-only"
         : "This message is outside of the server's saved history");
     }
-    return new StoreError("invalid_params", "message_id refers to a message that is unknown or no longer kept");
+    return unknownMessage("message_id");
   }
 
   /**
@@ -4224,7 +4333,8 @@ export class SqliteStore {
   private isModerator(userId: string): boolean {
     const identity = this.identityRow(userId);
     if (!identity) return false;
-    const roles = identity.tier === "registered" ? MODERATOR_ROLES : identity.tier === "bot" ? BOT_MODERATOR_ROLES : [];
+    const tier: string = identity.tier;
+    const roles = this.memberRow(identity) ? MODERATOR_ROLES : tier === "bot" ? BOT_MODERATOR_ROLES : [];
     return parseRoles(identity.roles_json).some((role) => roles.includes(role));
   }
 
@@ -4238,18 +4348,288 @@ export class SqliteStore {
    */
   private holdsAnyRole(userId: string): boolean {
     const identity = this.identityRow(userId);
-    return identity?.tier === "registered" && parseRoles(identity.roles_json).some((role) => role !== UNCLAIMED_ROLE);
+    return this.memberRow(identity) && parseRoles(identity.roles_json).some((role) => role !== UNCLAIMED_ROLE);
   }
 
   /** Whether a registered user holds one of `roles`, from the identity row. */
   private holdsRole(userId: string, roles: readonly string[]): boolean {
     const identity = this.identityRow(userId);
-    return identity?.tier === "registered" && parseRoles(identity.roles_json).some((role) => roles.includes(role));
+    return this.memberRow(identity) && parseRoles(identity.roles_json).some((role) => roles.includes(role));
   }
 
   /**
+   * Whether an identity row is a member's: a registered user, or a waiting
+   * account (WAITING_TIER) where no lobby restricts it. Not a bot, nor a
+   * waiting account in the lobby.
+   */
+  private memberRow(identity: RawIdentityRow | null | undefined): identity is RawIdentityRow {
+    return !!identity && (identity.tier === "registered" || (identity.tier === WAITING_TIER && this.access.lobby === null));
+  }
+
+  /** Whether an identity row is an account people sign in to with passkeys or tokens: registered or waiting, never a bot. */
+  private accountRow(identity: RawIdentityRow | null | undefined): identity is RawIdentityRow {
+    return !!identity && (identity.tier === "registered" || identity.tier === WAITING_TIER);
+  }
+
+  /**
+   * Whether `userId` sees only the lobby (`ACCESS=lobby`): a guest (no
+   * identity row) or a waiting account; never the server itself (a `~`
+   * user_id, such as ext:remote's `~room` writes). One identity lookup, and
+   * none without a lobby.
+   */
+  private restrictedViewer(userId: string): boolean {
+    if (this.access.lobby === null || userId.startsWith("~")) return false;
+    const identity = this.identityRow(userId);
+    return !identity || identity.tier === WAITING_TIER;
+  }
+
+  /** Whether a room row is one of the lobby's rooms or a thread of one (LobbyRooms.holds): all a restricted viewer sees (restrictedViewer). */
+  private inLobby(row: Pick<RawRoomRow, "room_id" | "parent_room_id">): boolean {
+    return !!this.access.lobby?.holds(row);
+  }
+
+  /** Whether a room is one of the lobby's or a thread of one, by its `room_id` (one key lookup for any other). */
+  private inLobbyId(roomId: string): boolean {
+    if (this.access.lobby === null) return false;
+    if (this.access.lobby.has(roomId)) return true;
+    const row = this.roomRow(roomId);
+    return !!row && this.inLobby(row);
+  }
+
+  /** Whether a move between two rooms crosses the lobby's edge: one is in it (inLobby), the other not. */
+  private crossesLobby(from: string, to: string): boolean {
+    return this.inLobbyId(from) !== this.inLobbyId(to);
+  }
+
+  /**
+   * The roles a user object shows (§3.3): the stored ones, and for a
+   * waiting account the computed `waiting` while the server is not public
+   * (a lobby, or `private`, where it signs in only once welcomed), which is
+   * never stored or given and selects no limits.
+   */
+  private shownRoles(rolesJson: string | null, tier: string | null | undefined): string[] {
+    const roles = parseRoles(rolesJson);
+    return tier === WAITING_TIER && (this.access.lobby !== null || this.access.waitingRefused) ? [...roles, WAITING_TIER] : roles;
+  }
+
+  /** The lobby rooms' `room_id`s as kept in `_meta` (META_LOBBY_ROOM), once read. */
+  private lobbyRoomIds(): string[] {
+    this.lobbyRoomMeta ??= parseLobbyRooms(this.metaValue(META_LOBBY_ROOM), MAX_LOBBY_ROOMS);
+    return this.lobbyRoomMeta;
+  }
+
+  /**
+   * The top-level public rooms admins and mods created, which room_limit
+   * caps: every top-level public row but `general` and the lobby rooms
+   * (built-in rooms), at most MAX_TOP_LEVEL_ROOMS read.
+   */
+  private createdTopLevelRooms(): number {
+    const rows = this.rawRows<{ room_id: string }>(`SELECT room_id FROM rooms WHERE ${roomKind(0)} LIMIT ?`, MAX_TOP_LEVEL_ROOMS);
+    const builtIn = new Set([ROOM_ID, ...this.lobbyRoomIds()]);
+    return rows.filter((row) => !builtIn.has(row.room_id)).length;
+  }
+
+  /** Lifecycle.setAccess: the access mode as the runtime's configuration sets it (see access). */
+  setAccess(access: { lobby: LobbyRooms | null; waitingRefused: boolean }): void {
+    this.access.lobby = access.lobby;
+    this.access.waitingRefused = access.waitingRefused;
+  }
+
+  /**
+   * Whether `userId` waits in the lobby, from the identity row: their
+   * account is WAITING_TIER and this server has a lobby.
+   */
+  isWaiting(userId: string, now = this.clock.now()): boolean {
+    this.ensureReady();
+    if (this.access.lobby === null) return false;
+    return this.reserved("isWaiting", { reads: 4 }, false, now, () => this.identityRow(userId)?.tier === WAITING_TIER);
+  }
+
+  /**
+   * Why `roomId` cannot be the lobby (`LOBBY_ROOM`), else null: `general`
+   * or a private room; a new lobby past MAX_LOBBY_ROOMS (which bounds the
+   * top-level rooms, MAX_TOP_LEVEL_ROOMS, as each lobby stays outside the
+   * created-room caps for good); or a room shared with or mirrored from
+   * another server (ext:remote: `ext.remote` names links or a server), as a
+   * former lobby shared while the server was public would be, which the
+   * lobby never is. The runtime makes the links leave a `shared` one at
+   * start (lobbyLinks), and while any other stands takes no newcomers
+   * (ApronDemoServer.applyAccess). A few reads.
+   */
+  lobbyRoomRefusal(roomId: string, now = this.clock.now()): LobbyRefusal | null {
+    this.ensureReady();
+    if (isPrivateRoomId(roomId) || roomId === ROOM_ID) return { reason: "room", message: "LOBBY_ROOM must be a public room other than general" };
+    return this.reserved("lobbyRoomRefusal", { reads: 8 }, false, now, (): LobbyRefusal | null => {
+      const known = this.lobbyRoomIds();
+      if (!known.includes(roomId) && known.length >= MAX_LOBBY_ROOMS) {
+        return { reason: "limit", message: `Lobby room limit reached: Server has had ${MAX_LOBBY_ROOMS} lobby rooms (${known.join(", ")}); set LOBBY_ROOM to one of them` };
+      }
+      const row = this.roomRow(roomId);
+      const ext = row ? parseJson<{ ext?: unknown }>(row.fields_json, {}).ext : undefined;
+      const remote = isPlainObject(ext) && isPlainObject(ext.remote) ? ext.remote : undefined;
+      if (remote?.server !== undefined) {
+        return { reason: "mirror", message: `LOBBY_ROOM ${roomId} is a mirror of another server's room; set another LOBBY_ROOM` };
+      }
+      if (remote && Array.isArray(remote.links) && remote.links.length > 0) {
+        return { reason: "shared", message: `LOBBY_ROOM ${roomId} is shared with another server` };
+      }
+      return null;
+    });
+  }
+
+  /**
+   * Rooms.lobbyLinks: the links in `roomId` and its threads (a scan of the
+   * threads, at most the thread cap), each with the room, by one lookup per
+   * link and room. Links are at most MAX_LINKS.
+   */
+  lobbyLinks(roomId: string, now = this.clock.now()): Array<{ roomId: string; userId: string }> {
+    this.ensureReady();
+    const cap = this.config.maxThreads + 1;
+    return this.reserved("lobbyLinks", { reads: 16 + 2 * cap + 2 * MAX_LINKS * (cap + 1) }, false, now, () => {
+      const links = Object.keys(this.remote.readLinks(this.sqlHandle));
+      if (!links.length) return [];
+      const rooms = [roomId, ...this.rawRows<{ room_id: string }>(`SELECT room_id FROM rooms WHERE ${roomKind(1)} AND parent_room_id = ? LIMIT ?`, roomId, cap).map((row) => row.room_id)];
+      return this.rawRows<{ room_id: string; user_id: string }>(
+        "SELECT room_id, user_id FROM memberships WHERE room_id IN (SELECT value FROM json_each(?)) AND user_id IN (SELECT value FROM json_each(?))",
+        JSON.stringify(rooms), JSON.stringify(links),
+      ).map((row) => ({ roomId: row.room_id, userId: row.user_id }));
+    });
+  }
+
+  /**
+   * Makes the lobby room (`ACCESS=lobby`), once: a permanent top-level
+   * public room titled LOBBY_TITLE, created as a logged room record like any
+   * room, outside the created-room caps (createdTopLevelRooms,
+   * recentRoomCount). A room already under `roomId` becomes the lobby as it
+   * is, unless lobbyRoomRefusal refuses it (`invalid_params`, `data.reason`
+   * `lobby_room`). Every lobby an object ran with stays exempt; past
+   * MAX_LOBBY_ROOMS a new LOBBY_ROOM is refused rather than counted.
+   * Returns the room's record when it made it, else null.
+   */
+  ensureLobbyRoom(roomId: string, now = this.clock.now()): RoomRecord | null {
+    this.ensureReady();
+    const refusal = this.lobbyRoomRefusal(roomId, now);
+    if (refusal !== null) throw new StoreError("invalid_params", refusal.message, { data: { reason: "lobby_room", refusal: refusal.reason } });
+    if (this.reserved("ensureLobbyRoom", { reads: 8 }, false, now, () => this.lobbyRoomIds().includes(roomId) && this.roomRow(roomId) !== null)) return null;
+    this.assertAccounting();
+    const beforeReads = this.observed.reads;
+    const beforeWrites = this.observed.writes;
+    const reservation = this.reserveCost("ensureLobbyRoom", { reads: 32, writes: 16 }, false, now);
+    try {
+      const effective = this.effectiveNow(now);
+      return this.transaction(() => {
+        let made: RoomRecord | null = null;
+        if (this.roomRow(roomId) === null) {
+          const state = this.logState();
+          const startLogId = state.last_log_id;
+          const context: CommitContext = { state, commitMs: Math.max(effective, state.last_commit_ms), touched: new Map() };
+          const logId = this.allocateLogId(context);
+          const fieldsJson = JSON.stringify({ title: LOBBY_TITLE });
+          this.rawExec(
+            `INSERT INTO rooms (${ROOM_COLUMNS}) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 0)`,
+            roomId, logId, logId, logId, fieldsJson, context.commitMs, context.commitMs,
+          );
+          const record = { room_id: roomId, log_id: idString(logId), title: LOBBY_TITLE };
+          this.rawExec(
+            "INSERT INTO records (room_id, log_id, commit_ms, kind, record_json) VALUES (?, ?, ?, 'room', ?)",
+            roomId, logId, context.commitMs, JSON.stringify(record),
+          );
+          this.finishCommit(context, startLogId);
+          made = this.roomRecord({
+            room_id: roomId, parent_room_id: null, created_log_id: logId, record_log_id: logId, latest_log_id: logId,
+            fields_json: fieldsJson, created_ms: context.commitMs, updated_ms: context.commitMs, member_count: 0,
+          }, this.publishedFloor());
+        }
+        const kept = parseLobbyRooms(this.metaValue(META_LOBBY_ROOM), MAX_LOBBY_ROOMS);
+        if (!kept.includes(roomId)) this.writeMeta(META_LOBBY_ROOM, JSON.stringify([...kept, roomId]));
+        this.lobbyRoomMeta = kept.includes(roomId) ? kept : [...kept, roomId];
+        this.assertReservation(reservation, beforeReads, beforeWrites);
+        return made;
+      });
+    } finally {
+      this.settleReservation(reservation, beforeReads, beforeWrites);
+    }
+  }
+
+  /**
+   * `/welcome` of a waiting account (WAITING_TIER): it becomes a member, in
+   * one identity row update. False when it was not waiting (a member
+   * already, or gone).
+   */
+  admitWaiting(userId: string, now = this.clock.now()): boolean {
+    this.ensureReady();
+    return this.reserved("admitWaiting", { reads: 8, writes: 4 }, false, now, () => this.transaction(() => {
+      if (this.identityRow(userId)?.tier !== WAITING_TIER) return false;
+      this.rawExec("UPDATE identities SET tier = 'registered', updated_ms = ? WHERE user_id = ? AND tier = ?", this.effectiveNow(now), userId, WAITING_TIER);
+      return true;
+    }));
+  }
+
+  /**
+   * A guest's join or leave of the lobby (`ACCESS=lobby`), logged as a
+   * membership record in its log (§4.2.2), so the lobby's members see who
+   * comes and goes, though guests' memberships elsewhere stay out of the
+   * log. Nothing is stored for the guest, and the room's `member_count`
+   * (stored registered members) is unchanged. One record and the room's
+   * head; null when the room is gone. With `ipKey` (the join a guest makes
+   * by signing in, which no `room_join` charged), it counts as one post, as
+   * chargeGuestMembership charges a guest's own join, in the same
+   * transaction: a posting refusal logs nothing.
+   */
+  logGuestMembership(input: { roomId: string; userId: string; name?: string; joined: boolean; now?: number; ipKey?: string }): Broadcast | null {
+    this.ensureReady();
+    const now = input.now ?? this.clock.now();
+    const charged = input.ipKey !== undefined;
+    return this.reserved("logGuestMembership", charged ? { reads: 48, writes: 48, posts: 1 } : { reads: 16, writes: 16 }, false, now, () => this.transaction(() => {
+      if (!this.roomRow(input.roomId)) return null;
+      const effective = this.effectiveNow(now);
+      if (charged) this.admission.chargePosting(this.sqlHandle, { userId: "", tier: "anonymous", ipKey: input.ipKey!, now: effective });
+      const state = this.logState();
+      const startLogId = state.last_log_id;
+      const context: CommitContext = { state, commitMs: Math.max(effective, state.last_commit_ms), touched: new Map() };
+      const record = this.logMembership(context, input.roomId, recordedUser(input.userId, input.name ?? ""), input.joined);
+      // A guest is no stored member: the room's count stays as it was.
+      context.members?.delete(input.roomId);
+      this.finishCommit(context, startLogId);
+      return record;
+    }));
+  }
+
+  /**
+   * A guest's display name (`me` `name`, §3.3): cleaned and checked as a
+   * registered user's (cleanName, then ensureText: the byte limit; the code
+   * point limit) and charged as a `me` is, one post against the guests'
+   * (`anonymous:<ip>`), the IP's and the server's posting limits, with no
+   * category. Nothing is stored: the name lives on the guest's connection.
+   * Returns the name as checked.
+   */
+  checkGuestName(input: { name: string; ipKey: string; now?: number }): string {
+    this.ensureReady();
+    const name = ensureText(cleanName(input.name), "name", this.config.maxNameBytes);
+    if ([...name].length > this.config.maxNameCodePoints) throw new StoreError("too_large", "name is too long");
+    const operationNow = input.now ?? this.clock.now();
+    this.reserved("checkGuestName", { reads: 32, writes: 32, posts: 1 }, false, operationNow, () => {
+      const effective = this.effectiveNow(operationNow);
+      this.transaction(() => this.admission.chargePosting(this.sqlHandle, { userId: "", tier: "anonymous", ipKey: input.ipKey, now: effective, uncategorized: true }));
+    });
+    return name;
+  }
+
+  /**
+   * The author of a retained message `viewerId` may see (visibleMessage:
+   * not in a private room they are not in, nor outside the lobby for a
+   * guest or waiting account), else null: for `/welcome` in reply to a
+   * message. One metered lookup, and the visibility reads.
+   */
+  visibleMessageAuthor(messageId: string, viewerId: string, now = this.clock.now()): string | null {
+    this.ensureReady();
+    return this.reserved("visibleMessageAuthor", { reads: 24 }, false, now, () => this.visibleMessage(messageId, viewerId, this.logState().history_floor)?.author_id ?? null);
+  }
+
+
+  /**
    * The top-level rooms' IDs, `general` first, for `room_list`'s shortcut.
-   * At most MAX_CREATED_ROOMS + 1, and they are never removed. No index
+   * At most MAX_TOP_LEVEL_ROOMS, and they are never removed. No index
    * holds `parent_room_id`, so the scan reads every public row, threads
    * included, and the sort reads the top-level ones again: it is reserved
    * as the listing of every public room (roomListingReads), not by the rows
@@ -4258,7 +4638,7 @@ export class SqliteStore {
   topLevelRoomIds(now = this.clock.now()): string[] {
     this.ensureReady();
     return this.reserved("topLevelRoomIds", { reads: this.roomListingReads() }, false, now, () => this.rawRows<{ room_id: string }>(
-      `SELECT room_id FROM rooms WHERE ${roomKind(0)} ORDER BY created_log_id ASC LIMIT ?`, MAX_CREATED_ROOMS + 1,
+      `SELECT room_id FROM rooms WHERE ${roomKind(0)} ORDER BY created_log_id ASC LIMIT ?`, MAX_TOP_LEVEL_ROOMS,
     ).map((row) => row.room_id));
   }
 
@@ -4296,7 +4676,9 @@ export class SqliteStore {
     const existing = this.reserved("registerBot", { reads: 24, writes: 4 }, false, input.now, () => {
       const owner = this.identityRow(input.ownerId);
       // A bot, an owner's or one made by `/role … bot`, owns no bot of its own.
-      if (!owner || owner.tier !== "registered" || parseRoles(owner.roles_json).includes("bot")) throw new StoreError("denied", "Only registered users may invite a bot");
+      if (!this.memberRow(owner) || parseRoles(owner.roles_json).includes("bot")) {
+        throw new StoreError("denied", owner?.tier === WAITING_TIER ? "Accounts waiting in the lobby can't invite bots until an admin or mod welcomes them in" : "Only registered users may invite a bot");
+      }
       const row = this.identityRow(input.botId);
       if (!row) {
         if (input.custom) this.assertCustomBotId(input.botId, input.ownerId);
@@ -4431,7 +4813,8 @@ export class SqliteStore {
     if (!ROLE_PATTERN.test(input.role)) throw new StoreError("invalid_params", "Roles must be 1 to 24 lowercase letters, digits, _ or -, starting with a letter");
     return this.reserved("setRole", { reads: 12, writes: 4 }, false, input.now ?? this.clock.now(), () => this.transaction(() => {
       const identity = this.identityRow(input.userId);
-      if (!identity || (identity.tier !== "registered" && identity.tier !== "bot")) throw new StoreError("invalid_params", "That user_id does not belong to a registered user");
+      if (identity?.tier === WAITING_TIER && !this.memberRow(identity)) throw new StoreError("denied", "That user is waiting in the lobby; /welcome them first");
+      if (!identity || (!this.memberRow(identity) && (identity as RawIdentityRow).tier !== "bot")) throw new StoreError("invalid_params", "That user_id does not belong to a registered user");
       const held = parseRoles(identity.roles_json);
       const on = input.on ?? !held.includes(input.role);
       const unchanged = { changed: false, on, name: identity.name, roles: held };
@@ -4441,6 +4824,8 @@ export class SqliteStore {
         if (input.role === "bot" && identity.tier === "bot") throw new StoreError("denied", "Owned bots always keep the bot role");
         return this.writeRoles(identity, held.filter((role) => role !== input.role), on);
       }
+      // Only giving one is refused: a user may hold one from before the server computed it.
+      if (COMPUTED_ROLES.includes(input.role)) throw new StoreError("invalid_params", `Role ${input.role} is computed by the server and can't be given`);
       if (held.includes(input.role)) return unchanged;
       if (input.role === "admin" && held.includes("bot")) throw new StoreError("denied", "Bots can't be admins");
       if (input.role === "bot") {
@@ -4450,6 +4835,10 @@ export class SqliteStore {
         }
       }
       if (held.length >= MAX_ROLES_PER_USER) throw new StoreError("denied", `Users have at most ${MAX_ROLES_PER_USER} roles`);
+      // A role is given to members: an account still marked waiting (from a
+      // lobby, given a role while another mode ignores the mark) becomes one,
+      // so it never holds a role while the lobby restricts it.
+      if (identity.tier === WAITING_TIER) this.rawExec("UPDATE identities SET tier = 'registered' WHERE user_id = ? AND tier = ?", identity.user_id, WAITING_TIER);
       return this.writeRoles(identity, [...held, input.role], on);
     }));
   }
@@ -4654,9 +5043,10 @@ export class SqliteStore {
    * `/invite-token`: a registered user with no passkey, who signs in with a
    * bearer token an admin hands out. The `user_id` must be free: no identity
    * has it and `/rename` never retired it. Charged as a registration, and
-   * starts in `general` like any other identity.
+   * starts in `general` like any other identity, or with `rooms` in those
+   * that exist (a guest's it replaces, and `general`).
    */
-  createInvitedIdentity(input: { userId: string; name: string; now: number; ipKey: string }): { broadcasts: Broadcast[] } {
+  createInvitedIdentity(input: { userId: string; name: string; now: number; ipKey: string; rooms?: readonly string[] }): { broadcasts: Broadcast[] } {
     this.ensureReady();
     if (this.reserved("createInvitedIdentity", { reads: 8 }, false, input.now, () => this.idTaken(input.userId))) {
       throw new StoreError("invalid_params", `user_id ${input.userId} is taken`.slice(0, 200));
@@ -4683,8 +5073,11 @@ export class SqliteStore {
     const beforeReads = this.observed.reads;
     const beforeWrites = this.observed.writes;
     // The limiter and meta rows, the identity row, and one membership row and
-    // logged record in `general`.
-    const reservation = this.reserveCost("createKeylessIdentity", { reads: 128, writes: 72, registrations: input.uncharged ? 0 : 1 }, false, input.now);
+    // logged record in each starting room (`general` without `rooms`), at
+    // most what a connection's attachment carries (MAX_LISTED_USER_ROOMS).
+    const rooms = input.rooms ? [...new Set(input.rooms)].slice(0, MAX_LISTED_USER_ROOMS) : undefined;
+    const starting = rooms?.length ?? 1;
+    const reservation = this.reserveCost("createKeylessIdentity", { reads: 122 + 6 * starting, writes: 64 + 8 * starting, registrations: input.uncharged ? 0 : 1 }, false, input.now);
     // An operator alert creating the admin user it posts as (alert) is not
     // held to the registration cap, limits, or storage high-water.
     const alerting = this.alerting;
@@ -4705,7 +5098,7 @@ export class SqliteStore {
         this.adjustCount("identity_count", 1);
         input.onCreate?.();
         const broadcasts: Broadcast[] = [];
-        const joined = input.rooms ? input.rooms.filter((roomId) => this.roomRow(roomId) !== null) : this.existingRooms(DEFAULT_JOINED_ROOMS);
+        const joined = rooms ? rooms.filter((roomId) => this.roomRow(roomId) !== null) : this.existingRooms(DEFAULT_JOINED_ROOMS);
         if (joined.length) {
           const state = this.logState();
           const startLogId = state.last_log_id;
@@ -4791,9 +5184,13 @@ export class SqliteStore {
         // it: nobody joins one by themselves (PRIVATE_ROOM_PREFIX).
         // The server's own change (ext:remote: a mirror's copy of an owner's membership) needs no one's view of the room.
         const room = privateJoin && !input.system ? this.visibleRoomRow(input.roomId, input.actorId ?? input.userId) : this.roomRow(input.roomId);
-        if (!room) throw new StoreError("invalid_params", "Unknown room");
+        if (!room) throw unknownRoom();
         const member = this.rawRows("SELECT user_id FROM memberships WHERE room_id = ? AND user_id = ? LIMIT 1", input.roomId, input.userId).length > 0;
         if (member === input.join) return { rooms: this.userRooms(input.userId, input.join ? input.roomId : undefined), changed: false };
+        // The lobby is never shared with other servers (ext:remote, `ACCESS=lobby`): links and remote users don't join it or its threads.
+        if (input.join && this.access.lobby !== null && this.inLobby(room) && this.remoteHolder(input.userId)) {
+          throw new StoreError("denied", "Links and remote users can't join the lobby");
+        }
         if (privateJoin && this.caps.privateMembershipCount(this.sqlHandle, input.userId) >= this.config.maxPrivateMembershipsPerUser) {
           throw new StoreError("denied", `${input.userId} is in as many private rooms as anyone may be, so cannot be added to another`.slice(0, 200));
         }
@@ -4928,8 +5325,12 @@ export class SqliteStore {
       const target = options.anyRoom
         ? this.currentMessage(messageId, floor)
         : this.visibleMessage(messageId, options.viewer, floor) ?? this.olderTarget(messageId, options.viewer, options.older);
-      if (!target) throw new StoreError("invalid_params", `${field} refers to a message that is unknown or no longer kept`);
+      if (!target) throw unknownMessage(field);
       if (isPrivateRoomId(target.room_id) && target.room_id !== options.roomId) throw new StoreError("denied", `${field} refers to a message in a private room. Replies must be kept in the same private room`);
+      // From the lobby, a reply refers only to the lobby's messages (`ACCESS=lobby`).
+      if (this.access.lobby !== null && target.room_id !== options.roomId && this.inLobbyId(options.roomId) && !this.inLobbyId(target.room_id)) {
+        throw new StoreError("denied", `${field} refers to a message outside the lobby. Replies in the lobby must be kept in the lobby`);
+      }
     }
     return messageId;
   }
@@ -5042,10 +5443,15 @@ export class SqliteStore {
     const moving = current !== null && current.author_id !== input.userId && !editor && !moderatorDelete;
     if (moving && (current.room_id === roomId || !this.isModerator(input.userId))) throw new StoreError("denied", "Only the original author may edit this message");
     // Posting needs no join, except in a private room, which only its members see. A copy goes where its room is.
-    if (!(copy ? this.roomRow(roomId) : this.visibleRoomRow(roomId, input.userId))) throw new StoreError("invalid_params", "Unknown room");
+    if (!(copy ? this.roomRow(roomId) : this.visibleRoomRow(roomId, input.userId))) throw unknownRoom();
     // A private room's messages stay in it, and no other room's come in.
     if (current !== null && current.room_id !== roomId && (isPrivateRoomId(current.room_id) || isPrivateRoomId(roomId))) {
       throw new StoreError("denied", "Messages cannot be moved into or out of a private room");
+    }
+    // Nor across the lobby's edge (`ACCESS=lobby`): a move would show those
+    // it holds another room's id, or make what members said public.
+    if (current !== null && current.room_id !== roomId && this.access.lobby !== null && this.crossesLobby(current.room_id, roomId)) {
+      throw new StoreError("denied", "Messages cannot be moved into or out of the lobby");
     }
     const deleted = params.deleted === undefined ? false : params.deleted;
     if (typeof deleted !== "boolean") throw new StoreError("invalid_params", "deleted must be a boolean");
@@ -5134,8 +5540,8 @@ export class SqliteStore {
          latest_log_id = excluded.latest_log_id`,
       messageId, roomId, logId, from.user_id,
     );
-    // A mirror's new copy notes its original (ext:remote), so the owner's later records find it.
-    if (copy && !previous && this.config.remote) this.remote.noteCopy(this.sqlHandle, messageId, input.remote!.copy!.server, input.remote!.copy!.message_id);
+    // A mirror's copy notes its original (ext:remote), so the owner's later records find it, and how new the snapshot it took is.
+    if (copy && this.config.remote) this.remote.noteCopy(this.sqlHandle, messageId, input.remote!.copy!, previous !== null);
     const broadcasts: Broadcast[] = [{
       method: "message", params: clone(snapshot) as unknown as Record<string, unknown>, rooms: moved ? [current.room_id, roomId] : [roomId],
     }];
@@ -5603,6 +6009,8 @@ export class SqliteStore {
     if (makePrivate && this.config.maxPrivateRooms === 0) throw new StoreError("unsupported", "Private rooms are not supported on this server");
     if (makePrivate && !registered) throw new StoreError("denied", "Sign in to start a private room");
     if (makePrivate && params.parent_room_id !== undefined) throw new StoreError("denied", "Private rooms cannot be threads on this server");
+    // In the lobby, guests and waiting accounts post, but start and change no rooms.
+    if (this.restrictedViewer(input.userId)) throw new StoreError("denied", LOBBY_ROOMS_DENIED);
     const titleParam = params.title;
     if (titleParam !== undefined && typeof titleParam !== "string") throw new StoreError("invalid_params", "title must be a string");
     const descriptionParam = params.description;
@@ -5656,12 +6064,11 @@ export class SqliteStore {
         if (!this.caps.roomSlotFree(this.sqlHandle, "private", context.commitMs)) throw new StoreError("denied", this.caps.privateRoomLimitMessage());
       } else if (parentId === undefined) {
         if (!registered || !this.holdsRole(input.userId, ROOM_CREATOR_ROLES)) throw new StoreError("denied", "Only an admin or mod may create a room; others may create threads");
-        const rooms = this.rawRows(`SELECT room_id FROM rooms WHERE ${roomKind(0)} LIMIT ?`, MAX_CREATED_ROOMS + 1).length;
-        if (rooms > MAX_CREATED_ROOMS) throw new StoreError("denied", "Room limit reached: Server is not accepting more top-level rooms", { data: { reason: "room_limit" } });
+        if (this.createdTopLevelRooms() >= MAX_CREATED_ROOMS) throw new StoreError("denied", "Room limit reached: Server is not accepting more top-level rooms", { data: { reason: "room_limit" } });
       } else {
         if (typeof parentId !== "string" || parentId.length === 0) throw new StoreError("invalid_params", "parent_room_id must be a non-empty string");
         const parent = this.visibleRoomRow(parentId, input.userId);
-        if (!parent) throw new StoreError("invalid_params", "Unknown parent_room_id");
+        if (!parent) throw unknownParentRoom();
         if (parent.parent_room_id !== null) throw new StoreError("denied", "Threads cannot be nested on this server");
         if (isPrivateRoomId(parentId)) throw new StoreError("denied", "Private rooms cannot have threads on this server");
         parentRoomId = parentId;
@@ -5695,7 +6102,7 @@ export class SqliteStore {
         fields_json: fieldsJson, created_ms: context.commitMs, updated_ms: context.commitMs, member_count: 0,
       };
     } else {
-      if (!existing) throw new StoreError("invalid_params", "Unknown room");
+      if (!existing) throw unknownRoom();
       // ext:remote's own saves (a room's links, a mirror thread following its owner's) are the server's.
       const serverSave = input.system === true && remoteRoom !== undefined;
       if (!serverSave && existing.room_id === ROOM_ID) {
@@ -5753,7 +6160,11 @@ export class SqliteStore {
    */
   private visibleRoomRow(roomId: string, userId: string): RawRoomRow | null {
     const row = this.roomRow(roomId);
-    if (!row || !isPrivateRoomId(row.room_id)) return row;
+    if (!row) return null;
+    // With a lobby, a guest or waiting account sees only it and its threads,
+    // and every other room reads as absent, as a private room does (sees).
+    if (this.access.lobby !== null && !this.inLobby(row) && this.restrictedViewer(userId)) return null;
+    if (!isPrivateRoomId(row.room_id)) return row;
     return this.isMember(row.room_id, userId) ? row : null;
   }
 
@@ -5834,7 +6245,9 @@ export class SqliteStore {
    * write and the keys it changed (changedExt).
    */
   private commitMeMutation(input: StoreMutationInput, now: number): StoreMutationResult {
-    const name = input.params.name;
+    const raw = input.params.name;
+    // Cleaned as every display name is (cleanName); `""` removes the name.
+    const name = typeof raw === "string" ? cleanName(raw) : raw;
     if (name !== undefined) {
       if (typeof name !== "string") throw new StoreError("invalid_params", "name must be a string");
       ensureText(name, "name", this.config.maxNameBytes);
@@ -5949,7 +6362,7 @@ export class SqliteStore {
       // checked first, so a hidden room answers as a missing one does.
       return this.reserved("commitMutation", { reads: 8 }, false, operationNow, () => {
         const roomId = input.params.room_id === undefined ? ROOM_ID : input.params.room_id;
-        if (typeof roomId !== "string" || !this.visibleRoomRow(roomId, input.userId)) throw new StoreError("invalid_params", "Unknown room");
+        if (typeof roomId !== "string" || !this.visibleRoomRow(roomId, input.userId)) throw unknownRoom();
         throw new StoreError("invalid_params", EMPTY_MESSAGE);
       });
     }
@@ -6508,7 +6921,12 @@ export class SqliteStore {
 
 /** The `renamed_at:` key of a `user_id` change at log position `position`, which sorts by position. */
 function renamedAtKey(position: number, userId: string): string {
-  return `${META_RENAMED_AT_PREFIX}${String(position).padStart(16, "0")}:${userId}`;
+  return positionKey(META_RENAMED_AT_PREFIX, position, userId);
+}
+
+/** A key under `prefix` (`renamed_at:`, `guest_at:`) of a change of `userId` at log position `position`, which sorts by position. */
+function positionKey(prefix: string, position: number, userId: string): string {
+  return `${prefix}${String(position).padStart(16, "0")}:${userId}`;
 }
 
 /** The `removed_at:` key of a removal at log position `position`, which sorts by position. */

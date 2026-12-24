@@ -1,6 +1,7 @@
 import { loadLegacyRpId } from "./legacy-passkeys.ts";
 import * as budget from "./budget.ts";
 import { DEFAULT_FEATURES, DEFAULT_LIMITS, EMAIL_POLICY, LIVE_TEXT_POLICY, MAX_PUSH_CANDIDATES, MAX_PUSHES_PER_MESSAGE, MAX_STATUS_DELAY_SECONDS, MAX_TYPE_THROTTLE_PER_MINUTE, PUSH_POLICY, UPLOAD_POLICY, type EmailPolicy, type Limits, type LiveTextPolicy, type PushPolicy } from "./budget.ts";
+import { LobbyRooms } from "./lobby-rooms.ts";
 import { DEFAULT_EMAIL_LINK_URL, normalizeEmail } from "./email.ts";
 import { billCap, type BillCap } from "./pricing.ts";
 import { parseWebhookSigningKeys } from "./webhook.ts";
@@ -48,8 +49,19 @@ export interface RuntimeConfig {
 	admission: boolean;
 	/** Advertise and relay typing (cap `activity`); `ACTIVITY` overrides the plan's default. */
 	activityEnabled: boolean;
-	/** Let guests post, react, join and leave rooms, and create threads; `GUEST_POSTING` overrides the plan's default. Off, guests only read. */
+	/** Let guests post, react, join and leave rooms, and create threads; `GUEST_POSTING` overrides the plan's default (on with `access` `lobby`, where guests post in the lobby only). Off, guests only read. Always off with `access` `private`, which has no guests. */
 	guestPosting: boolean;
+	/**
+	 * Who may see the server before an admin or mod lets them in (`ACCESS`,
+	 * default `public`): `public`, everyone, as guests or accounts;
+	 * `lobby`, newcomers (guests, and accounts they make themselves, which
+	 * wait) see only the lobby (`lobbyRooms`) until welcomed with
+	 * `/welcome`; `private`, nobody but members, who join through invite
+	 * links (`/invite-code`, `/invite-token`).
+	 */
+	access: AccessMode;
+	/** The rooms newcomers see (`LOBBY_ROOM`, default `lobby`, names the one there is); used only with `access` `lobby`. */
+	lobbyRooms: LobbyRooms;
 	/**
 	 * User `status` shown to others (§4.5). `PRESENCE` overrides the plan's
 	 * default. It needs push, as capability `status` does.
@@ -253,6 +265,35 @@ export const DEFAULT_PUSH_HOSTS: readonly string[] = [
 export { hostListAllowed } from "./content/embeds.ts";
 import { hostListAllowed } from "./content/embeds.ts";
 
+/** The server's access mode (`ACCESS`): see RuntimeConfig.access. */
+export type AccessMode = "public" | "lobby" | "private";
+
+/** The lobby room's default `room_id` (`LOBBY_ROOM`). */
+export const DEFAULT_LOBBY_ROOM = "lobby";
+
+/**
+ * A `LOBBY_ROOM`: 1 to 32 lowercase letters, digits, `_` or `-`, starting
+ * with a letter, so it can never be a thread's or created room's (decimal
+ * log IDs), `general`, or a private room's (`private_…`).
+ */
+const LOBBY_ROOM_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+
+/**
+ * The access mode and lobby room from `ACCESS` and `LOBBY_ROOM`, validated
+ * (RuntimeConfig.access). `LOBBY_ROOM` is read only with `ACCESS=lobby`,
+ * the one mode that uses it.
+ */
+function loadAccess(env: EnvLike): { access: AccessMode; lobbyRooms: LobbyRooms } {
+	const raw = env.ACCESS === undefined || env.ACCESS === "" ? "public" : String(env.ACCESS).trim().toLowerCase();
+	if (raw !== "public" && raw !== "lobby" && raw !== "private") throw new ConfigError("ACCESS must be public, lobby or private");
+	if (raw !== "lobby") return { access: raw, lobbyRooms: new LobbyRooms(DEFAULT_LOBBY_ROOM) };
+	const lobbyRoom = env.LOBBY_ROOM === undefined || env.LOBBY_ROOM === "" ? DEFAULT_LOBBY_ROOM : String(env.LOBBY_ROOM).trim();
+	if (!LOBBY_ROOM_PATTERN.test(lobbyRoom) || lobbyRoom === "general" || lobbyRoom.startsWith("private")) {
+		throw new ConfigError("LOBBY_ROOM must be 1 to 32 lowercase letters, digits, _ or -, starting with a letter, and not general or private…");
+	}
+	return { access: raw, lobbyRooms: new LobbyRooms(lobbyRoom) };
+}
+
 /** Whether `PUSH_HOSTS` allows an endpoint host (lowercase, no trailing dot). */
 export function pushHostAllowed(hosts: RuntimeConfig["pushHosts"], host: string): boolean {
 	return hostListAllowed(hosts, host);
@@ -375,6 +416,8 @@ type EnvLike = {
 	ADMISSION?: string;
 	ACTIVITY?: string;
 	GUEST_POSTING?: string;
+	ACCESS?: string;
+	LOBBY_ROOM?: string;
 	PRESENCE?: string;
 	AUTH_PASSKEY?: string;
 	AUTH_PASSKEY_PAGE?: string;
@@ -794,7 +837,10 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	// answers when it serves AUTH_PASSKEY_RP_ID's host (handleRelatedOrigins).
 	const admission = parseSwitch(env.ADMISSION, "ADMISSION", true);
 	const activityEnabled = parseSwitch(env.ACTIVITY, "ACTIVITY", DEFAULT_FEATURES.activity);
-	const guestPosting = parseSwitch(env.GUEST_POSTING, "GUEST_POSTING", DEFAULT_FEATURES.guestPosting);
+	const { access, lobbyRooms } = loadAccess(env);
+	// In a lobby guests post there unless GUEST_POSTING says not; a private
+	// server has no guests, so it means nothing there.
+	const guestPosting = access !== "private" && parseSwitch(env.GUEST_POSTING, "GUEST_POSTING", access === "lobby" || DEFAULT_FEATURES.guestPosting);
 	const presence = parseSwitch(env.PRESENCE, "PRESENCE", DEFAULT_FEATURES.presence);
 	const passkeyPageSwitch = parseSwitch(env.AUTH_PASSKEY_PAGE, "AUTH_PASSKEY_PAGE", passkeys);
 	if (passkeyPageSwitch && !passkeys) throw new ConfigError("AUTH_PASSKEY_PAGE needs AUTH_PASSKEY");
@@ -862,6 +908,8 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 		admission,
 		activityEnabled,
 		guestPosting,
+		access,
+		lobbyRooms,
 		presence,
 		passkeys,
 		passkeyPage,

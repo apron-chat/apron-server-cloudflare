@@ -40,7 +40,7 @@ schema are marked as such and listed under
 ## Cost profile
 
 `test/cost-profile.integration.test.ts` drives one typical session through
-the protocol into the real Durable Object (about 40 named steps: guest and
+the protocol into the real Durable Object (about 50 named steps: guest and
 passkey sign-in, room listing and joins, posts, edits, reactions, history,
 read cursors, private rooms and alarms) and measures each step's SQLite rows
 read and written, and what its reservations charged. The numbers are
@@ -312,7 +312,7 @@ bookkeeping is one written row, the budget row with the effective clock.
 - A listing with `joined` also reads, by `room_id`, the caller's rooms that
   its threads (the most recently active) leave out, so `joined` is complete
   (§4.2.1): a separate reservation of `16 + 4 × rooms` reads and no writes,
-  at most `MAX_LISTED_USER_ROOMS` (369) rooms, 1,492 reads, and none when the
+  at most `MAX_LISTED_USER_ROOMS` (373) rooms, 1,508 reads, and none when the
   listing names them all, as it does unless a server has more threads than a
   listing names.
 - Every room's fields past the minimum are one `_meta` row
@@ -367,10 +367,13 @@ posts.
   private memberships a user may hold, and removed rooms awaiting purge). A
   join or leave that changes nothing writes nothing.
 - A registration logs a membership in each starting room (a guest's, carried
-  over: at most `MAX_LISTED_USER_ROOMS`, 369, what a connection carries), so
+  over: at most `MAX_LISTED_USER_ROOMS`, 373, what a connection carries), so
   it reserves `64 + 8 × n` writes and `128 + 6 × n` reads for `n` starting
   rooms; measured, each costs 6 writes and 4 reads (2 to find the room by its
-  key, 2 to join it), 2,228 writes and 1,498 reads at 369 rooms. Registrations
+  key, 2 to join it), 2,228 writes and 1,498 reads at 369 rooms (so about
+  2,252 and 1,514 at 373). A sign-up invite on a guest's connection starts
+  the account in the guest's rooms and `general` the same way, reserving
+  `64 + 8 × n` writes and `122 + 6 × n` reads. Registrations
   are capped at 5,000 a day (Free 100); the credit-back returns the unused
   part.
 - A guest's joins and leaves live in its connection and are not logged; a
@@ -380,6 +383,33 @@ posts.
   global posting limiter rows, which writes only the global row while the
   other two are cached (3/2). A join of a room already joined, or a leave of
   one not joined, is not charged and reserves nothing.
+- With `ACCESS=lobby`, a guest's joins and leaves of the lobby are logged
+  (one membership record and the room's head, 16/16 reserved). The join a
+  guest makes by signing in is charged as its own `room_join` is, one post
+  in the same transaction (48/48 reserved), so one address's guests log at
+  most a join per guest post it may make, and as many leaves; a guest past
+  its posting limit comes in unlogged. The profile's `lobby:` steps measure
+  them (`docs/cost-profile.json`). A guest whose connection makes an account
+  there also keeps the change, for `/welcome` and for clients that list
+  their rooms later (`Accounts.noteGuestAccount`: two `_meta` rows and the
+  newest change's position, 8/12 reserved, 4 writes in the profile's
+  `lobby: passkey.register` step). These changes have a key range of their
+  own (`guest_at:`), read under a limit of their own,
+  `MAX_GUEST_LINKS_RESENT` (32), so a lobby's sign-ups never crowd an
+  admin's `/rename`s (`MAX_RENAMES_RESENT`, 64) out of what a resuming
+  client is told again. In lobby mode, a registered user's first joined
+  listing without `latest_log_id` reads the newest 32
+  (`guestLinksSince`, nothing while no change is kept: `16 + 32 × (6 + 2 ×
+  MAX_RENAME_CHAIN)` = 720 reads reserved) and looks up the account of
+  each, and a resuming one reads them beside the removals and renames
+  (`changesSince`, 704 more reserved); in public mode neither reads them.
+  The profile measures both with three guests' changes kept:
+  `lobby: room_list (joined, first listing, 3 guest links)`, 28/5 rows
+  (4,328/40 reserved; the public `room_list (joined)` step, 8/3 and 3,539/24),
+  and `lobby: room_list (joined, resuming, 3 guest links)`, 30/5 (6,504/40,
+  the renames' 1,408 reserved included, as any change kept makes a
+  resuming listing reserve them). `/welcome` of a guest that is gone reads
+  its link (one `_meta` row and the renames it follows).
 - `members` (`room_list` with `members: true`, and `room_update` `joined`)
   reads each listed room's registered members by primary-key range with one
   identity lookup each, at most `roomListMembersPerRoom` (200 on Paid, 100 on Free)
@@ -389,10 +419,11 @@ posts.
   cap, measured 40,401 reads at 200, which the 25,000,000 foreground reads a
   day allow about 600 times (about 20,200 at Free's 100, about 120 times its
   2,500,000). That is at `threads` 100: a listing names up to
-  `1 + 16 + 2 × threads` public rooms and the caller's private ones, and
-  reads by `room_id` the caller's joined rooms it does not name (at most 369
-  more): at 100 about 606 rooms and about 245,000 reads, about 100 times the
-  foreground reads a day; at the most the config check allows (513 on Paid)
+  `1 + 4 + 16 + 2 × threads` public rooms (`general`, up to 4 lobby rooms,
+  the created ones and the threads) and the caller's private ones, and
+  reads by `room_id` the caller's joined rooms it does not name (at most 373
+  more): at 100 about 614 rooms and about 248,000 reads, about 100 times the
+  foreground reads a day; at the most the config check allows (509 on Paid)
   about 1,432 rooms and about 579,000 reads, about 43 times. A room whose page of registered members is full also reads its
   `member_count` (one row, within the per-room slack).
 - Adding a passkey while signed in (§4.10) is one reservation of 96 reads

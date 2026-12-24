@@ -17,6 +17,8 @@ export interface ProtocolError {
 	name: ErrorName;
 	message: string;
 	data?: Record<string, unknown>;
+	/** An answer that names a room or message as unknown (store-error.ts, unknownRoom): never sent (protocolError). */
+	unknown?: true;
 }
 
 export interface RequestFrame {
@@ -200,8 +202,8 @@ export function retryAfterSeconds(ms: number): number {
 export function errorFromUnknown(error: unknown): ProtocolError {
 	if (error instanceof FrameError) return error.protocol;
 	if (error && typeof error === "object" && "name" in error && typeof error.name === "string" && Object.hasOwn(ERROR_CODES, error.name)) {
-		const typed = error as { name: ErrorName; message?: unknown; data?: unknown };
-		return { name: typed.name, message: typeof typed.message === "string" ? typed.message : "Request failed", data: isObject(typed.data) ? typed.data : undefined };
+		const typed = error as { name: ErrorName; message?: unknown; data?: unknown; unknown?: unknown };
+		return { name: typed.name, message: typeof typed.message === "string" ? typed.message : "Request failed", data: isObject(typed.data) ? typed.data : undefined, ...(typed.unknown === true ? { unknown: true as const } : {}) };
 	}
 	return { name: "internal_error", message: "Request failed" };
 }

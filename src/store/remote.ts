@@ -16,9 +16,13 @@
  *   carry.
  * - `remote_copies`: each copy a mirror wrote, by its `message_id`, with the
  *   server it was copied from and the original's `message_id` (a tombstone
- *   has no `ext`, so this is how a later snapshot finds its copy), and
- *   whether an admin or a moderator here hid it. A row goes with its copy's
- *   current state when history retention discards it (forgetCopy).
+ *   has no `ext`, so this is how a later snapshot finds its copy),
+ *   whether an admin or a moderator here hid it, and the owner's `log_id` of
+ *   the latest snapshot (`seen`) and reactions record (`reactions_seen`) it
+ *   took, so that one read again, or late, changes nothing (columns added
+ *   where an object's table is from before them, which older code ignores).
+ *   A row goes with its copy's current state when history retention discards
+ *   it (forgetCopy).
  * - `remote_copy_embeds`: for a copy whose owner's embeds have `embed_id`s,
  *   which of this server's `embed_id`s each of them is on the copy (a JSON
  *   object, owner's to this server's), so the owner's later save keeps,
@@ -58,7 +62,9 @@ export const REMOTE_DDL = `
     message_id TEXT PRIMARY KEY,
     server TEXT NOT NULL,
     original_id TEXT NOT NULL,
-    hidden INTEGER NOT NULL DEFAULT 0
+    hidden INTEGER NOT NULL DEFAULT 0,
+    seen INTEGER NOT NULL DEFAULT 0,
+    reactions_seen INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;
   CREATE UNIQUE INDEX IF NOT EXISTS remote_copies_original_idx ON remote_copies (server, original_id);
   CREATE TABLE IF NOT EXISTS remote_copy_embeds (
@@ -71,6 +77,13 @@ export const REMOTE_DDL = `
     PRIMARY KEY (user_id, room_id)
   ) WITHOUT ROWID;
 `;
+
+/** Finds whether `remote_copies` has its columns `seen` and `reactions_seen`, reading no row; and what adds them. */
+const REMOTE_SEEN_PROBE = "SELECT reactions_seen FROM remote_copies LIMIT 0";
+const REMOTE_SEEN_DDL = [
+  "ALTER TABLE remote_copies ADD COLUMN seen INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE remote_copies ADD COLUMN reactions_seen INTEGER NOT NULL DEFAULT 0",
+];
 
 /** A link account's binding (`_meta` `remote_links`). */
 export interface RemoteLinkRecord {
@@ -95,23 +108,48 @@ export interface MirrorRoom {
   owner_room: string;
   /** The owner's log ID when mirroring began: older records are not copied. */
   start: number;
+  /** Present until the mirror room, or some of its threads, have all that the owner's have since `start`; those are not kept up with the other rooms until then. */
+  filling?: MirrorFilling;
+  /** The owner's rooms (this one, or threads of it) whose members the owner's list left out: asked for one by one. */
+  members?: Record<string, { tries?: number; after?: number }>;
+  /** The owner's threads that could have no mirror thread here, such as past a limit on rooms, and when that is tried again (ms). */
+  left_out?: Record<string, number>;
   /** The owner's threads of the room that the link joined, each with its mirror thread here. */
   threads: Record<string, string>;
   /** Set once the link left the owner's room, or this server unshared it: it takes no more records or writes. */
   unshared?: true;
-  /** Set once its first members were joined from the owner's member list. */
-  seeded?: true;
   /** The owner's threads that the link left: their mirror threads take no more records or writes. */
   stopped?: string[];
 }
 
-/** A join or leave of this server's user that the owner has not answered yet. */
-export interface QueuedMembership {
-  owner_room: string;
+/**
+ * How far a mirror room is filled in (Federation.fillRoom), kept as each step
+ * is done, so that a lost connection, a limit of the owner's or an eviction
+ * costs none of them.
+ */
+export interface MirrorFilling {
+  /** The owner's threads that are filled in, the room and its others being kept up; without it, the whole room is. */
+  threads?: string[];
+  /** Set once the owner's members and threads are here. */
+  listed?: true;
+  /** The room's own place in the owner's log: its records up to it are here. */
+  read: number;
+  /** How often the next step failed, and when it may be tried again (ms). */
+  tries?: number;
+  after?: number;
+}
+
+/** A join or leave of this server's user, or their new name, that the owner has not answered yet. */
+export interface QueuedChange {
   user_id: string;
-  joined: boolean;
+  /** The room there and whether they joined it; without both, it is their name alone. */
+  owner_room?: string;
+  joined?: boolean;
   /** The request `id`, fixed when queued, so a resend is the owner's duplicate. */
   id: string;
+  /** How often it was sent without an answer that decides it, and when it may go again (ms). */
+  tries?: number;
+  after?: number;
 }
 
 /**
@@ -144,10 +182,8 @@ export interface MirrorServer {
   /** The owner's webhook for this mirror, once registered: its `endpoint_id`, and the owner's signature keys. */
   endpoint_id?: string;
   keys?: string[];
-  /** Joins and leaves not yet answered, sent on the next connection. */
-  memberships?: QueuedMembership[];
-  /** Users of this server whose new name the owner has not been sent yet. */
-  renames?: string[];
+  /** Joins, leaves and names not yet answered. */
+  memberships?: QueuedChange[];
   /** Writes sent for this server's users whose records have not arrived yet (SentRequest). */
   sent?: SentRequest[];
 }
@@ -201,6 +237,12 @@ export class RemoteModule {
   ensureTables(sql: Sql): void {
     if (this.tablesReady) return;
     sql.exec(REMOTE_DDL);
+    try {
+      sql.rows(REMOTE_SEEN_PROBE);
+    } catch (error) {
+      if (!/no such column/i.test(error instanceof Error ? error.message : String(error))) throw error;
+      for (const ddl of REMOTE_SEEN_DDL) sql.exec(ddl);
+    }
     this.tablesReady = true;
   }
 
@@ -329,12 +371,14 @@ export class RemoteModule {
   // ---- copies ----
 
   /** The copy here of the original `originalId` copied from `server`, hidden or not, or undefined: one indexed read. */
-  copyOf(server: string, originalId: string, now = this.core.clock.now()): { messageId: string; hidden: boolean } | undefined {
+  copyOf(server: string, originalId: string, now = this.core.clock.now()): { messageId: string; hidden: boolean; seen: number; reactionsSeen: number } | undefined {
     this.core.ensureReady();
     return this.core.reserved("remoteCopy", { reads: 4 }, false, now, (sql) => {
       this.ensureTables(sql);
-      const row = sql.rows<{ message_id: string; hidden: number }>("SELECT message_id, hidden FROM remote_copies WHERE server = ? AND original_id = ? LIMIT 1", server, originalId)[0];
-      return row ? { messageId: row.message_id, hidden: row.hidden !== 0 } : undefined;
+      const row = sql.rows<{ message_id: string; hidden: number; seen: number; reactions_seen: number }>(
+        "SELECT message_id, hidden, seen, reactions_seen FROM remote_copies WHERE server = ? AND original_id = ? LIMIT 1", server, originalId,
+      )[0];
+      return row ? { messageId: row.message_id, hidden: row.hidden !== 0, seen: row.seen, reactionsSeen: row.reactions_seen } : undefined;
     });
   }
 
@@ -348,10 +392,19 @@ export class RemoteModule {
     });
   }
 
-  /** Notes a new copy, within the commit's transaction. */
-  noteCopy(sql: Sql, messageId: string, server: string, originalId: string): void {
+  /** Notes a copy as its owner's snapshot at `seen` made it or, with `saved`, changed it, within the commit's transaction. */
+  noteCopy(sql: Sql, messageId: string, copy: { server: string; message_id: string; seen?: number }, saved: boolean): void {
     this.ensureTables(sql);
-    sql.exec("INSERT OR IGNORE INTO remote_copies (message_id, server, original_id) VALUES (?, ?, ?)", messageId, server, originalId);
+    if (!saved) sql.exec("INSERT OR IGNORE INTO remote_copies (message_id, server, original_id, seen) VALUES (?, ?, ?, ?)", messageId, copy.server, copy.message_id, copy.seen ?? 0);
+    else if (copy.seen !== undefined) sql.exec("UPDATE remote_copies SET seen = ? WHERE message_id = ?", copy.seen, messageId);
+  }
+
+  /** Notes that a copy took its owner's snapshot, or with `reactions` its reactions record, of `logId`, where no commit of the copy's does (noteCopy). */
+  noteSeen(messageId: string, logId: number, reactions = false, now = this.core.clock.now()): void {
+    this.core.reserved("remoteSeen", { reads: 4, writes: 4 }, false, now, (sql) => {
+      this.ensureTables(sql);
+      sql.exec(`UPDATE remote_copies SET ${reactions ? "reactions_seen" : "seen"} = ? WHERE message_id = ?`, logId, messageId);
+    });
   }
 
   /**
@@ -434,7 +487,13 @@ export class RemoteModule {
       this.core.ensureReady();
       this.mirrorCache = this.core.reserved("remoteMirror", { reads: 4 }, false, now, (sql) => sql.metaJson(META_REMOTE_MIRROR, (stored) => {
         const value = stored as Partial<MirrorState>;
-        return Array.isArray(value.rooms) && isPlainObject(value.servers) ? value as MirrorState : undefined;
+        if (!Array.isArray(value.rooms) || !isPlainObject(value.servers)) return undefined;
+        for (const entry of Object.values(value.servers as MirrorState["servers"]) as Array<MirrorServer & { renames?: string[] }>) {
+          // Names yet to send had a list of their own once: they join the queue.
+          for (const user_id of entry.renames ?? []) (entry.memberships ??= []).push({ user_id, id: `${user_id}:name:0` });
+          delete entry.renames;
+        }
+        return value as MirrorState;
       }, { rooms: [], servers: {} }));
     }
     return clone(this.mirrorCache);

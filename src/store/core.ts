@@ -15,6 +15,7 @@
 import type { CostEstimate } from "../budget-ledger";
 import type { RawLimitRow } from "../limiter-cache";
 import type { StoreConfig } from "./config";
+import type { LobbyRooms } from "../lobby-rooms";
 import type { RawIdentityRow, RawLogState, RawMaintenanceRow, RawMessageRow, RawRoomRow } from "./rows";
 import type { Broadcast, LiveEntry, MessageSnapshot, OlderReference, SqlCursorLike, StoreClock, StoreMutationInput, StoreMutationResult } from "./types";
 
@@ -64,8 +65,16 @@ export interface Sql {
   settleSeen(userId: string, at: number): number | undefined;
   /** A retained message's current snapshot and one of its embeds, or null where either is gone (or the message is deleted). */
   retainedEmbed(messageId: string, embedId: string): { message: RawMessageRow; snapshot: MessageSnapshot; embed: Record<string, unknown> } | null;
-  /** A room the user may see (a private one only to its members), or null. */
+  /** A room the user may see (a private one only to its members, and with a lobby only it and its threads to a guest or waiting account), or null. */
   visibleRoomRow(roomId: string, userId: string): RawRoomRow | null;
+  /** The lobby's rooms while the server has one (`ACCESS=lobby`), else null (SqliteStore.access). */
+  lobby(): LobbyRooms | null;
+  /** Whether waiting accounts are refused altogether (`ACCESS=private`). */
+  waitingRefused(): boolean;
+  /** Whether `userId` sees only the lobby: with a lobby, a guest (no identity row) or a waiting account. */
+  restrictedViewer(userId: string): boolean;
+  /** The lobby rooms the object has had (META_LOBBY_ROOM), outside the room caps; one read once, then kept. */
+  lobbyRoomIds(): string[];
   /** A `reply_to`-style reference checked as a post's is (SqliteStore.messageReference): the message ID, or undefined without one; refuses a bad one. */
   messageReference(value: unknown, field: string, floor: number, options: { viewer: string; roomId: string; self?: string; unchanged?: string; older?: OlderReference }): string | undefined;
   /** Posts a live text command's message as its write is claimed: one commit of the log (the commit path's commitMessage). */

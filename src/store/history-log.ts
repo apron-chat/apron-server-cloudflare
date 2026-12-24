@@ -12,7 +12,7 @@ import { ROOM_ID } from "../domain";
 import type { ChunkIndex, ChunkRef } from "../history/cold/chunks";
 import type { ChatRecord, HistoryQuery, QueuedRewrite, Rewrite } from "../history/records";
 import { type ChainStatePort, MAX_KEPT_GROUPS } from "../history/state";
-import { StoreError } from "../store-error";
+import { StoreError, unknownRoom } from "../store-error";
 import { HISTORY_SCAN_BATCH, HISTORY_SCAN_PAGES, HISTORY_TARGET_SCAN, MAX_HISTORY_REWRITE_BYTES, MAX_HISTORY_REWRITES, RETAINED_SCAN_CAP } from "./limits";
 import { META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_KEPT, META_HISTORY_LINK, META_HISTORY_OPS, META_HISTORY_OPS_SEQ, META_HISTORY_THROUGH, META_HISTORY_TIER } from "./meta";
 import { type MembershipRecord, type RawRecordRow, type RawRoomRow, type ReactionsRecord, clone, idString, integerColumn, numericBigInt, numericId, parseJson, positiveLimit, roomHistoryFloor, roomHistoryLogId, terminalOutputBytes, utf8Bytes } from "./rows";
@@ -606,7 +606,7 @@ export class HistoryModule {
 
   private historyPageInternal(sql: Sql, query: StoreHistoryQuery, allowTiers = false): StoreHistoryResult | PendingHistory {
     const { multiple, sources } = this.historySources(sql, query);
-    if (!multiple && !sources.length) throw new StoreError("invalid_params", "Unknown room");
+    if (!multiple && !sources.length) throw unknownRoom();
     // History starts at the published floor; the hot log holds records from
     // the hot floor on, and the tiers below those between them.
     const floor = sql.publishedFloor();
