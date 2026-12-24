@@ -974,7 +974,8 @@ describe('private mode', () => {
 			const begun = await request(peer, 'login-begin', 'auth', { scheme: 'webauthn', action: 'login', step: 'begin' });
 			const credential = await passkey.assert(begun.result.public_key, 2);
 			const login = await request(peer, 'login-finish', 'auth', { scheme: 'webauthn', action: 'login', step: 'finish', challenge_id: begun.result.challenge_id, credential });
-			expect(login.error).toMatchObject(refusal);
+			// A waiting account is told why: it waits to be welcomed in.
+			expect(login.error).toEqual({ code: -32001, message: 'Your account is waiting for an admin or mod to welcome you in' });
 		} finally { peer.close(); }
 		expect(await sessions()).toBe(held);
 		const member = await resume(token);
@@ -996,7 +997,7 @@ describe('private mode', () => {
 		const mod = await signedInMod(admin);
 		try {
 			const refused = await resume(token);
-			expect(refused.auth.error).toMatchObject({ code: -32001, message: 'Server is invite-only. Ask an admin for an invite link' });
+			expect(refused.auth.error).toEqual({ code: -32001, message: 'Your account is waiting for an admin or mod to welcome you in' });
 			refused.peer.close();
 			// Members see it waiting here too, from its stored identity.
 			expect((await request(admin, 'join-lobby', 'room_join', { room_id: 'lobby' })).result).toEqual({});

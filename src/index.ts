@@ -1107,8 +1107,10 @@ function welcomeArgs(words: readonly string[], body: Readonly<Record<string, unk
 	return {};
 }
 
-/** The refusal of a sign-up, or of a waiting account's sign-in, where only invite links let people in. */
+/** The refusal of a sign-up where only invite links let people in. */
 const INVITE_ONLY = "Server is invite-only. Ask an admin for an invite link";
+/** The refusal of a waiting account's sign-in where only invite links let people in (`private`): `/welcome` admits it. */
+const WAITING_REFUSED = "Your account is waiting for an admin or mod to welcome you in";
 /** The refusal of a bot's sign-in, by its token or a webhook call's, while its owner waits to be let in (ownerWaiting). */
 const OWNER_WAITING = "Bots of accounts waiting in the lobby can't sign in until an admin or mod welcomes their owner in";
 /** The refusal of a guest or a sign-up while the lobby is closed (`/lobby close`), as the protocol's recipe and the Go server word it. */
@@ -5382,7 +5384,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// connection. The storage writes awaited in between hold the input
 		// gate, so no other event changes the user's status or mutes meanwhile.
 		// Refused before a session exists, so none is left behind.
-		if (signIn.waiting && this.config.access === "private") throw { name: "denied", message: INVITE_ONLY } satisfies ProtocolError;
+		if (signIn.waiting && this.config.access === "private") throw { name: "denied", message: WAITING_REFUSED } satisfies ProtocolError;
 		const stored = this.readStatusInputs(finished.identity.user_id, signIn.seen);
 		const token = await this.issueSession(finished.identity.user_id, options.origin, nowMs(), signIn.handle);
 		const sessionCredential = await sessionKey(token);
@@ -6311,7 +6313,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		};
 		const finished = await this.redeemPasskeyCode(code, repository, ipKey);
 		// A waiting account gets no session where it cannot sign in (`private`).
-		if (this.config.access === "private" && this.store.accounts.get(finished.identity.user_id)?.waiting) throw { name: "denied", message: INVITE_ONLY } satisfies ProtocolError;
+		if (this.config.access === "private" && this.store.accounts.get(finished.identity.user_id)?.waiting) throw { name: "denied", message: WAITING_REFUSED } satisfies ProtocolError;
 		const token = await this.issueSession(finished.identity.user_id, undefined, nowMs(), handle);
 		// Here, since the client signs in with the token, which is not counted.
 		recordMetric(this.runtimeEnv.METRICS, "sign_in", [code.external?.kind ?? "passkey", code.action === "register" ? "new" : "login"]);
@@ -6971,7 +6973,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		identity: { userId: string; name?: string; avatar?: string; roles: string[]; ext?: Record<string, unknown>; waiting?: boolean }, rooms: string[], credential: string | undefined): void {
 		// A waiting account (made in the lobby, never welcomed in) does not
 		// sign in where only invite links let people in; its data stays.
-		if (identity.waiting && this.config.access === "private") throw { name: "denied", message: INVITE_ONLY } satisfies ProtocolError;
+		if (identity.waiting && this.config.access === "private") throw { name: "denied", message: WAITING_REFUSED } satisfies ProtocolError;
 		// The identity was read before the sign-in awaited storage; a `/purge` or
 		// `/rename` meanwhile must not leave this connection signed in as it.
 		if (!this.store.accounts.exists(identity.userId)) throw { name: "denied", message: "That account changed; try again" } satisfies ProtocolError;
@@ -15342,7 +15344,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Tells the store about the access mode (Lifecycle.setAccess) and, in
 	 * `lobby` unless `ensure` is false, makes the lobby's rooms that are
 	 * missing. The constructor only tells the store, and checks the rooms
-	 * (assertLobbyRoom); the first request after a start or wake makes sure
+	 * (checkLobbyRooms); the first request after a start or wake makes sure
 	 * of them, and a refused write (an exhausted budget) is tried again
 	 * at the next. A LOBBY_ROOM the store refuses (Rooms.lobbyRefusal) is
 	 * logged as an error, and keeps newcomers out (lobbyRefused) while
