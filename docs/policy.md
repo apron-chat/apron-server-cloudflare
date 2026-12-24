@@ -684,7 +684,10 @@ work in every mode, as the way in from outside.
     (`invalid_params`), the same way private rooms are to non-members:
     listings, history, lookups, reactions, `reply_to`, moves, typing,
     joins, commands, `room_update` delivery and push wakes. A request
-    without `room_id` is in the lobby.
+    without `room_id` is in the lobby. These answers are not counted
+    toward the policy-violation close, for a missing room as for a hidden
+    one, so a client resuming rooms it knew, or opening a link to one, is
+    not disconnected.
   - `/welcome <user_id>` (admins and mods) lets someone in: the one user
     the command mentions, else the `user_id` typed after it (a leading `@`
     is allowed), else the author of the message it replies to, so

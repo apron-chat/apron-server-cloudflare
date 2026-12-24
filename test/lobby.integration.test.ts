@@ -436,24 +436,45 @@ describe('lobby mode', () => {
 			const defaulted = await exchange(peer, 'post-default', 'message', { body: { text: 'hello again' } });
 			expect(defaulted.skipped.find((frame) => frame.method === 'message')?.params.room_id).toBe('lobby');
 			expect((await request(peer, 'thread-post', 'message', { room_id: threadId, body: { text: 'in a lobby thread' } })).result.message_id).toBeDefined();
-			// Every other room reads as one that does not exist: two asked of each
-			// guest, as each answer counts as a policy violation and the third closes.
+			// Every other room reads as one that does not exist, as do its messages,
+			// and as a room that doesn't: the same answers, none of which counts
+			// as a policy violation for a user the lobby holds (resuming the rooms
+			// it knew, or opening a link to one, is no misbehavior), so it stays
+			// connected however many it asks, whether or not the room exists.
+			const missingMessage = '0'.repeat(15) + '9';
 			const asked: Array<[string, Record<string, unknown>]> = [
 				['message', { room_id: 'general', body: { text: 'nope' } }],
 				['history', { room_id: 'general' }],
 				['room_list', { room_id: 'general' }],
 				['room_join', { room_id: 'general' }],
 				['room_leave', { room_id: 'general' }],
-				['reactions', { message_id: messageId, reactions: ['👍'] }],
+				['reactions', { message_id: messageId, emojis: ['👍'] }],
 				['message', { room_id: 'lobby', reply_to: { message_id: messageId }, body: { text: 'reply' } }],
 				['command', { room_id: 'general', body: { text: '/help' } }],
+				['room_list', { parent_room_id: 'general' }],
+				['message', { message_id: messageId, room_id: 'lobby', body: { text: 'mine now' } }],
+				['message', { message_id: messageId, delete: true }],
 			];
-			for (let index = 0; index < asked.length; index += 2) {
-				const other = await guest();
-				try {
-					for (const [method, params] of asked.slice(index, index + 2)) unknownRoom(await request(other.peer, method, method, params));
-				} finally { other.peer.close(); }
-			}
+			const answers = async (other: Peer, roomId: string, message: string) => {
+				const said: string[] = [];
+				for (const [method, params] of asked) {
+					const named = JSON.parse(JSON.stringify(params).replaceAll('"general"', JSON.stringify(roomId)).replaceAll(JSON.stringify(messageId), JSON.stringify(message)));
+					const frame = await request(other, method, method, named);
+					unknownRoom(frame);
+					said.push(frame.error.message);
+				}
+				expect(other.closed()).toBeUndefined();
+				return said;
+			};
+			const waiting = await signedIn(unique('waits'), { waiting: true });
+			const other = await guest();
+			try {
+				const hidden = await answers(other.peer, 'general', messageId);
+				expect(await answers(other.peer, 'no-such-room', missingMessage)).toEqual(hidden);
+				expect(await answers(waiting.peer, 'general', messageId)).toEqual(hidden);
+				expect(await answers(waiting.peer, 'no-such-room', missingMessage)).toEqual(hidden);
+				expect((await request(other.peer, 'still', 'room_list', {})).result).toBeDefined();
+			} finally { other.peer.close(); waiting.peer.close(); }
 			// It sees the lobby's history and threads.
 			expect((await request(peer, 'lobby-history', 'history', { room_id: 'lobby' })).result).toBeDefined();
 			const threads = await request(peer, 'threads', 'room_list', { parent_room_id: 'lobby' });
