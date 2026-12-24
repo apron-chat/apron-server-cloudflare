@@ -389,7 +389,15 @@ posts.
   in the same transaction (48/48 reserved), so one address's guests log at
   most a join per guest post it may make, and as many leaves; a guest past
   its posting limit comes in unlogged. The profile's `lobby:` steps measure
-  them (`docs/cost-profile.json`).
+  them (`docs/cost-profile.json`). A guest whose connection makes an account
+  there also keeps the change, for `/welcome` and for clients that list
+  their rooms later (`Accounts.noteGuestAccount`: two `_meta` rows and the
+  newest change's position, 8/12 reserved, 4 writes in the profile's
+  `lobby: passkey.register` step). A registered user's first joined
+  listing without `latest_log_id` reads the changes still kept, as a
+  resuming one does (`renamedSince`, nothing while none is kept), and
+  `/welcome` of a guest that is gone reads its link (one `_meta` row and
+  the renames it follows).
 - `members` (`room_list` with `members: true`, and `room_update` `joined`)
   reads each listed room's registered members by primary-key range with one
   identity lookup each, at most `roomListMembersPerRoom` (200 on Paid, 100 on Free)
