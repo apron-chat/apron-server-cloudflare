@@ -762,7 +762,8 @@ work in every mode, as the way in from outside.
   and at `/oauth/token` (`invalid_grant`), even for a passkey or code made
   before the server became private. Members keep signing in by every
   scheme. A waiting account left from `lobby` cannot sign in (`denied`,
-  its data kept) until an admin or mod runs `/welcome` on it, which makes
+  "Your account is waiting for an admin or mod to welcome you in", its
+  data kept) until an admin or mod runs `/welcome` on it, which makes
   it a member in `general`. The `server` frame before
   sign-in has nothing read from a room: no `description` from `general`, a
   generic `welcome`, no `ext` (so no emoji catalog) but the ways of
