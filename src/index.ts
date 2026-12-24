@@ -2091,6 +2091,18 @@ function internalErrorMessage(reason: unknown): string {
 	return "Server temporarily unavailable";
 }
 
+/**
+ * Whether an error answers a room or message named as one that does not
+ * exist (or is no longer kept): what every path says of a room the user may
+ * not see (sees) and its messages, the same words as of a missing one.
+ */
+function answersAsUnknown(error: ProtocolError): boolean {
+	if (error.name !== "invalid_params") return false;
+	return error.message === "Unknown room" || error.message === "Unknown parent_room_id"
+		|| error.message.endsWith(" refers to a message that is unknown or no longer kept")
+		|| error.message === "This message has been archived and is now read-only" || error.message === "This message is outside of the server's saved history";
+}
+
 function errorToProtocol(error: unknown): ProtocolError {
 	if (error instanceof AuthTooLargeError) return { name: "too_large", message: error.message };
 	if (error instanceof AuthError) {
@@ -15742,6 +15754,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!state || state.closing) return;
 		// A link relays other servers' content, whose refusals are not its own misbehavior: only malformed frames count (ext:remote).
 		if ((error.name === "invalid_params" || error.name === "too_large") && this.remote && this.isLinkConnection(state)) return;
+		// The lobby answers every room outside it as one that does not exist, and its messages likewise, so a client it holds
+		// gets that for every room it knew before or follows a link to: no misbehavior. Not counted, whether or not the room
+		// exists, so that counting can't tell a hidden room from a missing one.
+		if (this.restricted(state) && answersAsUnknown(error)) return;
 		state.policyViolations = [...state.policyViolations.filter(time => time > nowMs() - 60_000), nowMs()];
 		if (state.policyViolations.length >= this.config.limits.policyViolationsBeforeClose) this.closePolicy(socket, state, 1008, "Repeated policy violations");
 		else writeAttachment(socket, state);

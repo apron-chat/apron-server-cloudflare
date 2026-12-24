@@ -49,7 +49,9 @@ A limit can reach a client in four ways:
 
    Three `parse_error`, `invalid_request`, `invalid_params` or `too_large`
    errors within 60 seconds close the connection (1008, "Repeated policy
-   violations").
+   violations"). For a guest or waiting account held to the lobby, an
+   unknown room or message (every room outside the lobby reads as one)
+   does not count.
 3. **A WebSocket close** with a code and a reason (below).
 4. **A `~private` notice**: a `message` from `~private` with no `room_id`,
    shown only to that connection. Used when something is dropped rather
