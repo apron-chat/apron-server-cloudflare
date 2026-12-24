@@ -406,6 +406,13 @@ interface ConnectionAttachment {
 	 */
 	listedJoined?: boolean;
 	/**
+	 * In lobby mode, the guest this connection was before it made its
+	 * account, whose change into it the connection was told live
+	 * (guestLeaves): its listings don't tell it again (resendRenames), as
+	 * they do the account's later connections. Cleared by the next sign-in.
+	 */
+	signedUpFrom?: string;
+	/**
 	 * The client said nobody is attending this connection (`status` `idle`,
 	 * §4.5), so a mention or reply may wake its user by push (§4.9). Cleared
 	 * only by `idle: false`. A connection starts attended: it is never set
@@ -1759,6 +1766,7 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 				rooms: attachment.rooms.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 64).slice(0, MAX_ATTACHED_ROOMS),
 			} : {}),
 			...(attachment.listedJoined ? { listedJoined: true } : {}),
+			...(typeof attachment.signedUpFrom === "string" && isGuestId(attachment.signedUpFrom) && attachment.signedUpFrom.length <= 64 ? { signedUpFrom: attachment.signedUpFrom } : {}),
 			...(attachment.idle === true ? { idle: true } : {}),
 			...(attachment.idle === true && Number.isSafeInteger(attachment.idleAt) && (attachment.idleAt as number) > 0 ? { idleAt: attachment.idleAt } : {}),
 			...heldState(attachment),
@@ -1971,7 +1979,7 @@ function connectionDeadlines(attachment: ConnectionAttachment): Array<[Connectio
  * connection now is, its rooms and credential, and the read cursors it
  * wrote for the user before.
  */
-const SIGN_IN_FIELDS = ["tier", "userId", "name", "avatar", "roles", "ext", "rooms", "listedJoined", "credential", "agent", "authScheme", "reads", "readsAt", "webhookUntil", "webhookRooms", "lobby"] as const satisfies ReadonlyArray<keyof ConnectionAttachment>;
+const SIGN_IN_FIELDS = ["tier", "userId", "name", "avatar", "roles", "ext", "rooms", "listedJoined", "signedUpFrom", "credential", "agent", "authScheme", "reads", "readsAt", "webhookUntil", "webhookRooms", "lobby"] as const satisfies ReadonlyArray<keyof ConnectionAttachment>;
 
 /**
  * Writes the fields `owned` of a copy of a connection's attachment read
@@ -6616,6 +6624,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.connectionGone(previous);
 			return;
 		}
+		// Marked before anything awaits, so a listing the client sends on its `auth` result, before the change is told
+		// below, doesn't tell it too (resendRenames): it is told the change once.
+		const signedUp = this.lobby() ? connectionAttachment(socket) : null;
+		if (signedUp && signedUp.userId !== previous.userId && isGuestId(previous.userId)) {
+			signedUp.signedUpFrom = previous.userId;
+			writeAttachment(socket, signedUp);
+		}
 		await this.guestLobbyGone(previous);
 		const user = this.current(connectionAttachment(socket) ?? attachment);
 		const old = publicIdentity(previous);
@@ -6993,6 +7008,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (attachment.lobby) attachment.roles = [];
 		attachment.rooms = attachment.lobby ? rooms.filter((id) => this.sees(attachment, id)) : rooms;
 		delete attachment.listedJoined;
+		delete attachment.signedUpFrom;
 		if (credential !== undefined) attachment.credential = credential;
 		else delete attachment.credential;
 		setSignInClient(attachment, request.params);
@@ -11693,11 +11709,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * two accounts are one. A change whose account was removed since is told
 	 * as a removal of the old id, whose records went with it, but a guest's,
 	 * whose records stay. Newest first: at most MAX_RENAMES_RESENT `/rename`s,
-	 * then at most MAX_GUEST_LINKS_RESENT guests' changes.
+	 * then at most MAX_GUEST_LINKS_RESENT guests' changes, but that of the
+	 * guest this connection was (signedUpFrom), which it was told live.
 	 */
 	private resendRenames(socket: WebSocketConnection, attachment: ConnectionAttachment, renamed: ReadonlyArray<{ from: string; to: string | null }>): void {
 		const mine = new Set(this.liveRoomsOf(attachment.userId!) ?? attachment.rooms ?? []);
 		for (const { from, to } of renamed) {
+			// The guest this connection was: told live as it made the account (guestLeaves).
+			if (from === connectionAttachment(socket)?.signedUpFrom) continue;
 			if (to === null) {
 				// A guest's records are not the account's in storage, and stay when it is removed.
 				if (!isGuestId(from)) this.deliverTo(socket, { method: "user", params: { new: {}, old: { user_id: from } } });
