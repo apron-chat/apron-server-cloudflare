@@ -39,8 +39,10 @@ set a display name with `me` `name` (`denied` while guests only read): checked
 and charged as a registered user's, kept on its connection only, and
 announced to those who share a room with it; `""` returns to `Guest <n>`,
 and a passkey registered on that connection keeps the name. Names are not
-unique: a guest always shows the role `guest`, so one that takes a
-member's name does not pass for the member.
+unique: in lobby mode a guest shows the role `guest`, so one that takes a
+member's name does not pass for the member; in public mode guests carry
+no roles, as before there were access modes, and only the `user_id`
+tells such a guest apart.
 
 Every display name is cleaned as it comes in, by the same rules as the Go
 server's: characters that show nothing or may mislead are dropped (control,
@@ -111,9 +113,9 @@ within it:
   in `user_id` order, with `member_count`, how many joined; with
   `user_id`, only that member and no count) and their current objects in `users`, whose
   `roles` list each registered user's roles (`[]` for none), so a lost role
-  clears everywhere, and `["guest"]` for a guest, so a guest that takes a
-  member's name does not pass for the member (`guest` is never given with
-  `/role`). It ignores `latest_log_id` and always returns a full
+  clears everywhere; a guest's carry none, but in lobby mode `["guest"]`,
+  so a guest that takes a member's name there does not pass for the member
+  (`guest` is never given with `/role`). It ignores `latest_log_id` and always returns a full
   listing, since guest memberships are not logged. A connection quiet for
   150 seconds after its last `{"method":"ping"}`, or for 15 minutes if it
   never pinged, is closed as stale, so a peer that vanished without closing

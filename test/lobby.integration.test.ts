@@ -168,8 +168,14 @@ describe("guests' names, in public mode", () => {
 			const generated = `Guest ${guestId.slice('guest_'.length)}`;
 			const named = (frame: Frame) => frame.method === 'user' && frame.params.new?.user_id === guestId;
 			expect(ada.auth.result.you.name).toBe(generated);
-			expect((await request(ada.peer, 'name', 'me', { name: 'Ada L' })).result.you).toMatchObject({ user_id: guestId, name: 'Ada L' });
-			expect((await until(watcher.peer, named)).frame.params.new.name).toBe('Ada L');
+			// Outside lobby mode a guest carries no roles, as before there were access modes.
+			expect(ada.auth.result.you).not.toHaveProperty('roles');
+			const renamed = (await request(ada.peer, 'name', 'me', { name: 'Ada L' })).result.you;
+			expect(renamed).toMatchObject({ user_id: guestId, name: 'Ada L' });
+			expect(renamed).not.toHaveProperty('roles');
+			const told = (await until(watcher.peer, named)).frame.params.new;
+			expect(told.name).toBe('Ada L');
+			expect(told).not.toHaveProperty('roles');
 			// Its messages carry the name.
 			await request(ada.peer, 'post', 'message', { room_id: 'general', body: { text: 'hello' } });
 			const posted = await until(watcher.peer, (frame) => frame.method === 'message' && frame.params.from?.user_id === guestId);
