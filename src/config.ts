@@ -265,7 +265,6 @@ export const DEFAULT_PUSH_HOSTS: readonly string[] = [
 export { hostListAllowed } from "./content/embeds.ts";
 import { hostListAllowed } from "./content/embeds.ts";
 
-/** Whether `PUSH_HOSTS` allows an endpoint host (lowercase, no trailing dot). */
 /** The server's access mode (`ACCESS`): see RuntimeConfig.access. */
 export type AccessMode = "public" | "lobby" | "private";
 
@@ -295,6 +294,7 @@ function loadAccess(env: EnvLike): { access: AccessMode; lobbyRooms: LobbyRooms 
 	return { access: raw, lobbyRooms: new LobbyRooms(lobbyRoom) };
 }
 
+/** Whether `PUSH_HOSTS` allows an endpoint host (lowercase, no trailing dot). */
 export function pushHostAllowed(hosts: RuntimeConfig["pushHosts"], host: string): boolean {
 	return hostListAllowed(hosts, host);
 }
