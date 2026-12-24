@@ -1,6 +1,6 @@
 {
-	"version": "2034a9d",
-	"commit": "2034a9d80bf52fac0be35ad41548f369b2e9c372",
+	"version": "1d25130-dirty",
+	"commit": "1d25130e8909fbbf8cce9a87b433ac8f0b8bf373",
 	"heldAlarms": 0,
 	"steps": [
 		{
@@ -347,6 +347,20 @@
 			"writes": 37,
 			"reservedReads": 2022,
 			"reservedWrites": 252
+		},
+		{
+			"step": "lobby: room_list (joined, first listing, 3 guest links)",
+			"reads": 28,
+			"writes": 5,
+			"reservedReads": 4328,
+			"reservedWrites": 40
+		},
+		{
+			"step": "lobby: room_list (joined, resuming, 3 guest links)",
+			"reads": 30,
+			"writes": 5,
+			"reservedReads": 6504,
+			"reservedWrites": 40
 		}
 	]
 }

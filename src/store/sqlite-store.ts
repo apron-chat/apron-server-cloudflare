@@ -27,7 +27,7 @@ import { isRemoteForm } from "../remote/address";
 /** The `user_id`s a new remote user tries, past its own, before it is refused (SqliteStore.ensureRemoteUser). */
 const MAX_REMOTE_ID_CANDIDATES = 16;
 import type {
-  AccountingGuard, Broadcast, LobbyRefusal, DormantMember, MovedIdentity, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
+  AccountingGuard, Broadcast, ChangesSince, LobbyRefusal, DormantMember, MovedIdentity, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
   MessageSnapshot, MutationMethod, OlderReference, OlderReferenceQuery, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
   StoreMutationResult, Tier,
 } from "./types";
@@ -48,7 +48,7 @@ import {
   META_ACCOUNT_USAGE, META_ACCOUNTING_GUARD, META_ACCOUNTING_UNSAFE, META_ANNOUNCED_TIER, META_BOT_SWEEP, META_EFFECTIVE_NOW, META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN,
   META_GUEST_NUMBER_MARK, META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_PUBLISHED,
   META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_DORMANT_CURSOR, META_DORMANT_DAY, META_IDLE_PRUNE_DAY, META_IDLE_PRUNED, META_PURGE_ROOMS,
-  META_GUEST_ACCOUNT_PREFIX, META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_AT_PREFIX, META_RENAMED_NEWEST, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
+  META_GUEST_ACCOUNT_PREFIX, META_GUEST_AT_PREFIX, META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_AT_PREFIX, META_RENAMED_NEWEST, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
   META_LOBBY_ROOM, parseLobbyRooms,
 } from "./meta";
 import {
@@ -2004,15 +2004,21 @@ export class SqliteStore {
 
   /**
    * What a client resuming from log position `after` is told again: the
-   * removals (removedSince, at most `removals`) and the `user_id` changes
-   * (renamedSince, at most `renames`) since, under one reservation.
+   * removals (removedSince, at most `removals`), the `user_id` changes
+   * (renamedSince, at most `renames`) and guests' changes into accounts
+   * (guestLinksSince, at most `guests`, apart: never crowding out the
+   * others) since, under one reservation.
    */
-  changesSince(after: number, removals: number, renames: number, now = this.clock.now()): { removed: string[]; renamed: Array<{ from: string; to: string | null }> } {
+  changesSince(after: number, removals: number, renames: number, guests = 0, now = this.clock.now()): ChangesSince {
     this.ensureReady();
-    const told = this.renamedKept(after) ? renames : 0;
-    return this.reserved("changesSince", { reads: 16 + 3 * removals + told * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => (
-      { removed: this.removedRows(after, removals), renamed: told ? this.renamedRows(after, told) : [] }
-    ));
+    const kept = this.renamedKept(after);
+    const told = kept ? renames : 0;
+    const linked = kept ? guests : 0;
+    return this.reserved("changesSince", { reads: 16 + 3 * removals + (told + linked) * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => ({
+      removed: this.removedRows(after, removals),
+      renamed: told ? this.changeRows(META_RENAMED_AT_PREFIX, after, told) : [],
+      guests: linked ? this.changeRows(META_GUEST_AT_PREFIX, after, linked) : [],
+    }));
   }
 
   /**
@@ -2028,7 +2034,20 @@ export class SqliteStore {
   renamedSince(after: number, limit: number, now = this.clock.now()): Array<{ from: string; to: string | null }> {
     this.ensureReady();
     if (!this.renamedKept(after)) return [];
-    return this.reserved("renamedSince", { reads: 16 + limit * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => this.renamedRows(after, limit));
+    return this.reserved("renamedSince", { reads: 16 + limit * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => this.changeRows(META_RENAMED_AT_PREFIX, after, limit));
+  }
+
+  /**
+   * In lobby mode, each guest's change into an account (noteGuestAccount) at
+   * or after log position `after`, not yet freed, newest first, at most
+   * `limit`: a range read of the `guest_at:` keys, and for each the account
+   * as it stands now, as renamedSince reads it (null where it is gone). A
+   * client's request, so charged as one.
+   */
+  guestLinksSince(after: number, limit: number, now = this.clock.now()): Array<{ from: string; to: string | null }> {
+    this.ensureReady();
+    if (!this.renamedKept(after)) return [];
+    return this.reserved("guestLinksSince", { reads: 16 + limit * (6 + 2 * MAX_RENAME_CHAIN) }, false, now, () => this.changeRows(META_GUEST_AT_PREFIX, after, limit));
   }
 
   /** AccountStore.moreChangesDue: the last dueRetiredUserIds freed a full batch of `user_id` changes, and more may be due. */
@@ -2041,11 +2060,11 @@ export class SqliteStore {
     return this.renamedNewest >= 0 && this.renamedNewest >= after;
   }
 
-  /** renamedSince within a reservation the caller holds. */
-  private renamedRows(after: number, limit: number): Array<{ from: string; to: string | null }> {
-    const start = META_RENAMED_AT_PREFIX.length;
+  /** renamedSince (`prefix` META_RENAMED_AT_PREFIX) or guestLinksSince (META_GUEST_AT_PREFIX) within a reservation the caller holds. */
+  private changeRows(prefix: string, after: number, limit: number): Array<{ from: string; to: string | null }> {
+    const start = prefix.length;
     return this.rawRows<{ key: string; value: string }>(
-      "SELECT key, value FROM _meta WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?", renamedAtKey(after, ""), META_RENAMED_AT_PREFIX.slice(0, -1) + ";", limit,
+      "SELECT key, value FROM _meta WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?", positionKey(prefix, after, ""), prefix.slice(0, -1) + ";", limit,
     ).flatMap((row) => {
       const current = this.currentUserId(row.value);
       if (current === undefined) return [];
@@ -2071,8 +2090,8 @@ export class SqliteStore {
 
   /**
    * AccountStore.noteGuestAccount: `guest_account:<guestId>` and its
-   * `renamed_at:` entry at the log head, which a client that saw the log
-   * up to here and missed the change is told again (renamedSince). Two
+   * `guest_at:` entry at the log head, which a client that saw the log up
+   * to here and missed the change is told again (guestLinksSince). Two
    * rows, and the newest change's position.
    */
   noteGuestAccount(guestId: string, userId: string, now = this.clock.now()): void {
@@ -2081,7 +2100,7 @@ export class SqliteStore {
     this.reserved("noteGuestAccount", { reads: 8, writes: 12 }, false, now, () => this.transaction(() => {
       this.writeMeta(META_GUEST_ACCOUNT_PREFIX + guestId, userId);
       const position = this.logState().last_log_id;
-      this.writeMeta(renamedAtKey(position, guestId), userId);
+      this.writeMeta(positionKey(META_GUEST_AT_PREFIX, position, guestId), userId);
       // Set before the commit: rolled back, it is newer than any kept, which reads for nothing.
       this.renamedNewest = Math.max(this.renamedNewest, position);
       this.writeMeta(META_RENAMED_NEWEST, String(this.renamedNewest));
@@ -3463,12 +3482,12 @@ export class SqliteStore {
   dueRetiredUserIds(now = this.clock.now()): string[] {
     this.ensureReady();
     const end = META_PURGED_PREFIX.slice(0, -1) + ";";
-    // The `user_id` changes kept, freed with them: read only while any is (renamedNewest).
+    // The `user_id` changes kept, and guests' changes into accounts, freed with them: read only while any is (renamedNewest).
     const kept = this.renamedNewest >= 0;
-    const changes = kept ? 2 * RETIRED_SWEEP_BATCH : 0;
+    const changes = kept ? 4 * RETIRED_SWEEP_BATCH : 0;
     let cleared = false;
     let full = false;
-    // With each change freed, a guest's account link (META_GUEST_ACCOUNT_PREFIX).
+    // With each guest's change freed, its account link (META_GUEST_ACCOUNT_PREFIX).
     const links = kept ? RETIRED_SWEEP_BATCH : 0;
     const due = this.reserved("dueRetiredUserIds", { reads: 16 + 4 * this.config.registeredAccounts + changes + links, writes: 8 + 4 * RETIRED_SWEEP_BATCH + changes + links + (kept ? 1 : 0) }, true, now, () => this.transaction(() => {
       const state = this.logState();
@@ -3479,23 +3498,27 @@ export class SqliteStore {
       // The published floor: records in the tiers below may still name them.
       const floor = this.publishedFloor();
       const below = floor > state.last_log_id ? Number.MAX_SAFE_INTEGER : floor - RETIRED_MARKER_MARGIN;
-      // `user_id` changes the floor has passed: a client resuming from before one rebuilds (renamedSince).
-      const passed = kept ? this.rawRows<{ key: string }>("SELECT key FROM _meta WHERE key >= ? AND key < ? ORDER BY key LIMIT ?",
-        renamedAtKey(0, ""), renamedAtKey(Math.max(0, below), ""), RETIRED_SWEEP_BATCH).map((row) => row.key) : [];
+      // `user_id` changes, and guests' changes into accounts, the floor has passed: a client resuming from before one
+      // rebuilds (renamedSince, guestLinksSince). Each range at most a batch.
+      const passedOf = (prefix: string) => kept ? this.rawRows<{ key: string }>("SELECT key FROM _meta WHERE key >= ? AND key < ? ORDER BY key LIMIT ?",
+        positionKey(prefix, 0, ""), positionKey(prefix, Math.max(0, below), ""), RETIRED_SWEEP_BATCH).map((row) => row.key) : [];
+      const renames = passedOf(META_RENAMED_AT_PREFIX);
+      const linked = passedOf(META_GUEST_AT_PREFIX);
+      const passed = [...renames, ...linked];
       if (passed.length) this.rawExec("DELETE FROM _meta WHERE key IN (SELECT value FROM json_each(?))", JSON.stringify(passed));
       // A guest's change into an account goes with its link (META_GUEST_ACCOUNT_PREFIX): nothing kept names the guest now.
-      const guests = passed.map((key) => key.slice(META_RENAMED_AT_PREFIX.length + 17)).filter((id) => id.startsWith("guest_"));
+      const guests = linked.map((key) => key.slice(META_GUEST_AT_PREFIX.length + 17));
       if (guests.length) this.rawExec("DELETE FROM _meta WHERE key IN (SELECT ? || value FROM json_each(?))", META_GUEST_ACCOUNT_PREFIX, JSON.stringify(guests));
-      // Every one freed (the newest among those passed, all in one batch): none is kept.
-      if (kept && passed.length < RETIRED_SWEEP_BATCH && this.renamedNewest < below) {
+      // Every one freed (the newest among those passed, each range in one batch): none is kept.
+      if (kept && renames.length < RETIRED_SWEEP_BATCH && linked.length < RETIRED_SWEEP_BATCH && this.renamedNewest < below) {
         this.writeMeta(META_RENAMED_NEWEST, null);
         cleared = true;
       }
       // More left than one batch: an id is freed only below the changes still kept, or one issued again would be
       // told as the account a change before it went to. The rest go on later runs.
-      full = passed.length === RETIRED_SWEEP_BATCH;
-      const last = full ? passed[passed.length - 1] : undefined;
-      const free = last === undefined ? below : Number(last.slice(META_RENAMED_AT_PREFIX.length, META_RENAMED_AT_PREFIX.length + 16));
+      const lastOf = (prefix: string, keys: string[]) => keys.length === RETIRED_SWEEP_BATCH ? Number(keys[keys.length - 1].slice(prefix.length, prefix.length + 16)) : below;
+      full = renames.length === RETIRED_SWEEP_BATCH || linked.length === RETIRED_SWEEP_BATCH;
+      const free = Math.min(lastOf(META_RENAMED_AT_PREFIX, renames), lastOf(META_GUEST_AT_PREFIX, linked));
       return this.rawRows<{ key: string }>(
         "SELECT key FROM _meta WHERE key >= ? AND key < ? AND CAST(value AS INTEGER) > 1 AND CAST(value AS INTEGER) < ? ORDER BY CAST(value AS INTEGER) LIMIT ?",
         META_PURGED_PREFIX, end, free, RETIRED_SWEEP_BATCH,
@@ -6898,7 +6921,12 @@ export class SqliteStore {
 
 /** The `renamed_at:` key of a `user_id` change at log position `position`, which sorts by position. */
 function renamedAtKey(position: number, userId: string): string {
-  return `${META_RENAMED_AT_PREFIX}${String(position).padStart(16, "0")}:${userId}`;
+  return positionKey(META_RENAMED_AT_PREFIX, position, userId);
+}
+
+/** A key under `prefix` (`renamed_at:`, `guest_at:`) of a change of `userId` at log position `position`, which sorts by position. */
+function positionKey(prefix: string, position: number, userId: string): string {
+  return `${prefix}${String(position).padStart(16, "0")}:${userId}`;
 }
 
 /** The `removed_at:` key of a removal at log position `position`, which sorts by position. */

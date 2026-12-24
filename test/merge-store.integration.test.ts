@@ -241,3 +241,35 @@ it('lists each user_id change since a position with the account it stands for no
 		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'hal_1', to: null }, { from: 'gus_1', to: null }]);
 	});
 });
+
+it('keeps guests\' changes into accounts apart from user_id changes, so neither crowds the other out', async () => {
+	await withStore('guest-links-apart', ROOMY, (store, clock, state) => {
+		register(store, clock, 'gus_1');
+		register(store, clock, 'hal_1');
+		const head = () => Number(sqliteOf(store).logBounds().latest_log_id);
+		act(store, clock, 'gus_1', 'r1', 'message', { room_id: 'general', body: { format: 'plain', text: 'hi' } });
+		const before = head();
+		store.accounts.move({ moves: [{ from: 'gus_1', to: 'ian_1', into: 'new' }], now: clock.value });
+		// Many guests sign up after the admin's /rename: a lobby's day.
+		for (let n = 1; n <= 5; n++) {
+			register(store, clock, `acct_${n}`);
+			store.accounts.noteGuestAccount(`guest_${n}`, `acct_${n}`);
+		}
+		const guests = [5, 4, 3, 2, 1].map((n) => ({ from: `guest_${n}`, to: `acct_${n}` }));
+		// Each under its own limit: the /rename is told however many guests signed up since.
+		expect(store.accounts.changesSince(before, 0, 1, 2)).toEqual({ removed: [], renamed: [{ from: 'gus_1', to: 'ian_1' }], guests: guests.slice(0, 2) });
+		expect(store.accounts.renamedSince(before, 10)).toEqual([{ from: 'gus_1', to: 'ian_1' }]);
+		expect(store.accounts.guestLinksSince(0, 10)).toEqual(guests);
+		expect(store.accounts.guestLinksSince(0, 3)).toEqual(guests.slice(0, 3));
+		// None asked for (public mode): none read.
+		expect(store.accounts.changesSince(before, 0, 64, 0).guests).toEqual([]);
+		// The account as it stands now: renamed since, or gone.
+		store.accounts.move({ moves: [{ from: 'acct_5', to: 'acct_6', into: 'new' }], now: clock.value });
+		state.storage.sql.exec("DELETE FROM identities WHERE user_id = 'acct_4'");
+		expect(store.accounts.guestLinksSince(0, 2)).toEqual([{ from: 'guest_5', to: 'acct_6' }, { from: 'guest_4', to: null }]);
+		expect(store.accounts.guestAccount('guest_5')).toBe('acct_6');
+		// The /rename after them is told first among the renames, and moves none of the guests out.
+		expect(store.accounts.changesSince(before, 0, 1, 5).renamed).toEqual([{ from: 'acct_5', to: 'acct_6' }]);
+		expect(store.accounts.changesSince(before, 0, 1, 5).guests).toHaveLength(5);
+	});
+});

@@ -40,7 +40,7 @@ schema are marked as such and listed under
 ## Cost profile
 
 `test/cost-profile.integration.test.ts` drives one typical session through
-the protocol into the real Durable Object (about 40 named steps: guest and
+the protocol into the real Durable Object (about 50 named steps: guest and
 passkey sign-in, room listing and joins, posts, edits, reactions, history,
 read cursors, private rooms and alarms) and measures each step's SQLite rows
 read and written, and what its reservations charged. The numbers are
@@ -393,11 +393,23 @@ posts.
   there also keeps the change, for `/welcome` and for clients that list
   their rooms later (`Accounts.noteGuestAccount`: two `_meta` rows and the
   newest change's position, 8/12 reserved, 4 writes in the profile's
-  `lobby: passkey.register` step). A registered user's first joined
-  listing without `latest_log_id` reads the changes still kept, as a
-  resuming one does (`renamedSince`, nothing while none is kept), and
-  `/welcome` of a guest that is gone reads its link (one `_meta` row and
-  the renames it follows).
+  `lobby: passkey.register` step). These changes have a key range of their
+  own (`guest_at:`), read under a limit of their own,
+  `MAX_GUEST_LINKS_RESENT` (32), so a lobby's sign-ups never crowd an
+  admin's `/rename`s (`MAX_RENAMES_RESENT`, 64) out of what a resuming
+  client is told again. In lobby mode, a registered user's first joined
+  listing without `latest_log_id` reads the newest 32
+  (`guestLinksSince`, nothing while no change is kept: `16 + 32 × (6 + 2 ×
+  MAX_RENAME_CHAIN)` = 720 reads reserved) and looks up the account of
+  each, and a resuming one reads them beside the removals and renames
+  (`changesSince`, 704 more reserved); in public mode neither reads them.
+  The profile measures both with three guests' changes kept:
+  `lobby: room_list (joined, first listing, 3 guest links)`, 28/5 rows
+  (4,328/40 reserved; the public `room_list (joined)` step, 8/3 and 3,539/24),
+  and `lobby: room_list (joined, resuming, 3 guest links)`, 30/5 (6,504/40,
+  the renames' 1,408 reserved included, as any change kept makes a
+  resuming listing reserve them). `/welcome` of a guest that is gone reads
+  its link (one `_meta` row and the renames it follows).
 - `members` (`room_list` with `members: true`, and `room_update` `joined`)
   reads each listed room's registered members by primary-key range with one
   identity lookup each, at most `roomListMembersPerRoom` (200 on Paid, 100 on Free)

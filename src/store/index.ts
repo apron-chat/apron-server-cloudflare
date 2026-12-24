@@ -58,10 +58,10 @@ export { MAX_LINKS } from "./remote";
 export type { PushFilters, WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
 export { REACTIONS_TRIGGER, RECORDS_TRIGGER, webhookAccount, webhookStopped } from "./webhooks";
 export type {
-  AccountingGuard, Broadcast, ClaimedPush, DormantMember, EmojiDraft, EmojiEdit, EmojiEntry, Identity, LiveEntry, LiveFinish, MessageSnapshot, MovedIdentity, OverrunNotice,
+  AccountingGuard, Broadcast, ChangesSince, ClaimedPush, DormantMember, EmojiDraft, EmojiEdit, EmojiEntry, Identity, LiveEntry, LiveFinish, MessageSnapshot, MovedIdentity, OverrunNotice,
   PendingHistory, PendingUpload, PushCandidate, StoreRemoteInput, PushClaim, PushRegistrationState, PushSubscriptionRecord, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord,
   OlderReference, OlderReferenceQuery, StoreCleanupResult, UnreadPushClaim, StoredServerMetadata, StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored,
-  UploadFinish, UploadWrite,
+  UploadFinish, UploadWrite, UserIdChange,
 } from "./types";
 export { isPendingHistory } from "./types";
 export { defaultStoreConfig, type StoreConfig } from "./config";
@@ -69,6 +69,6 @@ export { StoreError } from "../store-error";
 /** A refusal's `reason` while storage is unavailable (accounting closed on a storage failure). */
 export { OPERATION_PAUSED, STORAGE_UNAVAILABLE } from "./accounting";
 /** How many retired IDs one accounts.dueRetiredIds returns at most: as many means more are due. */
-export { MAX_REMOVALS_RESENT, MAX_RENAMES_RESENT, RETIRED_SWEEP_BATCH } from "./limits";
+export { MAX_GUEST_LINKS_RESENT, MAX_REMOVALS_RESENT, MAX_RENAMES_RESENT, RETIRED_SWEEP_BATCH } from "./limits";
 /** How many uploads one uploads.cleanup sweeps at most, and how long past its write expiry a pending upload is kept. */
 export { UPLOAD_SWEEP_BATCH, UPLOAD_WRITE_GRACE_MS } from "./limits";

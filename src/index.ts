@@ -65,6 +65,7 @@ import {
 } from "./protocol";
 import {
 	MAX_REMOVALS_RESENT,
+	MAX_GUEST_LINKS_RESENT,
 	MAX_RENAMES_RESENT,
 	RETIRED_SWEEP_BATCH,
 	openStore,
@@ -80,6 +81,8 @@ import {
 	UPLOAD_WRITE_GRACE_MS,
 	isPendingHistory,
 	type Broadcast,
+	type ChangesSince,
+	type UserIdChange,
 	type TerminalStored,
 	type ClaimedPush,
 	type EmojiDraft,
@@ -11654,23 +11657,28 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// connection's first joined listing (`exempt`), where a client resumes:
 		// listing again reads no more.
 		if (exempt && attachment.tier === "registered" && typeof params.latest_log_id === "string") {
-			let changes: { removed: string[]; renamed: Array<{ from: string; to: string | null }> } = { removed: [], renamed: [] };
+			let changes: ChangesSince = { removed: [], renamed: [], guests: [] };
 			const removals = this.restricted(attachment) ? 0 : MAX_REMOVALS_RESENT;
-			try { changes = this.store.accounts.changesSince(Number(params.latest_log_id), removals, MAX_RENAMES_RESENT); } catch { /* a refused read leaves them untold */ }
+			// Guests' changes into accounts in lobby mode only, under a limit of their own, so a lobby's sign-ups never
+			// crowd an admin's `/rename`s out; in public mode, what it has always been told.
+			const guests = this.lobby() ? MAX_GUEST_LINKS_RESENT : 0;
+			try { changes = this.store.accounts.changesSince(Number(params.latest_log_id), removals, MAX_RENAMES_RESENT, guests); } catch { /* a refused read leaves them untold */ }
 			for (const id of changes.removed) {
 				if (id !== attachment.userId) this.deliverTo(socket, { method: "user", params: { new: {}, old: { user_id: id } } });
 			}
-			this.resendRenames(socket, attachment, changes.renamed);
+			this.resendRenames(socket, attachment, [...changes.renamed, ...changes.guests]);
 		} else if (exempt && attachment.tier === "registered" && this.lobby()) {
 			// A first listing with no records kept, in lobby mode: each guest's
 			// change into an account still kept (Accounts.noteGuestAccount), whose
 			// records, unlike a `/rename`'s, keep the guest's id, so what it
 			// posted in the lobby shows as the account's (§3.3.3), as resuming
-			// tells it. The newest MAX_RENAMES_RESENT changes, and only where
-			// the user shares a room with the account now (resendRenames).
-			let renamed: Array<{ from: string; to: string | null }> = [];
-			try { renamed = this.store.accounts.renamedSince(0, MAX_RENAMES_RESENT).filter(({ from }) => isGuestId(from)); } catch { /* a refused read leaves them untold */ }
-			this.resendRenames(socket, attachment, renamed);
+			// tells it. The newest MAX_GUEST_LINKS_RESENT, read in their own
+			// range, and only where the user shares a room with the account now
+			// (resendRenames): measured in the cost profile, "lobby: room_list
+			// (joined, first listing, guest links)".
+			let linked: UserIdChange[] = [];
+			try { linked = this.store.accounts.guestLinksSince(0, MAX_GUEST_LINKS_RESENT); } catch { /* a refused read leaves them untold */ }
+			this.resendRenames(socket, attachment, linked);
 		}
 		if (result.joined?.length) this.sendReadCursors(socket, attachment, result.joined.map((room) => room.room_id));
 	}
@@ -11684,7 +11692,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * now, as the change was told at the time: anyone else needn't learn that
 	 * two accounts are one. A change whose account was removed since is told
 	 * as a removal of the old id, whose records went with it, but a guest's,
-	 * whose records stay. Newest first, at most MAX_RENAMES_RESENT.
+	 * whose records stay. Newest first: at most MAX_RENAMES_RESENT `/rename`s,
+	 * then at most MAX_GUEST_LINKS_RESENT guests' changes.
 	 */
 	private resendRenames(socket: WebSocketConnection, attachment: ConnectionAttachment, renamed: ReadonlyArray<{ from: string; to: string | null }>): void {
 		const mine = new Set(this.liveRoomsOf(attachment.userId!) ?? attachment.rooms ?? []);

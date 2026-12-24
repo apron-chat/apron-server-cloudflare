@@ -85,6 +85,14 @@ export const MAX_HISTORY_REWRITE_BYTES = 512 * 1024;
 export const MAX_REMOVALS_RESENT = 256;
 /** `user_id` changes one resuming `room_list` announces at most, the newest (renamedSince). */
 export const MAX_RENAMES_RESENT = 64;
+/**
+ * Guests' changes into accounts (lobby mode, `guest_at:`) one `room_list`
+ * announces at most, the newest (guestLinksSince): resuming, beside the
+ * MAX_RENAMES_RESENT `/rename`s, and on a registered user's first listing,
+ * where each costs a lookup of its account. Enough for the sign-ups waiting
+ * to be welcomed at once.
+ */
+export const MAX_GUEST_LINKS_RESENT = 32;
 /** Later changes of a changed `user_id` followed at most to find the one it stands for now (renamedSince). */
 export const MAX_RENAME_CHAIN = 8;
 /** The `renamed:` markers `retiredInto` reads in its one scan, and the retired ids it returns at most (`/purge`). */
