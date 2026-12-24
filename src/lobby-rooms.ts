@@ -1,19 +1,19 @@
 /**
  * The rooms newcomers see (`ACCESS=lobby`): guests and waiting accounts see
- * these and their threads, and no other room. `home` is the one they start
- * in, whose description their `server` frame has, and where a request
- * without `room_id` goes. Whether a room is in view is asked here, by the
- * runtime and the store alike, never by comparing with `home`: that is one
- * room of what may be several. `LOBBY_ROOM` names one today.
+ * these and their threads, and no other room. `defaultRoom` is their default
+ * room (§3.5.1): the one they start in, whose description their `server`
+ * frame has, and where a request without `room_id` goes. Whether a room is
+ * in view is asked here, by the runtime and the store alike, never by
+ * comparing with `defaultRoom`: that is one room of what may be several. `LOBBY_ROOM` names one today.
  */
 export class LobbyRooms {
-	readonly home: string;
-	/** Every room, `home` first, each once. */
+	readonly defaultRoom: string;
+	/** Every room, `defaultRoom` first, each once. */
 	readonly ids: readonly string[];
 
-	constructor(home: string, others: readonly string[] = []) {
-		this.home = home;
-		this.ids = [...new Set([home, ...others])];
+	constructor(defaultRoom: string, others: readonly string[] = []) {
+		this.defaultRoom = defaultRoom;
+		this.ids = [...new Set([defaultRoom, ...others])];
 	}
 
 	/** Whether `roomId` is one of the rooms, not a thread of one. */
