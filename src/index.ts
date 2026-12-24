@@ -2202,7 +2202,7 @@ function publicIdentity(attachment: ConnectionAttachment): { user_id: string; na
  */
 type UserDetail = "recorded" | "current" | "complete";
 
-/** What is known of a user, from a connection or an identity row: a guest's `roles` are `["guest"]` (GUEST_ROLE). */
+/** What is known of a user, from a connection or an identity row: `roles` only for a registered user (the lobby's computed ones: factsOf). */
 interface UserFacts {
 	user_id: string;
 	name?: string;
@@ -2227,7 +2227,7 @@ function attachmentFacts(attachment: ConnectionAttachment): UserFacts | null {
 	if (!identity) return null;
 	return {
 		user_id: identity.user_id, ...(identity.name ? { name: identity.name } : {}), ...(attachment.avatar ? { avatar: attachment.avatar } : {}),
-		roles: attachment.tier === "registered" ? attachment.roles ?? [] : [GUEST_ROLE], ...(attachment.ext ? { ext: attachment.ext } : {}),
+		...(attachment.tier === "registered" ? { roles: attachment.roles ?? [] } : {}), ...(attachment.ext ? { ext: attachment.ext } : {}),
 	};
 }
 
@@ -7516,8 +7516,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * (Store.checkGuestName), kept on its connection and stored nowhere; `""` returns to the generated `Guest <n>`. Announced as any
 	 * profile change: `you` to its other connections and `new` to those who
 	 * share a room with it. Not deduplicated: setting a name twice is the
-	 * same name. No uniqueness is checked: a guest's current user objects
-	 * carry the role `guest`.
+	 * same name. No uniqueness is checked: in lobby mode a guest's current
+	 * user objects carry the role `guest`; elsewhere its `user_id` alone
+	 * tells it from a member of the same name.
 	 */
 	private renameGuest(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, name: string, removeAvatar: boolean): void {
 		const userId = attachment.userId!;
@@ -13248,7 +13249,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `users`. A registered user's carries `roles`, `[]` when the user has none
 	 * (§3.3: an empty value means cleared), so any current object clears a
 	 * role the user lost, even for a client that missed the `user`
-	 * notification. Guests carry `roles` `["guest"]` (GUEST_ROLE).
+	 * notification. Guests carry no `roles`, but in lobby mode, where they
+	 * carry `["guest"]` (factsOf).
 	 */
 	private current(attachment: ConnectionAttachment): PublicUser | null {
 		const facts = this.factsOf(attachment);
@@ -13269,13 +13271,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/**
 	 * A connection's user as UserFacts (attachmentFacts), with the lobby's
 	 * computed roles, never stored nor granted: `waiting` on a waiting
-	 * account, `welcomed` beside `guest` on a guest an admin or mod welcomed.
+	 * account, and in lobby mode only, `guest` on a guest, with `welcomed`
+	 * beside it once an admin or mod welcomed it. Outside lobby mode a
+	 * guest's objects carry no `roles`, as before there were access modes.
 	 */
 	private factsOf(attachment: ConnectionAttachment): UserFacts | null {
 		const facts = attachmentFacts(attachment);
 		if (!facts) return facts;
 		if (attachment.tier === "registered") return this.restricted(attachment) ? { ...facts, roles: [...(attachment.roles ?? []), WAITING_TIER] } : facts;
-		return attachment.lobby === "welcomed" && this.config.access === "lobby" ? { ...facts, roles: [GUEST_ROLE, "welcomed"] } : facts;
+		if (this.config.access !== "lobby") return facts;
+		return { ...facts, roles: attachment.lobby === "welcomed" ? [GUEST_ROLE, "welcomed"] : [GUEST_ROLE] };
 	}
 
 	/**
@@ -14546,9 +14551,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const first = states[0];
 			const held = devices.get(userId) ?? [];
 			const webhooks = this.store.webhooks?.of(userId).length ?? 0;
+			const roles = this.current(first)?.roles ?? [];
 			const about = [
-				// The computed ones, `guest` and `waiting`, among them.
-				...(this.current(first)?.roles ?? []).map(plainMarkdown),
+				// The computed ones, `guest` (in lobby mode) and `waiting`, among them; a guest is one in every mode.
+				...(first.tier === "anonymous" && !roles.includes(GUEST_ROLE) ? [GUEST_ROLE] : []),
+				...roles.map(plainMarkdown),
 				...(held.length ? [`devices: ${held.map((device) => plainMarkdown(device.name)).join(", ")}`] : []),
 				...(pushes.get(userId) ? [`push: ${pushes.get(userId)}`] : []),
 				...(webhooks ? [`webhooks: ${webhooks}`] : []),
