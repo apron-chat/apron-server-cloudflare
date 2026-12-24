@@ -79,8 +79,11 @@ export interface AccountAdminHost {
 	historySoon(): void;
 	/** Ends the live texts of these users, publishing nothing. */
 	endLiveOf(userIds: readonly string[]): Promise<void>;
-	/** Tells every other connection the user was removed: `user` `{new: {}, old}` (§3.3.3). */
-	announceRemoved(userId: string): void;
+	/**
+	 * Tells every other connection the user was removed: `user` `{new: {}, old}` (§3.3.3); one whose user the
+	 * lobby holds only if one of `rooms`, those the removed user was in, is the lobby's (index.ts announceRemoved).
+	 */
+	announceRemoved(userId: string, rooms: readonly string[]): void;
 	/** Sends an identity change (§3.3) to the user's connections and those sharing one of `rooms`; `old` for a new `user_id`. */
 	announceUser(user: AnnouncedUser, rooms: readonly string[], old?: { user_id: string; name?: string }): void;
 	/**
@@ -142,7 +145,8 @@ export class AccountAdmin {
 		// every connection again, as a client that missed it may need.
 		if (!present(userId) && accounts.removed(userId)) {
 			const removed = userIds.filter((id) => !present(id) && accounts.removed(id));
-			for (const id of [...removed, ...accounts.retiredInto(removed)]) host.announceRemoved(id);
+			// What rooms it was in is gone with it: nobody the lobby holds is told again.
+			for (const id of [...removed, ...accounts.retiredInto(removed)]) host.announceRemoved(id, []);
 			host.notice(admin.socket, admin.roomId, `Purged \`${userId}\` already: told every connection again.`);
 			host.reply(admin.socket, admin.request, {});
 			return;
@@ -179,7 +183,7 @@ export class AccountAdmin {
 			}
 			purged = accounts.purge({ userIds, now: Date.now() });
 		});
-		for (const id of [...existing, ...retiredInto]) host.announceRemoved(id);
+		for (const id of [...existing, ...retiredInto]) host.announceRemoved(id, [...rooms]);
 		for (const roomId of rooms) host.removeIfEmpty(roomId);
 		host.deleteMedia(purged.deletedUploads);
 		// The tiers below purge what they hold on the next alarm, in a second.

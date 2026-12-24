@@ -680,6 +680,38 @@ describe('lobby mode', () => {
 		} finally { for (const peer of [admin, a.peer, b.peer]) peer.close(); }
 	});
 
+	it('tells guests and waiting accounts of the removal only of someone in the lobby, and of none when resuming', async () => {
+		await setAccess('lobby');
+		const admin = await signedInAdmin();
+		const [outsideId, insideId, waitingId] = [unique('zoe'), unique('yan'), unique('waiter')];
+		(await signedIn(outsideId)).peer.close();
+		const inside = await signedIn(insideId);
+		expect((await request(inside.peer, 'join', 'room_join', { room_id: 'lobby' })).result).toEqual({});
+		inside.peer.close();
+		const waiting = await signedIn(waitingId, { waiting: true });
+		const visitor = await guest();
+		/** The ids whose removal `peer` was told of before the reply to a request it sends now. */
+		const removals = async (peer: Peer, method = 'me', params: Record<string, unknown> = {}) => {
+			const { skipped } = await exchange(peer, unique('mark'), method, params);
+			return skipped.filter((frame) => frame.method === 'user' && frame.params.old && Object.keys(frame.params.new).length === 0).map((frame) => frame.params.old.user_id);
+		};
+		try {
+			for (const id of [outsideId, insideId]) expect((await command(admin, unique('purge'), `/purge ${id}`)).frame.result).toEqual({});
+			// Live: only the one who was in the lobby (with the bot ids a purge takes, never one of someone outside it).
+			for (const peer of [waiting.peer, visitor.peer]) {
+				const told = await removals(peer);
+				expect(told).toContain(insideId);
+				expect(told.some((id: string) => id.includes(outsideId))).toBe(false);
+			}
+			// Resuming: none, as for guests, since it can't tell whom it saw.
+			const again = await resume(waiting.token);
+			try {
+				expect(await removals(again.peer, 'room_list', { filter: 'joined', latest_log_id: '1' })).toEqual([]);
+				expect(await removals(again.peer)).toEqual([]);
+			} finally { again.peer.close(); }
+		} finally { for (const peer of [admin, waiting.peer, visitor.peer]) peer.close(); }
+	});
+
 	it('/lobby by a mod shows, closes and opens the lobby, audited', async () => {
 		await setAccess('lobby');
 		const admin = await signedInAdmin();
