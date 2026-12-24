@@ -6576,7 +6576,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * join of the lobby gets its logged leave after the account's own logged
 	 * joins (the lobby, and `general` for a welcomed or invited guest) and
 	 * before `new` with `old`, so the log shows the guest gone to whoever
-	 * reads it later, and a live client links the two once both are in.
+	 * reads it later, and a live client links the two once both are in;
+	 * the change is kept (Accounts.noteGuestAccount) for `/welcome` and for
+	 * clients that list their rooms later.
 	 * Signing in to an
 	 * existing account is not that: the guest departs as a guest that
 	 * disconnects does (its connected memberships go with it, its logged
@@ -6594,6 +6596,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 		await this.guestLobbyGone(previous);
 		const user = this.current(connectionAttachment(socket) ?? attachment);
 		const old = publicIdentity(previous);
+		// In lobby mode the change is kept, as the guest's records keep its id:
+		// `/welcome` of the guest reaches the account, and those who list their
+		// rooms later are told the change (handleRoomList). Best effort: a
+		// refused write leaves only them untold.
+		if (this.lobby() && user && old && old.user_id !== user.user_id) {
+			try {
+				this.store.accounts.noteGuestAccount(old.user_id, user.user_id);
+			} catch (error) {
+				console.warn(JSON.stringify({ event: "guest_account_note_failed", reason: errorToProtocol(error).message }));
+			}
+		}
 		this.announceUser(socket, user, [...(previous.rooms ?? []), ...(attachment.rooms ?? [])], old);
 		if (user && old && old.user_id !== user.user_id) this.deliverTo(socket, { method: "user", params: { new: user, old } });
 	}
@@ -11628,20 +11641,22 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * Resuming from a position: each `user_id` change (`/rename`, `/merge-accounts`)
+	 * Resuming from a position: each `user_id` change (`/rename`, `/merge-accounts`,
+	 * a guest's new account in lobby mode)
 	 * since (Accounts.changesSince), which the records a client kept do not show, is told again as at
 	 * the time (§3.3.3), as `new` (the account it stands for now) with `old`,
 	 * after the removals. Only where the user shares a room with that account
 	 * now, as the change was told at the time: anyone else needn't learn that
 	 * two accounts are one. A change whose account was removed since is told
-	 * as a removal of the old id, whose records went with it. Newest first, at
-	 * most MAX_RENAMES_RESENT.
+	 * as a removal of the old id, whose records went with it, but a guest's,
+	 * whose records stay. Newest first, at most MAX_RENAMES_RESENT.
 	 */
 	private resendRenames(socket: WebSocketConnection, attachment: ConnectionAttachment, renamed: ReadonlyArray<{ from: string; to: string | null }>): void {
 		const mine = new Set(this.liveRoomsOf(attachment.userId!) ?? attachment.rooms ?? []);
 		for (const { from, to } of renamed) {
 			if (to === null) {
-				this.deliverTo(socket, { method: "user", params: { new: {}, old: { user_id: from } } });
+				// A guest's records are not the account's in storage, and stay when it is removed.
+				if (!isGuestId(from)) this.deliverTo(socket, { method: "user", params: { new: {}, old: { user_id: from } } });
 				continue;
 			}
 			let current: { user: PublicUser; rooms: string[] } | null = null;
@@ -12263,9 +12278,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * only, never stored): it gets `user` `you` with the role `welcomed`,
 	 * then a `~private` notice, and those who share the lobby get `user`
 	 * `new`; its next account on this connection is a member
-	 * (passkeySignIn). A waiting account is let in at once (admitWaiting). A
-	 * member is told about, and changes nothing; an unknown or departed user
-	 * is `invalid_params`. The sender gets a `~private` notice before the
+	 * (passkeySignIn). A waiting account is let in at once (admitWaiting), and
+	 * so is the one a guest made before it was welcomed, named by the guest
+	 * (Accounts.guestAccount). A member is told about, and changes nothing;
+	 * an unknown or departed user is `invalid_params`. The sender gets a `~private` notice before the
 	 * result (§1).
 	 */
 	private async welcomeUser(grant: RoleCapability, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, args: { userId?: UserIdArg }): Promise<void> {
@@ -12275,6 +12291,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (isGuestId(userId)) {
 			const peers = this.connectionsOf(userId);
 			const states = peers.map((peer) => connectionAttachment(peer)).filter((state): state is ConnectionAttachment => !!state && state.tier === "anonymous");
+			// A guest that made an account before it was welcomed (registering is
+			// what its welcome text asks) is welcomed as that account, whether named
+			// by its guest id or by the reply to what it posted as the guest.
+			const account = states.length ? null : this.store.accounts.guestAccount(userId);
+			if (account) return this.welcomeAccount(socket, attachment, request, roomId, account, welcomer, userId);
 			if (!states.length) throw { name: "invalid_params", message: `Guest ${userId} is not connected; send them an invite link instead`.slice(0, 200) } satisfies ProtocolError;
 			if (states.every((state) => state.lobby === "welcomed")) {
 				this.sendNotice(socket, roomId, `@${userId} is welcomed already: they become a member when they register.`);
@@ -12299,16 +12320,26 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.reply(socket, request, {});
 			return;
 		}
+		await this.welcomeAccount(socket, attachment, request, roomId, userId, welcomer);
+	}
+
+	/**
+	 * `/welcome` of an account (welcomeUser): a waiting one is let in
+	 * (admitWaiting), a member is told about; `guestId` is the guest it was
+	 * named by, which became it.
+	 */
+	private async welcomeAccount(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, userId: string, welcomer: string, guestId?: string): Promise<void> {
 		const identity = this.store.accounts.get(userId);
 		if (!identity) throw { name: "invalid_params", message: `${userId} is not a registered user`.slice(0, 200) } satisfies ProtocolError;
+		const who = guestId === undefined ? `@${userId}` : `@${userId} (formerly @${guestId})`;
 		if (!identity.waiting) {
-			this.sendNotice(socket, roomId, `@${userId} is already a member.`);
+			this.sendNotice(socket, roomId, `${who} is already a member.`);
 			this.reply(socket, request, {});
 			return;
 		}
 		// Another `/welcome` may have let it in meanwhile.
 		const admitted = await this.admitWaiting(attachment, userId, welcomer);
-		this.sendNotice(socket, roomId, admitted ? `@${userId} is now a member, and has joined general.` : `@${userId} is already a member.`);
+		this.sendNotice(socket, roomId, admitted ? `${who} is now a member, and has joined general.` : `${who} is already a member.`);
 		this.reply(socket, request, {});
 	}
 

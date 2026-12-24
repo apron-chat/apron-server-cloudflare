@@ -61,6 +61,14 @@ export interface Accounts {
    * rewrote it to them.
    */
   retiredInto(userIds: readonly string[]): string[];
+  /**
+   * In lobby mode, keeps that a guest's connection made the account `userId`
+   * (META_GUEST_ACCOUNT_PREFIX): a `user_id` change at the log head, which
+   * renamedSince then lists, and guestAccount reads.
+   */
+  noteGuestAccount(guestId: string, userId: string): void;
+  /** The account a guest became (noteGuestAccount), as it stands now (later changes followed), or null: none kept, or gone. */
+  guestAccount(guestId: string): string | null;
   /** What a client resuming from log position `after` is told again: removedSince and renamedSince, read together. */
   changesSince(after: number, removals: number, renames: number): { removed: string[]; renamed: Array<{ from: string; to: string | null }> };
   /**

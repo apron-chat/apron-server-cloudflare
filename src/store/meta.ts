@@ -87,12 +87,13 @@ export const META_GUEST_NUMBER_MARK = "guest_number_mark";
  */
 export const META_RENAMED_PREFIX = "renamed:";
 /**
- * `_meta` key prefix of each `user_id` change (`/rename`, `/merge-accounts`)
+ * `_meta` key prefix of each `user_id` change (`/rename`, `/merge-accounts`,
+ * and in lobby mode a guest's new account: META_GUEST_ACCOUNT_PREFIX)
  * by position, for a resuming `room_list`: `renamed_at:<log position, 16
  * digits>:<old user_id>` holds the new one, the position being the log head
  * at the change. Freed once the published history floor has passed it
  * (dueRetiredUserIds): a client resuming from before the floor rebuilds,
- * and reads the rewritten records.
+ * and reads the rewritten records, or no longer those of the guest.
  */
 export const META_RENAMED_AT_PREFIX = "renamed_at:";
 /**
@@ -102,6 +103,17 @@ export const META_RENAMED_AT_PREFIX = "renamed_at:";
  * upkeep read nothing for them (SqliteStore.renamedNewest).
  */
 export const META_RENAMED_NEWEST = "renamed_newest";
+/**
+ * `_meta` key prefix recording, in lobby mode, the account a guest's
+ * connection made (§3.3.3: the guest renamed): `guest_account:<guest
+ * user_id>` holds the account's `user_id` then, with its `renamed_at:`
+ * entry. Its records keep the guest's id, unlike a `/rename`'s, so this is
+ * what links them to the account for `/welcome` and for clients that list
+ * their rooms later. Freed with its `renamed_at:` entry (dueRetiredUserIds),
+ * once the history that might name the guest is gone. The guest's id is not
+ * retired by it: guest ids are never issued again anyway.
+ */
+export const META_GUEST_ACCOUNT_PREFIX = "guest_account:";
 /**
  * `_meta` key of the key-value token moves a `/rename` or `/merge-accounts`
  * still owes: a JSON list of `{from, to}`, oldest first, written with the

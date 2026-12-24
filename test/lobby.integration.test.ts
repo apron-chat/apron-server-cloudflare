@@ -320,6 +320,7 @@ describe('lobby mode', () => {
 			await seesRename(secondId, accountId, []);
 			expect((await request(second.peer, 'general', 'history', { room_id: 'general' })).result).toBeDefined();
 			second.peer.close();
+
 		} finally { member.close(); admin.close(); }
 	});
 
@@ -530,6 +531,25 @@ describe('lobby mode', () => {
 			expect((await welcome('gone', { reply_to: { message_id: '1' }, body: { text: '/welcome' } })).frame.error).toMatchObject(usage);
 			expect((await welcome('two', { body: { text: '/welcome', mentions: ['a_1', 'b_2'] } })).frame.error).toMatchObject(usage);
 			expect(admin.closed()).toBeUndefined();
+			// A guest that registered before it was welcomed is welcomed as the account it became, by reply
+			// to what it posted as a guest, or by its guest user_id: the waiting account is let in.
+			for (const by of ['reply', 'user_id'] as const) {
+				const newcomer = await guest();
+				const guestId = newcomer.auth.result.you.user_id;
+				const intro = await request(newcomer.peer, 'intro', 'message', { room_id: 'lobby', body: { text: 'Hi, signing up now' } });
+				const { you } = (await registerPasskey(newcomer.peer, 'register')).finished.result;
+				expect(you.roles).toEqual(['waiting']);
+				try {
+					const welcomed = by === 'reply'
+						? await welcome(`late-${by}`, { reply_to: { message_id: intro.result.message_id }, body: { text: '/welcome' } })
+						: await welcome(`late-${by}`, { body: { text: `/welcome @${guestId}` } });
+					expect(welcomed.frame, JSON.stringify(welcomed.frame)).toMatchObject({ result: {} });
+					const notice = welcomed.skipped.find((frame) => frame.method === 'message' && frame.params.from.user_id === '~private')!;
+					expect(notice.params.body.text).toBe(`@${you.user_id} (formerly @${guestId}) is now a member, and has joined general.`);
+					const { frame } = await until(newcomer.peer, (candidate) => candidate.method === 'user' && candidate.params.you !== undefined);
+					expect(frame.params.you).toMatchObject({ user_id: you.user_id, roles: [] });
+				} finally { newcomer.peer.close(); }
+			}
 		} finally { for (const peer of [mentioned.peer, author.peer, admin]) peer.close(); }
 	});
 

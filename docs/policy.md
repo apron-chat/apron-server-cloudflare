@@ -688,7 +688,9 @@ work in every mode, as the way in from outside.
   - `/welcome <user_id>` (admins and mods) lets someone in: the one user
     the command mentions, else the `user_id` typed after it (a leading `@`
     is allowed), else the author of the message it replies to, so
-    `/welcome` sent in reply to a guest's introduction welcomes them. A connected guest becomes **welcomed**: it gets `user`
+    `/welcome` sent in reply to a guest's introduction welcomes them. A
+    guest that has since registered is welcomed as the account it made,
+    named either way. A connected guest becomes **welcomed**: it gets `user`
     `you` with the roles `guest` and `welcomed`, and a `~private` notice ("@<welcomer>
     welcomed you. Register to finish joining; until you do, closing this
     page ends your visit."); registering on that connection then
