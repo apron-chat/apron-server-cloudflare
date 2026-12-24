@@ -12948,8 +12948,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Sends every open connection a new `server` frame (§3.1), which fully
 	 * replaces the one it had: after the custom emoji catalog, or the
 	 * server's title, description or avatar (`/server`), changed. One
-	 * frame is built for each origin and trigger list, since the frame
-	 * depends on them.
+	 * frame is built for each origin, trigger list and kind (frameKind),
+	 * since the frame depends on them.
 	 */
 	private announceServer(): void {
 		const frames = new Map<string, Record<string, unknown>>();
@@ -12960,13 +12960,15 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const origin = state.origin ?? null;
 			const joined = this.wakesJoined(state);
 			const view = this.viewOf(state);
-			const cacheKey = `${joined ? 1 : 0} ${view} ${originOfEndpoint(state.endpoint) ?? ""} ${origin ?? ""}`;
+			// The frame differs between views only by its kind (frameKind): one for everyone in `public`.
+			const kind = this.frameKind(view);
+			const cacheKey = `${joined ? 1 : 0} ${kind} ${originOfEndpoint(state.endpoint) ?? ""} ${origin ?? ""}`;
 			let frame = frames.get(cacheKey);
 			if (!frame) {
 				frame = this.serverAnnouncement(origin, state.endpoint, joined, view);
 				frames.set(cacheKey, frame);
 			}
-			this.sendServer(socket, state, frame, joined, this.frameKind(view));
+			this.sendServer(socket, state, frame, joined, kind);
 		}
 	}
 
