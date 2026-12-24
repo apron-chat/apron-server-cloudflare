@@ -11530,9 +11530,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const lobby = this.lobby();
 			const shown = (room: RoomRecord) => !restricted || !!lobby?.holds(room);
 			const listed = this.store.rooms.list(now);
-			for (const room of listed) {
-				this.noteRoom(room.room_id, room);
-			}
+			// Rooms the user isn't shown are noted too; those it is, below.
+			for (const room of listed) if (!shown(room)) this.noteRoom(room.room_id, room);
 			const rooms = listed.filter(shown);
 			if (identity.tier === "registered" && !restricted) rooms.push(...this.store.rooms.privateOf(identity.user_id, now));
 			// A parent is a top-level room, which the listing always names, so
