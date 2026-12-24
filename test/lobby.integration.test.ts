@@ -277,7 +277,7 @@ describe('lobby mode', () => {
 
 	it('renames a guest to the account it makes in the lobby: the account\'s logged join, the guest\'s logged leave, then new with old', async () => {
 		await setAccess('lobby');
-		const { peer: member } = await signedIn(unique('watcher'));
+		const { peer: member, token: memberToken } = await signedIn(unique('watcher'));
 		const admin = await signedInAdmin();
 		/** What the lobby's members see, in order, when `guestId` becomes `accountId`. */
 		const seesRename = async (guestId: string, accountId: string, roles: string[]) => {
@@ -321,6 +321,24 @@ describe('lobby mode', () => {
 			expect((await request(second.peer, 'general', 'history', { room_id: 'general' })).result).toBeDefined();
 			second.peer.close();
 
+			// Those who connect later are told each change as they list their rooms, so they can tell who wrote
+			// what the guests posted: only of the accounts they share a room with now (the admin, in general
+			// but not the lobby, shares none with the waiting one).
+			const toldLater = async (peer: Peer) => {
+				const { skipped } = await exchange(peer, unique('ping'), 'me', {});
+				return skipped.filter((frame) => frame.method === 'user' && frame.params.old?.user_id?.startsWith('guest_'))
+					.map((frame) => [frame.params.old.user_id, frame.params.new.user_id, frame.params.new.roles]);
+			};
+			const later = await resume(memberToken);
+			const laterAdmin = await signedInAdmin();
+			try {
+				expect((await request(later.peer, 'list', 'room_list', { filter: 'joined' })).result.joined).toBeDefined();
+				expect(await toldLater(later.peer)).toEqual(expect.arrayContaining([[firstId, you.user_id, ['waiting']], [secondId, accountId, []]]));
+				expect((await request(laterAdmin, 'list', 'room_list', { filter: 'joined' })).result.joined).toBeDefined();
+				const toAdmin = await toldLater(laterAdmin);
+				expect(toAdmin).toContainEqual([secondId, accountId, []]);
+				expect(toAdmin.map(([old]) => old)).not.toContain(firstId);
+			} finally { later.peer.close(); laterAdmin.close(); }
 		} finally { member.close(); admin.close(); }
 	});
 
