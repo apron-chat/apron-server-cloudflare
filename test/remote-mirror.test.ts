@@ -5,7 +5,7 @@ import { LinkConnection } from '../src/remote/link-connection';
 import { wakeKey } from '../src/remote/address';
 import { importWebhookSigningKey, signWebhook, checkVerificationResponse } from '../src/webhook';
 import { LIVE_TEXT_POLICY, UPLOAD_POLICY } from '../src/budget';
-import { addUser, mirrorOps, OWNER, SELF, snapshotOf, type Started, withMirror } from './helpers/mirror';
+import { addUser, eventually, mirrorOps, OWNER, SELF, snapshotOf, type Started, withMirror } from './helpers/mirror';
 
 // The mirror's side of extension `ext:remote` (src/remote/federation.ts),
 // against a stand-in owner: the copies, users, threads and memberships it
@@ -254,6 +254,36 @@ it('a mirror stops only the mirror thread of an owner thread that the link left'
 		await mirror.apply(OWNER, { method: 'room_update', params: { updated: [{ room_id: '5000', parent_room_id: 'ops', title: 'Plans v2', log_id: '5000' }] } });
 		expect(store.rooms.get(thread)?.title).toBe('Plans');
 	});
+});
+
+it('a mirror tells the members of a room or thread whose owner stopped sharing it, in a logged ~room notice', async () => {
+	const broadcasts: Array<Record<string, any>> = [];
+	await mirrorOf('mirror-stopped-notice', async (mirror, store, state) => {
+		await mirror.apply(OWNER, { method: 'room_update', params: { updated: [{ room_id: '5000', parent_room_id: 'ops', title: 'Plans', log_id: '5000' }] } });
+		const thread = store.remote!.mirror().rooms[0].threads['5000'];
+		/** The ~room notices logged in `roomId`, oldest first. */
+		const logged = (roomId: string) => state.storage.sql.exec<{ record_json: string }>("SELECT record_json FROM records WHERE room_id = ? AND kind = 'message' ORDER BY log_id", roomId).toArray()
+			.map((row) => JSON.parse(row.record_json)).filter((record) => record.from?.user_id === '~room').map((record) => [record.from.name, record.body.text]);
+		/** Those, once `count` of them are (each is posted in a mutation of its own, queued after the record's). */
+		const notices = async (roomId: string, count = 1) => {
+			await eventually(`${count} notices in ${roomId}`, () => logged(roomId).length >= count, 1_000).catch(() => undefined);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			return logged(roomId);
+		};
+		// The owner took the link out of its thread: only the mirror thread stops, and says so.
+		await mirror.apply(OWNER, { method: 'room_update', params: { left: [{ room_id: '5000' }] } });
+		expect(await notices(thread)).toEqual([['Plans', 'This thread no longer mirrors a.example, which stopped sharing it with this server.']]);
+		expect(await notices('general', 0)).toEqual([]);
+		// Then out of its room.
+		await mirror.apply(OWNER, { method: 'room_update', params: { left: [{ room_id: 'ops' }] } });
+		expect(store.remote!.mirror().rooms[0].unshared).toBe(true);
+		expect(await notices('general')).toEqual([['General', 'This room no longer mirrors a.example, which stopped sharing it with this server.']]);
+		// Its members get it as any message.
+		expect(broadcasts.some((record) => record.method === 'message' && record.params.room_id === 'general' && record.params.from.user_id === '~room')).toBe(true);
+		// Told once: another leave of a room already stopped says nothing more.
+		await mirror.apply(OWNER, { method: 'room_update', params: { left: [{ room_id: 'ops' }] } });
+		expect(await notices('general', 2)).toHaveLength(1);
+	}, { broadcastRecord: (record) => { broadcasts.push(record as unknown as Record<string, any>); } });
 });
 
 it('a mirror sends a rename made while disconnected on its next connection', async () => {
