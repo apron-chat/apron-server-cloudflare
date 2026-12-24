@@ -48,7 +48,7 @@ import {
   META_ACCOUNT_USAGE, META_ACCOUNTING_GUARD, META_ACCOUNTING_UNSAFE, META_ANNOUNCED_TIER, META_BOT_SWEEP, META_EFFECTIVE_NOW, META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN,
   META_GUEST_NUMBER_MARK, META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_PUBLISHED,
   META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_DORMANT_CURSOR, META_DORMANT_DAY, META_IDLE_PRUNE_DAY, META_IDLE_PRUNED, META_PURGE_ROOMS,
-  META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_AT_PREFIX, META_RENAMED_NEWEST, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
+  META_GUEST_ACCOUNT_PREFIX, META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_AT_PREFIX, META_RENAMED_NEWEST, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
   META_LOBBY_ROOM, parseLobbyRooms,
 } from "./meta";
 import {
@@ -2047,14 +2047,53 @@ export class SqliteStore {
     return this.rawRows<{ key: string; value: string }>(
       "SELECT key, value FROM _meta WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?", renamedAtKey(after, ""), META_RENAMED_AT_PREFIX.slice(0, -1) + ";", limit,
     ).flatMap((row) => {
-      let current = row.value;
-      for (let step = 0; ; step++) {
-        const next = this.metaValue(META_RENAMED_PREFIX + current);
-        if (next === "") break;
-        if (step === MAX_RENAME_CHAIN) return [];
-        current = next;
-      }
-      return [{ from: row.key.slice(row.key.indexOf(":", start) + 1), to: this.identityRow(current) ? current : null }];
+      const current = this.currentUserId(row.value);
+      if (current === undefined) return [];
+      return [{ from: row.key.slice(row.key.indexOf(":", start) + 1), to: current }];
+    });
+  }
+
+  /**
+   * The `user_id` that `userId` stands for now, its later changes followed
+   * (`renamed:`, at most MAX_RENAME_CHAIN; past them undefined), or null
+   * where that account is gone. Within a reservation the caller holds.
+   */
+  private currentUserId(userId: string): string | null | undefined {
+    let current = userId;
+    for (let step = 0; ; step++) {
+      const next = this.metaValue(META_RENAMED_PREFIX + current);
+      if (next === "") break;
+      if (step === MAX_RENAME_CHAIN) return undefined;
+      current = next;
+    }
+    return this.identityRow(current) ? current : null;
+  }
+
+  /**
+   * AccountStore.noteGuestAccount: `guest_account:<guestId>` and its
+   * `renamed_at:` entry at the log head, which a client that saw the log
+   * up to here and missed the change is told again (renamedSince). Two
+   * rows, and the newest change's position.
+   */
+  noteGuestAccount(guestId: string, userId: string, now = this.clock.now()): void {
+    this.ensureReady();
+    if (!guestId.startsWith("guest_") || !userId || userId.startsWith("guest_")) throw new StoreError("invalid_params", "Guest account change needs a guest and an account");
+    this.reserved("noteGuestAccount", { reads: 8, writes: 12 }, false, now, () => this.transaction(() => {
+      this.writeMeta(META_GUEST_ACCOUNT_PREFIX + guestId, userId);
+      const position = this.logState().last_log_id;
+      this.writeMeta(renamedAtKey(position, guestId), userId);
+      // Set before the commit: rolled back, it is newer than any kept, which reads for nothing.
+      this.renamedNewest = Math.max(this.renamedNewest, position);
+      this.writeMeta(META_RENAMED_NEWEST, String(this.renamedNewest));
+    }));
+  }
+
+  /** AccountStore.guestAccount: one `_meta` read, and those of currentUserId. */
+  guestAccount(guestId: string, now = this.clock.now()): string | null {
+    this.ensureReady();
+    return this.reserved("guestAccount", { reads: 8 + 2 * MAX_RENAME_CHAIN }, false, now, () => {
+      const userId = this.metaValue(META_GUEST_ACCOUNT_PREFIX + guestId);
+      return userId === "" ? null : this.currentUserId(userId) ?? null;
     });
   }
 
@@ -3429,7 +3468,9 @@ export class SqliteStore {
     const changes = kept ? 2 * RETIRED_SWEEP_BATCH : 0;
     let cleared = false;
     let full = false;
-    const due = this.reserved("dueRetiredUserIds", { reads: 16 + 4 * this.config.registeredAccounts + changes, writes: 8 + 4 * RETIRED_SWEEP_BATCH + changes + (kept ? 1 : 0) }, true, now, () => this.transaction(() => {
+    // With each change freed, a guest's account link (META_GUEST_ACCOUNT_PREFIX).
+    const links = kept ? RETIRED_SWEEP_BATCH : 0;
+    const due = this.reserved("dueRetiredUserIds", { reads: 16 + 4 * this.config.registeredAccounts + changes + links, writes: 8 + 4 * RETIRED_SWEEP_BATCH + changes + links + (kept ? 1 : 0) }, true, now, () => this.transaction(() => {
       const state = this.logState();
       const legacy = this.rawRows<{ key: string }>(
         "SELECT key FROM _meta WHERE key >= ? AND key < ? AND CAST(value AS INTEGER) <= 1 LIMIT ?", META_PURGED_PREFIX, end, RETIRED_SWEEP_BATCH,
@@ -3442,6 +3483,9 @@ export class SqliteStore {
       const passed = kept ? this.rawRows<{ key: string }>("SELECT key FROM _meta WHERE key >= ? AND key < ? ORDER BY key LIMIT ?",
         renamedAtKey(0, ""), renamedAtKey(Math.max(0, below), ""), RETIRED_SWEEP_BATCH).map((row) => row.key) : [];
       if (passed.length) this.rawExec("DELETE FROM _meta WHERE key IN (SELECT value FROM json_each(?))", JSON.stringify(passed));
+      // A guest's change into an account goes with its link (META_GUEST_ACCOUNT_PREFIX): nothing kept names the guest now.
+      const guests = passed.map((key) => key.slice(META_RENAMED_AT_PREFIX.length + 17)).filter((id) => id.startsWith("guest_"));
+      if (guests.length) this.rawExec("DELETE FROM _meta WHERE key IN (SELECT ? || value FROM json_each(?))", META_GUEST_ACCOUNT_PREFIX, JSON.stringify(guests));
       // Every one freed (the newest among those passed, all in one batch): none is kept.
       if (kept && passed.length < RETIRED_SWEEP_BATCH && this.renamedNewest < below) {
         this.writeMeta(META_RENAMED_NEWEST, null);
