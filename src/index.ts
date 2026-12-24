@@ -11627,11 +11627,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Resuming from a position: what `/purge` removed since, which no record
 		// says, is told again as at the time (§3.3.3), after the listing. Only to
 		// registered users: a guest, whom anyone can be, keeps no history to clean,
-		// and needn't learn which ids were purged. Only on a connection's first
-		// joined listing (`exempt`), where a client resumes: listing again reads no more.
+		// and needn't learn which ids were purged; nor a waiting account the lobby
+		// holds, as nothing says whether it could see the user. Only on a
+		// connection's first joined listing (`exempt`), where a client resumes:
+		// listing again reads no more.
 		if (exempt && attachment.tier === "registered" && typeof params.latest_log_id === "string") {
 			let changes: { removed: string[]; renamed: Array<{ from: string; to: string | null }> } = { removed: [], renamed: [] };
-			try { changes = this.store.accounts.changesSince(Number(params.latest_log_id), MAX_REMOVALS_RESENT, MAX_RENAMES_RESENT); } catch { /* a refused read leaves them untold */ }
+			const removals = this.restricted(attachment) ? 0 : MAX_REMOVALS_RESENT;
+			try { changes = this.store.accounts.changesSince(Number(params.latest_log_id), removals, MAX_RENAMES_RESENT); } catch { /* a refused read leaves them untold */ }
 			for (const id of changes.removed) {
 				if (id !== attachment.userId) this.deliverTo(socket, { method: "user", params: { new: {}, old: { user_id: id } } });
 			}
@@ -13119,7 +13122,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			deleteMedia: (keys) => this.deleteMedia(keys),
 			historySoon: () => { if (this.history) this.historySoon(); },
 			endLiveOf: (userIds) => this.endLiveOf(userIds),
-			announceRemoved: (userId) => this.announceRemoved(userId),
+			announceRemoved: (userId, rooms) => this.announceRemoved(userId, rooms),
 			announceUser: (user, rooms, old) => this.announceUser(null, user, rooms, old),
 			moveUserState: (from, to, profile) => this.moveUserState(from, to, profile),
 			socketsOf: (userId) => this.connectionsOf(userId),
@@ -13175,13 +13178,21 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Tells every connection but the user's own that `/purge` removed them and
 	 * what they left (§3.3.3): `new` of `{}`, and `old` with only the user_id.
 	 * Not logged. Not only those in their rooms now: what they left in rooms
-	 * they had left, or that a move took elsewhere, went too.
+	 * they had left, or that a move took elsewhere, went too. But a user the
+	 * lobby holds is told only when one of `rooms`, those the removed user was
+	 * in, is the lobby or one of its threads: it learns of nobody it couldn't
+	 * see (it is told of nobody when they are unknown).
 	 */
-	private announceRemoved(userId: string): void {
+	private announceRemoved(userId: string, rooms: readonly string[]): void {
 		const frame = { method: "user", params: { new: {}, old: { user_id: userId } } };
+		// A user the lobby holds learns only of someone it could see: one in the lobby or its threads.
+		let seen: boolean | undefined;
+		const lobbySees = () => seen ??= rooms.some((roomId) => this.inLobby(roomId));
 		for (const peer of this.ctx.getWebSockets()) {
 			const state = connectionAttachment(peer);
-			if (state?.userId && state.userId !== userId && state.userId !== BOT_ID_PREFIX + userId) this.deliverTo(peer as WebSocketConnection, frame);
+			if (!state?.userId || state.userId === userId || state.userId === BOT_ID_PREFIX + userId) continue;
+			if (this.restricted(state) && !lobbySees()) continue;
+			this.deliverTo(peer as WebSocketConnection, frame);
 		}
 	}
 
