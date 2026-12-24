@@ -359,6 +359,37 @@ it('profiles the storage cost of a typical session', async () => {
 			const { finished } = await registerPasskey(carol, 'carol', 'Carol');
 			expect(finished.result.you.roles).toEqual(['waiting']);
 		});
+		// Two more guests sign up, then a member in the lobby lists their rooms on a new connection: each guest's
+		// change into an account is told (Accounts.guestLinksSince), with a lookup of the account.
+		const linked: string[] = [];
+		for (const [index, name] of ['dave', 'erin'].entries()) {
+			const peer = await open(`198.51.100.${32 + index}`);
+			await greeting(peer);
+			linked.push((await request(peer, `lobby-guest-${name}`, 'auth', { scheme: 'guest' })).result.you.user_id);
+			expect((await registerPasskey(peer, name, name)).finished.result.you.roles).toEqual(['waiting']);
+		}
+		const member = await open('198.51.100.13');
+		await greeting(member);
+		expect((await request(member, 'lobby-resume', 'auth', { scheme: 'token', token })).result.you.user_id).toBe(aliceId);
+		expect((await request(member, 'lobby-join', 'room_join', { room_id: 'lobby' })).error).toBeUndefined();
+		before = await settled();
+		await step('lobby: room_list (joined, first listing, 3 guest links)', async () => {
+			expect((await request(member, 'lobby-list', 'room_list', { filter: 'joined' })).error).toBeUndefined();
+			const told = new Set<string>();
+			while (told.size < 3) told.add((await awaitFrame(member, (frame) => frame.method === 'user' && frame.params.old?.user_id?.startsWith('guest_'))).params.old.user_id);
+			for (const guestId of linked) expect(told).toContain(guestId);
+		});
+		// Resuming from before the sign-ups instead: told the same, beside the removals and `/rename`s (none).
+		const resumed = await open('198.51.100.14');
+		await greeting(resumed);
+		expect((await request(resumed, 'lobby-resume-2', 'auth', { scheme: 'token', token })).result.you.user_id).toBe(aliceId);
+		before = await settled();
+		await step('lobby: room_list (joined, resuming, 3 guest links)', async () => {
+			expect((await request(resumed, 'lobby-resuming', 'room_list', { filter: 'joined', latest_log_id: position })).error).toBeUndefined();
+			const told = new Set<string>();
+			while (told.size < 3) told.add((await awaitFrame(resumed, (frame) => frame.method === 'user' && frame.params.old?.user_id?.startsWith('guest_'))).params.old.user_id);
+			for (const guestId of linked) expect(told).toContain(guestId);
+		});
 	} finally {
 		for (const peer of peers) peer.close();
 		await runtime((instance) => adapter.setAccess(instance, 'public'));

@@ -549,6 +549,23 @@ export interface PushClaim {
   skipped: number;
 }
 
+/** A `user_id` change told again (Accounts.renamedSince): the old id, and the one it stands for now, or null where that account is gone. */
+export interface UserIdChange {
+  from: string;
+  to: string | null;
+}
+
+/**
+ * What a client resuming from a log position is told again
+ * (Accounts.changesSince): the ids removed, the `user_id` changes, and in
+ * lobby mode guests' changes into accounts, each newest first.
+ */
+export interface ChangesSince {
+  removed: string[];
+  renamed: UserIdChange[];
+  guests: UserIdChange[];
+}
+
 /** Why a room cannot be the lobby (Rooms.lobbyRefusal): its kind, and the words that say so. */
 export interface LobbyRefusal {
   reason: "room" | "limit" | "shared" | "mirror";

@@ -24,7 +24,7 @@ import type { StoreConfig } from "./config";
 import type { LobbyRooms } from "../lobby-rooms";
 import type {
   Broadcast, DormantMember, EmojiDraft, EmojiEdit, Identity, LiveEntry, LiveFinish, MessageSnapshot, MovedIdentity, OlderReferenceQuery, OverrunNotice, PendingHistory, PendingUpload,
-  LobbyRefusal, PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
+  ChangesSince, LobbyRefusal, PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim, RoomMember, RoomNotesCheck, RoomRecord, StatusInputRecord, StoreCleanupResult, StoredServerMetadata,
   StoreHistoryQuery, StoreHistoryResult, StoreMutationInput, StoreMutationResult, TerminalStored, UploadFinish, UploadWrite,
 } from "./types";
 
@@ -63,14 +63,25 @@ export interface Accounts {
   retiredInto(userIds: readonly string[]): string[];
   /**
    * In lobby mode, keeps that a guest's connection made the account `userId`
-   * (META_GUEST_ACCOUNT_PREFIX): a `user_id` change at the log head, which
-   * renamedSince then lists, and guestAccount reads.
+   * (META_GUEST_ACCOUNT_PREFIX): a change at the log head in a range of its
+   * own (META_GUEST_AT_PREFIX), which guestLinksSince then lists, and
+   * guestAccount reads.
    */
   noteGuestAccount(guestId: string, userId: string): void;
   /** The account a guest became (noteGuestAccount), as it stands now (later changes followed), or null: none kept, or gone. */
   guestAccount(guestId: string): string | null;
-  /** What a client resuming from log position `after` is told again: removedSince and renamedSince, read together. */
-  changesSince(after: number, removals: number, renames: number): { removed: string[]; renamed: Array<{ from: string; to: string | null }> };
+  /**
+   * The guests' changes into accounts (noteGuestAccount) at or after log
+   * position `after`, not yet freed, newest first, at most `limit`, as
+   * renamedSince lists `/rename`s.
+   */
+  guestLinksSince(after: number, limit: number): Array<{ from: string; to: string | null }>;
+  /**
+   * What a client resuming from log position `after` is told again:
+   * removedSince, renamedSince and guestLinksSince, read together, each
+   * under its own limit.
+   */
+  changesSince(after: number, removals: number, renames: number, guests: number): ChangesSince;
   /**
    * Whether a `user_id` may not be issued: an identity has it, `/rename`
    * retired it, or `/purge` or the dormant prune retired it and it is not yet
