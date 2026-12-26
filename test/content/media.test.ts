@@ -77,7 +77,7 @@ describe('upload types come from the bytes, never from the sender', () => {
 	it('names only types its sniffers return, and serves text as Markdown', () => {
 		expect(IMAGE_TYPES).toEqual(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 		expect(AUDIO_TYPES).toEqual(['audio/webm', 'audio/ogg', 'audio/mp4']);
-		expect(TEXT_TYPES).toEqual(['text/markdown']);
+		expect(TEXT_TYPES).toEqual(['text/markdown', 'text/plain']);
 		expect(TEXT_CONTENT_TYPE).toBe('text/markdown; charset=utf-8');
 		// A header cut short is no image.
 		expect(sniffImage(png().slice(0, 12))).toBeNull();

@@ -2797,6 +2797,12 @@ export function attachmentTypes(uploads: Pick<NonNullable<RuntimeConfig["uploads
 	return [...IMAGE_TYPES, ...AUDIO_TYPES, ...(uploads.textFiles ? TEXT_TYPES : [])];
 }
 
+/** A write's declared type as the `upload_refused` metric has it: `none` without one, `other` for what is not a short MIME type. */
+function declaredType(declared: string | undefined): string {
+	if (!declared) return "none";
+	return declared.length <= 80 && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(declared) ? declared : "other";
+}
+
 /**
  * `PUT /w/<token>`: a `write_url` (§4.8.3). The token's signature is checked
  * before the body is read, the Durable Object claims the upload so a URL
@@ -2804,7 +2810,7 @@ export function attachmentTypes(uploads: Pick<NonNullable<RuntimeConfig["uploads
  * an attachment (not an avatar or custom emoji) WebM, Ogg, or MP4 audio, or
  * UTF-8 text where the media origin is never sniffed (`textFiles`), kept as
  * Markdown, within the token's size. The object is stored in R2 with the
- * type its bytes show (text declared as Markdown is only ever text), then
+ * type its bytes show (what is declared as text is only ever text), then
  * the Durable Object finishes the write; one it no longer wants is deleted
  * again.
  */
@@ -2846,9 +2852,14 @@ async function handleUploadWrite(request: Request, env: Env, token: string): Pro
 	const text = attachment && uploads.textFiles;
 	const kept: readonly string[] = attachment ? attachmentTypes(uploads) : IMAGE_TYPES;
 	// `e/` holds custom emoji and the server's avatar (`/server avatar`).
-	const refusal = attachment ? `Only PNG, JPEG, GIF, and WebP images${text ? "," : " and"} WebM, Ogg, and MP4 audio${text ? ", and Markdown text" : ""} can be uploaded` : `Only PNG, JPEG, GIF, and WebP images can be ${emoji ? "custom emoji or the server's avatar" : "avatars"}`;
+	const refusal = attachment ? `Only PNG, JPEG, GIF, and WebP images${text ? "," : " and"} WebM, Ogg, and MP4 audio${text ? ", and plain or Markdown text" : ""} can be uploaded` : `Only PNG, JPEG, GIF, and WebP images can be ${emoji ? "custom emoji or the server's avatar" : "avatars"}`;
 	const declared = request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
-	if (declared && !kept.includes(declared)) return answer(415, refusal);
+	// Counted, since a client's words for a 415 rarely say what it sent.
+	const refuseType = (why: "declared" | "contents"): void => recordMetric(env.METRICS, "upload_refused", [why, declaredType(declared)]);
+	if (declared && !kept.includes(declared)) {
+		refuseType("declared");
+		return answer(415, refusal);
+	}
 	const length = Number(request.headers.get("Content-Length") ?? NaN);
 	if (!Number.isSafeInteger(length) || length <= 0) return answer(411, "Content-Length is required");
 	if (length > grant.maxBytes) return answer(413, `Uploads here are at most ${grant.maxBytes} bytes`);
@@ -2871,9 +2882,12 @@ async function handleUploadWrite(request: Request, env: Env, token: string): Pro
 		return fail(400, "Upload was interrupted");
 	}
 	if (body.byteLength !== length || body.byteLength > grant.maxBytes) return fail(400, "Body does not match its Content-Length");
-	// Declared Markdown is kept only as text, whatever its first bytes look like ("GIF89a is…").
-	const sniffed = text && declared === "text/markdown" ? sniffText(body) : sniffImage(body) ?? (attachment ? sniffAudio(body) ?? (text ? sniffText(body) : null) : null);
-	if (!sniffed) return fail(415, refusal);
+	// What is declared as text is kept only as text, whatever its first bytes look like ("GIF89a is…").
+	const sniffed = text && (TEXT_TYPES as readonly (string | undefined)[]).includes(declared) ? sniffText(body) : sniffImage(body) ?? (attachment ? sniffAudio(body) ?? (text ? sniffText(body) : null) : null);
+	if (!sniffed) {
+		refuseType("contents");
+		return fail(415, refusal);
+	}
 	try {
 		await media.put(grant.key, body, {
 			httpMetadata: {
