@@ -49,7 +49,9 @@ A limit can reach a client in four ways:
 
    Three `parse_error`, `invalid_request`, `invalid_params` or `too_large`
    errors within 60 seconds close the connection (1008, "Repeated policy
-   violations").
+   violations"). For a guest or waiting account held to the lobby, an
+   unknown room or message (every room outside the lobby reads as one)
+   does not count.
 3. **A WebSocket close** with a code and a reason (below).
 4. **A `~private` notice**: a `message` from `~private` with no `room_id`,
    shown only to that connection. Used when something is dropped rather
@@ -134,6 +136,53 @@ they can only read: writes are `denied` ("Guests can only read. Sign in or
 register to post or join rooms"), and the guest's `you` carries
 `ext.permissions` `{"write": false}`.
 
+### Access modes
+
+A server set to `ACCESS=lobby` or `ACCESS=private`
+([policy](policy.md#access-modes)) refuses more. `server.auth` and
+`server.signup` say what a connection may still do; check them before
+offering a guest or a new account.
+
+| Error | When |
+| --- | --- |
+| `unsupported` "Server is invite-only. Ask an admin for an invite link" / "The Public Lobby is closed. Ask for an invite link." (`auth` `guest`) | `private`, or a closed lobby: `guest` is not in `server.auth`. |
+| `denied` "Server is invite-only. Ask an admin for an invite link" / "The Public Lobby is closed. Ask for an invite link." (a new account's passkey `begin` or `finish`, or a code from the passkey page); the passkey page answers 403 | The same: `server.signup` is `["token"]`. Join with an invite link (`/invite-code`) instead. Adding a passkey to an account still works. |
+| `denied` "Your account is waiting for an admin or mod to welcome you in" (`auth` of a waiting account) | `private`: an account made in the lobby and never let in no longer signs in, until an admin or mod runs `/welcome` on it. |
+| `invalid_grant` at `POST /oauth/token` | `private`, or a closed lobby: a code for a new account is not redeemed. |
+| A `~private` notice "The Public Lobby is closed.", then an error with no `id`, `denied` "The Public Lobby is closed. Ask for an invite link.", then a 1008 close | A guest when an admin or mod closes the lobby. Don't reconnect as a guest: `server.auth` no longer lists `guest`. |
+| `invalid_params` "Unknown room" (or "message_id refers to a message that is unknown or no longer kept", and likewise `reply_to`) | A guest or waiting account (whose `you` has the role `waiting`) naming a room other than the lobby or its threads, or a message in one: every other room is answered as one that does not exist. |
+| `denied` "Messages cannot be moved into or out of the lobby"; `denied` "reply_to refers to a message outside the lobby. Replies in the lobby must be kept in the lobby" | A move across the lobby's edge, either way, or a reply in the lobby to a message elsewhere. |
+| `denied` "Bots of accounts waiting in the lobby can't sign in until an admin or mod welcomes their owner in" | A bot whose owner is a waiting account, in `lobby` or `private`, signing in with its token or a webhook call's. Its webhooks are not called meanwhile. |
+| `denied` "Accounts waiting in the lobby can't manage webhooks until an admin or mod welcomes them in" | `/webhook` from a waiting account, which is not offered it. |
+| `invalid_params` "Role waiting is computed by the server and can't be given" (or `guest`, `welcomed`) | `/role` with a computed role. |
+| `denied` "Only members can start or change rooms and threads here. An admin or mod can welcome you in" | A guest or waiting account creating or editing a room or thread, or adding someone to a room. |
+| `denied` "<user> is waiting in the lobby; /welcome them first" | Adding a waiting account to a room other than the lobby or its threads. |
+| `invalid_params` "Guest <user> is not connected; send them an invite link instead" | `/welcome` of a guest that is not connected now: a guest is welcomed on its connection only. |
+| `denied` "Accounts waiting in the lobby can't invite bots until an admin or mod welcomes them in" | `/invite-bot` from a waiting account, which is not offered it. |
+| `invalid_params` "Usage: /welcome <user_id>, or /welcome in reply to their message" | `/welcome` with no `user_id`, no single mention, and no `reply_to` naming a message the sender can see. Not a policy violation. |
+| `denied` "/welcome needs one of the roles admin, mod" (or `/lobby`) | `/welcome` or `/lobby` from someone without `admin` or `mod`. |
+
+A guest in the lobby posts under the guests' limits (above), and so does a
+waiting account until it is let in. A guest's coming into the lobby when it
+signs in counts as one of its posts, as its own `room_join` does: past the
+guests' limits it still comes in, but the lobby's members don't see it
+arrive or leave.
+
+A `LOBBY_ROOM` the server can't use as the lobby, past the object's 4 lobby
+rooms ("Lobby room limit reached: Server has had 4 lobby rooms (…); set
+LOBBY_ROOM to one of them") or naming a mirror of another server's room
+("LOBBY_ROOM <room> is a mirror of another server's room; …"), is logged as
+an error (`lobby_room_refused`) each time the server starts, and until it is
+fixed nobody new comes in: members are served as ever, while guests, new
+accounts and waiting accounts are refused ("Public Lobby is unavailable
+until an admin fixes the server's lobby setting; ask for an invite link"),
+and the `server` frame offers no guests, as for a closed lobby. `/lobby`
+says the lobby is unavailable and why, whether it is set open or closed,
+and what that setting does once the server's is fixed. A former
+lobby shared with other servers while the server was public is unshared
+when the server starts (logged as `lobby_room_unshared`): each link leaves
+it and its threads, which tells its mirror, and it is the lobby again.
+
 ## Requests
 
 ### Posting and other writes
@@ -145,7 +194,7 @@ join or leave that changes nothing is free). Refusals carry `ext.limits`
 
 | Message | Limit |
 | --- | --- |
-| Guest posting limit reached | Guests (when the deployment lets them post): 5 a minute per address |
+| Guest posting limit reached | Guests (when the deployment lets them post, name changes with `me` included): 5 a minute per address |
 | Posting limit reached | 20 a minute per account (100 with any role); 120 a minute per address; 600 a minute on the server |
 | Daily posting limit reached | 1,000 a day per account (4,000 with any role); 200 per guest address; 5,000 per address |
 | Daily posting limit reached for the server | 60,000 a day on the server |
@@ -293,7 +342,7 @@ Oversized fields get `too_large`; a frame over the limit closes the socket
 | Message snapshot as stored | 24,576 bytes |
 | JSON depth / values | 8 levels / 2,048 values |
 | Request `id` | 128 bytes |
-| Name | 80 code points and 320 bytes |
+| Name, after cleaning (controls, format and private-use characters dropped, NFKC, spaces folded and trimmed) | 80 code points and 320 bytes |
 | Embeds per message | 4 |
 | A room's `title`, `description` and `ext`, serialized | 8,192 bytes |
 | What every room's past 1,024 bytes adds up to, serialized (a save that would grow its room's share past it; a room within 1,024 bytes is always accepted) | 262,144 bytes |

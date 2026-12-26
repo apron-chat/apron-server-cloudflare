@@ -96,12 +96,33 @@ export const META_RENAMED_PREFIX = "renamed:";
  */
 export const META_RENAMED_AT_PREFIX = "renamed_at:";
 /**
- * `_meta` key of the newest `renamed_at:` entry's log position, absent when
- * none is kept: read with the accounting markers when the store wakes, so
- * that while no change is kept, a resuming `room_list` and the account
- * upkeep read nothing for them (SqliteStore.renamedNewest).
+ * `_meta` key of the newest `renamed_at:` or `guest_at:` entry's log
+ * position, absent when none is kept: read with the accounting markers when
+ * the store wakes, so that while no change is kept, a resuming `room_list`
+ * and the account upkeep read nothing for them (SqliteStore.renamedNewest).
  */
 export const META_RENAMED_NEWEST = "renamed_newest";
+/**
+ * `_meta` key prefix recording, in lobby mode, the account a guest's
+ * connection made (§3.3.3: the guest renamed): `guest_account:<guest
+ * user_id>` holds the account's `user_id` then, with its `guest_at:` entry.
+ * Its records keep the guest's id, unlike a `/rename`'s, so this is what
+ * links them to the account for `/welcome` and for clients that list their
+ * rooms later. Freed with its `guest_at:` entry (dueRetiredUserIds), once
+ * the history that might name the guest is gone. The guest's id is not
+ * retired by it: guest ids are never issued again anyway.
+ */
+export const META_GUEST_ACCOUNT_PREFIX = "guest_account:";
+/**
+ * `_meta` key prefix of each guest's change into an account
+ * (META_GUEST_ACCOUNT_PREFIX) by position: `guest_at:<log position, 16
+ * digits>:<guest user_id>` holds the account's `user_id`, as `renamed_at:`
+ * does for a `/rename`. A range of its own, read under a limit of its own,
+ * so that a lobby's many sign-ups never crowd an admin's changes out of
+ * what a resuming client is told again; freed as `renamed_at:` is, once the
+ * published history floor has passed it, with its `guest_account:` key.
+ */
+export const META_GUEST_AT_PREFIX = "guest_at:";
 /**
  * `_meta` key of the key-value token moves a `/rename` or `/merge-accounts`
  * still owes: a JSON list of `{from, to}`, oldest first, written with the
@@ -142,6 +163,25 @@ export const USER_LIMIT_SCOPES = ["post", "history", "upload", "push", "push_rec
  * or `off`, and is absent while the feature follows the deployment's default.
  */
 export const META_TOGGLE_PREFIX = "toggle:";
+/**
+ * `_meta` key naming the lobby rooms (ensureLobbyRoom), a JSON list (or,
+ * as first written, one id), kept once made or adopted, whatever the mode
+ * or LOBBY_ROOM later: each stays outside the created-room caps
+ * (room_limit and the thread ceiling) for good. At most MAX_LOBBY_ROOMS.
+ */
+export const META_LOBBY_ROOM = "lobby_room";
+
+/** The lobby rooms kept in `_meta` (META_LOBBY_ROOM): a JSON list, or one id as first written. */
+export function parseLobbyRooms(value: string, max: number): string[] {
+  if (!value) return [];
+  if (!value.startsWith("[")) return [value];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string" && id.length > 0).slice(0, max) : [];
+  } catch {
+    return [];
+  }
+}
 /**
  * `_meta` key: when an admin last turned presence on with `/toggle`
  * (epoch milliseconds), when the status others see of every user changed

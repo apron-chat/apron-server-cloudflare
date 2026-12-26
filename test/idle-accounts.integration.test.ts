@@ -374,6 +374,11 @@ it('frees a retired user id once history has expired past its marker, in two ste
 		const changes = () => sql.exec<{ key: string }>("SELECT key FROM _meta WHERE key LIKE 'renamed_at:%' ORDER BY key").toArray().map((row) => row.key);
 		const at = (position: string | number, userId: string) => `renamed_at:${String(position).padStart(16, '0')}:${userId}`;
 		sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new1'), (?, 'new2')", at(1000, 'old1'), at(retiredAt, 'old2'));
+		// And guests' changes into accounts in lobby mode, by position in their own range, each with its link.
+		const links = () => sql.exec<{ key: string }>("SELECT key FROM _meta WHERE key LIKE 'guest_at:%' OR key LIKE 'guest_account:%' ORDER BY key").toArray().map((row) => row.key);
+		const guestAt = (position: string | number, guestId: string) => `guest_at:${String(position).padStart(16, '0')}:${guestId}`;
+		sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'acct1'), (?, 'acct2'), ('guest_account:guest_1', 'acct1'), ('guest_account:guest_2', 'acct2')",
+			guestAt(1000, 'guest_1'), guestAt(retiredAt, 'guest_2'));
 		// As a move records the newest, which a wake reads.
 		sql.exec("INSERT INTO _meta (key, value) VALUES ('renamed_newest', ?)", retiredAt);
 		store = wake();
@@ -389,6 +394,7 @@ it('frees a retired user id once history has expired past its marker, in two ste
 		// The due ids, still retired until the caller has revoked their tokens and frees them.
 		expect(store.accounts.dueRetiredIds(clock.now)).toEqual(['stale']);
 		expect(changes()).toEqual([at(retiredAt, 'old2')]);
+		expect(links()).toEqual(['guest_account:guest_2', guestAt(retiredAt, 'guest_2')]);
 		expect(store.accounts.idTaken('stale')).toBe(true);
 		expect(markers()).toEqual({ 'purged:fresh': retiredAt, 'purged:stale': '1000', 'purged:legacy': retiredAt, 'renamed:kept': '1' });
 		store.accounts.freeRetiredIds(['stale'], clock.now);
@@ -402,36 +408,39 @@ it('frees a retired user id once history has expired past its marker, in two ste
 		store.accounts.freeRetiredIds(due, clock.now);
 		expect(markers()).toEqual({ 'renamed:kept': '1' });
 		expect(changes()).toEqual([]);
+		expect(links()).toEqual([]);
 		// None kept: the newest is cleared, and the next run reads none.
 		expect(sql.exec("SELECT count(*) AS n FROM _meta WHERE key = 'renamed_newest'").one().n).toBe(0);
 	});
 });
 
-it('frees a retired user id only once the user_id changes before its marker are freed, over runs', async () => {
-	await withStore('retired-ids-batch', { historyHotRecords: 0, retentionMs: 7 * day, cleanupIntervalMs: 3_600_000 }, (first, sql, clock, wake) => {
-		let store = first;
-		const post = (text: string) => store.messages.mutate({
-			userId: 'poster', ipKey: 'poster-ip', requestId: text, method: 'message', now: clock.now,
-			params: { room_id: 'general', body: { format: 'plain', text } }, identity: { user_id: 'poster', name: 'Poster' },
+for (const [kind, prefix, old] of [['user_id changes', 'renamed_at:', 'old'], ['guests\' changes into accounts', 'guest_at:', 'guest_']] as const) {
+	it(`frees a retired user id only once the ${kind} before its marker are freed, over runs`, async () => {
+		await withStore(`retired-ids-batch-${prefix.slice(0, -1)}`, { historyHotRecords: 0, retentionMs: 7 * day, cleanupIntervalMs: 3_600_000 }, (first, sql, clock, wake) => {
+			let store = first;
+			const post = (text: string) => store.messages.mutate({
+				userId: 'poster', ipKey: 'poster-ip', requestId: text, method: 'message', now: clock.now,
+				params: { room_id: 'general', body: { format: 'plain', text } }, identity: { user_id: 'poster', name: 'Poster' },
+			});
+			const at = (position: number, userId: string) => `${prefix}${String(position).padStart(16, '0')}:${userId}`;
+			post('first');
+			// More changes than one run frees, the last after the retired id's marker: it waits until they are freed.
+			sql.exec("INSERT INTO _meta (key, value) VALUES ('purged:stale', '1000')");
+			for (let n = 0; n < RETIRED_SWEEP_BATCH; n++) sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new')", at(10 + n, `${old}${n}`));
+			sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new'), ('renamed_newest', '2000')", at(2000, `${old}later`));
+			store = wake();
+			clock.now += 8 * day;
+			post('second');
+			store.lifecycle.runCleanup(clock.now);
+			expect(store.accounts.dueRetiredIds(clock.now)).toEqual([]);
+			// A full batch of changes: more are due, for the next run rather than tomorrow's.
+			expect(store.accounts.moreChangesDue()).toBe(true);
+			expect(store.accounts.dueRetiredIds(clock.now)).toEqual(['stale']);
+			expect(store.accounts.moreChangesDue()).toBe(false);
+			expect(sql.exec("SELECT count(*) AS n FROM _meta WHERE key LIKE ?", `${prefix}%`).one().n).toBe(0);
 		});
-		const at = (position: number, userId: string) => `renamed_at:${String(position).padStart(16, '0')}:${userId}`;
-		post('first');
-		// More changes than one run frees, the last after the retired id's marker: it waits until they are freed.
-		sql.exec("INSERT INTO _meta (key, value) VALUES ('purged:stale', '1000')");
-		for (let n = 0; n < RETIRED_SWEEP_BATCH; n++) sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new')", at(10 + n, `old${n}`));
-		sql.exec("INSERT INTO _meta (key, value) VALUES (?, 'new'), ('renamed_newest', '2000')", at(2000, 'later'));
-		store = wake();
-		clock.now += 8 * day;
-		post('second');
-		store.lifecycle.runCleanup(clock.now);
-		expect(store.accounts.dueRetiredIds(clock.now)).toEqual([]);
-		// A full batch of changes: more are due, for the next run rather than tomorrow's.
-		expect(store.accounts.moreChangesDue()).toBe(true);
-		expect(store.accounts.dueRetiredIds(clock.now)).toEqual(['stale']);
-		expect(store.accounts.moreChangesDue()).toBe(false);
-		expect(sql.exec("SELECT count(*) AS n FROM _meta WHERE key LIKE 'renamed_at:%'").one().n).toBe(0);
 	});
-});
+}
 
 it('clears mutes that ran out, keeping a chosen status and mutes still running', async () => {
 	await withStore('expired-mutes', {}, (store, sql, clock) => {

@@ -29,12 +29,24 @@ const SEND_INTERVAL_MS = 100;
  * before the next frame. So a request's record (§1: it comes before the
  * result) is handled before its result is seen. Requests are paced as the
  * recipe suggests (MAX_IN_FLIGHT, SEND_INTERVAL_MS): more wait their turn.
+ *
+ * A connection that did not handle a frame, or whose reader (holding) could
+ * not read all it had to, closes: what it missed is in the owner's log, and
+ * a later record handled after it would move the mirror's place past it.
  */
 export class LinkConnection {
 	private socket: WebSocket | undefined;
 	private readonly waiting = new Map<string, (frame: ReplyFrame) => void>();
 	private closedReason: string | undefined;
 	private chain: Promise<void> = Promise.resolve();
+	/** Frames received and not handled yet. */
+	private unhandled = 0;
+	/** What a read holds back (holding), in arrival order; undefined while frames go to `onFrame` as they come. */
+	private held: Array<Record<string, unknown>> | undefined;
+	/** The reads so far, one at a time (holding). */
+	private reads: Promise<void> = Promise.resolve();
+	/** Set once `open` gives the connection to its caller, who hears of its close from then on. */
+	private given = false;
 	/** Requests sent and not yet answered, those waiting for one of them to be, and when the next may go. */
 	private inFlight = 0;
 	private readonly queued: Array<() => void> = [];
@@ -44,16 +56,19 @@ export class LinkConnection {
 	/** The params of the server's `server` frame (§3.1), such as `push`. */
 	server: Record<string, unknown> = {};
 
-	private constructor(readonly address: string, private readonly onFrame: (frame: Record<string, unknown>) => void | Promise<void>, private readonly onClose: () => void) {}
+	private constructor(readonly address: string, private readonly onFrame: (frame: Record<string, unknown>) => void | Promise<void>, private readonly onClose: (connection: LinkConnection) => void) {}
 
 	/**
 	 * Dials `server` (a `ws` or `wss` address, over the platform's fetch with
 	 * an upgrade) and signs in with `token`; throws an Error saying why it
-	 * could not.
+	 * could not. `hold` holds back all but replies from the first on, for the
+	 * caller's `holding`. `onClose` hears of the close of the connection it
+	 * returned.
 	 */
-	static async open(server: string, token: string, options: { onFrame?: (frame: Record<string, unknown>) => void | Promise<void>; onClose?: () => void; timeoutMs?: number } = {}): Promise<LinkConnection> {
+	static async open(server: string, token: string, options: { onFrame?: (frame: Record<string, unknown>) => void | Promise<void>; onClose?: (connection: LinkConnection) => void; hold?: boolean; timeoutMs?: number } = {}): Promise<LinkConnection> {
 		const timeoutMs = options.timeoutMs ?? 10_000;
 		const connection = new LinkConnection(server, options.onFrame ?? (() => undefined), options.onClose ?? (() => undefined));
+		if (options.hold) connection.held = [];
 		let response: Response;
 		try {
 			response = await fetch(server.replace(/^ws/i, "http"), { headers: { Upgrade: "websocket" }, signal: AbortSignal.timeout(timeoutMs) });
@@ -80,9 +95,11 @@ export class LinkConnection {
 				connection.server = frame.params && typeof frame.params === "object" ? frame.params as Record<string, unknown> : {};
 				greet();
 			}
+			connection.unhandled += 1;
 			connection.chain = connection.chain.then(() => connection.handle(frame)).catch((error) => {
 				console.warn(JSON.stringify({ event: "remote_frame_failed", server, error: error instanceof Error ? error.message : String(error) }));
-			});
+				connection.close();
+			}).finally(() => { connection.unhandled -= 1; });
 		});
 		socket.addEventListener("close", () => connection.fail("connection closed"));
 		socket.addEventListener("error", () => connection.fail("connection failed"));
@@ -100,6 +117,7 @@ export class LinkConnection {
 			throw new Error(`sign-in ${auth.error.code === -32001 ? "refused" : "failed"}: ${auth.error.message ?? ""}`);
 		}
 		connection.you = (auth.result?.you as Record<string, unknown> | undefined) ?? {};
+		connection.given = true;
 		return connection;
 	}
 
@@ -111,7 +129,41 @@ export class LinkConnection {
 			waiter(frame as ReplyFrame);
 			return;
 		}
-		if (id === undefined && this.closedReason === undefined) await this.onFrame(frame);
+		if (id !== undefined || this.closedReason !== undefined) return;
+		if (this.held) this.held.push(frame);
+		else await this.onFrame(frame);
+	}
+
+	/**
+	 * Runs `read` with all but replies held back (§4.3.5), after the frames
+	 * that came before it, then hands `onFrame` what was held, in order; what
+	 * comes meanwhile waits behind it. One read at a time. A read that fails,
+	 * or that the connection does not outlive, throws, and the connection
+	 * closes with what it held unhandled.
+	 */
+	holding(read: () => Promise<void>): Promise<void> {
+		const mine = this.reads.then(async () => {
+			this.held ??= [];
+			await this.settled();
+			if (!this.open) throw new Error(this.closedReason);
+			await read();
+			for (let frame = this.held.shift(); frame; frame = this.held.shift()) {
+				if (!this.open) throw new Error(this.closedReason);
+				await this.onFrame(frame);
+			}
+			if (!this.open) throw new Error(this.closedReason);
+			this.held = undefined;
+		}).catch((error) => {
+			this.close();
+			throw error;
+		});
+		this.reads = mine.catch(() => undefined);
+		return mine;
+	}
+
+	/** Whether it has a frame to handle still, or a read under way. */
+	get busy(): boolean {
+		return this.unhandled > 0 || this.held !== undefined;
 	}
 
 	get open(): boolean {
@@ -185,6 +237,6 @@ export class LinkConnection {
 		// Those waiting for their turn find the connection closed.
 		for (const wake of this.queued.splice(0)) wake();
 		// Last, so that whatever onClose does, every request has its answer.
-		if (first) this.onClose();
+		if (first && this.given) this.onClose(this);
 	}
 }
