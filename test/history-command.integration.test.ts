@@ -7,7 +7,7 @@ import { BackupStore, MAX_IMPORT_BYTES } from '../src/history/exports';
 import type { Store } from '../src/store';
 import { sqliteOf } from '../src/store/open';
 
-// `/history` end to end: a backup to the backup store (HISTORY_BLOB, local
+// `/backup` end to end: a backup to the backup store (HISTORY_BLOB, local
 // R2 in the tests), and imports from it: a backup of this server's own,
 // skipped as it holds nothing new, and a foreign archive, added as a new
 // room with an unclaimed placeholder for its user.
@@ -46,7 +46,7 @@ it('backs history up to the backup store, and imports a foreign archive as a new
 		for (let index = 0; index < 3; index += 1) {
 			expect((await request(admin, `post-${index}`, 'message', { room_id: 'general', body: { format: 'plain', text: `backed up ${index}` } })).result).toBeDefined();
 		}
-		const exported = await command(admin, 'export', '/history export general');
+		const exported = await command(admin, 'export', '/backup export general');
 		expect(exported.frame.result).toEqual({});
 		const key = /to `([^`]+)`/.exec(exported.notice ?? '')?.[1];
 		expect(key, exported.notice).toMatch(/^backups\/demo\.test-manual-\d{8}-\d{6}\.jsonl\.gz$/);
@@ -60,7 +60,7 @@ it('backs history up to the backup store, and imports a foreign archive as a new
 		expect(archive.records.some((record) => record.record_json.includes('backed up 2'))).toBe(true);
 
 		// This server's own backup: the room exists, so nothing is added.
-		const own = await command(admin, 'own', `/history import ${key} dry-run`);
+		const own = await command(admin, 'own', `/backup import ${key} dry-run`);
 		expect(own.notice).toMatch(/^Would import 0 records into 0 new rooms\.\nSkipped 1 rooms that exist here\./);
 
 		// A foreign archive, written to the store by hand.
@@ -75,10 +75,10 @@ it('backs history up to the backup store, and imports a foreign archive as a new
 		]);
 		await writer.close();
 		await env.HISTORY_BLOB!.put('backups/foreign.jsonl', lines.join(''));
-		const dry = await command(admin, 'dry', '/history import backups/foreign.jsonl dry-run');
+		const dry = await command(admin, 'dry', '/backup import backups/foreign.jsonl dry-run');
 		expect(dry.notice).toContain('Would import 3 records into 1 new rooms (`lobby`).');
 		expect(dry.notice).toContain('Users: zed → zed (unclaimed).');
-		const imported = await command(admin, 'import', '/history import backups/foreign.jsonl');
+		const imported = await command(admin, 'import', '/backup import backups/foreign.jsonl');
 		expect(imported.notice).toContain('Imported 3 records into 1 new rooms (`lobby`).');
 		const page = (await request(admin, 'lobby', 'history', { room_id: 'lobby', limit: 10 })).result;
 		expect(page.messages.map((message: { body: { text: string }; from: { user_id: string } }) => `${message.from.user_id}: ${message.body.text}`)).toEqual(['zed: from afar 1', 'zed: from afar 2']);
@@ -86,13 +86,13 @@ it('backs history up to the backup store, and imports a foreign archive as a new
 		const roles = await runInDurableObject(stub(), (instance) => (instance as unknown as { store: Store }).store.accounts.get('zed')?.roles);
 		expect(roles).toEqual(['unclaimed']);
 
-		const status = await command(admin, 'status', '/history status');
+		const status = await command(admin, 'status', '/backup status');
 		expect(status.notice).toContain('Invariants hold.');
 		expect(status.notice).toContain('- History in D1:');
 
-		const missing = await command(admin, 'missing', '/history import backups/none.jsonl');
+		const missing = await command(admin, 'missing', '/backup import backups/none.jsonl');
 		expect(missing.frame.error).toMatchObject({ code: -32602, message: 'No backup backups/none.jsonl' });
-		const bad = await command(admin, 'bad', '/history import');
+		const bad = await command(admin, 'bad', '/backup import');
 		expect(bad.frame.error?.code).toBe(-32602);
 	} finally {
 		admin.close();
@@ -150,13 +150,13 @@ const withBackups = (change: Partial<Backups>) => (runtime: Runtime) => {
 	runtime.config = { ...runtime.config, backups: { ...runtime.config.backups, ...change } };
 };
 
-it('refuses /history export and import without a backup store (HISTORY_BLOB unbound)', async () => {
+it('refuses /backup export and import without a backup store (HISTORY_BLOB unbound)', async () => {
 	const admin = await signedInAdmin();
 	try {
 		await changed((runtime) => {
 			runtime.runtimeEnv = { ...runtime.runtimeEnv, HISTORY_BLOB: undefined };
 		}, async () => {
-			for (const [id, text] of [['no-store-export', '/history export'], ['no-store-import', '/history import backups/x.jsonl']]) {
+			for (const [id, text] of [['no-store-export', '/backup export'], ['no-store-import', '/backup import backups/x.jsonl']]) {
 				const refused = await command(admin, id, text);
 				expect(refused.frame.error, text).toMatchObject({ code: -32602, message: expect.stringMatching(/^No backup store: bind an R2 bucket as HISTORY_BLOB/) });
 			}
@@ -179,38 +179,38 @@ it('never matches users without an authenticating codec, and refuses a codec it 
 		await writer.records([{ room_id: 'forged', log_id: base + 1, commit_ms: base + 1, kind: 'message', record_json: JSON.stringify({ message_id: String(base + 1), log_id: String(base + 1), room_id: 'forged', from: { user_id: 'admin', name: 'Admin', roles: ['admin'] }, body: { text: 'as admin' } }) }]);
 		await writer.close();
 		await env.HISTORY_BLOB!.put('backups/forged.jsonl', lines.join(''));
-		const forged = await command(admin, 'forged', '/history import backups/forged.jsonl dry-run');
+		const forged = await command(admin, 'forged', '/backup import backups/forged.jsonl dry-run');
 		expect(forged.frame.error).toBeUndefined();
 		expect(forged.notice).toContain('Users: admin → imported-admin (unclaimed).');
 		expect(forged.notice).toContain(`Log IDs ${base + 1} to ${base + 1}.`);
-		const matched = await command(admin, 'forged-match', '/history import backups/forged.jsonl dry-run match');
+		const matched = await command(admin, 'forged-match', '/backup import backups/forged.jsonl dry-run match');
 		expect(matched.frame.error).toMatchObject({ code: -32602, message: expect.stringMatching(/^users match needs an archive verified as this server's own, by an authenticating codec/) });
 
 		// This server's own backup, gzip-compressed: read back, but gzip verifies nothing, so no users are matched either.
 		// (An earlier test's backup may hold this second's key: out of the way.)
 		const earlier = (await env.HISTORY_BLOB!.list({ prefix: 'backups/demo.test-manual-' })).objects.map((object) => object.key);
 		if (earlier.length) await env.HISTORY_BLOB!.delete(earlier);
-		const exported = await command(admin, 'gz-export', '/history export general');
+		const exported = await command(admin, 'gz-export', '/backup export general');
 		const key = /to `([^`]+)`/.exec(exported.notice ?? '')?.[1];
 		expect(key, JSON.stringify(exported)).toMatch(/\.jsonl\.gz$/);
-		const own = await command(admin, 'gz-import', `/history import ${key} dry-run`);
+		const own = await command(admin, 'gz-import', `/backup import ${key} dry-run`);
 		expect(own.frame.error).toBeUndefined();
 		expect(own.notice).toMatch(/^Would import 0 records into 0 new rooms\./);
-		const ownMatch = await command(admin, 'gz-match', `/history import ${key} dry-run match`);
+		const ownMatch = await command(admin, 'gz-match', `/backup import ${key} dry-run match`);
 		expect(ownMatch.frame.error?.message).toMatch(/^users match needs an archive verified/);
 		// Out of the way of the next backup, which may fall in the same second.
 		await env.HISTORY_BLOB!.delete(key!);
 
 		// A codec this server does not have, by name or by metadata: refused, nothing read.
 		await env.HISTORY_BLOB!.put('backups/odd.jsonl.zst', 'x');
-		const byName = await command(admin, 'odd-name', '/history import backups/odd.jsonl.zst dry-run');
+		const byName = await command(admin, 'odd-name', '/backup import backups/odd.jsonl.zst dry-run');
 		expect(byName.frame.error).toMatchObject({ code: -32602, message: 'unknown archive extension ".zst" in "backups/odd.jsonl.zst"' });
 		await env.HISTORY_BLOB!.put('backups/odd.jsonl', 'x', { customMetadata: { codecs: 'gzip,rot13' } });
-		const byMetadata = await command(admin, 'odd-metadata', '/history import backups/odd.jsonl dry-run');
+		const byMetadata = await command(admin, 'odd-metadata', '/backup import backups/odd.jsonl dry-run');
 		expect(byMetadata.frame.error).toMatchObject({ code: -32602, message: 'unknown archive codec "rot13"' });
 		// gzip that is not: a damaged backup fails plainly.
 		await env.HISTORY_BLOB!.put('backups/damaged.jsonl.gz', 'not gzip at all');
-		const damaged = await command(admin, 'damaged', '/history import backups/damaged.jsonl.gz dry-run');
+		const damaged = await command(admin, 'damaged', '/backup import backups/damaged.jsonl.gz dry-run');
 		expect(damaged.frame.error?.code).toBe(-32602);
 		await env.HISTORY_BLOB!.delete(['backups/odd.jsonl.zst', 'backups/odd.jsonl', 'backups/damaged.jsonl.gz', 'backups/forged.jsonl']);
 	} finally {
@@ -225,7 +225,7 @@ it('refuses a file larger than an import reads, before reading it', async () => 
 			const read = vi.fn();
 			runtime.backupStore = () => new BackupStore({ get: async () => ({ size: MAX_IMPORT_BYTES + 1, stream: read }) } as never, []);
 		}, async () => {
-			const big = await command(admin, 'big', '/history import backups/big.jsonl');
+			const big = await command(admin, 'big', '/backup import backups/big.jsonl');
 			expect(big.frame.error).toMatchObject({ code: -32602, message: `backups/big.jsonl is ${MAX_IMPORT_BYTES + 1} bytes; an import reads at most ${MAX_IMPORT_BYTES}` });
 		});
 	} finally {
@@ -250,11 +250,11 @@ async function holding<R>(holder: HistoryHolder, fn: () => Promise<R>): Promise<
 // One history job at a time, and no /purge or /rename beside an import:
 // its later writes would put back what they remove.
 it.each([
-	[{ kind: 'cycle' }, '/history import backups/none.jsonl', 'History upkeep is running; try again in a moment'],
-	[{ kind: 'cycle' }, '/history export', 'History upkeep is running; try again in a moment'],
+	[{ kind: 'cycle' }, '/backup import backups/none.jsonl', 'History upkeep is running; try again in a moment'],
+	[{ kind: 'cycle' }, '/backup export', 'History upkeep is running; try again in a moment'],
 	[{ kind: 'job', job: 'import' }, '/purge nobody-here', 'History import is running; try again when it ends'],
 	[{ kind: 'job', job: 'import' }, '/rename nobody-here someone-else', 'History import is running; try again when it ends'],
-	[{ kind: 'rewrite' }, '/history import backups/none.jsonl', 'Purge or rename is running; try again in a moment'],
+	[{ kind: 'rewrite' }, '/backup import backups/none.jsonl', 'Purge or rename is running; try again in a moment'],
 ] as Array<[HistoryHolder, string, string]>)('while %j holds the history lock, refuses %s', async (holder, text, message) => {
 	const admin = await signedInAdmin();
 	try {
@@ -291,7 +291,7 @@ it('refuses /purge and /rename while an unfinished import\'s journal remains, wi
 	}
 });
 
-it('takes the D1 tier for off only once it holds history; then /history status shows why, exports wait, and admins are alerted after six hours', async () => {
+it('takes the D1 tier for off only once it holds history; then /backup status shows why, exports wait, and admins are alerted after six hours', async () => {
 	// Off only once it holds history: unbound, or with no count to keep.
 	const fresh = await runInDurableObject(stub(), async (instance, state) => {
 		const runtime = instance as unknown as Runtime;
@@ -329,9 +329,9 @@ it('takes the D1 tier for off only once it holds history; then /history status s
 			runtime.d1Held = true;
 			runtime.runtimeEnv = { ...runtime.runtimeEnv, HISTORY_D1: undefined };
 		}, async () => {
-			const status = await command(admin, 'unbound-status', '/history status');
+			const status = await command(admin, 'unbound-status', '/backup status');
 			expect(status.notice).toContain('- History in D1: **unbound** (it holds history; needs the `HISTORY_D1` binding): no history moves below SQLite until it is bound');
-			const refused = await command(admin, 'unbound-export', '/history export');
+			const refused = await command(admin, 'unbound-export', '/backup export');
 			expect(refused.frame.error?.message).toMatch(/^History tier recent \(D1\) holds history but HISTORY_D1 is unbound in this deploy/);
 			const alerts = await runInDurableObject(stub(), async (instance) => {
 				const runtime = instance as unknown as Runtime;
@@ -362,7 +362,7 @@ it('takes the D1 tier for off only once it holds history; then /history status s
 			runtime.d1Held = true;
 			runtime.config = { ...runtime.config, limits: { ...(runtime.config as unknown as { limits: Record<string, unknown> }).limits, historyD1Records: 0 } } as never;
 		}, async () => {
-			const refused = await command(admin, 'disabled-export', '/history export');
+			const refused = await command(admin, 'disabled-export', '/backup export');
 			expect(refused.frame.error?.message).toMatch(/^History tier recent \(D1\) holds history but LIMIT_HISTORY_D1_RECORDS is 0 in this deploy/);
 		});
 	} finally {

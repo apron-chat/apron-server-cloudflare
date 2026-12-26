@@ -137,7 +137,7 @@ LIMIT_HISTORY_COLD_RECORDS = "0"
 LIMIT_HISTORY_MAX_AGE_SECONDS = "0"
 LIMIT_CLEANUP_THRESHOLD_PERCENT = "80"
 # Backups to HISTORY_BLOB under backups/ (Backups and imports): one a day (and
-# an admin's /history export), the newest 14 of each kind kept, private rooms
+# an admin's /backup export), the newest 14 of each kind kept, private rooms
 # included, gzip-compressed. They are not encrypted: the bucket being private
 # is what keeps them so.
 BACKUP_EVERY = "1d"

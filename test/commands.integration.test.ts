@@ -94,11 +94,11 @@ type Users = { alice: string; kicked: string; purged: string; resetting: string;
 const LINES: Record<string, { run?: (users: Users) => string; target?: (users: Users) => string | undefined; usage: string | null }> = {
 	'admin': { run: (u) => `/admin @${u.alice}`, target: (u) => u.alice, usage: '/admin' },
 	'avatar': { usage: '/avatar' },
+	'backup': { run: () => '/backup status', target: () => undefined, usage: '/backup' },
 	'embed-append': { usage: null },
 	'embed-terminal': { usage: null },
 	'emoji': { usage: '/emoji' },
 	'help': { usage: null },
-	'history': { run: () => '/history status', target: () => undefined, usage: '/history' },
 	'invite-bot': { usage: null },
 	'invite-code': { run: () => '/invite-code 2', target: () => undefined, usage: '/invite-code' },
 	'invite-device': { usage: '/invite-device' },

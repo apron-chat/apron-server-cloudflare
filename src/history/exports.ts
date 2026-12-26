@@ -2,7 +2,7 @@
  * Backups: full ARCHIVE.md exports written to the history blob
  * store (HISTORY_BLOB) under `backups/`, keeping the newest BACKUP_KEEP of
  * each kind: `scheduled` (every BACKUP_EVERY) and `manual` (an admin's
- * `/history export`), on the same settings (src/config.ts).
+ * `/backup export`), on the same settings (src/config.ts).
  *
  * A backup goes through the codec chain it is given (history/config.ts,
  * HISTORY_CODECS) on its way to the store, and is named for it (`.jsonl`
@@ -27,7 +27,7 @@ import type { BlobStore } from "./storage/store";
 
 /** The backup settings (the BACKUP_* vars, parsed by src/config.ts). */
 export interface BackupSettings {
-	/** How often the scheduled backup runs, in seconds; undefined: on demand only (`/history export`). */
+	/** How often the scheduled backup runs, in seconds; undefined: on demand only (`/backup export`). */
 	everySeconds?: number;
 	/** How many backup files of each kind are kept, newest first. */
 	keep: number;
@@ -66,7 +66,7 @@ export function backupFamily(kind: BackupKind, server: string, registry: Readonl
 export { MAX_IMPORT_RECORDS };
 
 /**
- * The largest archive `/history import` reads, decoded (and stored). The
+ * The largest archive `/backup import` reads, decoded (and stored). The
  * import streams it, twice, holding neither file nor records
  * (MAX_IMPORT_RECORDS bounds what it holds); this bounds the time it takes:
  * its first pass parses and checks every record, about 17 MiB a second
@@ -81,7 +81,7 @@ export function importableWarning(records: number, decodedBytes: number): string
 	const over = records > MAX_IMPORT_RECORDS ? `${records} records, more than the ${MAX_IMPORT_RECORDS}`
 		: decodedBytes > MAX_IMPORT_BYTES ? `${mib(decodedBytes)} decoded, more than the ${mib(MAX_IMPORT_BYTES)}` : undefined;
 	if (!over) return "";
-	return `\nThis backup holds ${over} \`/history import\` takes: it cannot be imported here whole. Export rooms in parts (\`/history export <room_id>...\`) to have importable backups.`;
+	return `\nThis backup holds ${over} \`/backup import\` takes: it cannot be imported here whole. Export rooms in parts (\`/backup export <room_id>...\`) to have importable backups.`;
 }
 
 export interface BackupResult extends ExportReport {

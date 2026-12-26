@@ -851,7 +851,7 @@ export interface Lifecycle {
   runCleanup(now?: number, options?: { copyWaitMs?: number }): StoreCleanupResult;
 }
 
-/** History: this store as the history chain's head and state, the ports exports and imports go through, and the history bookkeeping `/history` reads. */
+/** History: this store as the history chain's head and state, the ports exports and imports go through, and the history bookkeeping `/backup` reads. */
 export interface History {
   /**
    * This store as the history chain's head, named `name` (HistoryHead): its

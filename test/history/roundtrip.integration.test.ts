@@ -6,7 +6,7 @@ import { exportFrom, idMapOf, importInto, normalizeIn, roundTrip, snapshot } fro
 
 // The scene round trip (test/history/support/roundtrip.ts): each archive is
 // imported into a fresh server, exported, imported into another fresh
-// server, and exported again, all through the real /history import and
+// server, and exported again, all through the real /backup import and
 // export paths. Then:
 //
 // 1. Fixed point: the second export is the first, line for line, but for

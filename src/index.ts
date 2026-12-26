@@ -996,17 +996,17 @@ function serverArgs(line: string, body: Readonly<Record<string, unknown>>, limit
 	return value ? { field: chosen, value } : { field: chosen };
 }
 
-/** `/history`'s arguments, one form each (historyCommand). */
+/** `/backup`'s arguments, one form each (historyCommand). */
 type HistoryArgs =
 	| { action: "status" }
 	| { action: "export"; roomIds: RoomIdArg[] }
 	| { action: "import"; key: string; dryRun: boolean; users?: "match" | "new"; renumber: boolean; restart: boolean };
 
-/** What may follow `/history import <key>`. */
+/** What may follow `/backup import <key>`. */
 const HISTORY_IMPORT_FLAGS: readonly string[] = ["dry-run", "match", "new", "renumber", "restart"];
 
-/** `/history`'s arguments; `busy` while an export or import runs, which refuses another before its arguments are read. */
-/** `/history import`'s notice: what it added, or would, and what it left out. */
+/** `/backup`'s arguments; `busy` while an export or import runs, which refuses another before its arguments are read. */
+/** `/backup import`'s notice: what it added, or would, and what it left out. */
 function importNotice(report: ImportReport): string {
 	const users = Object.entries(report.users).map(([from, to]) => "matched" in to ? `${from} → ${to.matched}` : `${from} → ${to.placeholder} (unclaimed)`);
 	return [
@@ -11402,6 +11402,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			run: ({ runtime, socket, attachment, request }, { userId }) => runtime.startAvatar(socket, attachment, request, userId),
 		}),
+		adminCommand({
+			name: "backup", usageErrors: "reply",
+			forms: [
+				{ words: "export", hint: "[<room_id>...]", description: "Back up history, or the rooms named, to the backup store" },
+				{ words: "import", hint: "<key> [dry-run] [match|new] [renumber] [restart]", description: "Import a backup or archive (ARCHIVE.md, as written or through the codecs its name or metadata gives) from the backup store; running a failed import again finishes it, and restart abandons another file's" },
+				{ words: "status", description: "Show where history is kept, and the state of each tier" },
+			],
+			parse: ({ words, usage }) => historyArgs(words, usage),
+			audit: (args) => ({ action: args.action, target: args.action === "import" ? args.key : args.action === "export" ? args.roomIds.join(" ") : undefined }),
+			run: ({ cap, runtime, socket, request, roomId }, args) => runtime.historyCommand(cap, socket, request, roomId, args),
+		}),
 		publicCommand({
 			name: "embed-append", usageErrors: "violation", posting: true,
 			forms: [{ hint: "[<markdown>]", description: "Get a link to stream text into a message in this room, such as an LLM's reply, after the opening <markdown>; the message appears when the stream starts", uses: ["room_id", "reply_to"], requires: ["room_id"] }],
@@ -11433,17 +11444,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 			forms: [{ description: "List the commands that you can use" }],
 			parse: noArgs,
 			run: (scope) => scope.runtime.sendHelp(scope),
-		}),
-		adminCommand({
-			name: "history", usageErrors: "reply",
-			forms: [
-				{ words: "export", hint: "[<room_id>...]", description: "Back up history, or the rooms named, to the backup store" },
-				{ words: "import", hint: "<key> [dry-run] [match|new] [renumber] [restart]", description: "Import a backup or archive (ARCHIVE.md, as written or through the codecs its name or metadata gives) from the backup store; running a failed import again finishes it, and restart abandons another file's" },
-				{ words: "status", description: "Show where history is kept, and the state of each tier" },
-			],
-			parse: ({ words, usage }) => historyArgs(words, usage),
-			audit: (args) => ({ action: args.action, target: args.action === "import" ? args.key : args.action === "export" ? args.roomIds.join(" ") : undefined }),
-			run: ({ cap, runtime, socket, request, roomId }, args) => runtime.historyCommand(cap, socket, request, roomId, args),
 		}),
 		ownerCommand({
 			name: "invite-bot", usageErrors: "reply",
@@ -12697,7 +12697,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			if (pending) {
 				lease.release();
-				throw { name: "invalid_params", message: "Unfinished history import is pending: run its `/history import <key>` again to finish it, or `/history import <key> restart` to abandon it; /purge and /rename wait until then" } satisfies ProtocolError;
+				throw { name: "invalid_params", message: "Unfinished history import is pending: run its `/backup import <key>` again to finish it, or `/backup import <key> restart` to abandon it; /purge and /rename wait until then" } satisfies ProtocolError;
 			}
 		}
 		try {
@@ -12797,7 +12797,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return archiveChain(this.history, { store: this.store.history, limits: this.config.limits, clock: { now: nowMs } });
 	}
 
-	/** Where `/history export` writes backups and `/history import` reads them: the history blob store (HISTORY_BLOB), through HISTORY_CODECS. */
+	/** Where `/backup export` writes backups and `/backup import` reads them: the history blob store (HISTORY_BLOB), through HISTORY_CODECS. */
 	private backupStore(): BackupStore {
 		const store = blobStoreOf(this.runtimeEnv);
 		if (!store) throw { name: "invalid_params", message: "No backup store: bind an R2 bucket as HISTORY_BLOB (docs/configuration.md, Backups and imports)" } satisfies ProtocolError;
@@ -12813,7 +12813,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * `/history`: `status` shows each tier, its state and what holds of the
+	 * `/backup`: `status` shows each tier, its state and what holds of the
 	 * invariants; `export [<room_id>...]` writes a backup to the backup store
 	 * and names its key; `import <key> [dry-run] [match|new] [renumber]` reads
 	 * a backup or an ARCHIVE.md file from it (decoded through the codecs it
@@ -12837,7 +12837,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 	}
 
-	/** `/history export` and `/history import` (historyCommand), one at a time. */
+	/** `/backup export` and `/backup import` (historyCommand), one at a time. */
 	private async historyJob(cap: AdminCapability, args: Extract<HistoryArgs, { action: "export" | "import" }>, done: (text: string) => void): Promise<void> {
 		assertAdmin(cap);
 		// Without D1, an export would miss what it holds, and an import would place records wrongly.
