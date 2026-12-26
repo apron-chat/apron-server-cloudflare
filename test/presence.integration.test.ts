@@ -470,8 +470,8 @@ describe('the status a user chooses (§4.5)', () => {
 			expect(told(await drain(observer), visitorId)).toEqual(['offline']);
 			// Never stored, a guest listed only because connected would show it is: left out.
 			expect((await listing(observer)).has(visitorId)).toBe(false);
-			// Guests still may not rename themselves.
-			expect((await request(visitor, 'rename', 'me', { name: 'Visitor', status: 'online' })).error.code).toBe(-32001);
+			// A guest's name is kept on its connection too, and leaves its status as it was.
+			expect((await request(visitor, 'rename', 'me', { name: 'Visitor' })).result.you).toMatchObject({ name: 'Visitor', status: 'invisible' });
 			expect((await request(visitor, 'check', 'me', {})).result.you.status).toBe('invisible');
 		} finally { observer.close(); visitor.close(); }
 	});
@@ -1301,6 +1301,8 @@ describe('a guest connection signing in (§3.3)', () => {
 			expect(linked).toHaveLength(1);
 			expect(linked[0].params.old.user_id).toBe(registering.userId);
 			expect(linked[0].params.new.user_id).toBe(accountId);
+			// The account's roles, not the guest's: `guest` is gone.
+			expect(linked[0].params.new.roles).toEqual([]);
 			// The registering connection is told too, after its result, so its client shows the guest's posts as the account's.
 			expect(links(finished.skipped)).toEqual([]);
 			const own = links(await drain(registering.peer));

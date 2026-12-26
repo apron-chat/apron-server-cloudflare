@@ -270,9 +270,10 @@ export interface StoreRemoteInput {
   /**
    * A mirror's copy (with `system`): written where its room is, whoever may
    * see it; a reactions set leaves out the custom emoji this server lacks;
-   * and a new copy notes its original (`server`, `message_id`).
+   * and a copy notes its original (`server`, `message_id`), and the
+   * `log_id` of the original's snapshot it now has (`seen`).
    */
-  copy?: { server: string; message_id: string };
+  copy?: { server: string; message_id: string; seen?: number };
 }
 
 /**
@@ -546,4 +547,27 @@ export interface PushClaim {
   subscriptions: ClaimedPush[];
   /** Subscriptions left out by the daily server or sender allowance. */
   skipped: number;
+}
+
+/** A `user_id` change told again (Accounts.renamedSince): the old id, and the one it stands for now, or null where that account is gone. */
+export interface UserIdChange {
+  from: string;
+  to: string | null;
+}
+
+/**
+ * What a client resuming from a log position is told again
+ * (Accounts.changesSince): the ids removed, the `user_id` changes, and in
+ * lobby mode guests' changes into accounts, each newest first.
+ */
+export interface ChangesSince {
+  removed: string[];
+  renamed: UserIdChange[];
+  guests: UserIdChange[];
+}
+
+/** Why a room cannot be the lobby (Rooms.lobbyRefusal): its kind, and the words that say so. */
+export interface LobbyRefusal {
+  reason: "room" | "limit" | "shared" | "mirror";
+  message: string;
 }

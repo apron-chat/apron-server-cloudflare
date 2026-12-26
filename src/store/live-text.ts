@@ -10,7 +10,7 @@
 import { uploadTitle } from "../content/embeds";
 import { LIVE_TEXT_LONG_ROLES } from "../domain";
 import { type LiveKind, keepAppend, keepLast, liveDeadline, liveHolds, liveTextString, terminalOutput } from "../live-text";
-import { StoreError } from "../store-error";
+import { StoreError, unknownRoom } from "../store-error";
 import { LIVE_WRITES } from "./limits";
 import { META_LIVE_TEXTS, META_TOGGLE_PREFIX } from "./meta";
 import { clone, ensureText, isLiveEntry, liveUrl, randomKey, utf8Bytes } from "./rows";
@@ -168,7 +168,7 @@ export class LiveTextModule {
     const now = input.now ?? this.core.clock.now();
     return this.core.reserved("startLiveCommand", { reads: 64, writes: 48 + LIVE_WRITES }, false, now, (sql) => sql.transaction(() => {
       const effective = this.core.effectiveNow(now);
-      if (!sql.visibleRoomRow(input.roomId, input.userId)) throw new StoreError("invalid_params", "Unknown room");
+      if (!sql.visibleRoomRow(input.roomId, input.userId)) throw unknownRoom();
       const text = ensureText(input.text ?? "", "body.text", this.core.config.maxTextBytes);
       const replyTo = input.replyTo === undefined ? undefined
         : sql.messageReference({ message_id: input.replyTo }, "reply_to", sql.logState().history_floor, { viewer: input.userId, roomId: input.roomId });

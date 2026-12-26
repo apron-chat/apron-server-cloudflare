@@ -1,5 +1,6 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { expect, it, vi } from 'vitest';
+import { LobbyRooms } from '../src/lobby-rooms';
 import { connect, greeting, request, until, type Frame, type Peer } from './helpers/socket';
 import { sqliteIn } from './helpers/store';
 import { softPasskey } from './helpers/webauthn';
@@ -66,6 +67,17 @@ const adapter = {
 		const original = server.alarm.bind(server);
 		server.alarm = async () => { held.count += 1; };
 		return original;
+	},
+	/**
+	 * Puts the object in access mode `access` (`ACCESS`, with the default
+	 * LOBBY_ROOM), as a deployment's setting would, and readies the lobby
+	 * room where it has one, as the first request after a start does.
+	 */
+	setAccess(instance: unknown, access: 'public' | 'lobby'): void {
+		const server = instance as { config: Record<string, unknown>; lobbyReady: boolean; applyAccess(): void };
+		server.config = { ...server.config, access, lobbyRooms: new LobbyRooms('lobby'), guestPosting: access === 'lobby' || server.config.guestPosting };
+		server.lobbyReady = false;
+		server.applyAccess();
 	},
 	/** Makes the next alarm a full one (maintenance due now), as an hourly maintenance alarm is. */
 	maintenanceDue(instance: unknown): void {
@@ -325,8 +337,62 @@ it('profiles the storage cost of a typical session', async () => {
 			for (const peer of peers) peer.close();
 			await sleep(100);
 		});
+
+		// A lobby (ACCESS=lobby): guests' joins and leaves of it are logged,
+		// and a guest's account waits there.
+		await step('lobby: ACCESS=lobby (the lobby room made)', () => runtime((instance) => adapter.setAccess(instance, 'lobby')));
+		const visitor = await step('lobby: guest.auth (a logged join, charged as a post)', async () => {
+			const peer = await open('198.51.100.30');
+			await greeting(peer);
+			expect((await request(peer, 'lobby-guest', 'auth', { scheme: 'guest' })).result.you.user_id).toMatch(/^guest_/);
+			return peer;
+		});
+		await step('lobby: guest closes (a logged leave)', async () => {
+			visitor.close();
+			await sleep(100);
+		});
+		const carol = await open('198.51.100.31');
+		await greeting(carol);
+		expect((await request(carol, 'lobby-guest-2', 'auth', { scheme: 'guest' })).result.you.user_id).toMatch(/^guest_/);
+		before = await settled();
+		await step('lobby: passkey.register (a guest becomes a waiting account: its join, the guest\'s leave, the rename)', async () => {
+			const { finished } = await registerPasskey(carol, 'carol', 'Carol');
+			expect(finished.result.you.roles).toEqual(['waiting']);
+		});
+		// Two more guests sign up, then a member in the lobby lists their rooms on a new connection: each guest's
+		// change into an account is told (Accounts.guestLinksSince), with a lookup of the account.
+		const linked: string[] = [];
+		for (const [index, name] of ['dave', 'erin'].entries()) {
+			const peer = await open(`198.51.100.${32 + index}`);
+			await greeting(peer);
+			linked.push((await request(peer, `lobby-guest-${name}`, 'auth', { scheme: 'guest' })).result.you.user_id);
+			expect((await registerPasskey(peer, name, name)).finished.result.you.roles).toEqual(['waiting']);
+		}
+		const member = await open('198.51.100.13');
+		await greeting(member);
+		expect((await request(member, 'lobby-resume', 'auth', { scheme: 'token', token })).result.you.user_id).toBe(aliceId);
+		expect((await request(member, 'lobby-join', 'room_join', { room_id: 'lobby' })).error).toBeUndefined();
+		before = await settled();
+		await step('lobby: room_list (joined, first listing, 3 guest links)', async () => {
+			expect((await request(member, 'lobby-list', 'room_list', { filter: 'joined' })).error).toBeUndefined();
+			const told = new Set<string>();
+			while (told.size < 3) told.add((await awaitFrame(member, (frame) => frame.method === 'user' && frame.params.old?.user_id?.startsWith('guest_'))).params.old.user_id);
+			for (const guestId of linked) expect(told).toContain(guestId);
+		});
+		// Resuming from before the sign-ups instead: told the same, beside the removals and `/rename`s (none).
+		const resumed = await open('198.51.100.14');
+		await greeting(resumed);
+		expect((await request(resumed, 'lobby-resume-2', 'auth', { scheme: 'token', token })).result.you.user_id).toBe(aliceId);
+		before = await settled();
+		await step('lobby: room_list (joined, resuming, 3 guest links)', async () => {
+			expect((await request(resumed, 'lobby-resuming', 'room_list', { filter: 'joined', latest_log_id: position })).error).toBeUndefined();
+			const told = new Set<string>();
+			while (told.size < 3) told.add((await awaitFrame(resumed, (frame) => frame.method === 'user' && frame.params.old?.user_id?.startsWith('guest_'))).params.old.user_id);
+			for (const guestId of linked) expect(told).toContain(guestId);
+		});
 	} finally {
 		for (const peer of peers) peer.close();
+		await runtime((instance) => adapter.setAccess(instance, 'public'));
 	}
 
 	console.log(`COST_PROFILE_JSON ${JSON.stringify({ version: serverVersion, heldAlarms: held.count, steps })}`);
