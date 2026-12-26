@@ -590,7 +590,7 @@ export class HistoryModule {
     let total = 0;
     for (const room of this.historySources(sql, query).sources) {
       if (total >= cap || before >= room.latest_log_id) continue;
-      if (Math.max(before + 1, roomHistoryFloor(room, published)) < hot) return cap;
+      if (Math.max(before + 1, roomHistoryFloor(room, published, sql.roomFloor(room))) < hot) return cap;
       total += sql.rows<{ count: number }>(
         "SELECT COUNT(*) AS count FROM (SELECT 1 FROM records WHERE room_id = ? AND log_id > ? LIMIT ?)",
         room.room_id, before, cap - total,
@@ -621,7 +621,7 @@ export class HistoryModule {
     // its lower bound never moves back with a join, nor ahead with a leave.
     // Its head is the greatest of theirs; with nothing retrievable, such as
     // in no rooms, it is empty and ends just before its start.
-    const lowerBound = multiple ? Math.max(floor, sql.roomRow(ROOM_ID)?.created_log_id ?? 1) : roomHistoryFloor(sources[0], floor);
+    const lowerBound = multiple ? Math.max(floor, sql.roomRow(ROOM_ID)?.created_log_id ?? 1) : roomHistoryFloor(sources[0], floor, sql.roomFloor(sources[0]));
     let head = sources.reduce((greatest, room) => Math.max(greatest, room.latest_log_id), 0);
     if (multiple && head < lowerBound) head = lowerBound - 1;
     const latestLogId = idString(head);
@@ -639,9 +639,9 @@ export class HistoryModule {
     // fetched from the room its prev_room_id names.
     const windows = new Map<string, { lower: number; upper: number }>();
     for (const room of sources) {
-      const lower = Math.max(roomHistoryFloor(room, floor), after ?? 0);
+      const lower = Math.max(roomHistoryFloor(room, floor, sql.roomFloor(room)), after ?? 0);
       const upper = Math.min(room.latest_log_id, before ?? room.latest_log_id);
-      if (lower <= upper && roomHistoryLogId(room, floor) !== null) windows.set(room.room_id, { lower, upper });
+      if (lower <= upper && roomHistoryLogId(room, floor, sql.roomFloor(room)) !== null) windows.set(room.room_id, { lower, upper });
     }
     const order = (a: RawRecordRow, b: RawRecordRow) => forward ? a.log_id - b.log_id : b.log_id - a.log_id;
     const byLogId = new Map<number, RawRecordRow>();
@@ -700,7 +700,7 @@ export class HistoryModule {
     function assemble(): StoreHistoryResult {
       const rows = [...byLogId.values()].sort(order).slice(0, limit + 1);
       if (rows.length === 0) return empty();
-      const roomFields = new Map(sources.map((room) => [room.room_id, { latest_log_id: idString(room.latest_log_id), history_log_id: roomHistoryLogId(room, floor) }]));
+      const roomFields = new Map(sources.map((room) => [room.room_id, { latest_log_id: idString(room.latest_log_id), history_log_id: roomHistoryLogId(room, floor, sql.roomFloor(room)) }]));
       // The runtime wraps this result in a reply.  Reserve a fixed
       // envelope allowance for id/result keys, decimal IDs, commas and
       // first/last/more fields.  An empty page is always valid even when a

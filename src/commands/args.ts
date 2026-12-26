@@ -17,7 +17,7 @@ export type UserIdArg = Brand<string, "UserIdArg">;
 export type IssuableUserId = Brand<string, "IssuableUserId">;
 /** A bot's `user_id` a mod chose (`/invite-bot <bot_user_id>`): of customBotShape. */
 export type BotIdArg = Brand<string, "BotIdArg">;
-/** A room ID as typed (`/history export`); the export says which it does not know. */
+/** A room ID as typed (`/backup export`); the export says which it does not know. */
 export type RoomIdArg = Brand<string, "RoomIdArg">;
 /** A sign-up invite's count (`/invite-code`): 0, which revokes, to its limit. */
 export type InviteUses = Brand<number, "InviteUses">;

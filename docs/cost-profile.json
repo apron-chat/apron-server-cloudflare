@@ -1,6 +1,6 @@
 {
-	"version": "1d25130-dirty",
-	"commit": "1d25130e8909fbbf8cce9a87b433ac8f0b8bf373",
+	"version": "70838b8-dirty",
+	"commit": "70838b88f463f5cd7e2c16ecd02fa11f51179fc2",
 	"heldAlarms": 0,
 	"steps": [
 		{
@@ -12,7 +12,7 @@
 		},
 		{
 			"step": "guest.connect (server greeting, welcome)",
-			"reads": 40,
+			"reads": 41,
 			"writes": 23,
 			"reservedReads": 200,
 			"reservedWrites": 116

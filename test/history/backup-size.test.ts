@@ -36,8 +36,8 @@ describe("backup size", () => {
 	it("warns of a backup past what an import takes, by records or decoded bytes, and says nothing below it", () => {
 		const mib = (MAX_IMPORT_BYTES / 1024 / 1024).toFixed(1);
 		expect(importableWarning(MAX_IMPORT_RECORDS, MAX_IMPORT_BYTES)).toBe("");
-		expect(importableWarning(MAX_IMPORT_RECORDS + 1, 1_000)).toContain(`holds ${MAX_IMPORT_RECORDS + 1} records, more than the ${MAX_IMPORT_RECORDS} \`/history import\` takes`);
-		expect(importableWarning(10, MAX_IMPORT_BYTES + 1)).toContain(`holds ${mib} MiB decoded, more than the ${mib} MiB \`/history import\` takes`);
+		expect(importableWarning(MAX_IMPORT_RECORDS + 1, 1_000)).toContain(`holds ${MAX_IMPORT_RECORDS + 1} records, more than the ${MAX_IMPORT_RECORDS} \`/backup import\` takes`);
+		expect(importableWarning(10, MAX_IMPORT_BYTES + 1)).toContain(`holds ${mib} MiB decoded, more than the ${mib} MiB \`/backup import\` takes`);
 	});
 
 	it("refuses to import past the limit, naming it, stored or decoded, whole or streamed; streamed, reads it twice", async () => {

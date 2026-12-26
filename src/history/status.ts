@@ -1,7 +1,7 @@
 /*
- * What `/status` and `/history status` say of history: the records each
+ * What `/status` and `/backup status` say of history: the records each
  * tier holds (that only it serves) against its limit, with what cleanup
- * keeps of it, a stalled link, and, for `/history status`, each link's
+ * keeps of it, a stalled link, and, for `/backup status`, each link's
  * markers, the published floor and whether the invariants hold. Never
  * throws: the tiers below give up after 5 seconds.
  */
@@ -74,7 +74,7 @@ export async function statusLines(input: StatusInput): Promise<string[]> {
 	}
 }
 
-/** `/history status`'s lines past `/status`'s: each link's markers, the published floor, and the invariants. */
+/** `/backup status`'s lines past `/status`'s: each link's markers, the published floor, and the invariants. */
 export async function detailLines(chain: HistoryChain): Promise<string[]> {
 	const [view, published, logged] = await Promise.all([chain.view(), chain.publishedFloor(), chain.logged()]);
 	const violations = checkInvariants(view, published, logged);

@@ -207,6 +207,10 @@ const OBJECT_NAME = "public-demo-v1";
 const TERMINAL_OUTPUT_CACHE_BYTES = 8 * 1024 * 1024;
 /** How long the history chain waits after a failed step (runHistory), and cleanup between copies meanwhile; a second otherwise. */
 const HISTORY_RETRY_MS = 5 * 60_000;
+/** Steps of limited rooms' trim a mirror's catch-up runs before its next page, at most (trimRoomsIfDue). */
+const MIRROR_TRIM_STEPS = 8;
+/** Records a `/room clear` step deletes from each tier below at most (HistoryChain.dropRooms). */
+const ROOM_CLEAR_BATCH = 1_000;
 /** Steps one history cycle takes at most (HistoryChain.cycle): each a copy, a trim or less. */
 const HISTORY_CYCLE_STEPS = 24;
 /** How long a copy to a tier below fails (or waits for an unbound D1 tier) before the admins are told. */
@@ -1032,17 +1036,17 @@ function serverArgs(line: string, body: Readonly<Record<string, unknown>>, limit
 	return value ? { field: chosen, value } : { field: chosen };
 }
 
-/** `/history`'s arguments, one form each (historyCommand). */
+/** `/backup`'s arguments, one form each (historyCommand). */
 type HistoryArgs =
 	| { action: "status" }
 	| { action: "export"; roomIds: RoomIdArg[] }
 	| { action: "import"; key: string; dryRun: boolean; users?: "match" | "new"; renumber: boolean; restart: boolean };
 
-/** What may follow `/history import <key>`. */
+/** What may follow `/backup import <key>`. */
 const HISTORY_IMPORT_FLAGS: readonly string[] = ["dry-run", "match", "new", "renumber", "restart"];
 
-/** `/history`'s arguments; `busy` while an export or import runs, which refuses another before its arguments are read. */
-/** `/history import`'s notice: what it added, or would, and what it left out. */
+/** `/backup`'s arguments; `busy` while an export or import runs, which refuses another before its arguments are read. */
+/** `/backup import`'s notice: what it added, or would, and what it left out. */
 function importNotice(report: ImportReport): string {
 	const users = Object.entries(report.users).map(([from, to]) => "matched" in to ? `${from} → ${to.matched}` : `${from} → ${to.placeholder} (unclaimed)`);
 	return [
@@ -1076,6 +1080,18 @@ function historyArgs(words: readonly string[], usage: string): HistoryArgs {
 	}
 	if (action === "status" && words.length === 2) return { action };
 	throw usageError(`Usage: ${usage}`);
+}
+/** `/room`'s arguments, one form each (roomCommand): `clear` without a room ID previews; `limit` without a value shows. */
+type RoomArgs = { action: "clear"; confirm?: string } | { action: "limit"; limit?: number | null };
+function roomArgs(words: readonly string[], usage: string): RoomArgs {
+	const action = oneOf(requiredArg(words[1], usage), ["clear", "limit"] as const, `Usage: ${usage}`);
+	if (words.length > 3) throw usageError(`Usage: ${usage}`);
+	const value = words[2];
+	if (action === "clear") return value === undefined ? { action } : { action, confirm: value };
+	if (value === undefined) return { action };
+	if (value === "off") return { action, limit: null };
+	if (!/^\d{1,9}$/.test(value) || Number(value) < 1) throw usageError("Limit must be a whole number of records, or off");
+	return { action, limit: Number(value) };
 }
 /** Why a guest's post, reaction, join, leave, or room change is denied while guests only read. */
 const GUEST_READ_ONLY = "Guests can only read. Sign in or register to post or join rooms";
@@ -3702,6 +3718,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 	/** Whether this instance has ended the live texts a lost one left open (recoverLiveTexts). */
 	private liveRecovered = false;
 	/**
+	 * Whether this instance ran limited rooms' trim yet (runRoomTrim): its
+	 * first full alarm does, so a trim or clear a former instance left
+	 * unfinished goes on.
+	 */
+	private roomTrimRun = false;
+	/**
 	 * Whether this instance has read the stored deadline (alarmWorkDue): one
 	 * claimed before a wake is known only from storage.
 	 */
@@ -4346,6 +4368,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		} catch { /* a bot not yet signed out is found again by the next sweep */ }
 		if (this.deadlines.maintenance.passed(now)) this.deadlines.maintenance.clear();
 		if (now >= this.upkeepAt) await this.upkeepAccounts(now);
+		// Limited rooms are trimmed to their limits before cleanup counts what it keeps.
+		if (!this.roomTrimRun || this.store.lifecycle.roomTrimDue(now)) await this.runRoomTrim(now);
 		// Records about to leave this SQLite are copied to the tier below first.
 		if (this.history) await this.runHistory(now);
 		await this.runScheduledBackup(now);
@@ -4475,6 +4499,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		if (this.deadlines.live.passed(now)) return true;
 		if (this.deadlines.maintenance.passed(now)) return true;
+		if (this.store.lifecycle.roomTrimDue(now)) return true;
 		return this.store.lifecycle.cleanupDue(now);
 	}
 
@@ -7440,7 +7465,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const lease = schedule.acquire({ kind: "cycle" });
 		if (isRefusal(lease)) return;
 		try {
-			const { more, report } = await history.cycle({ steps: HISTORY_CYCLE_STEPS });
+			const cycled = await history.cycle({ steps: HISTORY_CYCLE_STEPS });
+			const { report } = cycled;
+			// A `/room clear` the tiers below have yet to finish goes a step on, while the cycle did not fail.
+			const more = cycled.more || (!report.failure && await this.runRoomClears());
 			if (report.failure) {
 				schedule.failed(now, HISTORY_RETRY_MS, true);
 				this.deadlines.maintenance.soonest(now + HISTORY_RETRY_MS);
@@ -11808,6 +11836,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			run: ({ runtime, socket, attachment, request }, { userId }) => runtime.startAvatar(socket, attachment, request, userId),
 		}),
+		adminCommand({
+			name: "backup", usageErrors: "reply",
+			forms: [
+				{ words: "export", hint: "[<room_id>...]", description: "Back up history, or the rooms named, to the backup store" },
+				{ words: "import", hint: "<key> [dry-run] [match|new] [renumber] [restart]", description: "Import a backup or archive (ARCHIVE.md, as written or through the codecs its name or metadata gives) from the backup store; running a failed import again finishes it, and restart abandons another file's" },
+				{ words: "status", description: "Show where history is kept, and the state of each tier" },
+			],
+			parse: ({ words, usage }) => historyArgs(words, usage),
+			audit: (args) => ({ action: args.action, target: args.action === "import" ? args.key : args.action === "export" ? args.roomIds.join(" ") : undefined }),
+			run: ({ cap, runtime, socket, request, roomId }, args) => runtime.historyCommand(cap, socket, request, roomId, args),
+		}),
 		publicCommand({
 			name: "embed-append", usageErrors: "violation", posting: true,
 			forms: [{ hint: "[<markdown>]", description: "Get a link to stream text into a message in this room, such as an LLM's reply, after the opening <markdown>; the message appears when the stream starts", uses: ["room_id", "reply_to"], requires: ["room_id"] }],
@@ -11839,17 +11878,6 @@ export class ApronDemoServer extends DurableObject<Env> {
 			forms: [{ description: "List the commands that you can use" }],
 			parse: noArgs,
 			run: (scope) => scope.runtime.sendHelp(scope),
-		}),
-		adminCommand({
-			name: "history", usageErrors: "reply",
-			forms: [
-				{ words: "export", hint: "[<room_id>...]", description: "Back up history, or the rooms named, to the backup store" },
-				{ words: "import", hint: "<key> [dry-run] [match|new] [renumber] [restart]", description: "Import a backup or archive (ARCHIVE.md, as written or through the codecs its name or metadata gives) from the backup store; running a failed import again finishes it, and restart abandons another file's" },
-				{ words: "status", description: "Show where history is kept, and the state of each tier" },
-			],
-			parse: ({ words, usage }) => historyArgs(words, usage),
-			audit: (args) => ({ action: args.action, target: args.action === "import" ? args.key : args.action === "export" ? args.roomIds.join(" ") : undefined }),
-			run: ({ cap, runtime, socket, request, roomId }, args) => runtime.historyCommand(cap, socket, request, roomId, args),
 		}),
 		ownerCommand({
 			name: "invite-bot", usageErrors: "reply",
@@ -12005,6 +12033,16 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			audit: ({ userId, role }) => ({ target: userId, action: role ?? "show" }),
 			run: ({ cap, runtime, socket, request, roomId }, { userId, role }) => runtime.role(cap, socket, request, roomId, userId, role),
+		}),
+		adminCommand({
+			name: "room", usageErrors: "reply",
+			forms: [
+				{ words: "clear", hint: "[<room_id>]", description: "Without the room ID, show what clearing this room's history would delete; with this room's ID, delete its history and its threads' everywhere but in backups. The room, its members and settings stay", uses: ["room_id"], requires: ["room_id"] },
+				{ words: "limit", hint: "[<records>|off]", description: "Show this room's history limit; set one to keep only about its newest records with its threads', never archived or backed up, from a day on; or turn it off", uses: ["room_id"], requires: ["room_id"] },
+			],
+			parse: ({ words, usage }) => roomArgs(words, usage),
+			audit: (args) => ({ action: args.action === "clear" ? (args.confirm === undefined ? "clear preview" : "clear") : args.limit === undefined ? "limit show" : args.limit === null ? "limit off" : `limit ${args.limit}` }),
+			run: ({ cap, runtime, socket, request, roomId }, args) => runtime.roomCommand(cap, socket, request, roomId, args),
 		}),
 		adminCommand({
 			name: "server", usageErrors: "reply",
@@ -13001,6 +13039,64 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `~private` notice before the result (§1), and a change sends every
 	 * connection a new `server` frame (announceServer).
 	 */
+	/**
+	 * `/room` (admins), run in the room it is about: `limit` shows or sets how
+	 * much history the room and its threads keep (Rooms.setHistoryLimit), and
+	 * `clear` shows what clearing would delete, or with the room's own ID
+	 * typed, clears it (Rooms.clearHistory).
+	 */
+	private async roomCommand(cap: AdminCapability, socket: WebSocketConnection, request: RequestFrame, roomId: string, args: RoomArgs): Promise<void> {
+		assertAdmin(cap);
+		const now = nowMs();
+		const when = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+		if (args.action === "limit") {
+			if (args.limit === undefined) {
+				const setting = this.store.rooms.historySetting(roomId, now);
+				const text = setting?.limit === undefined || setting.since === undefined
+					? "This room keeps its history like every other room. `/room limit <records>` keeps only about its newest records, with its threads'."
+					: setting.since <= now
+						? `This room and its threads keep about their newest ${setting.limit} records, trimmed when the server's history fills and at each daily cleanup. They are not copied to the archive or into backups.`
+						: `From ${when(setting.since)}, this room and its threads will keep about their newest ${setting.limit} records, and stay out of the archive and backups. Until then, \`/room limit off\` undoes it.`;
+				this.sendNotice(socket, roomId, text);
+				this.reply(socket, request, {});
+				return;
+			}
+			if (args.limit === null) {
+				this.store.rooms.setHistoryLimit({ roomId, limit: null, now });
+				this.sendNotice(socket, roomId, "This room's history is kept like every other room's again, from now on. What was already trimmed does not come back.");
+				this.reply(socket, request, {});
+				return;
+			}
+			const setting = this.store.rooms.setHistoryLimit({ roomId, limit: args.limit, now });
+			const since = setting?.since ?? now;
+			this.sendNotice(socket, roomId, since <= now
+				? `This room and its threads now keep about their newest ${args.limit} records.`
+				: `From ${when(since)}, this room and its threads keep about their newest ${args.limit} records, and stay out of the archive and backups. \`/room limit off\` before then undoes it.`);
+			this.reply(socket, request, {});
+			return;
+		}
+		if (args.confirm === undefined) {
+			const preview = this.store.rooms.clearPreview(roomId, now);
+			const threads = preview.threads === 1 ? "its thread" : preview.threads ? `its ${preview.threads} threads` : "";
+			const records = `${preview.capped ? "at least " : "about "}${preview.records} record${preview.records === 1 ? "" : "s"}`;
+			this.sendNotice(socket, roomId, [
+				`Clearing deletes the history of this room${threads ? ` and ${threads}` : ""}: ${records} kept here, its copies in the archive, and the files attached to its recent messages. Backups keep theirs until they expire. The room, its members and its settings stay.`,
+				`To clear it, run \`/room clear ${roomId}\`.`,
+			].join("\n\n"));
+			this.reply(socket, request, {});
+			return;
+		}
+		if (args.confirm !== roomId) throw usageError("Room ID does not match this room: run `/room clear` here for the command to type");
+		const cleared = this.store.rooms.clearHistory({ roomId, now });
+		// Their history_log_id moved past their newest record: members see them empty.
+		try {
+			this.announceUpdated(this.store.rooms.byIds(cleared.rooms, now));
+		} catch { /* clients see the floor on their next history page */ }
+		if (this.history) this.historySoon();
+		this.sendNotice(socket, roomId, `Cleared this room's history. Its records go from here over the next minutes${this.history ? ", and from the archive after that" : ""}.`);
+		this.reply(socket, request, {});
+	}
+
 	private async serverCommand(cap: AdminCapability, socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, roomId: string, args: ServerArgs): Promise<void> {
 		assertAdmin(cap);
 		if (args.field === "show") {
@@ -13343,6 +13439,45 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (done) this.upkeepDay = day;
 	}
 
+	/**
+	 * A step of limited rooms' trim and rooms' clearing (Lifecycle.trimRoomHistory):
+	 * the uploads of messages that went are deleted, members of threads left
+	 * empty leave them, and rooms whose `history_log_id` moved are announced.
+	 */
+	private async runRoomTrim(now: number): Promise<void> {
+		this.roomTrimRun = true;
+		let result: ReturnType<Lifecycle["trimRoomHistory"]>;
+		try {
+			result = this.store.lifecycle.trimRoomHistory(now);
+		} catch {
+			// The maintenance budget: tried again on a later alarm.
+			this.maintenanceSoon(now + HISTORY_RETRY_MS);
+			return;
+		}
+		this.deleteMedia(result.deleted_uploads);
+		// A clear's job a former instance began: the tiers below take it up (runRoomClears).
+		if (result.clear_jobs && this.history) this.historySoon();
+		for (const roomId of result.removed_rooms) this.noteRoom(roomId, false);
+		if (result.removed_rooms.length) this.removeRooms(result.removed_rooms);
+		const removed = new Set(result.removed_rooms);
+		const changed = result.changed_rooms.filter((roomId) => !removed.has(roomId));
+		if (changed.length) {
+			try {
+				this.announceUpdated(this.store.rooms.byIds(changed, now));
+			} catch { /* clients see the floor on their next history page */ }
+		}
+	}
+
+	/** A step of the oldest `/room clear` in the tiers below (HistoryChain.dropRooms), under the cycle's lease; true while more is left. */
+	private async runRoomClears(): Promise<boolean> {
+		const jobs = this.store.history.clearJobs();
+		const job = jobs[0];
+		if (!job) return false;
+		const more = await this.history!.dropRooms(job.rooms, job.below, ROOM_CLEAR_BATCH);
+		if (!more) this.store.history.finishClearJob(job);
+		return more || jobs.length > 1;
+	}
+
 	/** Runs the alarm's maintenance again shortly: batched work left more behind. */
 	private maintenanceSoon(now: number): void {
 		this.deadlines.maintenance.soonest(now + 1_000);
@@ -13379,7 +13514,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			}
 			if (pending) {
 				lease.release();
-				throw { name: "invalid_params", message: "Unfinished history import is pending: run its `/history import <key>` again to finish it, or `/history import <key> restart` to abandon it; /purge and /rename wait until then" } satisfies ProtocolError;
+				throw { name: "invalid_params", message: "Unfinished history import is pending: run its `/backup import <key>` again to finish it, or `/backup import <key> restart` to abandon it; /purge and /rename wait until then" } satisfies ProtocolError;
 			}
 		}
 		try {
@@ -13504,7 +13639,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return archiveChain(this.history, { store: this.store.history, limits: this.config.limits, clock: { now: nowMs } });
 	}
 
-	/** Where `/history export` writes backups and `/history import` reads them: the history blob store (HISTORY_BLOB), through HISTORY_CODECS. */
+	/** Where `/backup export` writes backups and `/backup import` reads them: the history blob store (HISTORY_BLOB), through HISTORY_CODECS. */
 	private backupStore(): BackupStore {
 		const store = blobStoreOf(this.runtimeEnv);
 		if (!store) throw { name: "invalid_params", message: "No backup store: bind an R2 bucket as HISTORY_BLOB (docs/configuration.md, Backups and imports)" } satisfies ProtocolError;
@@ -13513,14 +13648,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 
 	/** Writes one backup of `kind` with the configured settings (writeBackup). */
 	private writeBackup(backups: BackupStore, kind: BackupKind, roomIds: readonly string[] = []): ReturnType<typeof writeBackup> {
+		// A backup that names no rooms leaves out the limited ones (`/room limit`): naming one exports it.
+		const excluded = roomIds.length ? [] : this.store.rooms.limited();
 		return writeBackup(this.archiveChain(), this.store.history.export(), backups, this.config.backups, kind, {
 			server: this.config.serverHost, clock: { now: nowMs }, ...(roomIds.length ? { roomIds: [...roomIds] } : {}),
+			...(excluded.length ? { excludeRoomIds: excluded } : {}),
 			header: this.archiveHeader(), prepare: (records) => this.exportRecords(records),
 		});
 	}
 
 	/**
-	 * `/history`: `status` shows each tier, its state and what holds of the
+	 * `/backup`: `status` shows each tier, its state and what holds of the
 	 * invariants; `export [<room_id>...]` writes a backup to the backup store
 	 * and names its key; `import <key> [dry-run] [match|new] [renumber]` reads
 	 * a backup or an ARCHIVE.md file from it (decoded through the codecs it
@@ -13544,7 +13682,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 	}
 
-	/** `/history export` and `/history import` (historyCommand), one at a time. */
+	/** `/backup export` and `/backup import` (historyCommand), one at a time. */
 	private async historyJob(cap: AdminCapability, args: Extract<HistoryArgs, { action: "export" | "import" }>, done: (text: string) => void): Promise<void> {
 		assertAdmin(cap);
 		// Without D1, an export would miss what it holds, and an import would place records wrongly.
@@ -14133,6 +14271,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 			},
 			wakeAt: async (at) => {
 				if (this.deadlines.remote.soonest(at)) await this.rescheduleAlarm();
+			},
+			// Limited rooms' trim, due once the hot log passed its budget, runs before more history is copied in.
+			trimRoomsIfDue: async () => {
+				const now = nowMs();
+				for (let step = 0; step < MIRROR_TRIM_STEPS && this.store.lifecycle.roomTrimDue(now); step += 1) await this.runRoomTrim(now);
 			},
 			// A copy sends pushes like any message (§4.9).
 			pushFor: (message) => this.wakeFor(message),

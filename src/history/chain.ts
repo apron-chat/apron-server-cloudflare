@@ -387,6 +387,19 @@ export class HistoryChain {
 		if (queued[0].seq <= done) await this.head.rewrites.drop(done);
 	}
 
+	/**
+	 * One step of a `/room clear` in the tiers below the head: each that
+	 * takes it (HistoryTier.dropRooms) deletes up to `max` of the rooms'
+	 * records below `below`. True while one may hold more.
+	 */
+	async dropRooms(roomIds: readonly string[], below: number, max: number): Promise<boolean> {
+		let more = false;
+		for (const tier of this.tiers.slice(1)) {
+			if (tier.dropRooms && await tier.dropRooms(roomIds, below, max) >= max) more = true;
+		}
+		return more;
+	}
+
 	async publishedFloor(): Promise<number> {
 		return this.head.publishedFloor();
 	}

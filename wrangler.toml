@@ -81,7 +81,7 @@ AUTH_SIWE_ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
 
 # ---- History and backups ----
 # The plan's own history limits written out, as in production (History
-# retention, History tiers). Backups on demand only (/history export, no
+# retention, History tiers). Backups on demand only (/backup export, no
 # schedule) to the local HISTORY_BLOB bucket, the newest 14 of each kind kept,
 # private rooms included, gzip-compressed (not encrypted).
 LIMIT_HISTORY_HOT_RECORDS = "5000"

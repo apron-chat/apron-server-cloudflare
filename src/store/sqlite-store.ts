@@ -15,6 +15,10 @@ import { defaultStoreConfig, type StoreConfig } from "./config";
 import type { LobbyRooms } from "../lobby-rooms";
 import type { Sql, StoreCore, TransactionJournal } from "./core";
 import { RoomCapsModule } from "./room-caps";
+import {
+  activeLimits, decodeRoomClears, decodeRoomHistory, hotRecordsCeiling, limitTotal, MAX_ROOM_CLEAR_JOBS, MAX_ROOM_HISTORY_SETTINGS,
+  type RoomClearJob, type RoomClearPreview, type RoomHistorySetting, type RoomHistorySettings, type RoomTrimResult, settingFloor,
+} from "./room-history";
 import { HistoryModule } from "./history-log";
 import { LiveTextModule } from "./live-text";
 import { UploadsModule } from "./uploads";
@@ -37,7 +41,7 @@ import {
   type MemberCacheEntry, type MembershipRecord, type MetaCount, must, parseJson, parseRoles, parseUserExt, type RawCredentialRow,
   type RawDedupRow, type RawIdentityRow, type RawLogState, type RawMaintenanceRow, type RawMemberRow, type RawMessageRow,
   type RawReactionRow, type RawRoomRow, type RawUploadRow, type ReactionsRecord, type RecordKind, restoredAvatar, restoredEntries,
-  restoredRecord, type RestoredRecord, roomHistoryLogId, roomIdList, seenColumn, settledMeta, statusColumns, storedCreator, utf8Bytes,
+  restoredRecord, type RestoredRecord, roomHistoryFloor, roomHistoryLogId, roomIdList, seenColumn, settledMeta, statusColumns, storedCreator, utf8Bytes,
   windowDays,
 } from "./rows";
 import { LimiterCache, type RawLimitRow } from "../limiter-cache";
@@ -48,6 +52,7 @@ import {
   META_ACCOUNT_USAGE, META_ACCOUNTING_GUARD, META_ACCOUNTING_UNSAFE, META_ANNOUNCED_TIER, META_BOT_SWEEP, META_EFFECTIVE_NOW, META_ROOM_FIELDS_EXCESS, META_ROOM_FIELDS_MIN,
   META_GUEST_NUMBER_MARK, META_HISTORY_EXPORT, META_HISTORY_IMPORT, META_HISTORY_IMPORT_PROGRESS, META_HISTORY_PUBLISHED,
   META_HISTORY_ROOMS_DUE, META_HISTORY_THROUGH, META_DORMANT_CURSOR, META_DORMANT_DAY, META_IDLE_PRUNE_DAY, META_IDLE_PRUNED, META_PURGE_ROOMS,
+  META_HOT_COUNT, META_ROOM_CLEARS, META_ROOM_HISTORY,
   META_GUEST_ACCOUNT_PREFIX, META_GUEST_AT_PREFIX, META_PURGED_PREFIX, META_REMOVED_AT_PREFIX, META_REMOVED_PREFIX, META_RENAMED_AT_PREFIX, META_RENAMED_NEWEST, META_RENAMED_PREFIX, META_ROOM_NOTES_ALERTED, META_TOKEN_MOVES, META_STORAGE_ALERTED, META_STORAGE_PRESSURE, USER_LIMIT_SCOPES,
   META_LOBBY_ROOM, parseLobbyRooms,
 } from "./meta";
@@ -220,6 +225,18 @@ export class SqliteStore {
   private pressureCleanupAfter = 0;
   /** Set when a refusal at the watermark needs an earlier alarm than the one scheduled (takeAlarmChange). */
   private alarmChanged = false;
+  /** Per-room history settings (room-history.ts), read from `_meta` once and kept with every write; a rollback forgets them. */
+  private roomHistoryCache?: RoomHistorySettings;
+  /**
+   * The hot log's record count as known in memory, and the newest log ID
+   * it counted through (refreshHotCount): commits add to it, cleanup and
+   * trims take from it. Undefined until maintenance counts it.
+   */
+  private hotCount?: { count: number; through: number };
+  /** When limited rooms' trim is next due (trimRoomHistory): +Infinity while none is. */
+  private roomTrimDueAt = Number.POSITIVE_INFINITY;
+  /** Whether that trim sets the limited rooms' floors first (a cleanup started, or the hot log passed its budget), or only deletes below them. */
+  private roomTrimPlan = false;
   /**
    * `next_cleanup_ms` as last read (maintenanceRow), and whether a cleanup
    * job was in progress then, so an alarm can tell whether cleanup is due
@@ -261,6 +278,7 @@ export class SqliteStore {
     metaRange: (start, end, limit) => this.metaRange(start, end, limit),
     publishedFloor: () => this.publishedFloor(),
     roomRow: (roomId) => this.roomRow(roomId),
+    roomFloor: (room) => this.roomFloor(room),
     maintenanceRow: () => this.maintenanceRow(),
     retainedEmbed: (messageId, embedId) => this.retainedEmbed(messageId, embedId),
     visibleRoomRow: (roomId, userId) => this.visibleRoomRow(roomId, userId),
@@ -370,6 +388,9 @@ export class SqliteStore {
     // `bot_owners` made inside a transaction that rolls back is gone again: so is the flag.
     let botOwnersReady = false;
     this.journals.push({ begin: () => { botOwnersReady = this.botOwnersReady; }, commit: () => {}, rollback: () => { this.botOwnersReady = botOwnersReady; } });
+    // Room history settings a rolled-back write changed are put back as they were.
+    let roomHistory: RoomHistorySettings | undefined;
+    this.journals.push({ begin: () => { roomHistory = this.roomHistoryCache; }, commit: () => {}, rollback: () => { this.roomHistoryCache = roomHistory; } });
   }
 
   /** Initializes schema once. Calling this on every hibernation wake is safe. */
@@ -947,6 +968,8 @@ export class SqliteStore {
     this.uploads.emojiCache = null;
     this.historyLog.forgetState();
     this.historyLog.forgetChunkIndexes();
+    this.roomHistoryCache = undefined;
+    this.hotCount = undefined;
     this.live.liveCache = undefined;
     this.uploads.serverCache = null;
     this.initialized = false;
@@ -1696,7 +1719,7 @@ export class SqliteStore {
     if (typeof fields.description === "string") record.description = fields.description;
     if (isPlainObject(fields.ext)) record.ext = fields.ext;
     record.latest_log_id = idString(row.latest_log_id);
-    record.history_log_id = roomHistoryLogId(row, floor);
+    record.history_log_id = roomHistoryLogId(row, floor, this.roomFloor(row));
     return record as unknown as RoomRecord;
   }
 
@@ -1723,7 +1746,7 @@ export class SqliteStore {
       const rows = this.listedRoomRows(withPrivate);
       const since = options.changedSinceFloor;
       return rows
-        .filter((row) => since === undefined || roomHistoryLogId(row, since) !== roomHistoryLogId(row, floor))
+        .filter((row) => since === undefined || roomHistoryLogId(row, since, this.roomFloor(row)) !== roomHistoryLogId(row, floor, this.roomFloor(row)))
         .map((row) => this.roomRecord(row, floor));
     });
   }
@@ -5376,6 +5399,7 @@ export class SqliteStore {
       );
       context.touched.set(roomId, Math.max(context.touched.get(roomId) ?? 0, logId));
     }
+    if (this.hotCount) this.hotCount.count += roomIds.length;
   }
 
   /** Advance each touched room's head and the server-wide head. */
@@ -5392,6 +5416,7 @@ export class SqliteStore {
       last_log_id: context.state.last_log_id,
       last_commit_ms: Math.max(context.commitMs, context.state.last_commit_ms),
     };
+    this.noteHotGrowth(context);
   }
 
   /**
@@ -6132,6 +6157,7 @@ export class SqliteStore {
       "INSERT INTO records (room_id, log_id, commit_ms, kind, record_json) VALUES (?, ?, ?, 'room', ?)",
       row.room_id, logId, context.commitMs, JSON.stringify(logged),
     );
+    if (this.hotCount) this.hotCount.count += 1;
     // Creating a room joins its creator (§4.2.4). A registered creator keeps
     // the room, and the join is logged after the room record; a guest's lives
     // in its connection.
@@ -6579,13 +6605,465 @@ export class SqliteStore {
 
   /** The reads retentionCutoff may take. */
   private retentionCountReads(): number {
-    const keep = this.keptHotRecords();
+    const keep = thresholdRecords(this.hotBudgetBound(), this.config.cleanupThresholdPercent);
     return keep > 0 ? keep + 4 : 0;
   }
 
   /** The records cleanup keeps in the hot log: `cleanupThresholdPercent` of `historyHotRecords`, 0 without a count. */
   private keptHotRecords(): number {
-    return thresholdRecords(this.config.historyHotRecords, this.config.cleanupThresholdPercent);
+    return thresholdRecords(this.hotBudget(), this.config.cleanupThresholdPercent);
+  }
+
+  // ---- Per-room history (room-history.ts): `/room limit` and `/room clear` ----
+
+  /** Every room's history setting, read from `_meta` once and then kept: inside a reservation. */
+  private roomHistorySettings(): RoomHistorySettings {
+    this.roomHistoryCache ??= this.metaJson(META_ROOM_HISTORY, decodeRoomHistory, {});
+    return this.roomHistoryCache;
+  }
+
+  private writeRoomHistory(settings: RoomHistorySettings): void {
+    this.writeMeta(META_ROOM_HISTORY, Object.keys(settings).length ? JSON.stringify(settings) : null);
+    this.roomHistoryCache = settings;
+  }
+
+  /** A room's own history floor: its setting's, or its parent's for a thread; 0 without one. */
+  private roomFloor(room: Pick<RawRoomRow, "room_id" | "parent_room_id">): number {
+    return settingFloor(this.roomHistorySettings(), room.parent_room_id ?? room.room_id);
+  }
+
+  /** The hot log's budget at `now`: historyHotRecords, grown by every room limit that applies then; 0 without a count. */
+  private hotBudget(now = this.lastEffectiveMs): number {
+    if (this.config.historyHotRecords <= 0) return 0;
+    let total = this.config.historyHotRecords;
+    for (const limit of activeLimits(this.roomHistorySettings(), now).values()) total += limit;
+    return total;
+  }
+
+  /** The budget as a reservation may count on before it reads the settings: the ceiling the limits fit under while they are not known. */
+  private hotBudgetBound(): number {
+    if (this.config.historyHotRecords <= 0) return 0;
+    return this.roomHistoryCache ? this.hotBudget() : Math.max(this.config.historyHotRecords, hotRecordsCeiling(this.config));
+  }
+
+  /** The most index entries counting the hot log reads: past the ceiling, it is over every budget anyway. */
+  private hotCountCap(): number {
+    return Math.max(this.config.historyHotRecords, hotRecordsCeiling(this.config)) + 1;
+  }
+
+  /**
+   * After a commit (finishCommit): with room limits applying, a hot log past
+   * its budget has limited rooms trimmed now rather than at the daily cleanup
+   * (trimRoomHistory), the alarm brought forward for it. A new instance does
+   * not know the count yet: its first such commit has the alarm count it.
+   * Reads the settings once an instance, nothing more.
+   */
+  private noteHotGrowth(context: CommitContext): void {
+    if (this.config.historyHotRecords <= 0 || this.roomTrimDueAt !== Number.POSITIVE_INFINITY) return;
+    const settings = this.roomHistorySettings();
+    if (!activeLimits(settings, context.commitMs).size) return;
+    if (this.hotCount && this.hotCount.count <= this.hotBudget(context.commitMs)) return;
+    this.dueRoomTrim(Math.max(context.commitMs, this.roomTrimQuietUntil), this.hotCount !== undefined);
+  }
+
+  /** No planned trim starts before this again: one past its budget waits PRESSURE_CLEANUP_RETRY_MS after the last. */
+  private roomTrimQuietUntil = 0;
+
+  /** Makes limited rooms' trim due at `at`, planning their floors first with `plan`, and has the alarm brought forward for it. */
+  private dueRoomTrim(at: number, plan: boolean): void {
+    if (plan) this.roomTrimPlan = true;
+    if (at >= this.roomTrimDueAt) return;
+    this.roomTrimDueAt = at;
+    if (this.scheduledAlarmAt === undefined || this.scheduledAlarmAt > at) {
+      this.scheduledAlarmAt = undefined;
+      this.alarmChanged = true;
+    }
+  }
+
+  /**
+   * The hot log's record count, known in memory after this: what `_meta`
+   * kept and the records since it was kept, or counted whole when nothing
+   * was. Inside a reservation of hotCountCap() reads.
+   */
+  private refreshHotCount(): number {
+    if (this.hotCount) return this.hotCount.count;
+    const state = this.logState();
+    const cap = this.hotCountCap();
+    const kept = this.metaJson<{ count: number; through: number } | undefined>(META_HOT_COUNT, (value) => {
+      const entry = value as { count?: unknown; through?: unknown };
+      return Number.isSafeInteger(entry.count) && Number.isSafeInteger(entry.through) ? { count: entry.count as number, through: entry.through as number } : undefined;
+    }, undefined);
+    const count = (query: string, from: number) => integerColumn(this.rawRows<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM (SELECT 1 FROM records INDEXED BY records_log_idx WHERE ${query} LIMIT ?)`, from, cap,
+    )[0]?.count);
+    this.hotCount = kept && kept.through <= state.last_log_id
+      ? { count: Math.max(0, kept.count) + count("log_id > ?", kept.through), through: state.last_log_id }
+      : { count: count("log_id >= ?", state.history_floor), through: state.last_log_id };
+    return this.hotCount.count;
+  }
+
+  /** Keeps the count in memory in `_meta`, through the newest log ID: a new instance counts only what came since. */
+  private keepHotCount(): void {
+    if (!this.hotCount || !activeLimits(this.roomHistorySettings(), this.lastEffectiveMs).size) return;
+    this.hotCount.through = this.logState().last_log_id;
+    this.writeMeta(META_HOT_COUNT, JSON.stringify(this.hotCount));
+  }
+
+  /** Records left the hot log: the count in memory follows, or with none known, the one kept is dropped, to be counted whole again. */
+  private noteHotDeleted(records: number): void {
+    if (records <= 0) return;
+    if (this.hotCount) this.hotCount.count = Math.max(0, this.hotCount.count - records);
+    // Kept only while a limit applies (keepHotCount): without one, there is none to drop.
+    else if (activeLimits(this.roomHistorySettings(), this.lastEffectiveMs).size) this.writeMeta(META_HOT_COUNT, null);
+  }
+
+  /** A top-level room and its threads (at most the thread cap): the group one setting covers. */
+  private roomGroup(roomId: string): string[] {
+    const threads = this.rawRows<{ room_id: string }>(
+      `SELECT room_id FROM rooms WHERE ${roomKind(1)} AND parent_room_id = ? LIMIT ?`, roomId, this.config.maxThreads + 1,
+    );
+    return [roomId, ...threads.map((row) => row.room_id)];
+  }
+
+  /** Reads roomGroup may take. */
+  private roomGroupReads(): number {
+    return 8 + 2 * (this.config.maxThreads + 1);
+  }
+
+  /** A top-level room for `/room`: refused for a thread (its parent's setting covers it) or an unknown room. */
+  private settingRoom(roomId: string): RawRoomRow {
+    const row = this.roomRow(roomId);
+    if (!row) throw new StoreError("invalid_params", "Unknown room");
+    if (row.parent_room_id !== null) throw new StoreError("invalid_params", "Threads share their room's history setting: run this in the room");
+    return row;
+  }
+
+  /** One room's history setting, as `/room limit` shows it; undefined without one. */
+  roomHistorySetting(roomId: string, now = this.clock.now()): RoomHistorySetting | undefined {
+    this.ensureReady();
+    return this.reserved("roomHistorySetting", { reads: 16 }, false, now, () => {
+      this.settingRoom(roomId);
+      const setting = this.roomHistorySettings()[roomId];
+      return setting ? { ...setting } : undefined;
+    });
+  }
+
+  /**
+   * `/room limit` (admins): from a cleanup interval on, `roomId` and its
+   * threads keep about their newest `limit` records, never copied below
+   * the hot log or into backups; null turns it off, keeping any floor (a
+   * room's history never goes back). A limit already applying changes at
+   * once. Refused without a count-based hot log (the Free plan's is by age),
+   * and where the limits together would take more than the hot log may
+   * hold (hotRecordsCeiling) past historyHotRecords.
+   */
+  setRoomLimit(input: { roomId: string; limit: number | null; now?: number }): RoomHistorySetting | undefined {
+    this.ensureReady();
+    const now = input.now ?? this.clock.now();
+    return this.reserved("setRoomLimit", { reads: 16, writes: 8 }, true, now, () => {
+      const effective = this.effectiveNow(now);
+      this.settingRoom(input.roomId);
+      const settings = { ...this.roomHistorySettings() };
+      const current = settings[input.roomId] ?? {};
+      if (input.limit === null) {
+        const { limit: _limit, since: _since, ...rest } = current;
+        void _limit; void _since;
+        if (rest.floor !== undefined) settings[input.roomId] = rest;
+        else delete settings[input.roomId];
+        this.writeRoomHistory(settings);
+        // The count is kept only while a limit applies: with none left, it goes.
+        if (!activeLimits(settings, effective).size) {
+          this.hotCount = undefined;
+          this.writeMeta(META_HOT_COUNT, null);
+        }
+        return settings[input.roomId] ? { ...settings[input.roomId] } : undefined;
+      }
+      if (this.config.historyHotRecords <= 0) throw new StoreError("invalid_params", "Room history limits need history kept by count, which this server's plan does not do");
+      if (!Number.isSafeInteger(input.limit) || input.limit < 1) throw new StoreError("invalid_params", "Limit must be a whole number of records, at least 1");
+      if (!settings[input.roomId] && Object.keys(settings).length >= MAX_ROOM_HISTORY_SETTINGS) {
+        throw new StoreError("invalid_params", `Room history settings are full: at most ${MAX_ROOM_HISTORY_SETTINGS} rooms may have one`);
+      }
+      const others = limitTotal(settings) - (current.limit ?? 0);
+      const room = hotRecordsCeiling(this.config) - this.config.historyHotRecords - others;
+      if (input.limit > room) throw new StoreError("invalid_params", `Room history limit can be at most ${Math.max(0, room)} records here: the hot log holds room for no more`);
+      // A limit already applying changes now; a new one waits a cleanup interval, so turning it off before then undoes it.
+      const since = current.limit !== undefined && current.since !== undefined ? current.since : effective + this.config.cleanupIntervalMs;
+      settings[input.roomId] = { ...current, limit: input.limit, since };
+      this.writeRoomHistory(settings);
+      if (since <= effective) this.dueRoomTrim(effective, true);
+      return { ...settings[input.roomId] };
+    });
+  }
+
+  /** What the hot log holds of `roomId` and its threads, for `/room clear` without a room ID. */
+  roomClearPreview(roomId: string, now = this.clock.now()): RoomClearPreview {
+    this.ensureReady();
+    const cap = this.hotCountCap();
+    return this.reserved("roomClearPreview", { reads: 16 + this.roomGroupReads() + cap }, false, now, () => {
+      this.settingRoom(roomId);
+      const group = this.roomGroup(roomId);
+      const floor = Math.max(this.logState().history_floor, this.roomFloor({ room_id: roomId, parent_room_id: null }));
+      const records = integerColumn(this.rawRows<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM (SELECT 1 FROM records WHERE room_id IN (SELECT value FROM json_each(?)) AND log_id >= ? LIMIT ?)",
+        JSON.stringify(group), floor, cap,
+      )[0]?.count);
+      return { records, threads: group.length - 1, capped: records >= cap };
+    });
+  }
+
+  /**
+   * `/room clear` (admins): `roomId` and its threads keep nothing of their
+   * history so far. Their floor is raised past the newest log ID, so it is
+   * hidden at once in every tier; the hot log's records go in batches
+   * (trimRoomHistory), with the uploads of the messages that go, and the
+   * threads left empty; with tiers below, a job (roomClearJobs) has the
+   * runtime delete their records there. The room stays, with its members
+   * and settings. Returns the rooms it covers and the floor.
+   */
+  clearRoomHistory(input: { roomId: string; now?: number }): { rooms: string[]; floor: number } {
+    this.ensureReady();
+    const now = input.now ?? this.clock.now();
+    return this.reserved("clearRoomHistory", { reads: 24 + this.roomGroupReads(), writes: 12 }, true, now, () => this.transaction(() => {
+      const effective = this.effectiveNow(now);
+      this.settingRoom(input.roomId);
+      const settings = { ...this.roomHistorySettings() };
+      if (!settings[input.roomId] && Object.keys(settings).length >= MAX_ROOM_HISTORY_SETTINGS) {
+        throw new StoreError("invalid_params", `Room history settings are full: at most ${MAX_ROOM_HISTORY_SETTINGS} rooms may have one`);
+      }
+      const rooms = this.roomGroup(input.roomId);
+      const floor = this.logState().last_log_id + 1;
+      if (this.config.tiered) {
+        const jobs = this.metaJson(META_ROOM_CLEARS, decodeRoomClears, []);
+        if (jobs.length >= MAX_ROOM_CLEAR_JOBS) throw new StoreError("retry_after", "Earlier room clears are still running", { retryAfterMs: 60_000 });
+        this.writeMeta(META_ROOM_CLEARS, JSON.stringify([...jobs, { rooms, below: floor }]));
+      }
+      settings[input.roomId] = { ...settings[input.roomId], floor: Math.max(settings[input.roomId]?.floor ?? 0, floor) };
+      this.writeRoomHistory(settings);
+      this.dueRoomTrim(effective, false);
+      return { rooms, floor };
+    }));
+  }
+
+  /** The `/room clear` jobs the tiers below have yet to finish, oldest first. */
+  roomClearJobs(now = this.clock.now()): RoomClearJob[] {
+    this.ensureReady();
+    // A job keeps its room's setting (trimRoomBatch): settings known to be none, no job either.
+    if (!this.config.tiered || (this.roomHistoryCache !== undefined && !Object.keys(this.roomHistoryCache).length)) return [];
+    return this.reserved("roomClearJobs", { reads: 8 }, true, now, () => this.metaJson(META_ROOM_CLEARS, decodeRoomClears, []));
+  }
+
+  /** Forgets a clear job once every tier below has deleted its records. */
+  finishRoomClearJob(job: RoomClearJob, now = this.clock.now()): void {
+    this.ensureReady();
+    this.reserved("finishRoomClearJob", { reads: 8, writes: 4 }, true, now, () => {
+      const same = (other: RoomClearJob) => other.below === job.below && other.rooms.join("\u0000") === job.rooms.join("\u0000");
+      const jobs = this.metaJson(META_ROOM_CLEARS, decodeRoomClears, []).filter((other) => !same(other));
+      this.writeMeta(META_ROOM_CLEARS, jobs.length ? JSON.stringify(jobs) : null);
+    });
+  }
+
+  /**
+   * The rooms whose limit applies at `now`, threads included: never copied
+   * below the hot log (historyCopyFilter), nor into a backup that names no
+   * rooms.
+   */
+  limitedRooms(now = this.clock.now()): string[] {
+    this.ensureReady();
+    const active = this.reserved("limitedRooms", { reads: 8 }, true, now, () => [...activeLimits(this.roomHistorySettings(), this.effectiveNow(now)).keys()]);
+    if (!active.length) return [];
+    return this.reserved("limitedRooms", { reads: 8 + active.length * this.roomGroupReads() }, true, now, () => active.flatMap((roomId) => this.roomGroup(roomId)));
+  }
+
+  /**
+   * Of records the history chain is about to copy below the hot log, those
+   * that may go: not a limited room's (its limit applying now), and none
+   * below its room's floor. One read of the records' rooms; nothing without
+   * settings.
+   */
+  historyCopyFilter<T extends { room_id: string; log_id: number }>(records: readonly T[], now = this.clock.now()): T[] {
+    this.ensureReady();
+    if (!records.length) return [];
+    const roomIds = [...new Set(records.map((record) => record.room_id))];
+    return this.reserved("historyCopyFilter", { reads: 16 + 2 * roomIds.length }, true, now, () => {
+      const settings = this.roomHistorySettings();
+      if (!Object.keys(settings).length) return [...records];
+      const active = activeLimits(settings, this.effectiveNow(now));
+      const parents = new Map(this.rawRows<{ room_id: string; parent_room_id: string | null }>(
+        "SELECT room_id, parent_room_id FROM rooms WHERE room_id IN (SELECT value FROM json_each(?))", JSON.stringify(roomIds),
+      ).map((row) => [row.room_id, row.parent_room_id ?? row.room_id]));
+      return records.filter((record) => {
+        const top = parents.get(record.room_id) ?? record.room_id;
+        return !active.has(top) && record.log_id >= settingFloor(settings, top);
+      });
+    });
+  }
+
+  /**
+   * Whether limited rooms' trim is due by `now`: set by a commit past the
+   * budget, a cleanup, a clear or a trim that left more. In memory: the
+   * runtime also runs it once in each new instance, so what a former one
+   * left unfinished goes on.
+   */
+  roomTrimDue(now = this.clock.now()): boolean {
+    return this.roomTrimDueAt <= Math.max(Math.trunc(now), this.lastEffectiveMs);
+  }
+
+  /**
+   * Trims limited rooms (`/room limit`) and clears rooms (`/room clear`),
+   * a bounded step a call, for the runtime's alarm:
+   *
+   * 1. With a limit applying, the hot log's count is known (refreshHotCount).
+   * 2. When planned (a cleanup started, or the count passed the budget,
+   *    hotBudget), each limited room's floor rises to its group's
+   *    `limit`-th newest record.
+   * 3. Records of a room with a floor below it go, at most a cleanup batch
+   *    with their state, as cleanup's do (runCleanup), but a message's state
+   *    only while it is in the group (a move keeps one record in two rooms),
+   *    and its uploads with it. A thread whose whole log went leaves.
+   *
+   * Done, a planned trim that left the hot log past its budget starts the
+   * daily cleanup now.
+   */
+  trimRoomHistory(now = this.clock.now()): RoomTrimResult {
+    this.ensureReady();
+    const result: RoomTrimResult = { did_work: false, more: false, removed_rooms: [], changed_rooms: [], deleted_uploads: [], clear_jobs: 0 };
+    // Settings known to be none (read by an earlier operation): nothing to read or do.
+    const none = this.roomHistoryCache !== undefined && !Object.keys(this.roomHistoryCache).length;
+    const known = none ? undefined : this.reserved("roomHistorySettings", { reads: 8 }, true, now, () => {
+      const effective = this.effectiveNow(now);
+      const settings = this.roomHistorySettings();
+      if (!Object.keys(settings).length) return undefined;
+      // A clear's job outlives the instance that began it: the runtime has the tiers below take it up again.
+      if (this.config.tiered) result.clear_jobs = this.metaJson(META_ROOM_CLEARS, decodeRoomClears, []).length;
+      return { effective, active: activeLimits(settings, effective) };
+    });
+    // With a limit applying, the count, read in its own reservation: an idle check reads one row.
+    const start = known && {
+      ...known,
+      planned: known.active.size > 0 && (this.roomTrimPlan || (this.hotCount ? this.hotCount.count : this.reserved("roomHistoryCount", { reads: 24 + this.hotCountCap() }, true, now, () => this.refreshHotCount())) > this.hotBudget(known.effective)),
+    };
+    this.roomTrimPlan = false;
+    if (!start) {
+      this.roomTrimDueAt = Number.POSITIVE_INFINITY;
+      return result;
+    }
+    const { effective, active, planned } = start;
+    if (planned) {
+      this.roomTrimQuietUntil = effective + PRESSURE_CLEANUP_RETRY_MS;
+      for (const [roomId, limit] of active) {
+        const reads = 24 + this.roomGroupReads() + 2 * Math.min(this.hotCountCap(), (this.hotCount?.count ?? 0) + limit + 64);
+        const moved = this.reserved("roomHistoryPlan", { reads, writes: 4 }, true, now, () => {
+          const group = this.roomGroup(roomId);
+          // The group's limit-th newest record: the newest `limit` stay, from it on.
+          const nth = this.rawRows<{ log_id: number }>(
+            "SELECT log_id FROM records WHERE room_id IN (SELECT value FROM json_each(?)) ORDER BY log_id DESC LIMIT 1 OFFSET ?",
+            JSON.stringify(group), limit - 1,
+          )[0];
+          const settings = this.roomHistorySettings();
+          const floor = nth ? integerColumn(nth.log_id) : 0;
+          if (!settings[roomId] || floor <= (settings[roomId].floor ?? 0)) return [];
+          this.writeRoomHistory({ ...settings, [roomId]: { ...settings[roomId], floor } });
+          return group;
+        });
+        result.changed_rooms.push(...moved);
+      }
+    }
+    const step = this.reserved("trimRoomHistory", {
+      reads: (this.config.cleanupCost.reads ?? 1024) + Object.keys(this.roomHistoryCache ?? {}).length * (this.roomGroupReads() + 16),
+      writes: this.config.cleanupCost.writes ?? 1024,
+    }, true, now, () => this.transaction(() => this.trimRoomBatch(effective)));
+    result.removed_rooms.push(...step.removedRooms);
+    result.deleted_uploads.push(...step.deletedUploads);
+    result.did_work = planned && result.changed_rooms.length > 0 || step.deleted > 0 || step.removedRooms.length > 0;
+    result.more = step.more;
+    this.roomTrimDueAt = step.more ? effective + 1_000 : Number.POSITIVE_INFINITY;
+    return result;
+  }
+
+  /** One batch of trimRoomHistory's deletions, inside its reservation and transaction. */
+  private trimRoomBatch(effective: number): { deleted: number; removedRooms: string[]; deletedUploads: string[]; more: boolean } {
+    const settings = { ...this.roomHistorySettings() };
+    const published = this.publishedFloor();
+    let remaining = Math.min(100, this.config.cleanupBatch);
+    let deleted = 0;
+    let more = false;
+    let settingsChanged = false;
+    const removedRooms: string[] = [];
+    const deletedUploads: string[] = [];
+    let purge = roomIdList(this.metaValue(META_PURGE_ROOMS));
+    const purgeBefore = purge.length;
+    for (const [roomId, setting] of Object.entries(settings)) {
+      // A room gone (a private room whose whole log expired): its setting goes with it.
+      if (!this.roomRow(roomId)) {
+        delete settings[roomId];
+        settingsChanged = true;
+        continue;
+      }
+      const floor = setting.floor ?? 0;
+      if (!floor) continue;
+      if (remaining <= 0) {
+        more = true;
+        break;
+      }
+      const group = this.roomGroup(roomId);
+      const groupJson = JSON.stringify(group);
+      const rows = this.rawRows<{ room_id: string; log_id: number; kind: string; message_id: string | null; reactions_json: string | null }>(
+        `SELECT room_id, log_id, kind, json_extract(record_json, '$.message_id') AS message_id,
+           CASE WHEN kind = 'reactions' THEN record_json END AS reactions_json
+         FROM records WHERE room_id IN (SELECT value FROM json_each(?)) AND log_id < ? LIMIT ?`, groupJson, floor, remaining + 1,
+      );
+      let taken = 0;
+      for (const row of rows) {
+        const users = row.kind === "reactions" && row.message_id !== null && row.reactions_json !== null
+          ? parseJson<ReactionsRecord>(row.reactions_json).reactions.map((set) => set.from.user_id)
+          : [];
+        const state = row.message_id === null ? 0 : row.kind === "message" ? 1 + (this.config.remote ? 2 : 0) + (this.config.uploads ? 2 : 0) : users.length;
+        if (taken > 0 && 1 + state > remaining) break;
+        this.rawExec("DELETE FROM records WHERE room_id = ? AND log_id = ?", row.room_id, row.log_id);
+        taken += 1;
+        deleted += 1;
+        remaining -= 1 + state;
+        if (row.message_id === null) continue;
+        if (row.kind === "message") {
+          // Only while the message is in the group: a move out keeps its record here and its state there.
+          if (this.rawExec("DELETE FROM message_state WHERE message_id = ? AND latest_log_id = ? AND room_id IN (SELECT value FROM json_each(?))", row.message_id, row.log_id, groupJson).rowsWritten) {
+            if (this.config.remote) this.remote.forgetCopy(this.sqlHandle, row.message_id);
+            if (this.config.uploads) deletedUploads.push(...this.uploads.releaseUploadRows(this.sqlHandle, this.uploads.messageUploads(this.sqlHandle, row.message_id)));
+          }
+        } else {
+          for (const userId of users) this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ? AND log_id = ?", row.message_id, userId, row.log_id);
+        }
+      }
+      if (taken < rows.length) {
+        more = true;
+        continue;
+      }
+      // Its threads whose whole log is now below the floor leave, as cleanup's do below the published floor.
+      const threads = this.rawRows<{ room_id: string }>(
+        `SELECT room_id FROM rooms WHERE ${roomKind(1)} AND parent_room_id = ? AND latest_log_id < ? LIMIT ?`, roomId, floor, Math.max(0, MAX_PURGE_ROOMS - purge.length),
+      );
+      for (const row of threads) this.rawExec("DELETE FROM rooms WHERE room_id = ?", row.room_id);
+      if (threads.length) {
+        this.adjustCount("thread_count", -threads.length);
+        removedRooms.push(...threads.map((row) => row.room_id));
+        purge = [...purge, ...threads.map((row) => row.room_id)];
+      }
+      // Nothing left below a floor the server's has passed, and no limit: the setting has done its work.
+      if (setting.limit === undefined && floor <= published && !this.metaJson(META_ROOM_CLEARS, decodeRoomClears, []).some((job) => job.rooms[0] === roomId)) {
+        delete settings[roomId];
+        settingsChanged = true;
+      }
+    }
+    if (purge.length !== purgeBefore) this.writeMeta(META_PURGE_ROOMS, JSON.stringify(purge));
+    if (settingsChanged) this.writeRoomHistory(settings);
+    this.noteHotDeleted(deleted);
+    this.keepHotCount();
+    // A planned trim that left the hot log past its budget: the daily cleanup starts now.
+    if (!more && this.hotCount && this.hotCount.count > this.hotBudget(effective)) {
+      this.rawExec("UPDATE maintenance SET next_cleanup_ms = ? WHERE id = 1 AND cleanup_cursor IS NULL AND next_cleanup_ms > ?", effective, effective);
+      this.cleanupDueCache = undefined;
+    }
+    return { deleted, removedRooms, deletedUploads, more };
   }
 
   /**
@@ -6616,6 +7094,8 @@ export class SqliteStore {
         // cover). Continue it rather than letting the idle check end it.
         const jobInProgress = maintenance.cleanup_cursor !== null && maintenance.cleanup_cutoff_ms !== null;
         if (!jobInProgress && effective >= this.cleanupDueAt(cleanupSchedule(maintenance))) {
+          // Limited rooms are trimmed to their limits with each cleanup (trimRoomHistory).
+          if (activeLimits(this.roomHistorySettings(), effective).size) this.dueRoomTrim(effective, true);
           // Started by the storage watermark before the scheduled time: the
           // next such start waits a while (a start that finds no work leaves
           // the schedule as it was; a job sets the next from its own end).
@@ -6816,6 +7296,7 @@ export class SqliteStore {
         deletedLimiters += 1;
       }
       if (deletedLimiters) this.adjustCount("principal_limit_count", -deletedLimiters);
+      this.noteHotDeleted(records.length);
       remaining -= limiters.length;
       // Expired push registrations and wake times past coalescing (protocol §4.9).
       const pushCutoffs = this.pushCutoffs(effective);
@@ -6836,6 +7317,11 @@ export class SqliteStore {
       const waiting = hasMore && this.config.tiered && this.rawRows<{ log_id: number; commit_ms: number }>(
         "SELECT log_id, commit_ms FROM records INDEXED BY records_log_idx WHERE log_id >= ? ORDER BY log_id LIMIT 1", floor,
       ).some((row) => integerColumn(row.commit_ms) < cutoff && row.log_id > this.metaNumber(META_HISTORY_THROUGH));
+      // A job's end has the hot log counted whole again (refreshHotCount), so what the count missed cannot add up.
+      if (!hasMore && (this.hotCount || activeLimits(this.roomHistorySettings(), effective).size)) {
+        this.hotCount = undefined;
+        this.writeMeta(META_HOT_COUNT, null);
+      }
       // The rooms the published floor left behind are gone once a job ends.
       if (!hasMore && this.config.tiered && this.metaValue(META_HISTORY_ROOMS_DUE) !== "") this.writeMeta(META_HISTORY_ROOMS_DUE, null);
       const nextDue = effective + (!hasMore ? this.config.cleanupIntervalMs : waiting ? Math.max(1000, options.copyWaitMs ?? 1000) : 1000);
@@ -6890,7 +7376,7 @@ export class SqliteStore {
     }
     const effective = Math.max(Math.trunc(now), this.lastEffectiveMs);
     const maintenance = this.maintenanceRow();
-    const cleanupDue = this.cleanupDueAt(cleanupSchedule(maintenance));
+    const cleanupDue = Math.min(this.cleanupDueAt(cleanupSchedule(maintenance)), Math.max(effective, this.roomTrimDueAt));
     const dueAt = Math.max(effective, socketDeadline === undefined ? cleanupDue : Math.min(cleanupDue, socketDeadline));
     const getAlarm = this.durableStorage?.getAlarm;
     const setAlarm = this.durableStorage?.setAlarm;

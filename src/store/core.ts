@@ -55,6 +55,8 @@ export interface Sql {
   publishedFloor(): number;
   /** A room's row, or null. */
   roomRow(roomId: string): RawRoomRow | null;
+  /** A room's own history floor (`/room limit`, `/room clear`; its parent's, for a thread), 0 without one: room-history.ts. */
+  roomFloor(room: Pick<RawRoomRow, "room_id" | "parent_room_id">): number;
   /** The maintenance row: cleanup's schedule and cursor. */
   maintenanceRow(): RawMaintenanceRow;
   /** A retained message's current state and snapshot, or null; below `floor`, null. */

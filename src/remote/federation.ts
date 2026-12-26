@@ -65,6 +65,12 @@ export interface FederationHost {
 	readonly storage: DurableObjectStorage;
 	/** Runs `fn` in the object's mutation queue, so its records go out in order. */
 	runMutation(fn: () => Promise<void>): Promise<void>;
+	/**
+	 * Runs limited rooms' trim (`/room limit`) while it is due: copies skip
+	 * posting limits and the storage check, so a catch-up pages on only once
+	 * the hot log is back within its budget.
+	 */
+	trimRoomsIfDue(): Promise<void>;
 	/** Delivers a committed record to its rooms' members. */
 	broadcastRecord(record: Broadcast, exceptUser?: string): void;
 	/** A room created or saved: its members and its parent's get `room_update` `updated`. */
@@ -1123,6 +1129,7 @@ export class Federation {
 	private async catchUp(server: string, connection: LinkConnection): Promise<void> {
 		let head: number | undefined;
 		for (;;) {
+			await this.host.trimRoomsIfDue();
 			const cursor = this.cursor(server);
 			// With `after` alone: an owner out of most of its day's budget refuses `before` with it.
 			const page = await connection.call("history", { after: String(cursor + 1), limit: HISTORY_PAGE }, await requestId(`mirror-history:${cursor}:${this.now()}`), 30_000);

@@ -80,6 +80,11 @@ export function sqliteCredentials(sqlite: SqliteStore): Credentials {
 export function sqliteRooms(sqlite: SqliteStore): Rooms {
   return {
     get: (roomId, now) => sqlite.getRoom(roomId, now),
+    historySetting: (roomId, now) => sqlite.roomHistorySetting(roomId, now),
+    setHistoryLimit: (input) => sqlite.setRoomLimit(input),
+    clearPreview: (roomId, now) => sqlite.roomClearPreview(roomId, now),
+    clearHistory: (input) => sqlite.clearRoomHistory(input),
+    limited: (now) => sqlite.limitedRooms(now),
     list: (now, options) => sqlite.listRooms(now, options),
     members: (roomIds, limit, now, counts, withStatus, skipDormant) => sqlite.roomMembers(roomIds, limit, now, counts, withStatus, skipDormant),
     member: (roomId, userId, now, withStatus) => sqlite.roomMember(roomId, userId, now, withStatus),
@@ -207,6 +212,8 @@ export function sqliteLifecycle(sqlite: SqliteStore): Lifecycle {
     takeAlarmChange: () => sqlite.takeAlarmChange(),
     cleanupDue: (now) => sqlite.cleanupDue(now),
     runCleanup: (now, options) => sqlite.runCleanup(now, options),
+    roomTrimDue: (now) => sqlite.roomTrimDue(now),
+    trimRoomHistory: (now) => sqlite.trimRoomHistory(now),
   };
 }
 
@@ -218,6 +225,7 @@ function headStore(sqlite: SqliteStore): HeadStore {
     historyTarget: () => log.historyTarget(),
     historyScan: (from, limit) => log.historyScan(from, limit),
     historyScanLimit: log.historyScanLimit,
+    historyCopyFilter: (records) => sqlite.historyCopyFilter(records),
     historyRecords: (query) => log.historyRecords(query),
     historyLookup: (logIds) => log.historyLookup(logIds),
     hotRecords: () => log.hotRecords(),
@@ -263,6 +271,8 @@ export function sqliteHistory(sqlite: SqliteStore): History {
     export: () => storeExport(sqlite),
     hotRecords: (now) => sqlite.historyLog.hotRecords(now),
     rewrites: (now) => sqlite.historyLog.historyRewrites(now),
+    clearJobs: (now) => sqlite.roomClearJobs(now),
+    finishClearJob: (job, now) => sqlite.finishRoomClearJob(job, now),
     metaNumber: (key, now) => sqlite.historyLog.historyMetaNumber(key, now),
     setMeta: (key, value, now) => sqlite.historyLog.setHistoryMeta(key, value, now),
     importJournal: (now) => sqlite.historyLog.historyImportJournal(now),

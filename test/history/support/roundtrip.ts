@@ -54,7 +54,7 @@ export function idMapOf(report: ImportReport): CompareIdMap {
 	return { logId: (id) => map.logIdString(id), userId: (id) => map.userId(id), roomId: (id) => map.roomId(id) };
 }
 
-/** Imports the object at `key` into server `name` as `/history import <key>` does (users auto, IDs original). */
+/** Imports the object at `key` into server `name` as `/backup import <key>` does (users auto, IDs original). */
 export async function importInto(name: string, key: string): Promise<ImportReport> {
 	return runInDurableObject(env.DEMO.getByName(name), async (instance) => {
 		const runtime = instance as unknown as Runtime;
@@ -68,7 +68,7 @@ export async function importInto(name: string, key: string): Promise<ImportRepor
 }
 
 /**
- * Exports server `name` as `/history export` does, then moves the backup
+ * Exports server `name` as `/backup export` does, then moves the backup
  * to `keep` (the same encoding, its codec metadata kept) and returns its
  * decoded text. `maxMembers` exports with a smaller member cap (writeBackup
  * called as the runtime calls it, with that option); otherwise the

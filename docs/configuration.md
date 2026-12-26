@@ -1069,7 +1069,7 @@ admins get `history_stall` after 6 hours, history pages below the hot floor
 answer `retry_after`, and exports and imports are refused, until it is
 bound again.
 
-`/history status` (admins) shows each tier's floor, how far its link has
+`/backup status` (admins) shows each tier's floor, how far its link has
 copied to the next and which rewrites it delivered, the published floor,
 and whether the chain's invariants hold.
 
@@ -1086,6 +1086,31 @@ only trimmed: it takes no `/purge` or `/rename` (above). It keeps
 everything unless `historyColdRecords` is set, when it deletes whole
 chunks, oldest first. The bucket must be private: no custom domain, no
 r2.dev URL, no CORS, no lifecycle rules.
+
+### Room history limits and clearing
+
+An admin can keep one room's history shorter than the server's, or delete
+it, with `/room`, run in the room (SPEC.md section 9, Room history). A
+room's threads go with it.
+
+- **`/room limit <records>`** keeps about the room's newest `<records>`
+  records, from a day on (a cleanup interval), so `/room limit off` before
+  then undoes it. Such a room is never copied below SQLite (to D1 or R2)
+  and is left out of backups that name no rooms. It suits a busy bridged
+  room whose history nobody needs to keep. The limit adds to the hot log's
+  count (`LIMIT_HISTORY_HOT_RECORDS`), so other rooms keep theirs; the
+  limits together may take what `databaseResumeLowWaterBytes`
+  leaves past that count at the largest snapshots (about 8,600 records on
+  Workers Paid). When the hot log passes its count, the limited rooms are
+  trimmed to their limits at once, not only at the daily cleanup. It needs
+  history kept by count: Workers Free, which keeps it by age, refuses it.
+  `/room limit` alone shows the setting; `/room limit off` turns it off.
+- **`/room clear`** shows what clearing the room would delete, and the
+  command to do it: **`/room clear <room_id>`**, with the room's own ID.
+  The room's history is hidden at once, then deleted from SQLite, D1 and the
+  cold tier's chunks in R2 over the next minutes, with the files of its
+  recent messages. Backups keep it until they expire (`BACKUP_KEEP`). The
+  room stays, with its members and settings.
 
 ### Backups and imports
 
@@ -1124,7 +1149,7 @@ the newest `BACKUP_KEEP` are deleted, and nothing else under `backups/`.
   Its result is logged (`history_export`, or `history_export_failed` with
   the reason); without the bucket it is skipped, logged once a wake
   (`history_export_unbound`).
-- **`/history export [<room_id>...]`** (admins) writes a `manual` one now,
+- **`/backup export [<room_id>...]`** (admins) writes a `manual` one now,
   of every room or of those named, with the same settings; without the
   bucket, the command says so and writes nothing. Its notice names the
   object's key. A second backup of a kind in the same second is refused
@@ -1133,7 +1158,7 @@ the newest `BACKUP_KEEP` are deleted, and nothing else under `backups/`.
   `/rename` and `/merge-accounts` are refused while an import runs, and an import while one of
   them does, and also while an unfinished import's journal remains (after
   a restart mid-import): finish it, or abandon it with `restart`, first.
-- **`/history import <key> [dry-run] [match|new] [renumber] [restart]`** (admins) reads
+- **`/backup import <key> [dry-run] [match|new] [renumber] [restart]`** (admins) reads
   an object of the backup store (at most 250,000 records and 256 MiB,
   stored and decoded: a backup past either is warned of when written), a
   backup or any ARCHIVE.md v1 file put there, gzip-compressed (`.jsonl.gz`,
@@ -1696,7 +1721,7 @@ each); until then the check counts only the rooms a listing names. The
 first save it refuses tells the admins (see Admin alert under [Budget
 guard](#budget-guard)), naming the public rooms holding the most past the
 minimum, found by an index on the fields' size, however old, so they know
-which to shorten. An admin's `/history import` restores rooms' fields as
+which to shorten. An admin's `/backup import` restores rooms' fields as
 the archive has them: they count toward the total, but the import is not
 refused by it, so a listing's worst case assumes none passed it. All three are set in the `[vars]` of `wrangler.toml` and
 `wrangler.production.toml` (`LIMIT_ROOM_METADATA_BYTES`, `LIMIT_ROOM_METADATA_MIN_BYTES`,
