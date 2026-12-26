@@ -275,7 +275,9 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   unless `removed`; the acting connection's origin, `none` without one;
   and the membership record's log_id, so a "left" line can be traced to
   what caused it, which the record itself does not say; internal like
-  `active`, never sent to clients), and refusals (`refusal`, `src/refusals.ts`): `error` for a JSON-RPC error (a
+  `active`, never sent to clients), uploads refused with `415`
+  (`upload_refused`: the declared type, `none` without one, then
+  `declared` if the type is refused or `contents` if the bytes are), and refusals (`refusal`, `src/refusals.ts`): `error` for a JSON-RPC error (a
   `retry_after` by its message and `data.reason`, any other by its name
   alone, since those messages may name users) with the method when the
   server knows it, else `other`; `close` for a policy close, with its code
@@ -1397,7 +1399,7 @@ implementation and recalibrating its resource model.
 | `REMOTE_LINGER_MS` | Optional, 30000 by default, 0 to 600000: how long a mirror keeps its connection to an owner open with nothing to read or forward (extension `ext:remote`); the owner's webhook call opens it again. 0 stays connected, registers no webhook, and removes on each connection the webhooks an earlier start registered on the owner. |
 | `REMOTE_MIRROR_MESSAGES` | Optional, 600 by default, 0 to 1000000: how many new messages a mirror of this server's rooms may post here a minute, as all its remote users together, beyond each user's own limits (extension `ext:remote`), so that a mirror that makes a new remote user for each message is held to it; past it a post is `retry_after`. 0 is no such bound. As Go's `aprond` `--remote.mirror-messages`. |
 | `MEDIA_ORIGIN` | Exact https origin where the upload bucket serves objects, such as `https://media.apron.chat`; with `PUBLIC_ORIGIN`, `UPLOAD_SIGNING_KEY` and the `MEDIA` binding, turns uploads on for a plan that has them. Announced as `ext.media.origins` (extension `ext:media`) when it is not `PUBLIC_ORIGIN` |
-| `MEDIA_NOSNIFF` | `true` once the media host sends `X-Content-Type-Options: nosniff` (the `apron_media_nosniff` edge rule): attachments may then be Markdown text, listed as `text/markdown` in `ext.media.upload`. Unset or `false`, text is refused, as nothing would stop a page loading an uploaded text as a script. Not needed where `MEDIA_ORIGIN` is `PUBLIC_ORIGIN`: the Worker serves its uploads with `nosniff` itself |
+| `MEDIA_NOSNIFF` | `true` once the media host sends `X-Content-Type-Options: nosniff` (the `apron_media_nosniff` edge rule): attachments may then be text, listed as `text/markdown` and `text/plain` in `ext.media.upload` and served as Markdown. Unset or `false`, text is refused, as nothing would stop a page loading an uploaded text as a script. Not needed where `MEDIA_ORIGIN` is `PUBLIC_ORIGIN`: the Worker serves its uploads with `nosniff` itself |
 | `PUBLIC_ORIGIN` | This Worker's exact public origin, which `write_url`s and live text `url`s point at; with `UPLOAD_SIGNING_KEY`, configures live text |
 | `WEBHOOK_SIGNING_KEY` | Secret: up to three `whsk_` Ed25519 keys, the current one first, that sign webhook calls and their tokens; turns push kind `webhook` on (see [Webhooks](#webhooks)). Set with `npx wrangler secret put WEBHOOK_SIGNING_KEY --config wrangler.production.toml` |
 | `WEBHOOK_DEV_URLS` | Local development only, unset by default: loopback URL prefixes (`http` or `https` on `localhost`, `127.0.0.1` or `[::1]`, any port, path ending in `/`) that a webhook `url` may start with in place of a public `https` URL (see [Webhooks](#webhooks)). Any other prefix fails the configuration check |

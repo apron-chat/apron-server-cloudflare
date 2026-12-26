@@ -53,6 +53,8 @@ export type MetricEvent =
 	| "email"
 	/** One the mail service refused: its kind, as `email` has it, and the error code (`E_ACCOUNT_SUSPENDED`, `E_RECIPIENT_SUPPRESSED`, …), or `unknown`. */
 	| "email_failed"
+	/** An upload's write refused with 415 (handleUploadWrite): its declared type (`none` without one), and why, the type itself (`declared`) or the bytes (`contents`). */
+	| "upload_refused"
 	/**
 	 * Something took 5 seconds or more (src/stalls.ts): its kind (`handler`,
 	 * `queue`, `mutation`, `r2`, `push`, `analytics` or `storage`) and detail

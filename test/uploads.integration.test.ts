@@ -5,6 +5,7 @@ import { loadConfig } from '../src/config';
 import { attachmentTypes, fetchEntry } from '../src/index';
 import { signUploadToken, verifyUploadToken } from '../src/upload-token';
 import { type EmojiDraft, type Store, type StoreError, UPLOAD_WRITE_GRACE_MS, openStore } from '../src/store';
+import { metricSink } from './helpers/metrics';
 import { connect as open, exchange, request, until, type Frame, type Peer } from './helpers/socket';
 import { errorCode, expectRetryAfter, sqliteIn, type TestClock, withStore } from './helpers/store';
 import { sqliteOf } from "../src/store/open";
@@ -676,6 +677,14 @@ describe('uploads end to end', () => {
 			const kept = (await until(peer, isMessage(gif.result.message_id))).frame.params.body.embeds[0];
 			expect(kept.og).toEqual({ title: 'formats.md' });
 			expect((await media().get(kept.url.slice('https://media.test/'.length)))?.httpMetadata?.contentType).toBe('text/markdown; charset=utf-8');
+
+			// A .txt file's type is text too, and kept only as text; a refusal is counted by its declared type.
+			const { of, dataset } = metricSink();
+			const plain = (body: Uint8Array) => request(peer, crypto.randomUUID(), 'message', { body: { embeds: [{ kind: 'upload', title: 'notes.txt' }] } })
+				.then((sent) => fetchEntry(new Request(sent.result.embeds[0].write_url, { method: 'PUT', body: body as Uint8Array<ArrayBuffer>, headers: { 'Content-Length': String(body.byteLength), 'Content-Type': 'text/plain; charset=utf-8' } }), { ...env, METRICS: dataset } as unknown as Env));
+			expect((await plain(body)).status).toBe(204);
+			expect((await plain(png())).status).toBe(415);
+			expect(of('upload_refused').map((point) => point.blobs.slice(1))).toEqual([['text/plain', 'contents']]);
 		} finally { peer.close(); }
 	});
 
@@ -689,8 +698,10 @@ describe('uploads end to end', () => {
 		// Malformed fails even where the Worker serves its own uploads and doesn't need it.
 		expect(() => textFiles({ MEDIA_NOSNIFF: 'yes', MEDIA_ORIGIN: 'https://demo.test' })).toThrow('MEDIA_NOSNIFF must be true or false');
 		// What writes keep and ext:media lists.
-		expect(attachmentTypes({ textFiles: false })).not.toContain('text/markdown');
-		expect(attachmentTypes({ textFiles: true })).toContain('text/markdown');
+		for (const type of ['text/markdown', 'text/plain']) {
+			expect(attachmentTypes({ textFiles: false })).not.toContain(type);
+			expect(attachmentTypes({ textFiles: true })).toContain(type);
+		}
 
 		// A media host that may sniff takes no text, declared or not.
 		const peer = await signedIn(unique('writer'));
@@ -700,6 +711,7 @@ describe('uploads end to end', () => {
 			const body = new TextEncoder().encode('# Notes\n');
 			const write = (type?: string) => fetchEntry(new Request(frame.result.embeds[0].write_url, { method: 'PUT', body, headers: { 'Content-Length': String(body.byteLength), ...(type ? { 'Content-Type': type } : {}) } }), sniffed);
 			expect((await write('text/markdown')).status).toBe(415);
+			expect((await write('text/plain')).status).toBe(415);
 			expect((await write()).status).toBe(415);
 		} finally { peer.close(); }
 	});
@@ -742,7 +754,7 @@ describe('uploads end to end', () => {
 			// A declared type the server does not keep is refused before the body
 			// is read (ext:media), and leaves the write open; parameters are ignored.
 			const typed = (type: string, body: Uint8Array) => SELF.fetch(frame.result.embeds[0].write_url, { method: 'PUT', body: body as Uint8Array<ArrayBuffer>, headers: { 'Content-Length': String(body.byteLength), 'Content-Type': type } });
-			expect((await typed('text/plain', png())).status).toBe(415);
+			expect((await typed('text/html', png())).status).toBe(415);
 			expect((await typed('image/svg+xml', png())).status).toBe(415);
 			// A ZIP: neither an image, audio, nor text.
 			expect((await put(frame.result.embeds[0].write_url, new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0, 0, 0]))).status).toBe(415);

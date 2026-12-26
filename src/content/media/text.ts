@@ -9,11 +9,11 @@
 // kept only where the media origin sends nosniff (`textFiles`,
 // src/config.ts: MEDIA_NOSNIFF and the apron_media_nosniff edge rule).
 
-/** The text types sniffText recognizes, and so the only ones kept. */
-export const TEXT_TYPES = ["text/markdown"] as const;
+/** The types text may be declared as: a `.txt` file's too, though all of it is kept as Markdown. */
+export const TEXT_TYPES = ["text/markdown", "text/plain"] as const;
 
 interface TextInfo {
-	type: typeof TEXT_TYPES[number];
+	type: "text/markdown";
 }
 
 /** What a text attachment is stored as, so it reads as UTF-8 wherever it is opened. */
