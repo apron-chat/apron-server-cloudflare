@@ -440,16 +440,19 @@ export function integerColumn(value: unknown, fallback = 0): number {
 
 /**
  * A room's inclusive history lower bound. It is the server-wide retention
- * floor F, raised to the room's creation record. It never decreases: F is
- * monotonic, and a room reports null (effective bound latest + 1) only while
- * F > latest, so any later record in the room is at least F.
+ * floor F, raised to the room's creation record and to its own floor
+ * (`roomFloor`, a `/room limit` or `/room clear` on it or its parent,
+ * room-history.ts). It never decreases: F and the room's floor are
+ * monotonic, and a room reports null (effective bound latest + 1) only
+ * while the bound is past latest, so any later record in the room is at
+ * least the bound.
  */
-export function roomHistoryFloor(room: Pick<RawRoomRow, "created_log_id">, floor: number): number {
-  return Math.max(floor, room.created_log_id);
+export function roomHistoryFloor(room: Pick<RawRoomRow, "created_log_id">, floor: number, roomFloor = 0): number {
+  return Math.max(floor, room.created_log_id, roomFloor);
 }
 
-export function roomHistoryLogId(room: Pick<RawRoomRow, "created_log_id" | "latest_log_id">, floor: number): string | null {
-  const lower = roomHistoryFloor(room, floor);
+export function roomHistoryLogId(room: Pick<RawRoomRow, "created_log_id" | "latest_log_id">, floor: number, roomFloor = 0): string | null {
+  const lower = roomHistoryFloor(room, floor, roomFloor);
   return lower <= room.latest_log_id ? idString(lower) : null;
 }
 

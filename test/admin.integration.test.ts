@@ -133,13 +133,13 @@ it('ext:command_list lists each form the user may run, with its hint, uses and r
 		expect(all.map((form) => form.name).filter((name) => name.startsWith('passkeys') || name.startsWith('logins'))).toEqual([]);
 		// The admin user holds no device tokens, so it is offered only the list.
 		expect(all.map((form) => form.name).filter((name) => name.startsWith('invite-device'))).toEqual(['invite-device list']);
-		expect(['history export', 'history import', 'history status'].map((name) => byName.get(name)?.hint)).toEqual(['[<room_id>...]', '<key> [dry-run] [match|new] [renumber] [restart]', undefined]);
+		expect(['backup export', 'backup import', 'backup status'].map((name) => byName.get(name)?.hint)).toEqual(['[<room_id>...]', '<key> [dry-run] [match|new] [renumber] [restart]', undefined]);
 		// The user-target commands read the user from the text alone.
-		for (const name of ['admin', 'invite-reset', 'invite-token', 'purge', 'rename', 'role', 'history import']) expect(byName.get(name)!.uses).toBeUndefined();
+		for (const name of ['admin', 'invite-reset', 'invite-token', 'purge', 'rename', 'role', 'backup import']) expect(byName.get(name)!.uses).toBeUndefined();
 
 		// A command's forms share its group: the audience it is for.
-		expect(Object.fromEntries(['help', 'embed-append', 'avatar', 'invite-bot', 'invite-device list', 'emoji remove', 'history status', 'toggle'].map((name) => [name, byName.get(name)!.group]))).toEqual({
-			'help': 'all', 'embed-append': 'all', 'avatar': 'member', 'invite-bot': 'member', 'invite-device list': 'member', 'emoji remove': 'role', 'history status': 'admin', 'toggle': 'admin',
+		expect(Object.fromEntries(['help', 'embed-append', 'avatar', 'invite-bot', 'invite-device list', 'emoji remove', 'backup status', 'toggle'].map((name) => [name, byName.get(name)!.group]))).toEqual({
+			'help': 'all', 'embed-append': 'all', 'avatar': 'member', 'invite-bot': 'member', 'invite-device list': 'member', 'emoji remove': 'role', 'backup status': 'admin', 'toggle': 'admin',
 		});
 		const word = (name: string) => name.split(' ')[0];
 		for (const form of all) expect(form.group, form.name).toBe(all.find((other) => word(other.name) === word(form.name))!.group);

@@ -20,6 +20,8 @@
  * - /purge and /rename: not taken (no HistoryTier.rewrite). Chunks are
  *   written once and only trimmed; its link acknowledges rewrites, so what
  *   a chunk holds keeps what a /purge or /rename changed above it (chain.ts).
+ * - `/room clear` (dropRooms): the chunks holding a cleared room's records
+ *   are rewritten without them, each in its own stretch under its own key.
  *
  * It depends on nothing but its BlobStore, ChunkIndex, codec chain and
  * clock: what the codecs do to the bytes, and where the index is kept, are
@@ -289,6 +291,36 @@ export class ColdHistoryTier implements HistoryTier {
 			floor = Math.max(floor ?? 0, ageFloor);
 		}
 		return floor === undefined || floor <= own[0].first ? undefined : floor;
+	}
+
+	/**
+	 * `/room clear`: rewrites the chunks below `below` that hold one of
+	 * `roomIds` without their records (the index says which do), a chunk
+	 * left empty going, oldest first, until at least `max` records went.
+	 * Each chunk keeps its stretch and key; a rewritten one is written whole
+	 * before the index lists it anew. Returns how many records went.
+	 */
+	async dropRooms(roomIds: readonly string[], below: number, max: number): Promise<number> {
+		const rooms = new Set(roomIds);
+		let removed = 0;
+		for (const ref of await this.chunks()) {
+			if (ref.first >= below || removed >= max) break;
+			if (!ref.rooms.some((room) => rooms.has(room))) continue;
+			const records = await this.load(ref);
+			const kept = records.filter((record) => !rooms.has(record.room_id) || record.log_id >= below);
+			removed += records.length - kept.length;
+			if (!kept.length) {
+				await this.discard([ref]);
+				continue;
+			}
+			if (kept.length === records.length) {
+				// Listed with a room it no longer holds: the index alone is put right.
+				await this.index.update({ put: [chunkRef(ref.key, kept, ref, ref.bytes)] });
+				continue;
+			}
+			await this.index.update({ put: [await this.write(ref.key, kept, { first: ref.first, last: ref.last })] });
+		}
+		return removed;
 	}
 
 	/**

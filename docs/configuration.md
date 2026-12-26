@@ -1086,6 +1086,31 @@ everything unless `historyColdRecords` is set, when it deletes whole
 chunks, oldest first. The bucket must be private: no custom domain, no
 r2.dev URL, no CORS, no lifecycle rules.
 
+### Room history limits and clearing
+
+An admin can keep one room's history shorter than the server's, or delete
+it, with `/room`, run in the room (SPEC.md section 9, Room history). A
+room's threads go with it.
+
+- **`/room limit <records>`** keeps about the room's newest `<records>`
+  records, from a day on (a cleanup interval), so `/room limit off` before
+  then undoes it. Such a room is never copied below SQLite (to D1 or R2)
+  and is left out of backups that name no rooms. It suits a busy bridged
+  room whose history nobody needs to keep. The limit adds to the hot log's
+  count (`LIMIT_HISTORY_HOT_RECORDS`), so other rooms keep theirs; the
+  limits together may take what `databaseResumeLowWaterBytes`
+  leaves past that count at the largest snapshots (about 8,600 records on
+  Workers Paid). When the hot log passes its count, the limited rooms are
+  trimmed to their limits at once, not only at the daily cleanup. It needs
+  history kept by count: Workers Free, which keeps it by age, refuses it.
+  `/room limit` alone shows the setting; `/room limit off` turns it off.
+- **`/room clear`** shows what clearing the room would delete, and the
+  command to do it: **`/room clear <room_id>`**, with the room's own ID.
+  The room's history is hidden at once, then deleted from SQLite, D1 and the
+  cold tier's chunks in R2 over the next minutes, with the files of its
+  recent messages. Backups keep it until they expire (`BACKUP_KEEP`). The
+  room stays, with its members and settings.
+
 ### Backups and imports
 
 A backup is the whole server's history, or some rooms', as one ARCHIVE.md

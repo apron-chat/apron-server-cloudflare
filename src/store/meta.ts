@@ -22,6 +22,18 @@ export const META_ROOM_FIELDS_MIN = "room_fields_min";
  * see a purged room's rows.
  */
 export const META_PURGE_ROOMS = "purge_rooms";
+/** Per-room history settings (`/room limit`, `/room clear`), a JSON object by top-level room ID (room-history.ts), absent while there are none. */
+export const META_ROOM_HISTORY = "room_history";
+/** The `/room clear` jobs the tiers below have yet to finish, a JSON array (RoomClearJob), absent while there are none. */
+export const META_ROOM_CLEARS = "room_clears";
+/**
+ * The hot log's record count as last kept, with the newest log ID it
+ * counted (`{"count":…,"through":…}`), so a new instance counts only the
+ * records since: kept by the maintenance that trims limited rooms, absent
+ * until then and dropped at the end of each cleanup job, which has it
+ * counted whole again.
+ */
+export const META_HOT_COUNT = "hot_count";
 /**
  * `_meta` keys of the history chain (src/history/), all `history:`:
  * the published floor, below the hot floor while lower tiers hold the

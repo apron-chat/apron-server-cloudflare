@@ -64,6 +64,12 @@ export interface FederationHost {
 	readonly storage: DurableObjectStorage;
 	/** Runs `fn` in the object's mutation queue, so its records go out in order. */
 	runMutation(fn: () => Promise<void>): Promise<void>;
+	/**
+	 * Runs limited rooms' trim (`/room limit`) while it is due: copies skip
+	 * posting limits and the storage check, so a catch-up pages on only once
+	 * the hot log is back within its budget.
+	 */
+	trimRoomsIfDue(): Promise<void>;
 	/** Delivers a committed record to its rooms' members. */
 	broadcastRecord(record: Broadcast, exceptUser?: string): void;
 	/** A room created or saved: its members and its parent's get `room_update` `updated`. */
@@ -797,6 +803,7 @@ export class Federation {
 	private async catchUp(session: Session, connection: LinkConnection): Promise<void> {
 		let head: string | undefined;
 		for (;;) {
+			await this.host.trimRoomsIfDue();
 			const cursor = this.remote.mirror(this.now()).servers[session.server]?.cursor ?? 0;
 			const page = await connection.call("history", { after: String(cursor + 1), ...(head ? { before: head } : {}), limit: HISTORY_PAGE }, await requestId(`mirror-history:${cursor}:${this.now()}`), 30_000);
 			if (page.error || !page.result) throw new Error(`history: ${page.error?.message ?? "no result"}`);

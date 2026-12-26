@@ -112,6 +112,7 @@ const LINES: Record<string, { run?: (users: Users) => string; target?: (users: U
 	'remote': { run: () => '/remote list', target: () => undefined, usage: '/remote bogus' },
 	'rename': { run: (u) => `/rename ${u.renamed} ${u.renamedTo}`, target: (u) => `${u.renamed} -> ${u.renamedTo}`, usage: '/rename x' },
 	'role': { run: (u) => `/role ${u.alice} friend`, target: (u) => u.alice, usage: '/role' },
+	'room': { run: () => '/room limit', target: () => undefined, usage: '/room bogus' },
 	'server': { run: () => '/server title Secret title text', target: () => undefined, usage: '/server bogus' },
 	'status': { run: () => '/status', target: () => undefined, usage: null },
 	'toggle': { run: () => '/toggle activity', target: () => 'activity', usage: '/toggle' },

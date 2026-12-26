@@ -58,10 +58,18 @@ export interface HistoryTier {
 	 * acknowledges rewrites without applying them (chain.ts).
 	 */
 	rewrite?(rewrite: Rewrite, found: (messageIds: readonly string[]) => Promise<void>): Promise<void>;
+	/**
+	 * `/room clear` of what is here: deletes the records of `roomIds` below
+	 * `below`, about `max` of them at most (or a little more, where it keeps
+	 * records in pieces); returns how many went, fewer than `max` once none
+	 * are left. Repeating it does no harm. A tier without it keeps such
+	 * records, which pages no longer read (the rooms' floor hides them).
+	 */
+	dropRooms?(roomIds: readonly string[], below: number, max: number): Promise<number>;
 }
 
 /** The methods a tier may have, by name: what instrument() wraps (and nothing else a tier may have). */
-export const TIER_METHODS = ["append", "scan", "read", "lookup", "stats", "floorFor", "trimBelow", "rewrite"] as const;
+export const TIER_METHODS = ["append", "scan", "read", "lookup", "stats", "floorFor", "trimBelow", "rewrite", "dropRooms"] as const;
 
 /** The head's log of /purge and /rename, which the links deliver down the chain in order. */
 export interface RewriteLog {

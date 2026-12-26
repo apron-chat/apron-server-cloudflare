@@ -26,6 +26,8 @@ export interface HeadStore {
 	historyScan(from: number, limit?: number): ChatRecord[];
 	/** The most log IDs historyScan returns at once, whatever it is asked. */
 	readonly historyScanLimit: number;
+	/** Of records about to be copied below the hot log, those that may go: not a limited room's, nor below its room's floor (`/room limit`, `/room clear`). */
+	historyCopyFilter(records: readonly ChatRecord[]): ChatRecord[];
 	historyRecords(query: HistoryQuery): ChatRecord[];
 	historyLookup(logIds: readonly number[]): ChatRecord[];
 	hotRecords(): number;
@@ -66,6 +68,34 @@ export interface ExportStore {
 	exportMembers(roomId: string, limit: number): { members: string[]; count: number };
 }
 
+/**
+ * Up to `limit` log IDs of records the tiers below may take, from `from` on
+ * (HistoryTier.scan): those of limited rooms, and those below a room's own
+ * floor, are passed over, as if not there, so a scan returns fewer log IDs
+ * than asked only where the log has no more. Records passed over are never
+ * copied, and leave with cleanup (its ceiling is the copy marker, which
+ * passes them). Each scan of the log is one bounded store operation; a run
+ * of records passed over takes as many as it fills.
+ */
+function copyScan(store: HeadStore, from: number, limit: number): ChatRecord[] {
+	const kept: ChatRecord[] = [];
+	const ids = new Set<number>();
+	let next = from;
+	const most = Math.min(limit, store.historyScanLimit);
+	while (ids.size < limit) {
+		const asked = Math.min(most, limit - ids.size);
+		const scanned = store.historyScan(next, asked);
+		const scannedIds = new Set(scanned.map((record) => record.log_id));
+		for (const record of store.historyCopyFilter(scanned)) {
+			kept.push(record);
+			ids.add(record.log_id);
+		}
+		if (scannedIds.size < asked) break;
+		next = Math.max(...scannedIds) + 1;
+	}
+	return kept;
+}
+
 export function storeHead(name: string, store: HeadStore): HistoryHead {
 	return {
 		name,
@@ -74,7 +104,7 @@ export function storeHead(name: string, store: HeadStore): HistoryHead {
 			if (range.records.length) throw new Error("this head takes records only by commit");
 		},
 		scanLimit: store.historyScanLimit,
-		scan: async (from, limit) => toRange(store.historyScan(from, limit)),
+		scan: async (from, limit) => toRange(copyScan(store, from, limit)),
 		read: async (query) => store.historyRecords(query),
 		lookup: async (ids) => store.historyLookup(ids),
 		stats: async (): Promise<TierStats> => ({ records: store.hotRecords() }),

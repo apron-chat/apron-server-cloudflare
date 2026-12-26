@@ -179,3 +179,51 @@ describe("ColdHistoryTier chunks", () => {
 		expect((await tier.scan(0, 100)).records.map((record) => record.log_id)).toEqual([21, 22]);
 	});
 });
+
+describe("/room clear in the tiers below (dropRooms)", () => {
+	/** The sample log without room `a`'s records below `below`. */
+	const cleared = (log: readonly ChatRecord[], below: number) => log.filter((record) => record.room_id !== "a" || record.log_id >= below);
+	const dropped = (log: readonly ChatRecord[], below: number) => log.length - cleared(log, below).length;
+
+	it("rewrites the cold tier's chunks holding the room without its records, each keeping its stretch and key", async () => {
+		const { tier, index } = coldTier({ chunkLogIds: 6 });
+		const log = sampleLog();
+		await tier.append(toRange(log));
+		const byFirst = (refs: Awaited<ReturnType<typeof index.list>>) => [...refs].sort((x, y) => x.first - y.first);
+		const before = byFirst(await index.list());
+		expect(before).toHaveLength(2);
+		expect(await tier.dropRooms(["a"], 1011, 100)).toBe(dropped(log, 1011));
+		expect((await tier.scan(0, 100)).records).toEqual(cleared(log, 1011));
+		const after = byFirst(await index.list());
+		expect(after.map((ref) => [ref.first, ref.last, ref.key])).toEqual(before.map((ref) => [ref.first, ref.last, ref.key]));
+		// The first chunk holds only `b` now; the second keeps `a`'s record at 1011.
+		expect(after.map((ref) => ref.rooms)).toEqual([["b"], ["a", "b"]]);
+		// A page of `b` still has the move's copy there.
+		expect((await tier.read({ roomIds: ["b"], lower: 0, upper: 2000, forward: true, limit: 100 })).map((record) => record.log_id)).toContain(1008);
+		// Repeated: nothing more to do.
+		expect(await tier.dropRooms(["a"], 1011, 100)).toBe(0);
+	});
+
+	it("drops a cold chunk the room alone held", async () => {
+		const { tier, index } = coldTier({ chunkLogIds: 6 });
+		const log = sampleLog().filter((record) => record.room_id === "a");
+		await tier.append(toRange(log));
+		expect(await tier.dropRooms(["a"], 2000, 100)).toBe(log.length);
+		expect(await index.list()).toEqual([]);
+		expect((await tier.scan(0, 100)).records).toEqual([]);
+	});
+
+	it("deletes the D1 tier's records of the room in batches", async () => {
+		const tier = new D1HistoryTier("recent", env.HISTORY_D1!, { table: `drop_rooms_${Date.now()}_${nonce()}` });
+		const log = sampleLog();
+		await tier.append(toRange(log));
+		let went = 0;
+		let step = 0;
+		do {
+			step = await tier.dropRooms(["a"], 1011, 2);
+			went += step;
+		} while (step >= 2);
+		expect(went).toBe(dropped(log, 1011));
+		expect((await tier.scan(0, 100)).records).toEqual(cleared(log, 1011));
+	});
+});

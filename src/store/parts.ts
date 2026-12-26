@@ -15,6 +15,7 @@ import type { StoredCredential, StoredIdentity } from "../domain";
 import type { PushFilters, WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
 import type { MirrorState, RemoteLinkRecord, RemoteUserRecord } from "./remote";
 import type { ChunkIndex } from "../history/cold/chunks";
+import type { RoomClearJob, RoomClearPreview, RoomHistorySetting, RoomTrimResult } from "./room-history";
 import type { QueuedRewrite } from "../history/records";
 import type { ChainStatePort } from "../history/state";
 import type { ExportPort, HistoryHead, RestorePort } from "../history/tier";
@@ -322,6 +323,26 @@ export interface Credentials {
 export interface Rooms {
   /** One room's record, or null when the room does not exist. */
   get(roomId: string, now?: number): RoomRecord | null;
+  /** A top-level room's history setting (`/room limit`, `/room clear`; room-history.ts), undefined without one. */
+  historySetting(roomId: string, now?: number): RoomHistorySetting | undefined;
+  /**
+   * `/room limit` (admins): from a cleanup interval on, the room and its
+   * threads keep about their newest `limit` records, never copied below
+   * the hot log or into backups; null turns it off. Refused for a thread,
+   * without a count-based hot log, and past what the hot log may hold.
+   */
+  setHistoryLimit(input: { roomId: string; limit: number | null; now?: number }): RoomHistorySetting | undefined;
+  /** What the hot log holds of a top-level room and its threads (`/room clear` without a room ID). */
+  clearPreview(roomId: string, now?: number): RoomClearPreview;
+  /**
+   * `/room clear` (admins): the room and its threads keep nothing of their
+   * history so far: hidden at once everywhere, deleted from the hot log in
+   * batches and from the tiers below by the runtime (History.clearJobs).
+   * The room stays, with its members and settings.
+   */
+  clearHistory(input: { roomId: string; now?: number }): { rooms: string[]; floor: number };
+  /** The rooms whose limit applies now, threads included: left out of a backup that names no rooms. */
+  limited(now?: number): string[];
   /**
    * Every public room record, oldest first, for `room_list`, which adds the
    * caller's private rooms (privateRoomsOf). Maintenance callers (the
@@ -838,6 +859,10 @@ export interface Lifecycle {
   takeAlarmChange(): boolean;
   /** Whether a cleanup run is due now. */
   cleanupDue(now?: number): boolean;
+  /** Whether limited rooms' trim (trimRoomHistory) is due now. */
+  roomTrimDue(now?: number): boolean;
+  /** Trims limited rooms and clears rooms, a bounded step a call (SqliteStore.trimRoomHistory). */
+  trimRoomHistory(now?: number): RoomTrimResult;
   /**
    * With tiers below (`tiered`), records leave this SQLite only once the
    * next tier holds them (the history chain copies them and marks
@@ -873,6 +898,10 @@ export interface History {
   hotRecords(now?: number): number;
   /** The `/purge` and `/rename` some link has yet to deliver, oldest first. */
   rewrites(now?: number): QueuedRewrite[];
+  /** The `/room clear` jobs the tiers below have yet to finish, oldest first. */
+  clearJobs(now?: number): RoomClearJob[];
+  /** Forgets a clear job once every tier below deleted its records. */
+  finishClearJob(job: RoomClearJob, now?: number): void;
   /** A backup schedule's number in `_meta` (a key under `history:export:`), 0 when absent. */
   metaNumber(key: string, now?: number): number;
   /** Writes a backup schedule's value in `_meta` (a key under `history:export:`), or removes it for null. */

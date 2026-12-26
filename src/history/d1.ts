@@ -2,7 +2,7 @@
  * The D1 history tier (binding HISTORY_D1): records that left the head,
  * kept in the same shape (one row per room and log ID) until its own
  * retention lets them go. It takes /purge and /rename (rewrite), each in
- * one step.
+ * one step, and `/room clear` (dropRooms), in batches.
  *
  * Every write may be repeated without harm, so a failure is retried by a
  * later cycle.
@@ -172,6 +172,17 @@ export class D1HistoryTier implements HistoryTier {
 			`DELETE FROM ${this.table} WHERE (room_id, log_id) IN (
 			   SELECT room_id, log_id FROM ${this.table} WHERE log_id < ?1 ORDER BY log_id LIMIT ?2)`,
 		).bind(floor, max).run();
+		return result.meta.changes ?? 0;
+	}
+
+	/** `/room clear`: deletes up to `max` records of `roomIds` below `below` (each room's own key range); returns how many went. */
+	async dropRooms(roomIds: readonly string[], below: number, max: number): Promise<number> {
+		if (!roomIds.length || max <= 0) return 0;
+		await this.schema();
+		const result = await this.db.prepare(
+			`DELETE FROM ${this.table} WHERE (room_id, log_id) IN (
+			   SELECT room_id, log_id FROM ${this.table} WHERE room_id IN (SELECT value FROM json_each(?1)) AND log_id < ?2 LIMIT ?3)`,
+		).bind(JSON.stringify(roomIds), below, max).run();
 		return result.meta.changes ?? 0;
 	}
 
