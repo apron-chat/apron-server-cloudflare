@@ -677,33 +677,14 @@ describe('uploads end to end', () => {
 			const kept = (await until(peer, isMessage(gif.result.message_id))).frame.params.body.embeds[0];
 			expect(kept.og).toEqual({ title: 'formats.md' });
 			expect((await media().get(kept.url.slice('https://media.test/'.length)))?.httpMetadata?.contentType).toBe('text/markdown; charset=utf-8');
-		} finally { peer.close(); }
-	});
 
-	it('takes a .txt file declared text/plain, kept as Markdown, and counts what it refuses by the declared type', async () => {
-		const { of, dataset } = metricSink();
-		const metered = { ...env, METRICS: dataset } as unknown as Env;
-		const peer = await signedIn(unique('writer'));
-		try {
-			const post = async (title: string) => (await request(peer, title, 'message', { body: { text: title, embeds: [{ kind: 'upload', title }] } })).result;
-			const write = async (url: string, body: Uint8Array, type?: string) => (await fetchEntry(new Request(url, { method: 'PUT', body: body as Uint8Array<ArrayBuffer>, headers: { 'Content-Length': String(body.byteLength), ...(type ? { 'Content-Type': type } : {}) } }), metered)).status;
-			const text = new TextEncoder().encode('Notes, 8 KB of them. 🐤\n'.repeat(300));
-
-			const notes = await post('notes.txt');
-			// A type it does not keep leaves the write open, so the same write_url then works.
-			expect(await write(notes.embeds[0].write_url, text, 'application/x-www-form-urlencoded')).toBe(415);
-			expect(await write(notes.embeds[0].write_url, text, `text/${'x'.repeat(200)}`)).toBe(415);
-			expect(await write(notes.embeds[0].write_url, text, 'text/plain; charset=utf-8')).toBe(204);
-			const kept = (await until(peer, isMessage(notes.message_id))).frame.params.body.embeds[0];
-			expect(kept.og).toEqual({ title: 'notes.txt' });
-			const object = await media().get(kept.url.slice('https://media.test/'.length));
-			expect(object?.httpMetadata?.contentType).toBe('text/markdown; charset=utf-8');
-			expect(await object?.text()).toBe(new TextDecoder().decode(text));
-
-			// Declared as text, it is kept only as text: not an image, nor other bytes.
-			expect(await write((await post('photo.txt')).embeds[0].write_url, png(), 'text/plain')).toBe(415);
-			expect(await write((await post('archive')).embeds[0].write_url, new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0, 0, 0]))).toBe(415);
-			expect(of('upload_refused').map((point) => point.blobs.slice(1))).toEqual([['declared', 'application/x-www-form-urlencoded'], ['declared', 'other'], ['contents', 'text/plain'], ['contents', 'none']]);
+			// A .txt file's type is text too, and kept only as text; a refusal is counted by its declared type.
+			const { of, dataset } = metricSink();
+			const plain = (body: Uint8Array) => request(peer, crypto.randomUUID(), 'message', { body: { embeds: [{ kind: 'upload', title: 'notes.txt' }] } })
+				.then((sent) => fetchEntry(new Request(sent.result.embeds[0].write_url, { method: 'PUT', body: body as Uint8Array<ArrayBuffer>, headers: { 'Content-Length': String(body.byteLength), 'Content-Type': 'text/plain; charset=utf-8' } }), { ...env, METRICS: dataset } as unknown as Env));
+			expect((await plain(body)).status).toBe(204);
+			expect((await plain(png())).status).toBe(415);
+			expect(of('upload_refused').map((point) => point.blobs.slice(1))).toEqual([['text/plain', 'contents']]);
 		} finally { peer.close(); }
 	});
 

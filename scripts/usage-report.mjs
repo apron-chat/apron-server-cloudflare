@@ -5,7 +5,7 @@
 // (GraphQL analytics, exact), its invocations and those that threw (GraphQL
 // adaptive analytics, sampled at high volume), and the counters in the
 // METRICS Analytics Engine dataset (src/metrics.ts), unsampled, with the
-// active users, sign-ins by method, emails, refused uploads and refusals (src/refusals.ts) in
+// active users, sign-ins by method, emails and refusals (src/refusals.ts) in
 // tables of their own. Hours the object was
 // awake for half or more are listed, with the slow waits and long-awake
 // instances (src/stalls.ts) that say what it was waiting on.
@@ -184,12 +184,6 @@ const sections = [{
 	rows: async (from) => (await analyticsSql(`SELECT toStartOfDay(timestamp) AS day, blob1 AS event, blob2 AS kind, blob3 AS reason, SUM(_sample_interval) AS emails
 		${from} GROUP BY day, event, kind, reason ORDER BY day, kind, event FORMAT JSON`))
 		.map((row) => ({ day: day(row), kind: row.kind, outcome: row.event === "email" ? "sent" : row.reason, emails: Number(row.emails) })),
-}, {
-	// By the declared type, before the body is read, or by the contents.
-	events: ["upload_refused"], title: "Uploads refused", note: ", per UTC day (415: a type the server does not keep, as declared or by its contents)",
-	rows: async (from) => (await analyticsSql(`SELECT toStartOfDay(timestamp) AS day, blob2 AS why, blob3 AS declared, SUM(_sample_interval) AS refused
-		${from} GROUP BY day, why, declared ORDER BY day, refused DESC FORMAT JSON`))
-		.map((row) => ({ day: day(row), "refused by": row.why, "declared type": row.declared, count: Number(row.refused) })),
 }, {
 	// src/refusals.ts: one point holds many repeats, so the count is the sum
 	// of double1. Those the entry Worker answers by itself (attempt limits, a

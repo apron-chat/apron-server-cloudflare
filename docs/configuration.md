@@ -276,9 +276,8 @@ rejects. The budget guard (`src/budget-guard.ts`) is the stop for that:
   and the membership record's log_id, so a "left" line can be traced to
   what caused it, which the record itself does not say; internal like
   `active`, never sent to clients), uploads refused with `415`
-  (`upload_refused`: `declared` for a type the server does not keep or
-  `contents` for what the bytes are, and the declared type, `none` without
-  one), and refusals (`refusal`, `src/refusals.ts`): `error` for a JSON-RPC error (a
+  (`upload_refused`: the declared type, `none` without one, then
+  `declared` if the type is refused or `contents` if the bytes are), and refusals (`refusal`, `src/refusals.ts`): `error` for a JSON-RPC error (a
   `retry_after` by its message and `data.reason`, any other by its name
   alone, since those messages may name users) with the method when the
   server knows it, else `other`; `close` for a policy close, with its code

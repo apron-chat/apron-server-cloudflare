@@ -2797,12 +2797,6 @@ export function attachmentTypes(uploads: Pick<NonNullable<RuntimeConfig["uploads
 	return [...IMAGE_TYPES, ...AUDIO_TYPES, ...(uploads.textFiles ? TEXT_TYPES : [])];
 }
 
-/** A write's declared type as the `upload_refused` metric has it: `none` without one, `other` for what is not a short MIME type. */
-function declaredType(declared: string | undefined): string {
-	if (!declared) return "none";
-	return declared.length <= 80 && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(declared) ? declared : "other";
-}
-
 /**
  * `PUT /w/<token>`: a `write_url` (§4.8.3). The token's signature is checked
  * before the body is read, the Durable Object claims the upload so a URL
@@ -2855,7 +2849,7 @@ async function handleUploadWrite(request: Request, env: Env, token: string): Pro
 	const refusal = attachment ? `Only PNG, JPEG, GIF, and WebP images${text ? "," : " and"} WebM, Ogg, and MP4 audio${text ? ", and plain or Markdown text" : ""} can be uploaded` : `Only PNG, JPEG, GIF, and WebP images can be ${emoji ? "custom emoji or the server's avatar" : "avatars"}`;
 	const declared = request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
 	// Counted, since a client's words for a 415 rarely say what it sent.
-	const refuseType = (why: "declared" | "contents"): void => recordMetric(env.METRICS, "upload_refused", [why, declaredType(declared)]);
+	const refuseType = (why: "declared" | "contents"): void => recordMetric(env.METRICS, "upload_refused", [declared?.slice(0, 64) || "none", why]);
 	if (declared && !kept.includes(declared)) {
 		refuseType("declared");
 		return answer(415, refusal);
