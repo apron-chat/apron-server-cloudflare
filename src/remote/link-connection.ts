@@ -70,10 +70,17 @@ export class LinkConnection {
 		const connection = new LinkConnection(server, options.onFrame ?? (() => undefined), options.onClose ?? (() => undefined));
 		if (options.hold) connection.held = [];
 		let response: Response;
+		// A timer cleared once the upgrade is in, not AbortSignal.timeout: the
+		// fetch's signal stays bound to the WebSocket it upgrades to, which that
+		// one's timer would close timeoutMs after the dial, however busy.
+		const deadline = new AbortController();
+		const dialing = setTimeout(() => deadline.abort(new DOMException("The operation timed out", "TimeoutError")), timeoutMs);
 		try {
-			response = await fetch(server.replace(/^ws/i, "http"), { headers: { Upgrade: "websocket" }, signal: AbortSignal.timeout(timeoutMs) });
+			response = await fetch(server.replace(/^ws/i, "http"), { headers: { Upgrade: "websocket" }, signal: deadline.signal });
 		} catch (error) {
 			throw new Error(`connect failed: ${error instanceof Error ? error.message : String(error)}`);
+		} finally {
+			clearTimeout(dialing);
 		}
 		const socket = response.webSocket;
 		if (!socket) {

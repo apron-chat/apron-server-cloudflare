@@ -346,6 +346,19 @@ it('a mirror whose owner closes during the sign-in fails the dial with the owner
 	});
 });
 
+it('a link\'s connection outlives its dial\'s timeout', async () => {
+	standIn(() => ({}));
+	try {
+		const connection = await LinkConnection.open(OWNER, 't', { timeoutMs: 50 });
+		// The fetch's signal stays bound to the WebSocket it upgraded to: aborted, it would close it.
+		const signal = vi.mocked(globalThis.fetch).mock.calls[0][1]?.signal;
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(signal?.aborted).toBe(false);
+		expect(connection.open).toBe(true);
+		connection.close();
+	} finally { vi.restoreAllMocks(); }
+});
+
 it('a mirror\'s webhook answers the owner\'s verification, checks each call\'s signature, and answers 410 for a URL it no longer serves', async () => {
 	const key = await importWebhookSigningKey('whsk_AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=');
 	await mirrorOf('mirror-wake', async (mirror, store) => {
