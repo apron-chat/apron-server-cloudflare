@@ -83,17 +83,17 @@ During an authorized deployment:
    `http_request_dynamic_redirect`), which runs before the custom rules: a
    browser opening the server's address as a page (a `GET /` that is neither
    a WebSocket handshake nor a status probe, which `apron_invalid_request`
-   would block) is sent with a 302 to `CLIENT_URL` as production sets it,
-   `https://link.apron.chat/` by default, where the visitor picks an Apron
-   app, with `#server=wss://<the request's host>/` prefilled, a Preview's
+   would block) is sent with a 302 to `CLIENT_URL` as production sets it
+   (`https://link.apron.chat/` by default, where the visitor picks an Apron
+   app; apron.chat's production sets `https://web.apron.chat/`), with `#server=wss://<the request's host>/` prefilled, a Preview's
    included. The target is built from `http.host`, so it names no server;
    the redirect never invokes the Worker. The Worker sends the same
    redirect itself, to `GET` and `HEAD`, where no edge rule stands in front
    of it (`wrangler dev`, or a deployment without these rules); with
    `CLIENT_URL` empty, the file has no redirect rule, and
    `apron_invalid_request` blocks the page load, as the Worker answers it
-   with a 404. A rule applied before `CLIENT_URL` still targets
-   `https://web.apron.chat/`: update its target from the regenerated file.
+   with a 404. When production's `CLIENT_URL` changes, update the rule's
+   target from the regenerated file.
 3. Optionally create `apron_admission_off`, disabled, as an emergency Block rule.
    Enabling it prevents new requests from invoking the Worker, on the
    Preview hosts too. It does not close
@@ -139,7 +139,7 @@ After applying rules, use a handful of requests, not a quota-exhaustion load tes
 - Confirm a normal handshake on both `/` and `/ws` succeeds, including a custom
   browser origin and an originless client. The app's normal connection caps apply.
 - Confirm a plain HTTP `GET /` on the server hostname redirects to
-  `https://link.apron.chat/#server=wss://<hostname>/`, and that POST, other paths, and
+  `<CLIENT_URL>#server=wss://<hostname>/`, and that POST, other paths, and
   `GET /ws` without an upgrade are blocked at the edge; check the matching
   rule in Security Events.
 - Confirm `GET /ws?apron_connection_status=1` reaches the Worker and exposes

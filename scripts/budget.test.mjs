@@ -43,10 +43,11 @@ test('a browser opening the server as a page is redirected to CLIENT_URL with it
 	}
 });
 
-test('the generated edge redirect goes where the Worker\'s does: CLIENT_URL, link.apron.chat by default', () => {
+test('the generated edge redirect goes where the Worker\'s does: production\'s CLIENT_URL, link.apron.chat by default', () => {
 	assert.equal(webClientTarget(DEFAULT_CLIENT_URL), 'concat("https://link.apron.chat/#server=wss://", http.host, "/")');
 	const production = readFileSync(new URL('../wrangler.production.toml', import.meta.url), 'utf8');
 	const { clientUrl } = loadConfig(workerEnv(splitPreviews(production).production));
+	assert.equal(clientUrl, 'https://web.apron.chat/');
 	const rules = JSON.parse(readFileSync(new URL('../docs/edge-rules.generated.json', import.meta.url), 'utf8'));
 	assert.equal(rules.redirect.rules[0].action_parameters.from_value.target_url.expression, webClientTarget(clientUrl));
 });

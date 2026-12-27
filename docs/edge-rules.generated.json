@@ -80,7 +80,7 @@
           "from_value": {
             "status_code": 302,
             "target_url": {
-              "expression": "concat(\"https://link.apron.chat/#server=wss://\", http.host, \"/\")"
+              "expression": "concat(\"https://web.apron.chat/#server=wss://\", http.host, \"/\")"
             },
             "preserve_query_string": false
           }

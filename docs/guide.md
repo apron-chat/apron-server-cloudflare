@@ -633,9 +633,9 @@ npx wrangler preview --config wrangler.production.toml
 This creates or updates the Preview named after the branch (`--name`
 chooses another) and prints its URL, `https://<preview>.previews.apron.chat`.
 Connect to `wss://<preview>.previews.apron.chat/` (or `/ws`); opening the
-URL in a browser sends it to link.apron.chat with the Preview prefilled, as
-`https://link.apron.chat/#server=wss://<preview>.previews.apron.chat/`, to
-pick an Apron app. A Preview of apron-web takes the same `#server=` fragment. Delete a Preview
+URL in a browser sends it to apron.chat's web client (`CLIENT_URL`) with the
+Preview prefilled, as
+`https://web.apron.chat/#server=wss://<preview>.previews.apron.chat/`. A Preview of apron-web takes the same `#server=` fragment. Delete a Preview
 you are done with: `npx wrangler preview delete --name <preview>`.
 
 Previews are served only on the `previews.apron.chat` custom domain
@@ -692,7 +692,8 @@ your own follows the same steps with its own names, and skips the steps
 about apron-web, which concern only apron.chat's own copy of it. Neither bundles a
 frontend: any Apron web client connects (`ALLOWED_ORIGINS` is `*` by
 default), and a browser opening the server's address is sent to
-link.apron.chat to pick one (`CLIENT_URL`).
+`CLIENT_URL`: link.apron.chat to pick one by default, and apron.chat's
+own web client, `https://web.apron.chat/`, for apron.chat.
 
 The production backend at `wss://server.apron.chat/` uses
 `wrangler.production.toml`. apron.chat's web client is deployed separately at
@@ -805,7 +806,7 @@ For direct Wrangler production commands, always pass
 6. When deployment is authorized, merge to `main` (or run the Deploy workflow)
    and, for apron.chat, merge any matching change in apron-chat/apron-web, which deploys web.apron.chat.
    Verify that a browser opening `https://server.apron.chat/` lands on
-   link.apron.chat with the server prefilled, guest access, passkey registration/login, edits, threads, private
+   web.apron.chat (`CLIENT_URL`) with the server prefilled, guest access, passkey registration/login, edits, threads, private
    rooms, reactions, history, duplicate retries, custom-origin guest access,
    rejection of passkey requests from unapproved origins, and a short
    `/embed-terminal` and `/embed-append` stream (its readers, its time limit,
