@@ -865,6 +865,10 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	const passkeyPageSwitch = parseSwitch(env.AUTH_PASSKEY_PAGE, "AUTH_PASSKEY_PAGE", passkeys);
 	if (passkeyPageSwitch && !passkeys) throw new ConfigError("AUTH_PASSKEY_PAGE needs AUTH_PASSKEY");
 	const passkeyPage = passkeys && passkeyPageSwitch;
+	// Passkeys need somewhere to run: in clients on AUTH_PASSKEY_RP_ORIGINS, or on
+	// the passkey page under a real RP ID, else they would be on and never offered.
+	if (passkeys && !passkeyPage && rpOrigins.length === 0) throw new ConfigError("AUTH_PASSKEY needs AUTH_PASSKEY_RP_ORIGINS or AUTH_PASSKEY_PAGE, or set AUTH_PASSKEY to false");
+	if (passkeys && !developmentDefaults && env.AUTH_PASSKEY_RP_ID === undefined) throw new ConfigError("AUTH_PASSKEY_RP_ID must be set outside development, to the server's host, or set AUTH_PASSKEY to false");
 	const signalUnknownPasskeys = parseSwitch(env.AUTH_PASSKEY_SIGNAL_UNKNOWN, "AUTH_PASSKEY_SIGNAL_UNKNOWN", false);
 	const externalSignIn = parseSwitch(env.AUTH_EXTERNAL, "AUTH_EXTERNAL", false);
 	const siweSignIn = parseSwitch(env.AUTH_SIWE, "AUTH_SIWE", false);

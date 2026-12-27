@@ -177,6 +177,7 @@ import {
 	parseAuthorizePageRequest,
 	clientLabel,
 	CODE_TTL_MS,
+	isLoopbackHost,
 	METADATA_PATH,
 	originOfEndpoint,
 	PAGE_BEGIN_PATH,
@@ -3332,7 +3333,8 @@ function rootRedirect(request: Request, env: Env, url: URL): Response | null {
 		return null;
 	}
 	if (!config.clientUrl) return null;
-	const server = `${url.protocol === "http:" ? "ws:" : "wss:"}//${url.host}/`;
+	// ws:// only for local development: an https client couldn't open it elsewhere.
+	const server = `${url.protocol === "http:" && isLoopbackHost(url.hostname) ? "ws:" : "wss:"}//${url.host}/`;
 	const response = new Response(null, { status: 302, headers: { Location: apronLink(server, {}, config.clientUrl), "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
 	ROOT_REDIRECTS.add(response);
 	return response;

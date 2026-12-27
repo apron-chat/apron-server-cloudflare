@@ -242,6 +242,8 @@ it('redirects a page load of / to CLIENT_URL with the server it reached, from co
 	expect((await entry('http://localhost:8787/?x=1')).headers.get('Location')).toBe('https://link.apron.chat/#server=ws://localhost:8787/');
 	// Encoded as apronLink encodes, so an IPv6 host reads as one value.
 	expect((await entry('http://[::1]:8787/')).headers.get('Location')).toBe('https://link.apron.chat/#server=ws://%5B::1%5D:8787/');
+	// Plain http elsewhere still names wss://: an https client could not open ws:// there.
+	expect((await entry('http://chat.example/')).headers.get('Location')).toBe('https://link.apron.chat/#server=wss://chat.example/');
 	const head = await entry('https://demo.test/', {}, { method: 'HEAD' });
 	expect(head.status).toBe(302);
 	expect(head.headers.get('Location')).toBe('https://link.apron.chat/#server=wss://demo.test/');

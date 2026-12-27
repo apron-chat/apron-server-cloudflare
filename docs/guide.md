@@ -451,8 +451,8 @@ default), and with `AUTH_PASSKEY_RP_ID` alone every client signs in with a
 passkey through the passkey page on the server's own host (below). Each
 frontend that runs passkeys itself, in the client, is listed in
 `AUTH_PASSKEY_RP_ORIGINS` (and in `ALLOWED_ORIGINS`, where that is a list
-rather than `*`). One on the RP ID's domain needs nothing more; one
-elsewhere, such as the shared client at `https://web.apron.chat`, works as a WebAuthn
+rather than `*`), whether it is on the RP ID's domain or not. One on the
+RP ID's domain needs nothing more; one elsewhere, such as the shared client at `https://web.apron.chat`, works as a WebAuthn
 [related origin](https://www.w3.org/TR/webauthn-3/#sctn-related-origins):
 
 ```toml

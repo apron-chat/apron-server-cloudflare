@@ -549,7 +549,9 @@ function main() {
 	if (new Set(ids).size !== ids.length) throw new Error('Every rate limiter in every config needs its own namespace ID');
 	const { production: main, previews } = splitPreviews(production);
 	// Both sets of vars must load as the Worker loads them, or it would fail every request.
-	const [{ clientUrl }] = [main, ...(previews ? [previews] : [])].map((part) => loadConfig(workerEnv(part)));
+	const [{ clientUrl }, previewConfig] = [main, ...(previews ? [previews] : [])].map((part) => loadConfig(workerEnv(part)));
+	// The edge redirect covers the Preview hosts with production's target, so the Worker's must match.
+	if (previewConfig && previewConfig.clientUrl !== clientUrl) throw new Error('The Previews\' CLIENT_URL must be production\'s: the edge redirect covers their hosts with production\'s');
 	const hosts = customDomains(main).filter((domain) => domain.enabled);
 	if (hosts.length !== 1) throw new Error('Expected exactly one production custom domain');
 	const hostname = hosts[0].pattern;

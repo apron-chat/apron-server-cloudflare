@@ -510,11 +510,17 @@ describe('configuration policy boundaries', () => {
 		for (const origin of ['https://web.apron.chat', 'https://third-party.example', 'http://localhost:5173', 'null', null]) {
 			expect(isAllowedOrigin(unset, origin)).toBe(true);
 		}
-		expect(loadConfig({}).rpOrigins).toEqual([]);
-		expect(loadConfig({ ALLOWED_ORIGINS: '*' }).rpOrigins).toEqual([]);
+		const rpId = { AUTH_PASSKEY_RP_ID: 'chat.example' };
+		expect(loadConfig({ ...rpId, ALLOWED_ORIGINS: '*' }).rpOrigins).toEqual([]);
 		// A strict list still offers them on its origins by default, or on none when told.
-		expect(loadConfig({ ALLOWED_ORIGINS: 'https://chat.example' }).rpOrigins).toEqual(['https://chat.example']);
-		expect(loadConfig({ ALLOWED_ORIGINS: 'https://chat.example', AUTH_PASSKEY_RP_ORIGINS: '' }).rpOrigins).toEqual([]);
+		expect(loadConfig({ ...rpId, ALLOWED_ORIGINS: 'https://chat.example' }).rpOrigins).toEqual(['https://chat.example']);
+		expect(loadConfig({ ...rpId, ALLOWED_ORIGINS: 'https://chat.example', AUTH_PASSKEY_RP_ORIGINS: '' }).rpOrigins).toEqual([]);
+		// Passkeys that could never run are a configuration error, not a quiet one: outside
+		// development they need a real RP ID, and anywhere a page or client origins.
+		expect(() => loadConfig({})).toThrow('AUTH_PASSKEY_RP_ID must be set outside development, to the server\'s host, or set AUTH_PASSKEY to false');
+		expect(loadConfig({ AUTH_PASSKEY: 'false' }).rpOrigins).toEqual([]);
+		expect(() => loadConfig({ ...rpId, AUTH_PASSKEY_PAGE: 'false' })).toThrow('AUTH_PASSKEY needs AUTH_PASSKEY_RP_ORIGINS or AUTH_PASSKEY_PAGE, or set AUTH_PASSKEY to false');
+		expect(loadConfig({ ...rpId, AUTH_PASSKEY_PAGE: 'false', AUTH_PASSKEY_RP_ORIGINS: 'https://web.apron.chat' }).rpOrigins).toEqual(['https://web.apron.chat']);
 		// Development and the tests: the local web client and wrangler dev.
 		const local = ['http://localhost:5173', 'http://localhost:8787'];
 		expect(config()).toMatchObject({ allowedOrigins: ['*'], rpOrigins: local });
@@ -524,7 +530,7 @@ describe('configuration policy boundaries', () => {
 
 	it('sends a browser opening the server to CLIENT_URL, link.apron.chat by default', () => {
 		expect(DEFAULT_CLIENT_URL).toBe('https://link.apron.chat/');
-		expect(loadConfig({}).clientUrl).toBe('https://link.apron.chat/');
+		expect(loadConfig({ AUTH_PASSKEY_RP_ID: 'chat.example' }).clientUrl).toBe('https://link.apron.chat/');
 		expect(config({ CLIENT_URL: 'https://web.apron.chat' }).clientUrl).toBe('https://web.apron.chat/');
 		expect(config({ CLIENT_URL: ' https://web.example/app/?from=server ' }).clientUrl).toBe('https://web.example/app/?from=server');
 		expect(config({ CLIENT_URL: 'http://localhost:5173/' }).clientUrl).toBe('http://localhost:5173/');
