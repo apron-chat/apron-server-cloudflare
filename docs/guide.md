@@ -351,9 +351,19 @@ something to do (a write, the owner's webhook call to `/remote/wake/<key>`,
 the alarm every five minutes) and closes after `REMOTE_LINGER_MS`; an owner
 offers that webhook only with `WEBHOOK_SIGNING_KEY` set. Threads of a shared
 public room are mirrored too; a private room here has no threads.
+
+The owner can open the connection instead, which suits an owner that stays
+connected anyway, such as ssh-chat, or one this server cannot reach: on the
+mirror, an admin runs `/remote accept` in any room, and hands the invite in
+its notice, `apron:?server=<this server>&token=<token>`, to the owner's admin,
+who uses it there (in ssh-chat, `--apron-link <invite>`). The owner connects
+to this server's `/ws`, and each room it shares gets a mirror room, with the
+admin who ran `/remote accept` in it, told of it where they ran it. A mirror
+on Workers sleeps while that connection is quiet; it dials the owner only for
+a write while the owner is away, and closes that connection when idle.
 `/remote unshare` stops a room (on the mirror, it keeps its copies and takes no
 more writes), `/remote revoke <address>` stops a server, and `/remote list`
-shows what is shared. The owner's attachments and other embeds reach the
+shows what is shared, and which server connects. The owner's attachments and other embeds reach the
 mirror as embeds, opening on the owner (an image there shows here when a
 client loads it from the owner, else a file card); live text reaches it once
 it ends. Attachments are not sent to an owner: post a link.

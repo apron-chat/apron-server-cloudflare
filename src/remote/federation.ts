@@ -1,6 +1,7 @@
 /**
  * Trusted federation (extension `ext:remote`; the recipe
- * recipes/trusted_federation.md as of apron fadbe84, protocol v11), on
+ * recipes/trusted_federation.md as of apron fadbe84, protocol v11, with
+ * the link connections of shazow/apron#164), on
  * only where REMOTE_SELF is set. Both roles live here:
  *
  * - Owner: this server hosts a room and gives each mirror server one link
