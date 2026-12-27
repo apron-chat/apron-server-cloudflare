@@ -1,7 +1,8 @@
 /**
- * The outbound side of extension `ext:remote`: one WebSocket connection to
- * another Apron server, signed in as its link for this server. A mirror
- * (mirror.ts) reads the owner's rooms and sends its users' writes on it.
+ * The mirror's side of a link's connection (extension `ext:remote`): one
+ * WebSocket connection to the owner, signed in as its link for this server,
+ * which this server dialed (open) or the owner did (adopt). A mirror
+ * (federation.ts) reads the owner's rooms and sends its users' writes on it.
  */
 
 /** A frame a request was answered with: a result, or an error (§1.1). */
@@ -22,8 +23,8 @@ const MAX_IN_FLIGHT = 4;
 const SEND_INTERVAL_MS = 100;
 
 /**
- * One outbound connection to a remote server, signed in as its link for
- * this server (§3.2, `token` scheme). Every frame is handled in arrival
+ * One connection to an owner, signed in as its link for this server (§3.2,
+ * `token` scheme), whichever server opened it. Every frame is handled in arrival
  * order, one at a time: a reply resolves its request, and anything else
  * (the room's records, `user` notifications) goes to `onFrame`, awaited
  * before the next frame. So a request's record (§1: it comes before the
@@ -51,21 +52,33 @@ export class LinkConnection {
 	private inFlight = 0;
 	private readonly queued: Array<() => void> = [];
 	private nextSendAt = 0;
-	/** The link's own user object, from the sign-in's `you`. */
+	/** The link's own user object, from the sign-in's `you`; none on a connection the owner opened. */
 	you: Record<string, unknown> = {};
 	/** The params of the server's `server` frame (§3.1), such as `push`. */
 	server: Record<string, unknown> = {};
+	/** Resolves once the owner's `server` frame came. */
+	private readonly greeted: Promise<void>;
+	private greet: () => void = () => undefined;
+	/** How an adopted socket closes: as its host closes any of its sockets. */
+	private closer: ((code: number, reason: string) => void) | undefined;
 
-	private constructor(readonly address: string, private readonly onFrame: (frame: Record<string, unknown>) => void | Promise<void>, private readonly onClose: (connection: LinkConnection) => void) {}
+	/**
+	 * `inbound`: the owner opened it, and this server accepted its socket
+	 * (adopt); `id` names that socket to the host.
+	 */
+	private constructor(readonly address: string, private readonly onFrame: (frame: Record<string, unknown>) => void | Promise<void>, private readonly onClose: (connection: LinkConnection) => void, readonly inbound = false, readonly id?: string) {
+		this.greeted = new Promise<void>((resolve) => { this.greet = resolve; });
+	}
 
 	/**
 	 * Dials `server` (a `ws` or `wss` address, over the platform's fetch with
-	 * an upgrade) and signs in with `token`; throws an Error saying why it
-	 * could not. `hold` holds back all but replies from the first on, for the
-	 * caller's `holding`. `onClose` hears of the close of the connection it
-	 * returned.
+	 * an upgrade) and signs in with `token`, stating this server's own address
+	 * `self` in the `auth`'s `ext.remote.server` (the recipe's Link
+	 * connections); throws an Error saying why it could not. `hold` holds
+	 * back all but replies from the first on, for the caller's `holding`.
+	 * `onClose` hears of the close of the connection it returned.
 	 */
-	static async open(server: string, token: string, options: { onFrame?: (frame: Record<string, unknown>) => void | Promise<void>; onClose?: (connection: LinkConnection) => void; hold?: boolean; timeoutMs?: number } = {}): Promise<LinkConnection> {
+	static async open(server: string, token: string, options: { self?: string; onFrame?: (frame: Record<string, unknown>) => void | Promise<void>; onClose?: (connection: LinkConnection) => void; hold?: boolean; timeoutMs?: number } = {}): Promise<LinkConnection> {
 		const timeoutMs = options.timeoutMs ?? 10_000;
 		const connection = new LinkConnection(server, options.onFrame ?? (() => undefined), options.onClose ?? (() => undefined));
 		if (options.hold) connection.held = [];
@@ -89,35 +102,14 @@ export class LinkConnection {
 		}
 		socket.accept();
 		connection.socket = socket;
-		let greet: () => void = () => undefined;
-		const greeted = new Promise<void>((resolve) => { greet = resolve; });
-		socket.addEventListener("message", (event) => {
-			let frame: Record<string, unknown>;
-			try {
-				frame = JSON.parse(String(event.data)) as Record<string, unknown>;
-			} catch {
-				return;
-			}
-			if (frame.method === "server") {
-				connection.server = frame.params && typeof frame.params === "object" ? frame.params as Record<string, unknown> : {};
-				greet();
-			}
-			connection.unhandled += 1;
-			connection.chain = connection.chain.then(() => connection.handle(frame)).catch((error) => {
-				console.warn(JSON.stringify({ event: "remote_frame_failed", server, error: error instanceof Error ? error.message : String(error) }));
-				connection.close();
-			}).finally(() => { connection.unhandled -= 1; });
-		});
+		socket.addEventListener("message", (event) => { void connection.receive(String(event.data)); });
 		socket.addEventListener("close", () => connection.fail("connection closed"));
 		socket.addEventListener("error", () => connection.fail("connection failed"));
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const ok = await Promise.race([greeted.then(() => true), new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); })]);
-		clearTimeout(timer);
-		if (!ok) {
+		if (!await connection.waitGreeting(timeoutMs)) {
 			connection.close();
 			throw new Error("no server frame");
 		}
-		const auth = await connection.call("auth", { scheme: "token", token }, "auth", timeoutMs);
+		const auth = await connection.call("auth", { scheme: "token", token, ...(options.self ? { ext: { remote: { server: options.self } } } : {}) }, "auth", timeoutMs);
 		if (auth.error) {
 			connection.close();
 			// `denied` (§1.1): the token no longer signs in.
@@ -126,6 +118,59 @@ export class LinkConnection {
 		connection.you = (auth.result?.you as Record<string, unknown> | undefined) ?? {};
 		connection.given = true;
 		return connection;
+	}
+
+	/**
+	 * A connection over a socket that the owner opened, which the host
+	 * accepted and signed in as an owner's (the recipe's Link connections:
+	 * the roles swap once the owner sent its `server` frame). The host hands
+	 * it each frame (receive), tells it of the socket's close (ended), and
+	 * closes the socket for it (`close`). `ready`: the owner's `server` frame
+	 * came already, as on a socket whose object slept since.
+	 */
+	static adopt(socket: WebSocket, address: string, id: string, options: { onFrame: (frame: Record<string, unknown>) => void | Promise<void>; onClose: (connection: LinkConnection) => void; close: (code: number, reason: string) => void; hold?: boolean; ready?: boolean }): LinkConnection {
+		const connection = new LinkConnection(address, options.onFrame, options.onClose, true, id);
+		connection.socket = socket;
+		connection.closer = options.close;
+		if (options.hold) connection.held = [];
+		if (options.ready) connection.greet();
+		connection.given = true;
+		return connection;
+	}
+
+	/** Waits for the owner's `server` frame; false when none came in time. */
+	async waitGreeting(timeoutMs: number): Promise<boolean> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const ok = await Promise.race([this.greeted.then(() => true), new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); })]);
+		clearTimeout(timer);
+		return ok;
+	}
+
+	/** A frame that came on the socket, handled after those before it: resolves once it is. */
+	receive(data: string): Promise<void> {
+		let frame: Record<string, unknown>;
+		try {
+			frame = JSON.parse(data) as Record<string, unknown>;
+		} catch {
+			return Promise.resolve();
+		}
+		if (!frame || typeof frame !== "object" || Array.isArray(frame)) return Promise.resolve();
+		if (frame.method === "server" && frame.id === undefined) {
+			this.server = frame.params && typeof frame.params === "object" ? frame.params as Record<string, unknown> : {};
+			this.greet();
+		}
+		this.unhandled += 1;
+		const mine = this.chain.then(() => this.handle(frame)).catch((error) => {
+			console.warn(JSON.stringify({ event: "remote_frame_failed", server: this.address, error: error instanceof Error ? error.message : String(error) }));
+			this.close();
+		}).finally(() => { this.unhandled -= 1; });
+		this.chain = mine;
+		return mine;
+	}
+
+	/** The socket closed or failed, as its host saw it (adopt). */
+	ended(reason = "connection closed"): void {
+		this.fail(reason);
 	}
 
 	private async handle(frame: Record<string, unknown>): Promise<void> {
@@ -152,13 +197,13 @@ export class LinkConnection {
 		const mine = this.reads.then(async () => {
 			this.held ??= [];
 			await this.settled();
-			if (!this.open) throw new Error(this.closedReason);
+			if (!this.open) throw new Error(this.closedReason ?? "connection closed");
 			await read();
 			for (let frame = this.held.shift(); frame; frame = this.held.shift()) {
-				if (!this.open) throw new Error(this.closedReason);
+				if (!this.open) throw new Error(this.closedReason ?? "connection closed");
 				await this.onFrame(frame);
 			}
-			if (!this.open) throw new Error(this.closedReason);
+			if (!this.open) throw new Error(this.closedReason ?? "connection closed");
 			this.held = undefined;
 		}).catch((error) => {
 			this.close();
@@ -174,7 +219,8 @@ export class LinkConnection {
 	}
 
 	get open(): boolean {
-		return this.socket !== undefined && this.closedReason === undefined;
+		// A socket closed under it (its host closed it, or the runtime) is closed whether or not it was told.
+		return this.socket !== undefined && this.closedReason === undefined && this.socket.readyState !== 2 && this.socket.readyState !== 3;
 	}
 
 	/**
@@ -229,9 +275,10 @@ export class LinkConnection {
 		return this.chain;
 	}
 
-	close(): void {
+	close(reason = "nothing more to do"): void {
 		this.fail("closed");
-		try { this.socket?.close(1000, "nothing more to do"); } catch { /* already closed */ }
+		if (this.closer) this.closer(1000, reason);
+		else try { this.socket?.close(1000, reason); } catch { /* already closed */ }
 	}
 
 	private fail(reason: string): void {

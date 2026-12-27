@@ -186,12 +186,32 @@ export interface MirrorServer {
   memberships?: QueuedChange[];
   /** Writes sent for this server's users whose records have not arrived yet (SentRequest). */
   sent?: SentRequest[];
+  /** Set when the link came from this server's `/remote accept` (AcceptedInvite): the owner connects here, and each room its link joins gets a mirror room. */
+  accepted?: true;
+}
+
+/**
+ * An invite this mirror made with `/remote accept`, for an owner that
+ * connects here (the recipe's Links): its token, which signs that owner in,
+ * and who made it where. The owner's address is bound at its first sign-in.
+ */
+export interface AcceptedInvite {
+  token: string;
+  /** The admin who ran `/remote accept`: the creator of the mirror rooms it brings, told of each in `room`. */
+  by: string;
+  room: string;
+  /** When it was made (ms). */
+  at: number;
+  /** The owner's address, from its first sign-in's `ext.remote.server`. */
+  server?: string;
 }
 
 /** What this server mirrors (`_meta` `remote_mirror`). */
 export interface MirrorState {
   rooms: MirrorRoom[];
   servers: Record<string, MirrorServer>;
+  /** The invites of `/remote accept`, bound or not. */
+  accepts?: AcceptedInvite[];
 }
 
 interface RawRemoteUserRow {

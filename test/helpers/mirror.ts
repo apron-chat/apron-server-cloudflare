@@ -53,6 +53,7 @@ export async function withMirror<T>(
 				reply: (_socket, _request, result) => { replies.push(result); }, notice: (_socket, _room, text) => { notices.push(text); }, userChanged: () => undefined,
 				mintLinkToken: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
 				wakeAt: async () => undefined, pushFor: () => undefined, reactionsFor: () => undefined, mayDial: () => true, olderOriginal: async () => undefined,
+				ownerSockets: () => [], ownerReady: () => undefined, closeSocket: () => undefined, noticeUser: () => undefined,
 				...host,
 			});
 			return { mirror, store, restart: start, mutation, notices, replies };
@@ -162,6 +163,38 @@ export class FakeOwner {
 	close(): void {
 		for (const socket of this.open) socket.close(1001, 'going away');
 		this.open.clear();
+	}
+
+	/**
+	 * Connects to a whole server's `/ws` (`stub`) as an owner that opens the
+	 * link's connection (the recipe's Link connections): it waits for the
+	 * mirror's `server` frame, signs in with `token` and its address, and,
+	 * once the mirror answers with `you`, sends its own `server` frame and
+	 * answers the mirror from then on as on a connection the mirror dialed.
+	 * What the mirror sent before the swap, and its answer to the sign-in.
+	 */
+	async dialIn(stub: DurableObjectStub, token: string, address = OWNER, ip = 'o'.repeat(22)): Promise<{ socket: WebSocket; reply: Frame; before: Frame[] }> {
+		const response = await stub.fetch('https://demo.test/ws', { headers: { Upgrade: 'websocket', 'X-Apron-Trusted-IP-Key': ip } });
+		const socket = response.webSocket!;
+		const before: Frame[] = [];
+		let swapped = false;
+		socket.addEventListener('message', (event) => {
+			const frame = JSON.parse(String(event.data));
+			if (swapped) void this.answer(socket, frame);
+			else before.push(frame);
+		});
+		socket.addEventListener('close', () => this.open.delete(socket));
+		socket.accept();
+		await eventually('the mirror\'s server frame', () => before.some((frame) => frame.method === 'server'));
+		socket.send(JSON.stringify({ method: 'auth', id: 'owner-auth', params: { scheme: 'token', token, ext: { remote: { server: address } } } }));
+		await eventually('the mirror\'s answer to the sign-in', () => before.some((frame) => frame.id === 'owner-auth'));
+		const reply = before.find((frame) => frame.id === 'owner-auth')!;
+		if (reply.result) {
+			swapped = true;
+			this.open.add(socket);
+			socket.send(JSON.stringify({ method: 'server', params: { apron: 11, ...this.server } }));
+		}
+		return { socket, reply, before };
 	}
 
 	private id(): string { return String(this.last += 1); }

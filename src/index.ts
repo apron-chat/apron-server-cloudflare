@@ -164,7 +164,7 @@ import { arity, botIdArg, inviteUses, issuableUserId, oneOf, passkeyNumber, requ
 import { noAuditSink, type AuditSink } from "./commands/audit";
 import { type AdminCapability, assertAdmin, assertRoles, type CommandIdentity, isAdmin, isOwner, type RoleCapability } from "./commands/capability";
 import { commandList, defineCommands, dispatchCommand, helpText, type OfferedCommand } from "./commands/registry";
-import { Federation, WAKE_BODY_BYTES, WAKE_ROUTE, type FederationClient, type FederationHost, type MemberChange } from "./remote/federation";
+import { ACCEPT_TOKEN_PREFIX, Federation, WAKE_BODY_BYTES, WAKE_ROUTE, type FederationClient, type FederationHost, type MemberChange } from "./remote/federation";
 import { actAsTarget, addressAuthority, isLinkUser, isRemoteForm, linkWebhookUrlError, normalizeAddress, remoteIdError, remoteOf, remoteUserIdCandidate, sameAddress } from "./remote/address";
 import {
 	authorizationServerMetadata,
@@ -524,6 +524,16 @@ interface ConnectionAttachment {
 	 * with, so a sign-in or a welcome that changes it sends a new one.
 	 */
 	sv?: string;
+	/**
+	 * Set on a connection that an owner opened and signed in on with a token
+	 * this server keeps for it (extension `ext:remote`, Federation.ownerSignIn):
+	 * the owner's address. The roles swap once it sends its `server` frame
+	 * (`ownerReady`): this server is the link's client on it, and each frame
+	 * goes to Federation.ownerFrame. It stays `pending`, so it gets nothing
+	 * a user's connection gets, and has no sign-in deadline.
+	 */
+	ownerLink?: string;
+	ownerReady?: true;
 	closing?: boolean;
 }
 
@@ -919,12 +929,12 @@ function deviceArgs(words: readonly string[], usage: string): DeviceArgs {
 /** `/remote`'s arguments (extension `ext:remote`): its action, and the address or invite the action takes. */
 type RemoteArgs =
 	| { action: "invite" | "connect" | "revoke"; argument: string }
-	| { action: "unshare" | "list" };
+	| { action: "unshare" | "list" | "accept" };
 
 function remoteArgs(words: readonly string[], usage: string): RemoteArgs {
 	const action = words[1];
 	if ((action === "invite" || action === "connect" || action === "revoke") && words.length === 3) return { action, argument: words[2] };
-	if ((action === "unshare" || action === "list") && words.length === 2) return { action };
+	if ((action === "unshare" || action === "list" || action === "accept") && words.length === 2) return { action };
 	throw usageError(`Usage: ${usage}`);
 }
 
@@ -1793,6 +1803,7 @@ function connectionAttachment(socket: WebSocketConnection): ConnectionAttachment
 				lobbyLogged: attachment.lobbyLogged.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 64).slice(0, MAX_LOBBY_ROOMS),
 			} : {}),
 			...(typeof attachment.sv === "string" && attachment.sv.length <= 16 ? { sv: attachment.sv } : {}),
+			...(typeof attachment.ownerLink === "string" && attachment.ownerLink.length <= 256 ? { ownerLink: attachment.ownerLink, ...(attachment.ownerReady === true ? { ownerReady: true as const } : {}) } : {}),
 			...(attachment.unreadOwed === true ? { unreadOwed: true } : {}),
 			...(unreadPushMark(attachment.unreadPush) ?? {}),
 			...(attachment.closing ? { closing: true } : {}),
@@ -1967,7 +1978,7 @@ type ConnectionDue = "auth" | "challenge" | "reads" | "webhook";
 function connectionDeadlines(attachment: ConnectionAttachment): Array<[ConnectionDue, number]> {
 	if (attachment.closing) return [];
 	const due: Array<[ConnectionDue, number]> = [];
-	if (attachment.tier === "pending") due.push(["auth", attachment.authDeadline]);
+	if (attachment.tier === "pending" && attachment.ownerLink === undefined) due.push(["auth", attachment.authDeadline]);
 	if (attachment.challenge) due.push(["challenge", attachment.challenge.expiresAt]);
 	if (attachment.reads) due.push(["reads", (attachment.readsAt ?? 0) + READ_CURSOR_FLUSH_MS]);
 	if (attachment.webhookUntil !== undefined) due.push(["webhook", attachment.webhookUntil]);
@@ -4102,6 +4113,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		this.sweepPresence(nowMs(), socket);
 		const attachment = connectionAttachment(socket);
 		if (!attachment || attachment.closing) return Promise.resolve();
+		// ext:remote hook: an owner's connection, on which this server is the link's client (Federation.ownerFrame).
+		if (attachment.ownerLink !== undefined) return this.ownerFrame(socket, attachment, message);
 		// The sign-in deadline holds whether or not the alarm that enforces it has run.
 		if (attachment.tier === "pending" && attachment.authDeadline <= nowMs()) {
 			this.closePolicy(socket, attachment, 1008, AUTH_TIMEOUT_REASON);
@@ -4282,7 +4295,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				closing += 1;
 				oldestClosing = Math.min(oldestClosing, state.openedAt ?? now);
 			} else if (state.tier === "anonymous") anonymous += 1;
-			else if (state.tier === "pending") {
+			else if (state.tier === "pending" && state.ownerLink === undefined) {
 				pending += 1;
 				if (state.authDeadline <= now) overdue += 1;
 			}
@@ -5182,6 +5195,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const token = requiredString(params, "token");
 			// An emailed code or link's token approves under either scheme (§4.11.3).
 			if (scheme === "email" || (this.config.email && (isEmailCode(token) || parseEmailLinkToken(token)))) await this.handleEmailApproval(socket, attachment, request, token);
+			// ext:remote hook: an owner signing in on a connection it opened, with a token this server keeps for it.
+			else if (this.remote && (token.startsWith(ACCEPT_TOKEN_PREFIX) || this.remote.ownerToken(token, params))) this.handleOwnerSignIn(socket, attachment, request, token);
 			else if (this.config.adminToken !== undefined && await sameToken(token, this.config.adminToken)) await this.handleAdminToken(socket, attachment, request);
 			else if (token.startsWith(BOT_TOKEN_PREFIX)) await this.handleBotToken(socket, attachment, request, token);
 			else if (token.startsWith(WEBHOOK_TOKEN_PREFIX)) await this.handleWebhookToken(socket, attachment, request, token);
@@ -9225,6 +9240,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * status may change, once `offlineGraceSeconds` pass without them back.
 	 */
 	private connectionGone(attachment: ConnectionAttachment | null): void {
+		// ext:remote hook: an owner's connection closed.
+		if (attachment?.ownerLink !== undefined) this.remote?.ownerClosed(attachment.connId);
 		if (!attachment?.userId || (attachment.tier !== "anonymous" && attachment.tier !== "registered")) return;
 		// A guest in the lobby leaves it with its connection, logged for the lobby's members.
 		if (attachment.tier === "anonymous") void this.guestLobbyGone(attachment);
@@ -11973,6 +11990,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		adminCommand({
 			name: "remote", usageErrors: "reply",
 			forms: [
+				{ words: "accept", description: "Get an invite for another server to connect here with, whose shared rooms this server then mirrors" },
 				{ words: "connect", hint: "<invite>", description: "Mirror the room of an invite from /remote invite on another server, here in a new room" },
 				{ words: "invite", hint: "<address>", description: "Share this room with the server at <address> (wss://…), and get the invite its admin runs /remote connect with", uses: ["room_id"], requires: ["room_id"] },
 				{ words: "list", description: "Show the rooms this server shares, and those it mirrors" },
@@ -13110,7 +13128,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		for (const ws of this.ctx.getWebSockets()) {
 			const socket = ws as WebSocketConnection;
 			const state = connectionAttachment(socket);
-			if (!state || state.closing) continue;
+			// An owner's connection (ext:remote) is the owner's to send `server` frames on, not this server's.
+			if (!state || state.closing || state.ownerLink !== undefined) continue;
 			const origin = state.origin ?? null;
 			const joined = this.wakesJoined(state);
 			const view = this.viewOf(state);
@@ -13782,6 +13801,40 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
+	 * An owner's sign-in on a connection it opened (extension `ext:remote`,
+	 * the recipe's Link connections), with a token this server keeps for it
+	 * and its own address in `ext.remote.server` (Federation.ownerSignIn):
+	 * answered with `you`, the owner as this server knows it, with no
+	 * account. This server then sends nothing more until the owner's
+	 * `server` frame, after which it is the link's client on the connection
+	 * (ownerFrame).
+	 */
+	private handleOwnerSignIn(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): void {
+		if (attachment.tier !== "pending" || attachment.ownerLink !== undefined) throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
+		const { server, you } = this.remote!.ownerSignIn(token, request.params);
+		const current = connectionAttachment(socket) ?? attachment;
+		current.ownerLink = server;
+		current.authScheme = "token";
+		writeAttachment(socket, current);
+		this.reply(socket, request, { you });
+		console.log(JSON.stringify({ event: "remote_owner_signed_in", server }));
+	}
+
+	/**
+	 * ext:remote hook (socketMessage): a frame on an owner's connection
+	 * (ConnectionAttachment.ownerLink), where this server is the link's
+	 * client: Federation's, past every limit of a user's connection, as a
+	 * connection this server dialed is.
+	 */
+	private ownerFrame(socket: WebSocketConnection, attachment: ConnectionAttachment, message: string | ArrayBuffer): Promise<void> {
+		if (typeof message !== "string" || !this.remote) {
+			this.closePolicy(socket, attachment, 1003, typeof message !== "string" ? "Binary application frames are not supported" : "This server no longer mirrors other servers' rooms");
+			return Promise.resolve();
+		}
+		return this.remote.ownerFrame(socket, attachment.connId, attachment.ownerLink!, message, attachment.ownerReady === true);
+	}
+
+	/**
 	 * A link's webhook (extension `ext:remote`): `push_register` kind
 	 * `webhook` with the trigger `records` and the mode `thin`, whose `url`
 	 * is `https`, or `http` on a loopback host, on the host and port of the
@@ -14144,6 +14197,31 @@ export class ApronDemoServer extends DurableObject<Env> {
 				return !this.pausedUntil(now) && !this.accountUsage.stops(now);
 			},
 			// A mirror user's reply to a copy that left this SQLite: its original, from the copy's `ext.remote` below.
+			ownerSockets: () => this.ctx.getWebSockets().flatMap((ws) => {
+				const socket = ws as WebSocketConnection;
+				const state = openSocket(socket) ? connectionAttachment(socket) : null;
+				return state && !state.closing && state.ownerLink !== undefined ? [{ socket, id: state.connId, server: state.ownerLink, ready: state.ownerReady === true }] : [];
+			}),
+			ownerReady: (socket) => {
+				const state = connectionAttachment(socket as WebSocketConnection);
+				if (!state || state.ownerReady) return;
+				state.ownerReady = true;
+				writeAttachment(socket as WebSocketConnection, state);
+			},
+			closeSocket: (socket, code, reason) => {
+				const ws = socket as WebSocketConnection;
+				const state = connectionAttachment(ws);
+				const closed = !state || state.closing === true;
+				if (state && !closed) {
+					state.closing = true;
+					writeAttachment(ws, state);
+				}
+				try { ws.close(code, reason.slice(0, 120)); } catch { /* already closed */ }
+				if (!closed) this.connectionGone(state);
+			},
+			noticeUser: (userId, roomId, text) => {
+				for (const peer of this.connectionsOf(userId)) this.sendNotice(peer, roomId, text);
+			},
 			olderOriginal: async (client, messageId) => {
 				if (!client.userId) return undefined;
 				const read = await this.olderMessage({ messageId, userId: client.userId, ipKey: client.ipKey, guest: client.tier !== "registered", now: nowMs() });
@@ -14194,6 +14272,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return remote.invite(socket, client, request, roomId, args.argument);
 		}
 		if (args.action === "connect") return remote.connect(socket, client, request, args.argument);
+		if (args.action === "accept") return remote.accept(socket, client, request, roomId);
 		if (args.action === "unshare") return remote.unshare(socket, client, request, roomId);
 		if (args.action === "revoke") return remote.revoke(socket, request, roomId, args.argument);
 		remote.list(socket, request, roomId);
@@ -14992,6 +15071,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private staleAfter(socket: WebSocket, now: number): number | undefined {
 		const { pingTimeoutSeconds, unpingedTimeoutSeconds } = this.config.limits;
 		const attachment = connectionAttachment(socket as WebSocketConnection);
+		// An owner's connection (ext:remote) is quiet for as long as its rooms are: this server, its client, sleeps on it, and the owner keeps it open or closes it.
+		if (attachment?.ownerLink !== undefined) return undefined;
 		const frames = attachment?.frameTimes ?? [];
 		const framed = frames[frames.length - 1] ?? 0;
 		const pinged = this.ctx.getWebSocketAutoResponseTimestamp(socket)?.getTime();
