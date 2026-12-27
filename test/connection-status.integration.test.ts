@@ -1,6 +1,7 @@
 import { env, evictDurableObject, runInDurableObject, SELF } from 'cloudflare:test';
 import { expect, it } from 'vitest';
 import { DEFAULT_LIMITS } from '../src/budget';
+import { fetchEntry } from '../src/index';
 import { type Store, openStore } from '../src/store';
 import { sqliteOf } from "../src/store/open";
 
@@ -76,10 +77,13 @@ it('does not keep reporting yesterday\'s exhausted budget after UTC rollover', a
 	});
 });
 
+/** A deployment that lists its own origins (ALLOWED_ORIGINS), where any other is refused; the default allows any. */
+const strict = { ...env, ALLOWED_ORIGINS: 'http://localhost:5173,http://localhost:8787' } as unknown as Env;
+
 it('keeps origin checks on the diagnostic path', async () => {
-	const response = await SELF.fetch('https://demo.test/ws?apron_connection_status=1', {
+	const response = await fetchEntry(new Request('https://demo.test/ws?apron_connection_status=1', {
 		headers: { ...headers, Origin: 'https://not-allowed.test' }
-	});
+	}), strict);
 	expect(response.status).toBe(403);
 	expect(await response.json()).toEqual({ error: 'Origin not allowed' });
 	expect(response.headers.get('Apron-Connection-Status')).toBe('1');
@@ -89,7 +93,7 @@ it('marks only the probe\'s own answers on the WebSocket URLs, not other paths o
 	const other = await SELF.fetch('https://demo.test/elsewhere?apron_connection_status=1', { headers });
 	expect(other.headers.get('Apron-Connection-Status')).toBeNull();
 	await other.arrayBuffer();
-	const upgrade = await SELF.fetch('https://demo.test/ws', { headers: { ...headers, Origin: 'https://not-allowed.test', Upgrade: 'websocket' } });
+	const upgrade = await fetchEntry(new Request('https://demo.test/ws', { headers: { ...headers, Origin: 'https://not-allowed.test', Upgrade: 'websocket' } }), strict);
 	expect(upgrade.status).toBe(403);
 	expect(upgrade.headers.get('Apron-Connection-Status')).toBeNull();
 	await upgrade.arrayBuffer();

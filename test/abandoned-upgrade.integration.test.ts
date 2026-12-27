@@ -67,7 +67,7 @@ it('leaves the connection of a client still there alone', async () => {
 });
 
 it('is told that the client hung up: the Worker runs with enable_request_signal', async () => {
-	expect((await SELF.fetch('https://demo.test/')).status).toBeLessThan(500);
+	expect((await SELF.fetch('https://demo.test/', { redirect: 'manual' })).status).toBeLessThan(500);
 	// The runtime gives an incoming request a signal only with the flag, or from compatibility date 2026-11-17.
 	expect((globalThis as unknown as { Cloudflare?: { compatibilityFlags?: Record<string, boolean> } }).Cloudflare?.compatibilityFlags?.enable_request_signal).toBe(true);
 });

@@ -177,6 +177,7 @@ import {
 	parseAuthorizePageRequest,
 	clientLabel,
 	CODE_TTL_MS,
+	isLoopbackHost,
 	METADATA_PATH,
 	originOfEndpoint,
 	PAGE_BEGIN_PATH,
@@ -2838,6 +2839,13 @@ function fromObject(response: Response): Response {
 	return response;
 }
 
+/**
+ * The root's redirects to CLIENT_URL (rootRedirect), which sampleEntry
+ * counts as refused, as it did the 404 they replace: a page, not service,
+ * so a flood of them still reads as one.
+ */
+const ROOT_REDIRECTS = new WeakSet<Response>();
+
 /** This isolate's sampled entry requests not yet reported to the object (sampleEntry). */
 let entrySamples = { seen: 0, refused: 0, reportedAt: -Infinity };
 
@@ -2852,7 +2860,7 @@ export function sampleEntry(env: Env, ctx: Pick<ExecutionContext, "waitUntil"> |
 	if (!ctx || !env.DEMO || OBJECT_RESPONSES.has(response)) return;
 	if (random() * BURN_POLICY.entrySampleEvery >= 1) return;
 	entrySamples.seen += BURN_POLICY.entrySampleEvery;
-	if (response.status >= 400) entrySamples.refused += BURN_POLICY.entrySampleEvery;
+	if (response.status >= 400 || ROOT_REDIRECTS.has(response)) entrySamples.refused += BURN_POLICY.entrySampleEvery;
 	if (now - entrySamples.reportedAt < BURN_POLICY.entryReportMs) return;
 	const { seen, refused } = entrySamples;
 	entrySamples = { seen: 0, refused: 0, reportedAt: now };
@@ -3287,8 +3295,8 @@ const WEBAUTHN_WELL_KNOWN_PATH = "/.well-known/webauthn";
  * may use this RP ID. Answered from configuration alone, without the
  * Durable Object or storage, like other paths the Worker answers itself.
  * Null, so the request goes on as for any other path, where `AUTH_PASSKEY_RP_ID` is
- * not set or the configuration does not load, or on another host, where
- * a browser would never look.
+ * not set, `AUTH_PASSKEY_RP_ORIGINS` is empty, or the configuration does not
+ * load, or on another host, where a browser would never look.
  */
 function handleRelatedOrigins(request: Request, env: Env, url: URL): Response | null {
 	if ((request.method !== "GET" && request.method !== "HEAD") || url.pathname !== WEBAUTHN_WELL_KNOWN_PATH || !env.AUTH_PASSKEY_RP_ID) return null;
@@ -3298,9 +3306,38 @@ function handleRelatedOrigins(request: Request, env: Env, url: URL): Response | 
 	} catch {
 		return null;
 	}
-	if (url.hostname.toLowerCase() !== config.rpId) return null;
+	// None to publish: passkeys run only on the passkey page, under the RP ID itself.
+	if (url.hostname.toLowerCase() !== config.rpId || config.rpOrigins.length === 0) return null;
 	const headers = { "Content-Type": "application/json", "Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff" };
 	return new Response(request.method === "HEAD" ? null : JSON.stringify({ origins: config.rpOrigins }), { headers });
+}
+
+/**
+ * `GET` or `HEAD` of `/` that is neither a WebSocket upgrade nor a
+ * connection status probe: a browser opening the server's address as a
+ * page. It is sent with a 302 to CLIENT_URL (link.apron.chat by default,
+ * where the visitor picks an Apron app) with this server's address in the
+ * fragment: `wss://<host>/`, or `ws://` over http, as with `wrangler dev`.
+ * Answered from configuration alone, without the Durable Object or an
+ * attempt, like the 404 it replaces. Null, so the request goes on as for
+ * any other path, where CLIENT_URL is empty or the configuration does not
+ * load. The edge rule `apron_browser_redirect` (docs/edge-admission.md)
+ * sends the same redirect before the Worker runs.
+ */
+function rootRedirect(request: Request, env: Env, url: URL): Response | null {
+	if ((request.method !== "GET" && request.method !== "HEAD") || url.pathname !== "/") return null;
+	let config: RuntimeConfig;
+	try {
+		config = loadConfig(env);
+	} catch {
+		return null;
+	}
+	if (!config.clientUrl) return null;
+	// ws:// only for local development: an https client couldn't open it elsewhere.
+	const server = `${url.protocol === "http:" && isLoopbackHost(url.hostname) ? "ws:" : "wss:"}//${url.host}/`;
+	const response = new Response(null, { status: 302, headers: { Location: apronLink(server, {}, config.clientUrl), "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+	ROOT_REDIRECTS.add(response);
+	return response;
 }
 
 /** The sign-in pages' paths, and the route each takes to the object (ApronDemoServer.signInFetch). */
@@ -3477,6 +3514,8 @@ async function fetchConnection(request: Request, env: Env, ctx?: ExecutionContex
 	const status = isConnectionStatus(request);
 	const rootUpgrade = url.pathname === "/" && (isUpgrade(request) || status);
 	if (url.pathname !== "/ws" && !rootUpgrade) {
+		const redirect = rootRedirect(request, env, url);
+		if (redirect) return redirect;
 		if (env.ASSETS) return env.ASSETS.fetch(request);
 		return responseError(404, "Not found");
 	}

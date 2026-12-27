@@ -1,6 +1,7 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { expect, it, vi } from 'vitest';
 import { DEFAULT_LIMITS, UPLOAD_POLICY } from '../src/budget';
+import { fetchEntry } from '../src/index';
 import { canonicalizeIp, hashIpKey } from '../src/ip';
 import { recordMetric } from '../src/metrics';
 import { RefusalMeter } from '../src/refusals';
@@ -214,16 +215,63 @@ it('keeps server-owned state out of public protocol frames', async () => {
 	} finally { peer.close(); }
 });
 
-it('authenticates on the root WebSocket endpoint and answers plain requests with 404', async () => {
-	// Like production, the development config binds no static assets.
-	const response = await SELF.fetch('https://demo.test/');
-	expect(response.status).toBe(404);
+it('authenticates on the root WebSocket endpoint and sends a browser opening it to link.apron.chat', async () => {
+	const response = await SELF.fetch('https://demo.test/', { redirect: 'manual' });
+	expect(response.status).toBe(302);
+	expect(response.headers.get('Location')).toBe('https://link.apron.chat/#server=wss://demo.test/');
+	expect(response.headers.get('Cache-Control')).toBe('no-store');
+	expect(response.headers.get('Referrer-Policy')).toBe('no-referrer');
+	expect(await response.text()).toBe('');
+	// Other paths are not found: like production, the development config binds no static assets.
+	expect((await SELF.fetch('https://demo.test/elsewhere', { redirect: 'manual' })).status).toBe(404);
 	const peer = await connect({ path: '/' });
 	try { await authenticate(peer); } finally { peer.close(); }
-	const denied = await SELF.fetch('https://demo.test/', { headers: {
-		Upgrade: 'websocket', Origin: 'https://untrusted.example', 'CF-Connecting-IP': '192.0.2.240'
-	} });
+	// Any origin connects by default; a deployment's own list refuses the others before the object.
+	const upgrade = () => new Request('https://demo.test/', { headers: { Upgrade: 'websocket', Origin: 'https://untrusted.example', 'CF-Connecting-IP': '192.0.2.240' } });
+	const denied = await fetchEntry(upgrade(), { ...env, ALLOWED_ORIGINS: 'http://localhost:5173,http://localhost:8787', DEMO: undefined } as unknown as Env);
 	expect(denied.status).toBe(403);
+	expect(await denied.json()).toEqual({ error: 'Origin not allowed' });
+});
+
+it('redirects a page load of / to CLIENT_URL with the server it reached, from configuration alone', async () => {
+	// No Durable Object binding: the answer must not need one.
+	const entry = (url: string, extra: Record<string, string> = {}, init: RequestInit = {}) =>
+		fetchEntry(new Request(url, { redirect: 'manual', ...init }), { ...env, DEMO: undefined, ...extra } as unknown as Env);
+	expect((await entry('https://demo.test/')).headers.get('Location')).toBe('https://link.apron.chat/#server=wss://demo.test/');
+	// Over http, as with wrangler dev, the address is ws://, its port kept; the query is not the server's.
+	expect((await entry('http://localhost:8787/?x=1')).headers.get('Location')).toBe('https://link.apron.chat/#server=ws://localhost:8787/');
+	// Encoded as apronLink encodes, so an IPv6 host reads as one value.
+	expect((await entry('http://[::1]:8787/')).headers.get('Location')).toBe('https://link.apron.chat/#server=ws://%5B::1%5D:8787/');
+	// Plain http elsewhere still names wss://: an https client could not open ws:// there.
+	expect((await entry('http://chat.example/')).headers.get('Location')).toBe('https://link.apron.chat/#server=wss://chat.example/');
+	const head = await entry('https://demo.test/', {}, { method: 'HEAD' });
+	expect(head.status).toBe(302);
+	expect(head.headers.get('Location')).toBe('https://link.apron.chat/#server=wss://demo.test/');
+	// A probe that isn't one (apron_connection_status other than 1) is a page load too.
+	expect((await entry('https://demo.test/?apron_connection_status=0')).status).toBe(302);
+	const custom = await entry('https://demo.test/', { CLIENT_URL: 'https://web.example/app/?from=server' });
+	expect(custom.headers.get('Location')).toBe('https://web.example/app/?from=server#server=wss://demo.test/');
+	// Empty, no redirect: the 404 of any other path.
+	expect((await entry('https://demo.test/', { CLIENT_URL: '' })).status).toBe(404);
+	// A configuration that does not load redirects nowhere, and refuses connections.
+	expect((await entry('https://demo.test/', { CLIENT_URL: 'https://web.example/#x' })).status).toBe(404);
+	expect((await entry('https://demo.test/', { CLIENT_URL: 'https://web.example/#x' }, { headers: { Upgrade: 'websocket', 'CF-Connecting-IP': '192.0.2.241' } })).status).toBe(503);
+	// Only GET and HEAD of / itself: another method there is not found, as before; /ws is only for connections.
+	expect((await entry('https://demo.test/', {}, { method: 'POST' })).status).toBe(404);
+	expect((await entry('https://demo.test/ws')).status).toBe(400);
+});
+
+it('leaves upgrades and the status probe on / to the connection path', async () => {
+	const entry = (init: RequestInit, query = '') =>
+		fetchEntry(new Request(`https://demo.test/${query}`, { redirect: 'manual', ...init }), { ...env, DEMO: undefined } as unknown as Env);
+	// Without a Durable Object binding, each reaches the admission path and is refused there, not redirected.
+	const upgrade = await entry({ headers: { Upgrade: 'websocket', 'CF-Connecting-IP': '192.0.2.242' } });
+	expect(upgrade.status).toBe(503);
+	expect(upgrade.headers.get('Location')).toBeNull();
+	const probe = await entry({ headers: { 'CF-Connecting-IP': '192.0.2.243' } }, '?apron_connection_status=1');
+	expect(probe.status).toBe(503);
+	expect(probe.headers.get('Location')).toBeNull();
+	expect(probe.headers.get('Apron-Connection-Status')).toBe('1');
 });
 
 it('answers the liveness ping before and after authentication', async () => {
