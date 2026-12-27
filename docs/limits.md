@@ -405,8 +405,10 @@ The thread and private-room caps count the rooms started in the last 30 days: th
 - [ ] Store the `token` from a passkey sign-in and resume with
       `scheme: "token"` on later connections, rather than a new ceremony.
       Register a passkey once, not on every sign-in.
-- [ ] Outside the configured web origin (third-party web origins, native
-      apps, bots), sign in with a bot or device token, or as a guest. Check
+- [ ] Any web origin may connect by default. Outside the origins that run
+      passkeys in the client (`AUTH_PASSKEY_RP_ORIGINS`: third-party web
+      clients, native apps), sign in through the passkey page, with email,
+      or with a bot or device token; bots use their token. Check
       `server.auth` for what the connection is offered.
 - [ ] Switch identities by opening a new connection, not by calling `auth`
       again.

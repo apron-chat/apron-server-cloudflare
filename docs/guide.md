@@ -458,7 +458,7 @@ elsewhere, such as the shared client at `https://web.apron.chat`, works as a Web
 ```toml
 [vars]
 AUTH_PASSKEY_RP_ID = "apron.shazow.net"
-AUTH_PASSKEY_RP_ORIGINS = "https://apron.shazow.net,https://web.apron.chat"
+AUTH_PASSKEY_RP_ORIGINS = "https://web.apron.chat"
 ```
 
 The browser on `web.apron.chat` fetches
@@ -688,7 +688,8 @@ differs from production in:
 ## Deployment checklist
 
 This checklist is for apron.chat's own reference deployment; a server of
-your own follows the same steps with its own names. Neither bundles a
+your own follows the same steps with its own names, and skips the steps
+about apron-web, which concern only apron.chat's own copy of it. Neither bundles a
 frontend: any Apron web client connects (`ALLOWED_ORIGINS` is `*` by
 default), and a browser opening the server's address is sent to
 link.apron.chat to pick one (`CLIENT_URL`).
@@ -771,7 +772,7 @@ For direct Wrangler production commands, always pass
    configuration rule too, or the edge may hold a slow writer's first bytes,
    such as typed keys, until more arrive ([edge admission](edge-admission.md)).
 3. Leave `ALLOWED_ORIGINS` unset (`*`, the default), so any web client
-   connects. Keep the passkey RP ID `server.apron.chat` and the explicit,
+   connects. Keep the passkey RP ID (`server.apron.chat` here) and the explicit,
    exact `AUTH_PASSKEY_RP_ORIGINS` allowlist;
    wildcard admission never enables wildcard passkey verification.
    RP changes can make previously registered credentials unusable.
@@ -795,14 +796,14 @@ For direct Wrangler production commands, always pass
    windows are deleted, and saved session tokens fall back to sign-in; up to
    100 of the most recently used passkeys (from schema 7 or later), the
    current day's resource reservations, and the guest-number mark are
-   carried over. See [SPEC section 8](../SPEC.md#schema-versions). Deploy a
-   matching apron-web change, if any, together with this backend. Rolling back to a version
+   carried over. See [SPEC section 8](../SPEC.md#schema-versions). For apron.chat,
+   deploy any matching change to its copy of apron-web together with this backend. Rolling back to a version
    from before the passkey page's pending records (`signin-pending:`) leaves
    those written since the last sign-in sweep (at most hourly, but a day
    apart on a quiet server) in storage for good: the older sweep drops their
    expiry entries but not them. They are small, and read as expired.
 6. When deployment is authorized, merge to `main` (or run the Deploy workflow)
-   and merge any matching change in apron-chat/apron-web, which deploys it.
+   and, for apron.chat, merge any matching change in apron-chat/apron-web, which deploys web.apron.chat.
    Verify that a browser opening `https://server.apron.chat/` lands on
    link.apron.chat with the server prefilled, guest access, passkey registration/login, edits, threads, private
    rooms, reactions, history, duplicate retries, custom-origin guest access,
