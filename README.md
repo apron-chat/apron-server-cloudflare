@@ -52,8 +52,11 @@ for a zero-overage deployment.
   chosen status, or coming back online, shows at once; other changes are
   coalesced to one a minute per user, and `seen` may be up to 10 minutes early (see
   [user status](docs/configuration.md#user-status-presence)).
-- **Bring your own frontend.** Guest connections are accepted from any
-  origin — even `localhost` or a browser console.
+- **Bring your own frontend.** The server serves none: connections are
+  accepted from any origin by default, guests and signed-in users alike —
+  even `localhost` or a browser console — and a browser opening the
+  server's address is sent to [link.apron.chat](https://link.apron.chat/)
+  to pick an Apron app (`CLIENT_URL`).
 - **Built to stay inside its plan.** Every operation is metered against
   daily budgets, a budget guard caps the month's bill (on Workers Paid, $5 a
   day and $25 a month past the plan's $5; see

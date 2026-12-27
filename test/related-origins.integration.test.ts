@@ -53,7 +53,10 @@ it('is not found on a host other than the RP ID', async () => {
 it('is not found where passkeys are not configured', async () => {
 	// No AUTH_PASSKEY_RP_ID: only the local default, which nothing needs published.
 	expect((await fetchEntry(wellKnown('localhost'), selfHosted({ AUTH_PASSKEY_RP_ID: undefined }))).status).toBe(404);
-	// A configuration that does not load offers no passkeys.
+	// Any origin allowed by default, outside development: no passkey origins, so none to publish.
 	const unconfigured = selfHosted({ ALLOWED_ORIGINS: undefined, AUTH_PASSKEY_RP_ORIGINS: undefined, ENVIRONMENT: undefined, NODE_ENV: undefined });
 	expect((await fetchEntry(wellKnown('apron.shazow.net'), unconfigured)).status).toBe(404);
+	expect((await fetchEntry(wellKnown('apron.shazow.net'), selfHosted({ AUTH_PASSKEY_RP_ORIGINS: '' }))).status).toBe(404);
+	// A configuration that does not load offers no passkeys.
+	expect((await fetchEntry(wellKnown('apron.shazow.net'), selfHosted({ ALLOWED_ORIGINS: '*,https://web.apron.chat' }))).status).toBe(404);
 });

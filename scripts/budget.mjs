@@ -11,8 +11,6 @@ const end = '# END GENERATED ADMISSION BUDGET';
 /** The production Worker's only static assets, and the build that makes them (scripts/wallet-connect.mjs). */
 const WALLETCONNECT_ASSETS = './dist/assets';
 const WALLETCONNECT_BUILD = 'node scripts/wallet-connect.mjs';
-/** The web client a browser opening the server's address is sent to (renderEdgeRules). */
-const WEB_CLIENT = 'https://web.apron.chat/';
 
 export function validateAdmission(admission = ADMISSION_BUDGET, limits = DEFAULT_LIMITS) {
 	for (const [name, value] of Object.entries(admission)) {
@@ -135,11 +133,12 @@ simple = { limit = ${admission.liveReadsPerLocationMinute}, period = ${admission
  * (`AUTH_SIWE`, `AUTH_BLUESKY`), so switching one needs no new rule; a
  * path or method the Worker doesn't serve is a 404 or 405 there, which
  * reads no storage.
- * With `webClient`, a web client's URL, a redirect rule sends a browser that
- * opens the server's address as a page (a `GET /` that is neither a WebSocket
+ * With `webClient`, the production config's `CLIENT_URL` (link.apron.chat
+ * unless it says otherwise), a redirect rule sends a browser that opens the
+ * server's address as a page (a `GET /` that is neither a WebSocket
  * handshake nor a connection status probe, which `apron_invalid_request`
- * would block) to that client with the server prefilled, before the block
- * and without invoking the Worker.
+ * would block) there with the server prefilled, as the Worker does, before
+ * the block and without invoking the Worker.
  * With `previews`, the Worker's Previews on a custom domain
  * (`previews.hostname`, served as `<preview>.<hostname>`), every rule
  * scoped to the server's hostname covers the Preview hosts too, so a
@@ -231,7 +230,7 @@ export function renderEdgeRules(hostname, admission = ADMISSION_BUDGET, mediaHos
 				phase: 'http_request_dynamic_redirect',
 				rules: [{
 					ref: 'apron_browser_redirect',
-					description: 'Apron: send a browser opening the server as a page to the web client, with the server prefilled',
+					description: 'Apron: send a browser opening the server as a page to CLIENT_URL, with the server prefilled, as the Worker does',
 					expression: `(${everyHost}) and http.request.method eq "GET" and http.request.uri.path eq "/" and not ${handshake} and not ${probe}`,
 					action: 'redirect', enabled: true,
 					action_parameters: {
@@ -286,15 +285,15 @@ function edgeAllowances({ mediaHostname, liveText, relatedOrigins, signIn, remot
 }
 
 /**
- * The redirect target, as a rules expression: the web client with the
+ * The redirect target, as a rules expression: `CLIENT_URL` with the
  * request's own host prefilled as the server, so the rule names no host.
- * The client reads `server`, a `wss:` URL, from the fragment, which never
+ * The page reads `server`, a `wss:` URL, from the fragment, which never
  * reaches its host.
  */
 export function webClientTarget(webClient) {
 	const url = new URL(webClient);
 	if (url.protocol !== 'https:' || url.hash || url.username || url.password || /["\\]/.test(url.href)) {
-		throw new Error('The web client must be an https URL without a fragment or user info');
+		throw new Error('CLIENT_URL must be an https URL without a fragment or user info for the edge redirect');
 	}
 	return `concat(${JSON.stringify(`${url.href}#server=wss://`)}, http.host, "/")`;
 }
@@ -550,9 +549,7 @@ function main() {
 	if (new Set(ids).size !== ids.length) throw new Error('Every rate limiter in every config needs its own namespace ID');
 	const { production: main, previews } = splitPreviews(production);
 	// Both sets of vars must load as the Worker loads them, or it would fail every request.
-	for (const part of [main, ...(previews ? [previews] : [])]) {
-		loadConfig(workerEnv(part));
-	}
+	const [{ clientUrl }] = [main, ...(previews ? [previews] : [])].map((part) => loadConfig(workerEnv(part)));
 	const hosts = customDomains(main).filter((domain) => domain.enabled);
 	if (hosts.length !== 1) throw new Error('Expected exactly one production custom domain');
 	const hostname = hosts[0].pattern;
@@ -566,7 +563,7 @@ function main() {
 	// With REMOTE_SELF (ext:remote), owners call this server's mirror webhooks on /remote/wake/.
 	const remote = (vars) => Boolean(vars.REMOTE_SELF);
 	const previewRules = previewDomain && { hostname: previewDomain, liveText: false, signIn: signInPages(previews, previewDomain), remote: remote(wranglerVars(previews ?? {})) };
-	outputs.push(['docs/edge-rules.generated.json', JSON.stringify(renderEdgeRules(hostname, ADMISSION_BUDGET, media, liveText, relatedOrigins, WEB_CLIENT, signInPages(main, hostname), previewRules, remote(wranglerVars(main))), null, 2) + '\n']);
+	outputs.push(['docs/edge-rules.generated.json', JSON.stringify(renderEdgeRules(hostname, ADMISSION_BUDGET, media, liveText, relatedOrigins, clientUrl, signInPages(main, hostname), previewRules, remote(wranglerVars(main))), null, 2) + '\n']);
 	let stale = false;
 	for (const [file, expected] of outputs) {
 		const path = new URL(file, root);

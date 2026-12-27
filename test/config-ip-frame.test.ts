@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ConfigError, DEFAULT_LIMITS, isAllowedOrigin, loadConfig } from '../src/config';
+import { ConfigError, DEFAULT_CLIENT_URL, DEFAULT_LIMITS, isAllowedOrigin, loadConfig } from '../src/config';
 import { ACCOUNT_USAGE_POLICY, DEFAULT_FEATURES, MAX_GLOBAL_FRAMES_PER_MINUTE, MAX_TEXT_BYTES, PLAN } from '../src/budget';
 import { PRICES } from '../src/pricing';
 import { FREE_PLAN } from '../src/plans/free';
@@ -135,6 +135,8 @@ describe('links (Appendix A.4)', () => {
 	it('puts the server first in the fragment, leaving the URL readable and encoding the rest', () => {
 		expect(apronLink('wss://chat.example/ws', { token: 'apron_invite_x-1' })).toBe('https://link.apron.chat/#server=wss://chat.example/ws&token=apron_invite_x-1');
 		expect(apronLink('wss://chat.example/a b?c=d&e+f#g', { "it's": '100%' })).toBe('https://link.apron.chat/#server=wss://chat.example/a%20b%3Fc%3Dd%26e%2Bf%23g&it%27s=100%25');
+		// Another page, a deployment's CLIENT_URL, takes the same fragment.
+		expect(apronLink('wss://chat.example/', {}, 'https://web.example/app/')).toBe('https://web.example/app/#server=wss://chat.example/');
 	});
 });
 
@@ -483,20 +485,53 @@ describe('configuration policy boundaries', () => {
 		expect(() => config({ LIMIT_GUEST_NUMBER_BLOCK: '0' })).toThrow(ConfigError);
 	});
 
-	it('allows arbitrary guest origins with an explicit passkey allowlist', () => {
+	it('allows arbitrary origins with an explicit passkey allowlist, and refuses others with an explicit origin list', () => {
 		const open = config({ ALLOWED_ORIGINS: '*', AUTH_PASSKEY_RP_ORIGINS: 'https://web.apron.chat', AUTH_PASSKEY_RP_ID: 'apron.chat' });
 		for (const origin of ['http://localhost:1234', 'http://127.0.0.1:9876', 'http://[::1]:3000', 'http://192.168.1.2:8080', 'https://custom.example', 'null', null]) {
 			expect(isAllowedOrigin(open, origin)).toBe(true);
 		}
 		expect(open.rpOrigins).toEqual(['https://web.apron.chat']);
-		expect(() => config({ ALLOWED_ORIGINS: '*' })).toThrow(ConfigError);
 		expect(() => config({ ALLOWED_ORIGINS: '*', AUTH_PASSKEY_RP_ORIGINS: '*' })).toThrow(ConfigError);
 		expect(() => config({ ALLOWED_ORIGINS: '*,http://localhost:5173', AUTH_PASSKEY_RP_ORIGINS: 'http://localhost:5173' })).toThrow(ConfigError);
-		const restricted = config();
+		expect(() => config({ ALLOWED_ORIGINS: '' })).toThrow('ALLOWED_ORIGINS must contain exact HTTP(S) origins or a standalone *');
+		const restricted = config({ ALLOWED_ORIGINS: 'http://localhost:5173,http://localhost:8787' });
+		expect(restricted.rpOrigins).toEqual(['http://localhost:5173', 'http://localhost:8787']);
 		expect(isAllowedOrigin(restricted, 'http://localhost:5173')).toBe(true);
 		expect(isAllowedOrigin(restricted, null)).toBe(true);
 		expect(isAllowedOrigin(restricted, 'https://custom.example')).toBe(false);
 		expect(isAllowedOrigin(restricted, 'null')).toBe(false);
+	});
+
+	it('lets any origin connect by default, offering passkeys in the client only on origins it names', () => {
+		// Outside development: any origin, and passkeys only through the passkey page.
+		const unset = loadConfig({ AUTH_PASSKEY_RP_ID: 'chat.example' });
+		expect(unset.allowedOrigins).toEqual(['*']);
+		expect(unset.rpOrigins).toEqual([]);
+		for (const origin of ['https://web.apron.chat', 'https://third-party.example', 'http://localhost:5173', 'null', null]) {
+			expect(isAllowedOrigin(unset, origin)).toBe(true);
+		}
+		expect(loadConfig({}).rpOrigins).toEqual([]);
+		expect(loadConfig({ ALLOWED_ORIGINS: '*' }).rpOrigins).toEqual([]);
+		// A strict list still offers them on its origins by default, or on none when told.
+		expect(loadConfig({ ALLOWED_ORIGINS: 'https://chat.example' }).rpOrigins).toEqual(['https://chat.example']);
+		expect(loadConfig({ ALLOWED_ORIGINS: 'https://chat.example', AUTH_PASSKEY_RP_ORIGINS: '' }).rpOrigins).toEqual([]);
+		// Development and the tests: the local web client and wrangler dev.
+		const local = ['http://localhost:5173', 'http://localhost:8787'];
+		expect(config()).toMatchObject({ allowedOrigins: ['*'], rpOrigins: local });
+		expect(config({ ALLOWED_ORIGINS: '*' }).rpOrigins).toEqual(local);
+		expect(loadConfig({ ENVIRONMENT: 'development' })).toMatchObject({ allowedOrigins: ['*'], rpOrigins: local });
+	});
+
+	it('sends a browser opening the server to CLIENT_URL, link.apron.chat by default', () => {
+		expect(DEFAULT_CLIENT_URL).toBe('https://link.apron.chat/');
+		expect(loadConfig({}).clientUrl).toBe('https://link.apron.chat/');
+		expect(config({ CLIENT_URL: 'https://web.apron.chat' }).clientUrl).toBe('https://web.apron.chat/');
+		expect(config({ CLIENT_URL: ' https://web.example/app/?from=server ' }).clientUrl).toBe('https://web.example/app/?from=server');
+		expect(config({ CLIENT_URL: 'http://localhost:5173/' }).clientUrl).toBe('http://localhost:5173/');
+		expect(config({ CLIENT_URL: '' }).clientUrl).toBeUndefined();
+		for (const bad of ['http://web.example/', 'https://web.example/#x', 'https://web.example/#', 'https://user:pass@web.example/', 'ftp://web.example/', 'web.example', '/app/']) {
+			expect(() => config({ CLIENT_URL: bad })).toThrow('CLIENT_URL must be an https URL (http only on a loopback host) without user info or a fragment, or empty for none');
+		}
 	});
 
 	it('bounds presence alarm rounding: at most a minute, the guests\' a multiple of the users\'', () => {
@@ -542,11 +577,6 @@ describe('configuration policy boundaries', () => {
 	});
 
 	it('requires exact origins and bounds the browser display name', () => {
-		expect(() => loadConfig({})).toThrow(ConfigError);
-		expect(config({ ENVIRONMENT: 'development' }).allowedOrigins).toEqual([
-			'http://localhost:5173',
-			'http://localhost:8787',
-		]);
 		expect(() => config({
 			ALLOWED_ORIGINS: 'https://chat.example.test/',
 			AUTH_PASSKEY_RP_ORIGINS: 'https://chat.example.test/',

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { ADMISSION_BUDGET, DEFAULT_LIMITS } from '../src/budget.ts';
 import { customDomains, mediaHostname, relyingPartyId, renderBinding, signInPages, renderEdgeRules, replaceBinding, splitPreviews, validateAdmission, validateDeploymentConfiguration, validateEdgeStop, webClientTarget, workerEnv, wranglerVars } from './budget.mjs';
 import { readFileSync } from 'node:fs';
-import { loadConfig } from '../src/config.ts';
+import { DEFAULT_CLIENT_URL, loadConfig } from '../src/config.ts';
 
 const namespaces = { attempts: '123', prefix: '124', location: '125', live: '126' };
 
@@ -21,7 +21,7 @@ test('changed admission limits propagate to both Worker and optional edge policy
 	assert.equal(edge.custom.rules[2].expression, 'http.host eq "chat.example.test"');
 });
 
-test('a browser opening the server as a page is redirected to the web client with its own host', () => {
+test('a browser opening the server as a page is redirected to CLIENT_URL with its own host', () => {
 	assert.equal(renderEdgeRules('chat.example.test').redirect, undefined);
 	const edge = renderEdgeRules('chat.example.test', ADMISSION_BUDGET, undefined, false, false, 'https://web.example.test/');
 	assert.equal(edge.redirect.phase, 'http_request_dynamic_redirect');
@@ -41,6 +41,14 @@ test('a browser opening the server as a page is redirected to the web client wit
 	for (const bad of ['http://web.example.test/', 'https://web.example.test/#x', 'https://u:p@web.example.test/', 'not a url']) {
 		assert.throws(() => webClientTarget(bad));
 	}
+});
+
+test('the generated edge redirect goes where the Worker\'s does: CLIENT_URL, link.apron.chat by default', () => {
+	assert.equal(webClientTarget(DEFAULT_CLIENT_URL), 'concat("https://link.apron.chat/#server=wss://", http.host, "/")');
+	const production = readFileSync(new URL('../wrangler.production.toml', import.meta.url), 'utf8');
+	const { clientUrl } = loadConfig(workerEnv(splitPreviews(production).production));
+	const rules = JSON.parse(readFileSync(new URL('../docs/edge-rules.generated.json', import.meta.url), 'utf8'));
+	assert.equal(rules.redirect.rules[0].action_parameters.from_value.target_url.expression, webClientTarget(clientUrl));
 });
 
 test('generation is idempotent and preserves unrelated Wrangler settings', () => {

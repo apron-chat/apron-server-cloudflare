@@ -72,7 +72,7 @@ A limit can reach a client in four ways:
 | 503 | Server paused: unusual traffic; try later (with `Apron-Server-Paused`) | The attack pause | the hold left, up to 4 hours (5 minutes at most when the entry Worker answers for it) | Not your client: a flood of traffic. Open sockets close with 1013 and the same reason. |
 | 503 | Server admission is closed | Operator switch | none | Maintenance or an incident. |
 | 503 | Server unavailable; try again shortly | Platform failure | 60 | Not your client. |
-| 403 | Origin not allowed | `ALLOWED_ORIGINS` (the demo allows any) | none | Only on a deployment that restricts origins. |
+| 403 | Origin not allowed | `ALLOWED_ORIGINS` (any by default) | none | Only on a deployment that lists its origins. |
 | 400 | WebSocket upgrade required | Only `GET /` or `GET /ws` with `Upgrade: websocket`, or the probe | none | A plain HTTP request. A non-`GET` gets 405 "Method not allowed", and a handshake with a body 400 "WebSocket upgrade must not contain a body". |
 | 403 | Trusted client address unavailable | The edge did not supply the client's address | none | A request that did not come through Cloudflare's edge. |
 

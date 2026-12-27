@@ -79,7 +79,10 @@ are covered in the [deployment checklist](#deployment-checklist).
 web client, check out [apron-chat/apron-web](https://github.com/apron-chat/apron-web),
 follow its README (`npm ci`, then `npm run dev`) in another terminal, and open
 `http://localhost:5173`; its dev proxy connects `/ws` to port 8080. Use
-**localhost**, matching the development passkey RP ID and origin. Wrangler persists local SQLite state between runs. Do not
+**localhost**, matching the development passkey RP ID and origin. The Worker
+serves no frontend: opening `http://localhost:8080/` sends the browser to
+link.apron.chat with `ws://localhost:8080/` prefilled (`CLIENT_URL`), and any
+other web client may connect, as `ALLOWED_ORIGINS` is `*` by default. Wrangler persists local SQLite state between runs. Do not
 delete its state while investigating restart-safe quotas or identity recovery.
 
 Uploads, avatars and custom emoji are off locally until the upload settings
@@ -443,17 +446,19 @@ exhaustion closes sockets and rejects new admissions until replenishment.
 
 A self-hosted server sets `AUTH_PASSKEY_RP_ID` to its own host or a domain it is under;
 Apron clients refuse any other ([PROTOCOL.md §4.10](https://github.com/shazow/apron/blob/main/PROTOCOL.md#410-webauthn-authentication)).
-Each frontend offered passkeys is listed in `AUTH_PASSKEY_RP_ORIGINS` (and in
-`ALLOWED_ORIGINS`, unless that is `*`). One on the RP ID's domain needs
-nothing more; one elsewhere, such as the shared client at
-`https://web.apron.chat`, works as a WebAuthn
+Any web client connects without configuration (`ALLOWED_ORIGINS` is `*` by
+default), and with `AUTH_PASSKEY_RP_ID` alone every client signs in with a
+passkey through the passkey page on the server's own host (below). Each
+frontend that runs passkeys itself, in the client, is listed in
+`AUTH_PASSKEY_RP_ORIGINS` (and in `ALLOWED_ORIGINS`, where that is a list
+rather than `*`). One on the RP ID's domain needs nothing more; one
+elsewhere, such as the shared client at `https://web.apron.chat`, works as a WebAuthn
 [related origin](https://www.w3.org/TR/webauthn-3/#sctn-related-origins):
 
 ```toml
 [vars]
 AUTH_PASSKEY_RP_ID = "apron.shazow.net"
 AUTH_PASSKEY_RP_ORIGINS = "https://apron.shazow.net,https://web.apron.chat"
-ALLOWED_ORIGINS = "https://apron.shazow.net,https://web.apron.chat"
 ```
 
 The browser on `web.apron.chat` fetches
@@ -628,9 +633,9 @@ npx wrangler preview --config wrangler.production.toml
 This creates or updates the Preview named after the branch (`--name`
 chooses another) and prints its URL, `https://<preview>.previews.apron.chat`.
 Connect to `wss://<preview>.previews.apron.chat/` (or `/ws`); opening the
-URL in a browser sends it to the web client with the Preview prefilled, as
-`https://web.apron.chat/#server=wss://<preview>.previews.apron.chat/`. A
-Preview of apron-web takes the same `#server=` fragment. Delete a Preview
+URL in a browser sends it to link.apron.chat with the Preview prefilled, as
+`https://link.apron.chat/#server=wss://<preview>.previews.apron.chat/`, to
+pick an Apron app. A Preview of apron-web takes the same `#server=` fragment. Delete a Preview
 you are done with: `npx wrangler preview delete --name <preview>`.
 
 Previews are served only on the `previews.apron.chat` custom domain
@@ -682,10 +687,16 @@ differs from production in:
 
 ## Deployment checklist
 
+This checklist is for apron.chat's own reference deployment; a server of
+your own follows the same steps with its own names. Neither bundles a
+frontend: any Apron web client connects (`ALLOWED_ORIGINS` is `*` by
+default), and a browser opening the server's address is sent to
+link.apron.chat to pick one (`CLIENT_URL`).
+
 The production backend at `wss://server.apron.chat/` uses
-`wrangler.production.toml`. The frontend is deployed separately at
+`wrangler.production.toml`. apron.chat's web client is deployed separately at
 `https://web.apron.chat` from [apron-chat/apron-web](https://github.com/apron-chat/apron-web)
-using its `wrangler.toml`; `apron.chat` is
+using its `wrangler.toml`, a client like any other; `apron.chat` is
 reserved for static documentation. The production backend's only static
 assets are the sign-in page's WalletConnect script and its licences
 (`/oauth/wallet-connect.js`, built by `scripts/wallet-connect.mjs` before each
@@ -706,12 +717,14 @@ anywhere.
 The RP ID is `server.apron.chat`, the server's own host. Passkeys made
 before for `apron.chat` still sign in on the passkey page (`AUTH_PASSKEY_LEGACY_RP_ID`,
 [Moving `AUTH_PASSKEY_RP_ID`](#moving-auth_passkey_rp_id)).
-Guest connections accept every origin, including localhost, LAN frontends,
-local files (opaque origins), and clients without Origin. Passkey
-verification allows only the exact `https://web.apron.chat` origin.
+Connections, guests' and signed-in users' alike, accept every origin,
+including localhost, LAN frontends, local files (opaque origins), and
+clients without Origin. Passkey ceremonies in the client, and the sessions
+they give, allow only the exact `https://web.apron.chat` origin; every other
+client uses the passkey page.
 
 Merging to `main` deploys the backend (see
-[continuous deployment](#continuous-deployment)). The frontend deploys from
+[continuous deployment](#continuous-deployment)). The web client deploys from
 [apron-chat/apron-web](https://github.com/apron-chat/apron-web): Cloudflare
 Workers Builds deploys it on a merge to its `main`, built with
 `wss://server.apron.chat/` as its default server (see its README). For manual
@@ -757,13 +770,13 @@ For direct Wrangler production commands, always pass
    the rule is updated, the edge blocks them. Add the `apron_write_streaming`
    configuration rule too, or the edge may hold a slow writer's first bytes,
    such as typed keys, until more arrive ([edge admission](edge-admission.md)).
-3. Set `ALLOWED_ORIGINS = "*"` for the public reference server. Keep the
-   passkey RP ID `server.apron.chat` and the explicit, exact `AUTH_PASSKEY_RP_ORIGINS`
-   allowlist;
-   wildcard guest admission never enables wildcard passkey verification.
+3. Leave `ALLOWED_ORIGINS` unset (`*`, the default), so any web client
+   connects. Keep the passkey RP ID `server.apron.chat` and the explicit,
+   exact `AUTH_PASSKEY_RP_ORIGINS` allowlist;
+   wildcard admission never enables wildcard passkey verification.
    RP changes can make previously registered credentials unusable.
-4. Run all checks here, and check the matching frontend in apron-chat/apron-web
-   (its CI runs `npm run check`, `npm test` and `npm run build`). Review the
+4. Run all checks here, and check any matching change to apron.chat's web
+   client in apron-chat/apron-web (its CI runs `npm run check`, `npm test` and `npm run build`). Review the
    lockfile and compatibility date together.
 5. Review `wrangler.production.toml`: fixed DO binding, `new_sqlite_classes`
    migration, no new paid-service bindings (the `MEDIA` R2 bucket is sized to
@@ -782,15 +795,16 @@ For direct Wrangler production commands, always pass
    windows are deleted, and saved session tokens fall back to sign-in; up to
    100 of the most recently used passkeys (from schema 7 or later), the
    current day's resource reservations, and the guest-number mark are
-   carried over. See [SPEC section 8](../SPEC.md#schema-versions). Deploy the
-   matching frontend together with this backend. Rolling back to a version
+   carried over. See [SPEC section 8](../SPEC.md#schema-versions). Deploy a
+   matching apron-web change, if any, together with this backend. Rolling back to a version
    from before the passkey page's pending records (`signin-pending:`) leaves
    those written since the last sign-in sweep (at most hourly, but a day
    apart on a quiet server) in storage for good: the older sweep drops their
    expiry entries but not them. They are small, and read as expired.
 6. When deployment is authorized, merge to `main` (or run the Deploy workflow)
-   and merge the matching frontend in apron-chat/apron-web, which deploys it.
-   Verify guest access, passkey registration/login, edits, threads, private
+   and merge any matching change in apron-chat/apron-web, which deploys it.
+   Verify that a browser opening `https://server.apron.chat/` lands on
+   link.apron.chat with the server prefilled, guest access, passkey registration/login, edits, threads, private
    rooms, reactions, history, duplicate retries, custom-origin guest access,
    rejection of passkey requests from unapproved origins, and a short
    `/embed-terminal` and `/embed-append` stream (its readers, its time limit,

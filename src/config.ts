@@ -20,6 +20,7 @@ export interface RuntimeConfig {
 	 * not encrypted (src/history/exports.ts).
 	 */
 	backups: BackupSettings;
+	/** Browser origins that may connect (`ALLOWED_ORIGINS`): `["*"]`, the default, for any. */
 	allowedOrigins: readonly string[];
 	rpId: string;
 	/**
@@ -28,8 +29,20 @@ export interface RuntimeConfig {
 	 * them, and offers a passkey for `rpId` after (src/legacy-passkeys.ts).
 	 */
 	legacyRpId?: string;
+	/**
+	 * Origins whose clients run passkey ceremonies themselves and resume
+	 * their sessions (`AUTH_PASSKEY_RP_ORIGINS`); empty, every client signs in
+	 * through the passkey page, where the host serves it.
+	 */
 	rpOrigins: readonly string[];
 	rpName: string;
+	/**
+	 * Where a browser that opens the server's address as a page is sent
+	 * (`CLIENT_URL`, else DEFAULT_CLIENT_URL, where the visitor picks an Apron
+	 * app), with the server's address in the fragment (src/index.ts,
+	 * rootRedirect). Undefined where `CLIENT_URL` is empty: that page is a 404.
+	 */
+	clientUrl?: string;
 	/**
 	 * This server's own host name, which names what it keeps in shared
 	 * storage (history chunks under `history/<host>/`, backups as
@@ -406,6 +419,7 @@ type EnvLike = {
 	BILL_CAP_DAY?: string;
 	BILL_CAP_MONTH?: string;
 	ALLOWED_ORIGINS?: string;
+	CLIENT_URL?: string;
 	AUTH_PASSKEY_RP_ID?: string;
 	AUTH_PASSKEY_LEGACY_RP_ID?: string;
 	AUTH_PASSKEY_RP_ORIGINS?: string;
@@ -462,7 +476,10 @@ type EnvLike = {
 	NODE_ENV?: string;
 };
 
-function splitList(value: string | undefined, fallback: string[]): string[] {
+/** The local web client and `wrangler dev`, passkey origins in development and the tests. */
+const LOCAL_CLIENT_ORIGINS = ["http://localhost:5173", "http://localhost:8787"];
+
+function splitList(value: string | undefined, fallback: readonly string[]): string[] {
 	const values = (value ?? fallback.join(","))
 		.split(",")
 		.map((entry) => entry.trim())
@@ -813,20 +830,23 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	validateLimits(limits);
 
 	const passkeys = parseSwitch(env.AUTH_PASSKEY, "AUTH_PASSKEY", true);
-	const hasConfiguredOrigins = env.ALLOWED_ORIGINS !== undefined || env.AUTH_PASSKEY_RP_ORIGINS !== undefined;
-	const developmentDefaults = String(env.ENVIRONMENT ?? "").toLowerCase() === "development" || String(env.NODE_ENV ?? "").toLowerCase() === "test";
-	if (!hasConfiguredOrigins && !developmentDefaults) throw new ConfigError("ALLOWED_ORIGINS and AUTH_PASSKEY_RP_ORIGINS must be configured");
-	const allowedOrigins = splitList(env.ALLOWED_ORIGINS, ["http://localhost:5173", "http://localhost:8787"]);
+	// Any web client connects unless the deployment lists its own: nothing
+	// authenticates by cookie, and quotas count addresses, not origins.
+	const allowedOrigins = splitList(env.ALLOWED_ORIGINS, ["*"]);
 	const allowAnyOrigin = allowedOrigins.length === 1 && allowedOrigins[0] === "*";
-	// Without passkeys, no client runs a ceremony.
-	const rpOrigins = passkeys ? splitList(env.AUTH_PASSKEY_RP_ORIGINS, allowedOrigins) : [];
 	if (!allowAnyOrigin && (allowedOrigins.length === 0 || allowedOrigins.some((origin) => !validOrigin(origin)))) {
 		throw new ConfigError("ALLOWED_ORIGINS must contain exact HTTP(S) origins or a standalone *");
 	}
-	if (passkeys && allowAnyOrigin && env.AUTH_PASSKEY_RP_ORIGINS === undefined) throw new ConfigError("AUTH_PASSKEY_RP_ORIGINS must be explicit when ALLOWED_ORIGINS is *");
+	// Passkeys in the client only on origins the deployment names: by default
+	// its ALLOWED_ORIGINS list, the local clients in development, else none,
+	// and every client signs in through the passkey page. Without passkeys,
+	// no client runs a ceremony.
+	const developmentDefaults = String(env.ENVIRONMENT ?? "").toLowerCase() === "development" || String(env.NODE_ENV ?? "").toLowerCase() === "test";
+	const rpDefault = !allowAnyOrigin ? allowedOrigins : developmentDefaults ? LOCAL_CLIENT_ORIGINS : [];
+	const rpOrigins = passkeys ? splitList(env.AUTH_PASSKEY_RP_ORIGINS, rpDefault) : [];
 	// URL parsing takes `*` as a host character, so a would-be wildcard such
 	// as https://*.example.com is refused here rather than matching nothing.
-	if ((passkeys && rpOrigins.length === 0) || rpOrigins.some((origin) => !validOrigin(origin) || origin.includes("*"))) {
+	if (rpOrigins.some((origin) => !validOrigin(origin) || origin.includes("*"))) {
 		throw new ConfigError("AUTH_PASSKEY_RP_ORIGINS must contain exact HTTP(S) origins");
 	}
 	if (!allowAnyOrigin && rpOrigins.some((origin) => !allowedOrigins.includes(origin))) throw new ConfigError("AUTH_PASSKEY_RP_ORIGINS must be a subset of ALLOWED_ORIGINS");
@@ -860,6 +880,7 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	const { legacyRpId, error: legacyRpIdError } = loadLegacyRpId(env.AUTH_PASSKEY_LEGACY_RP_ID, rpId, passkeyPage);
 	if (legacyRpIdError) throw new ConfigError(legacyRpIdError);
 	const serverHost = loadServerHost(env.PUBLIC_ORIGIN, rpId);
+	const clientUrl = loadClientUrl(env.CLIENT_URL);
 	const adminToken = env.APRON_ADMIN_TOKEN === undefined || env.APRON_ADMIN_TOKEN === "" ? undefined : String(env.APRON_ADMIN_TOKEN);
 	const adminTokenProblem = adminToken === undefined ? null : adminTokenError(adminToken);
 	if (adminTokenProblem) throw new ConfigError(adminTokenProblem);
@@ -903,6 +924,7 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 		...(legacyRpId ? { legacyRpId } : {}),
 		rpOrigins,
 		rpName,
+		...(clientUrl ? { clientUrl } : {}),
 		serverHost,
 		server,
 		admission,
@@ -1307,6 +1329,29 @@ function loadWebhook(raw: string | undefined): RuntimeConfig["webhook"] {
 }
 
 const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+
+/**
+ * The universal link page (Appendix A.4), where a visitor picks the Apron
+ * app the server opens in: the default `CLIENT_URL`, so a deployment serves
+ * no frontend of its own.
+ */
+export const DEFAULT_CLIENT_URL = "https://link.apron.chat/";
+
+/**
+ * `CLIENT_URL` (RuntimeConfig.clientUrl): unset, DEFAULT_CLIENT_URL; empty,
+ * none. An https URL, or http on a loopback host for local development,
+ * without user info or a fragment, which the redirect fills in.
+ */
+function loadClientUrl(raw: string | undefined): string | undefined {
+	const value = (raw === undefined ? DEFAULT_CLIENT_URL : String(raw)).trim();
+	if (value === "") return undefined;
+	const url = parsedUrl(value);
+	const loopback = url !== undefined && LOOPBACK_HOSTS.includes(url.hostname.toLowerCase());
+	if (!url || !(url.protocol === "https:" || (url.protocol === "http:" && loopback)) || url.username || url.password || value.includes("#")) {
+		throw new ConfigError("CLIENT_URL must be an https URL (http only on a loopback host) without user info or a fragment, or empty for none");
+	}
+	return url.href;
+}
 
 /**
  * `WEBHOOK_DEV_URLS`: comma- or space-separated URL prefixes, each `http` or
