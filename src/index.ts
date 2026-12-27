@@ -2838,6 +2838,13 @@ function fromObject(response: Response): Response {
 	return response;
 }
 
+/**
+ * The root's redirects to CLIENT_URL (rootRedirect), which sampleEntry
+ * counts as refused, as it did the 404 they replace: a page, not service,
+ * so a flood of them still reads as one.
+ */
+const ROOT_REDIRECTS = new WeakSet<Response>();
+
 /** This isolate's sampled entry requests not yet reported to the object (sampleEntry). */
 let entrySamples = { seen: 0, refused: 0, reportedAt: -Infinity };
 
@@ -2852,7 +2859,7 @@ export function sampleEntry(env: Env, ctx: Pick<ExecutionContext, "waitUntil"> |
 	if (!ctx || !env.DEMO || OBJECT_RESPONSES.has(response)) return;
 	if (random() * BURN_POLICY.entrySampleEvery >= 1) return;
 	entrySamples.seen += BURN_POLICY.entrySampleEvery;
-	if (response.status >= 400) entrySamples.refused += BURN_POLICY.entrySampleEvery;
+	if (response.status >= 400 || ROOT_REDIRECTS.has(response)) entrySamples.refused += BURN_POLICY.entrySampleEvery;
 	if (now - entrySamples.reportedAt < BURN_POLICY.entryReportMs) return;
 	const { seen, refused } = entrySamples;
 	entrySamples = { seen: 0, refused: 0, reportedAt: now };
@@ -3326,7 +3333,9 @@ function rootRedirect(request: Request, env: Env, url: URL): Response | null {
 	}
 	if (!config.clientUrl) return null;
 	const server = `${url.protocol === "http:" ? "ws:" : "wss:"}//${url.host}/`;
-	return new Response(null, { status: 302, headers: { Location: apronLink(server, {}, config.clientUrl), "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+	const response = new Response(null, { status: 302, headers: { Location: apronLink(server, {}, config.clientUrl), "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+	ROOT_REDIRECTS.add(response);
+	return response;
 }
 
 /** The sign-in pages' paths, and the route each takes to the object (ApronDemoServer.signInFetch). */

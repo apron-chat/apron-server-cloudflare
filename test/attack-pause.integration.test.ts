@@ -122,6 +122,14 @@ it('samples the entry Worker\'s own answers, not the object\'s, and reports at m
 	sampleEntry({ DEMO: fake } as never, ctx, new Response(null, { status: 503 }), now + 1_000, sampled);
 	await Promise.all(waits);
 	expect(notes).toEqual([[every, every], [2 * every, every]]);
+	// The root's redirect to CLIENT_URL counts as refused, as the 404 it replaced did.
+	const redirect = await worker.fetch(new Request('https://server.example/'), env, ctx as never);
+	expect(redirect.status).toBe(302);
+	notes.length = 0;
+	resetEntrySamples();
+	sampleEntry({ DEMO: fake } as never, ctx, redirect, now + 5_000, sampled);
+	await Promise.all(waits);
+	expect(notes).toEqual([[every, every]]);
 	// A request the object answered is its own to count.
 	const fromObject = await worker.fetch(new Request('https://server.example/ws', { headers: { Origin: 'http://localhost:5173' } }), env, ctx as never);
 	expect(fromObject.status).toBeGreaterThanOrEqual(400);
