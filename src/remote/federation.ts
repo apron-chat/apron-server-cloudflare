@@ -81,6 +81,8 @@ export interface FederationHost {
 	/** A user's profile changed: those who share a room with them get `user` `new`. */
 	userChanged(userId: string): void;
 	mintLinkToken(linkId: string): Promise<string>;
+	/** Mints the token of an invite of `/remote invite` without an address, which binds a link at its first sign-in (bindInvite). */
+	mintLinkInvite(roomId: string, by: string): Promise<string>;
 	forgetLinkTokens(linkId: string): Promise<void>;
 	/** Removes a user's webhooks, and closes the connections their calls' tokens signed in. */
 	forgetWebhooks(userId: string): void;
@@ -225,38 +227,85 @@ export class Federation {
 	// ─────────────────────────── commands ───────────────────────────
 
 	/**
-	 * `/remote invite <address>` (owner): joins this server's link for the
-	 * mirror at `address` to the room and its threads, making it first if
-	 * there is none, mints it a token, and gives the invite in a code span.
+	 * `/remote invite` (owner): an invite of this room, for a mirror server
+	 * whose admin runs `/remote connect` with it. Without an address, its
+	 * token makes and binds the link at its first sign-in, to the address the
+	 * mirror states there (bindInvite). With `address` (as before the
+	 * recipe's Link connections), it joins this server's link for the mirror
+	 * at that address to the room and its threads, making it first if there
+	 * is none, and mints it a token. The invite comes in a code span.
 	 */
-	async invite(socket: unknown, client: FederationClient, request: RequestFrame, roomId: string, address: string): Promise<void> {
+	async invite(socket: unknown, client: FederationClient, request: RequestFrame, roomId: string, address?: string): Promise<void> {
+		this.shareable(roomId);
+		if (address === undefined) {
+			const token = await this.host.mintLinkInvite(roomId, client.userId!);
+			this.host.notice(socket, roomId, [
+				"To mirror this room on another server, an admin there runs `/remote connect` with this invite. It holds a token that makes this server's link for that server when it first signs in, bound to the address it gives then; the link reads this room and writes in it as that server's users, so hand it over privately, and only to that server. `/remote unshare` here stops every mirror of this room; `/remote revoke <address>` stops one server's.",
+				"`" + apronLink(this.host.self, { room: roomId, token }) + "`",
+			].join("\n\n"));
+			this.host.reply(socket, request, {});
+			return;
+		}
 		const server = normalizeServerAddress(address);
 		if (!server) throw usage("Address must be the mirror server's WebSocket URL, ws:// or wss://, such as wss://chat.example/ws");
-		if (server === this.host.self) throw usage("That is this server's own address");
-		if (!authorityFitsId(addressAuthority(server))) throw usage(`Host of ${server} cannot end a user_id, so its users could have none here`);
-		if (this.mirrorOf(roomId)) throw usage("This room mirrors another server's room; invite to the room there");
-		const room = this.store.rooms.get(roomId, this.now());
-		if (!room) throw usage("Unknown room");
-		if (room.parent_room_id !== undefined) throw usage("Invite to the thread's room; its threads come with it");
-		const links = this.remote.links(this.now());
-		let linkId = Object.entries(links).find(([, link]) => link.server === server)?.[0];
-		// One link a host and port: their remote users would get the same user_ids.
-		const clash = Object.entries(links).find(([id, link]) => id !== linkId && addressAuthority(link.server) === addressAuthority(server));
-		if (clash) throw usage(`Link \`${clash[0]}\` is already bound to ${clash[1].server}, on the same host and port`);
-		if (linkId === undefined) {
-			await this.host.runMutation(async () => {
-				const created = this.remote.createLink({ server, name: `Link bot for ${addressAuthority(server)}`.slice(0, 64), roomId, now: this.now(), ipKey: client.ipKey });
-				linkId = created.userId;
-				for (const record of created.broadcasts) this.host.broadcastRecord(record);
-			});
-		}
-		await this.share(linkId!, roomId, client);
-		const token = await this.host.mintLinkToken(linkId!);
+		const linkId = await this.linkFor(server, roomId, client, usage);
+		const token = await this.host.mintLinkToken(linkId);
 		this.host.notice(socket, roomId, [
 			`To mirror this room on ${server}, an admin there runs \`/remote connect\` with this invite. It holds a token of this server's link for that server (\`${linkId}\`), which reads this room and writes in it as that server's users, so hand it over privately. \`/remote unshare\` here stops every mirror of this room; \`/remote revoke ${server}\` stops that server's.`,
 			"`" + apronLink(this.host.self, { room: roomId, token }) + "`",
 		].join("\n\n"));
 		this.host.reply(socket, request, {});
+	}
+
+	/** Refuses a room this server can't share: one that mirrors another server's, a thread, or an unknown one. */
+	private shareable(roomId: string, refuse: (text: string) => ProtocolError = usage): void {
+		if (this.mirrorOf(roomId)) throw refuse("This room mirrors another server's room; invite to the room there");
+		const room = this.store.rooms.get(roomId, this.now());
+		if (!room) throw refuse("Unknown room");
+		if (room.parent_room_id !== undefined) throw refuse("Invite to the thread's room; its threads come with it");
+	}
+
+	/**
+	 * This server's link for the mirror at `server`, made if there is none,
+	 * joined to `roomId` and its threads: refused for this server's own
+	 * address, one whose host and port cannot end a `user_id`, or one whose
+	 * host and port another link has (their remote users would get the same
+	 * `user_id`s).
+	 */
+	private async linkFor(server: string, roomId: string, actor: { ipKey: string; userId?: string }, refuse: (text: string) => ProtocolError): Promise<string> {
+		if (server === this.host.self) throw refuse("That is this server's own address");
+		if (!authorityFitsId(addressAuthority(server))) throw refuse(`Host of ${server} cannot end a user_id, so its users could have none here`);
+		this.shareable(roomId, refuse);
+		const links = this.remote.links(this.now());
+		let linkId = Object.entries(links).find(([, link]) => link.server === server)?.[0];
+		const clash = Object.entries(links).find(([id, link]) => id !== linkId && addressAuthority(link.server) === addressAuthority(server));
+		if (clash) throw refuse(`Link \`${clash[0]}\` is already bound to ${clash[1].server}, on the same host and port`);
+		if (linkId === undefined) {
+			await this.host.runMutation(async () => {
+				const created = this.remote.createLink({ server, name: `Link bot for ${addressAuthority(server)}`.slice(0, 64), roomId, now: this.now(), ipKey: actor.ipKey });
+				linkId = created.userId;
+				for (const record of created.broadcasts) this.host.broadcastRecord(record);
+			});
+		}
+		await this.share(linkId!, roomId, actor);
+		return linkId!;
+	}
+
+	/**
+	 * The first sign-in with the token of an invite of `/remote invite`
+	 * without an address (the recipe's Links): binds this server's link to
+	 * the address the mirror states in `ext.remote.server`, making the link
+	 * if there is none, and joins it to the invite's room, as the admin who
+	 * made the invite. The link's ID; refused as `/remote invite <address>`
+	 * would refuse the address, or when the room can't be shared any more.
+	 */
+	async bindInvite(invite: { room: string; by: string }, params: Record<string, unknown>, ipKey: string): Promise<string> {
+		const stated = remoteOf(params)?.server;
+		const server = typeof stated === "string" ? normalizeServerAddress(stated) : undefined;
+		if (server === undefined) throw { name: "invalid_params", message: "ext.remote.server must be the mirror's WebSocket address, ws:// or wss://" } satisfies ProtocolError;
+		const linkId = await this.linkFor(server, invite.room, { ipKey, ...(this.store.accounts.get(invite.by) ? { userId: invite.by } : {}) }, (text) => ({ name: "denied", message: text }));
+		console.log(JSON.stringify({ event: "remote_link_bound", server, link: linkId, room_id: invite.room }));
+		return linkId;
 	}
 
 	/**
@@ -479,7 +528,7 @@ export class Federation {
 		}
 		const unused = (state.accepts ?? []).filter((entry) => entry.server === undefined).length;
 		if (unused) lines.push(`- ${unused === 1 ? "1 invite" : `${unused} invites`} of \`/remote accept\` not used yet`);
-		this.host.notice(socket, roomId, lines.length ? lines.join("\n") : "Nothing is shared. `/remote invite` shares a room; `/remote connect <invite>` mirrors one, or shares this one with the server that made the invite; `/remote accept` makes an invite for a server whose rooms to mirror.");
+		this.host.notice(socket, roomId, lines.length ? lines.join("\n") : "Nothing is shared. `/remote invite` in a room shares it; `/remote connect <invite>` mirrors one; `/remote accept` makes an invite for another server that connects here and shares its rooms.");
 		this.host.reply(socket, request, {});
 	}
 

@@ -928,12 +928,14 @@ function deviceArgs(words: readonly string[], usage: string): DeviceArgs {
  */
 /** `/remote`'s arguments (extension `ext:remote`): its action, and the address or invite the action takes. */
 type RemoteArgs =
-	| { action: "invite" | "connect" | "revoke"; argument: string }
+	| { action: "connect" | "revoke"; argument: string }
+	| { action: "invite"; argument?: string }
 	| { action: "unshare" | "list" | "accept" };
 
 function remoteArgs(words: readonly string[], usage: string): RemoteArgs {
 	const action = words[1];
 	if ((action === "invite" || action === "connect" || action === "revoke") && words.length === 3) return { action, argument: words[2] };
+	if (action === "invite" && words.length === 2) return { action };
 	if ((action === "unshare" || action === "list" || action === "accept") && words.length === 2) return { action };
 	throw usageError(`Usage: ${usage}`);
 }
@@ -1202,6 +1204,19 @@ const NOT_JOINED = { ext: { remote: "not_joined" } };
 const MAX_REMOTE_THREADS = 25;
 /** Key prefix of the tokens minted for each link (extension `ext:remote`), so `/remote revoke` finds them all. */
 const LINK_TOKENS_KEY_PREFIX = "remote-tokens:";
+/** Key prefix of an invite of `/remote invite` without an address (extension `ext:remote`), by its token's hash, until its first sign-in binds a link; and the key listing them. */
+const LINK_INVITE_KEY_PREFIX = "remote-invite:";
+const LINK_INVITES_KEY = "remote-invites";
+/** Invites of `/remote invite` without an address kept unused at most. */
+const MAX_LINK_INVITES = 16;
+
+/** An invite of `/remote invite` without an address: its room, and the admin who made it. */
+interface StoredLinkInvite {
+	v: 1;
+	room: string;
+	by: string;
+	at: number;
+}
 /** The tokens a link keeps: each invite mints one, and the oldest goes past this. */
 const MAX_LINK_TOKENS = 16;
 
@@ -6871,16 +6886,25 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * (§3.2), from any origin like a bot token.
 	 */
 	private async handleInviteToken(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string): Promise<void> {
-		return this.withSessionLock(async () => {
+		const outcome = await this.withSessionLock(async (): Promise<{ bind: { key: string; invite: StoredLinkInvite } } | undefined> => {
 			if (attachment.tier === "registered") throw { name: "denied", message: "You are already signed in, reconnect to switch accounts" } satisfies ProtocolError;
 			if (token.length > MAX_SESSION_TOKEN_CHARS) throw { name: "too_large", message: "token is too long" } satisfies ProtocolError;
 			await this.settleTokenMovesLocked();
 			const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
 			const stored = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredInviteToken>(key));
 			const invalid = { name: "denied", message: "This invite token is not valid; ask an admin for a new one" } satisfies ProtocolError;
+			// ext:remote hook: an invite of `/remote invite` without an address binds a link at its first sign-in.
+			if (!stored && this.remote) {
+				const claimed = await this.claimLinkInvite(token);
+				if (claimed) return { bind: claimed };
+			}
 			if (!stored || stored.v !== 1 || typeof stored.userId !== "string") throw invalid;
 			const identity = this.store.accounts.get(stored.userId);
 			if (!identity) throw invalid;
+			// ext:remote hook: a link's token signs in only from the server it is bound to, when the sign-in says which (the recipe's Links).
+			const bound = this.remote?.linkServer(identity.userId);
+			const stated = remoteOf(request.params)?.server;
+			if (bound !== undefined && typeof stated === "string" && normalizeAddress(stated) !== bound) throw { name: "denied", message: "Token is bound to another server" } satisfies ProtocolError;
 			if (stored.expiresMs === undefined) return void await this.signInKeyless(socket, attachment, request, identity, undefined, false, key);
 			// A one-time token from `/invite-reset`: an expired one is dropped when
 			// tried; a live one is spent, and the user gets their own token, which
@@ -6932,6 +6956,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				}
 			}
 		});
+		if (outcome) await this.bindLinkInvite(socket, attachment, request, token, outcome.bind);
 	}
 
 	/**
@@ -11992,14 +12017,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 			forms: [
 				{ words: "accept", description: "Get an invite for another server to connect here with, whose shared rooms this server then mirrors" },
 				{ words: "connect", hint: "<invite>", description: "Mirror the room of an invite from /remote invite on another server, here in a new room" },
-				{ words: "invite", hint: "<address>", description: "Share this room with the server at <address> (wss://…), and get the invite its admin runs /remote connect with", uses: ["room_id"], requires: ["room_id"] },
+				{ words: "invite", description: "Share this room with another server: get the invite its admin runs /remote connect with", uses: ["room_id"], requires: ["room_id"] },
 				{ words: "list", description: "Show the rooms this server shares, and those it mirrors" },
 				{ words: "revoke", hint: "<address>", description: "Stop sharing with, and mirroring, the server at <address>" },
 				{ words: "unshare", description: "Stop mirroring this room, or stop sharing it with every server", uses: ["room_id"], requires: ["room_id"] },
 			],
 			available: (runtime) => runtime.remote !== undefined,
 			parse: ({ words, usage }) => remoteArgs(words, usage),
-			audit: (args) => ({ action: args.action, ...("argument" in args && args.action !== "connect" ? { target: args.argument } : {}) }),
+			audit: (args) => ({ action: args.action, ...("argument" in args && args.argument !== undefined && args.action !== "connect" ? { target: args.argument } : {}) }),
 			run: ({ cap, runtime, socket, attachment, request, roomId }, args) => runtime.remoteCommand(cap, socket, attachment, request, roomId, args),
 		}),
 		adminCommand({
@@ -14170,6 +14195,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (current) this.announceUser(null, current.user, current.rooms);
 			},
 			mintLinkToken: (linkId) => this.mintLinkToken(linkId),
+			mintLinkInvite: (roomId, by) => this.mintLinkInvite(roomId, by),
 			forgetLinkTokens: (linkId) => this.forgetLinkTokens(linkId),
 			forgetWebhooks: (userId) => {
 				const webhooks = this.store.webhooks;
@@ -14249,6 +14275,75 @@ export class ApronDemoServer extends DurableObject<Env> {
 			await this.ctx.storage.put(LINK_TOKENS_KEY_PREFIX + linkId, keys);
 		}));
 		return token;
+	}
+
+	/**
+	 * Mints the token of an invite of `/remote invite` without an address
+	 * (ext:remote): an invite token (`apron_invite_…`) kept under
+	 * LINK_INVITE_KEY_PREFIX with the room and the admin, which becomes a
+	 * token of the link it binds at its first sign-in (claimLinkInvite). At
+	 * most MAX_LINK_INVITES are kept unused, the oldest going first.
+	 */
+	private async mintLinkInvite(roomId: string, by: string): Promise<string> {
+		const token = INVITE_TOKEN_PREFIX + bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+		const key = LINK_INVITE_KEY_PREFIX + await sha256Hex(token);
+		await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: 4 }, async () => {
+			const listed = await this.ctx.storage.get<string[]>(LINK_INVITES_KEY);
+			const keys = [...(Array.isArray(listed) ? listed : []), key];
+			const dropped = keys.splice(0, Math.max(0, keys.length - MAX_LINK_INVITES));
+			if (dropped.length) await this.ctx.storage.delete(dropped);
+			await this.ctx.storage.put<StoredLinkInvite>(key, { v: 1, room: roomId, by, at: nowMs() });
+			await this.ctx.storage.put(LINK_INVITES_KEY, keys);
+		}));
+		return token;
+	}
+
+	/**
+	 * Takes the invite of `/remote invite` that `token` is, if any, under the
+	 * session lock (ext:remote): it is deleted, so that two first sign-ins
+	 * can't both bind it, and put back by restoreLinkInvite if binding fails.
+	 */
+	private async claimLinkInvite(token: string): Promise<{ key: string; invite: StoredLinkInvite } | undefined> {
+		const key = LINK_INVITE_KEY_PREFIX + await sha256Hex(token);
+		const invite = await this.store.meter.foreground({ reads: 1 }, () => this.ctx.storage.get<StoredLinkInvite>(key));
+		if (!invite || invite.v !== 1 || typeof invite.room !== "string" || typeof invite.by !== "string") return undefined;
+		await this.store.meter.foreground({ reads: 1, writes: 2 }, async () => {
+			await this.ctx.storage.delete(key);
+			const listed = await this.ctx.storage.get<string[]>(LINK_INVITES_KEY);
+			if (Array.isArray(listed)) await this.ctx.storage.put(LINK_INVITES_KEY, listed.filter((other) => other !== key));
+		});
+		return { key, invite };
+	}
+
+	/**
+	 * The first sign-in with an invite of `/remote invite` without an address
+	 * (ext:remote): Federation.bindInvite makes or finds the link for the
+	 * address the mirror states, and joins it to the invite's room; the
+	 * token then becomes one of the link's (as mintLinkToken keeps them), and
+	 * signs in as it. A refusal puts the invite back.
+	 */
+	private async bindLinkInvite(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, token: string, claimed: { key: string; invite: StoredLinkInvite }): Promise<void> {
+		let linkId: string;
+		try {
+			linkId = await this.remote!.bindInvite(claimed.invite, request.params, attachment.ipKey);
+		} catch (error) {
+			await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: 2 }, async () => {
+				await this.ctx.storage.put(claimed.key, claimed.invite);
+				const listed = await this.ctx.storage.get<string[]>(LINK_INVITES_KEY);
+				await this.ctx.storage.put(LINK_INVITES_KEY, [...(Array.isArray(listed) ? listed : []), claimed.key].slice(-MAX_LINK_INVITES));
+			})).catch(() => undefined);
+			throw error;
+		}
+		const key = INVITE_TOKEN_KEY_PREFIX + await sha256Hex(token);
+		await this.withSessionLock(() => this.store.meter.foreground({ reads: 1, writes: 3 }, async () => {
+			const listed = await this.ctx.storage.get<string[]>(LINK_TOKENS_KEY_PREFIX + linkId);
+			const keys = [...(Array.isArray(listed) ? listed : []), key];
+			const dropped = keys.splice(0, Math.max(0, keys.length - MAX_LINK_TOKENS));
+			if (dropped.length) await this.ctx.storage.delete(dropped);
+			await this.ctx.storage.put<StoredInviteToken>(key, { v: 1, userId: linkId });
+			await this.ctx.storage.put(LINK_TOKENS_KEY_PREFIX + linkId, keys);
+		}));
+		await this.handleInviteToken(socket, attachment, request, token);
 	}
 
 	/** Revokes every token of a link (mintLinkToken), and any other token it holds. */

@@ -51,7 +51,7 @@ export async function withMirror<T>(
 					return result.changed;
 				},
 				reply: (_socket, _request, result) => { replies.push(result); }, notice: (_socket, _room, text) => { notices.push(text); }, userChanged: () => undefined,
-				mintLinkToken: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
+				mintLinkToken: async () => 't', mintLinkInvite: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
 				wakeAt: async () => undefined, pushFor: () => undefined, reactionsFor: () => undefined, mayDial: () => true, olderOriginal: async () => undefined,
 				ownerSockets: () => [], ownerReady: () => undefined, closeSocket: () => undefined, noticeUser: () => undefined,
 				...host,

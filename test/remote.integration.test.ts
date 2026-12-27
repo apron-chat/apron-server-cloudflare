@@ -479,6 +479,46 @@ it('reuses one link a remote server across rooms, with a token for each invite',
 	} finally { admin.close(); link.close(); }
 });
 
+it('/remote invite without an address binds the link to the address of the invite\'s first sign-in', async () => {
+	const server = 'ws://127.0.0.1:8095/ws';
+	const { peer: admin } = await freshAdmin();
+	const roomId = (await request(admin, unique('room'), 'room_set', { private: true })).result.room_id as string;
+	const peers: Peer[] = [];
+	const sign = async (token: string, address?: string) => {
+		const peer = await connect();
+		peers.push(peer);
+		await peer.next();
+		return { peer, reply: await request(peer, 'auth', 'auth', { scheme: 'token', token, ...(address ? { ext: { remote: { server: address } } } : {}) }) };
+	};
+	try {
+		const invited = await command(admin, 'invite', '/remote invite', roomId);
+		expect(invited.frame.result).toEqual({});
+		const text: string = invited.notice!.params.body.text;
+		expect(text).toContain('bound to the address it gives then');
+		const token = text.match(/&token=(apron_invite_[A-Za-z0-9_-]{43})/)![1];
+		expect(text).toContain(`#server=wss://demo.test/ws&room=${roomId}&token=`);
+		// Without an address, or with this server's own, the invite binds nothing, and stays.
+		expect((await sign(token)).reply.error).toMatchObject({ code: INVALID_PARAMS, message: 'ext.remote.server must be the mirror\'s WebSocket address, ws:// or wss://' });
+		expect((await sign(token, 'wss://demo.test/ws')).reply.error).toMatchObject({ code: DENIED, message: 'That is this server\'s own address' });
+		// The first sign-in with an address makes the link for it, in the room, and signs in as it.
+		const first = await sign(token, 'WS://127.0.0.1:8095/ws');
+		expect(first.reply.result.you).toMatchObject({ ext: { remote: { server } } });
+		const linkId = first.reply.result.you.user_id as string;
+		expect(linkId).toMatch(/^link_\d+$/);
+		const joined = await request(first.peer, 'joined', 'room_list', { filter: 'joined' });
+		expect(joined.result.joined.map((room: { room_id: string }) => room.room_id)).toEqual([roomId]);
+		// Its token is the link's from then on: from the same address, or one that says none, it signs in as the link; from another, it is refused.
+		expect((await sign(token, server)).reply.result.you.user_id).toBe(linkId);
+		expect((await sign(token)).reply.result.you.user_id).toBe(linkId);
+		expect((await sign(token, 'ws://127.0.0.1:8096/ws')).reply.error).toMatchObject({ code: DENIED, message: 'Token is bound to another server' });
+		const listing: string = (await command(admin, 'list', '/remote list', roomId)).notice!.params.body.text;
+		expect(listing).toContain(`- Shared with ${server}: link \`${linkId}\`, in \`${roomId}\``);
+		// /remote revoke of that address revokes it.
+		await command(admin, 'revoke', `/remote revoke ${server}`, roomId);
+		expect((await sign(token, server)).reply.error).toMatchObject({ code: DENIED });
+	} finally { admin.close(); for (const peer of peers) peer.close(); }
+});
+
 it('/remote unshare in a shared room takes the links out of it and its threads', async () => {
 	const server = 'ws://127.0.0.1:8094/ws';
 	const { peer: admin } = await freshAdmin();

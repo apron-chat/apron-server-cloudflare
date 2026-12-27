@@ -333,9 +333,8 @@ Two Apron servers whose operators trust each other can share rooms (extension
 recipe; [SPEC section 4](../SPEC.md#extension-extremote)). It is off unless
 `REMOTE_SELF` is set to this server's address as others dial it, such as
 `wss://chat.example/ws`. One server hosts each shared room (the owner); the
-other mirrors it. On the owner, an admin runs `/remote invite <the mirror's
-address>` in the room (a private one works). The `~private` notice holds an
-invite, `https://link.apron.chat/#server=<this server>&room=<room>&token=<token>`;
+other mirrors it. On the owner, an admin runs `/remote invite` in the room (a
+private one works). The `~private` notice holds an invite, `https://link.apron.chat/#server=<this server>&room=<room>&token=<token>`;
 hand it privately to an admin of the mirror server, who runs
 `/remote connect <invite>` there. That makes a mirror room with the owner's
 title and description, and its threads, which the admin then adds people to.
