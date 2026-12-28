@@ -924,7 +924,7 @@ export class Federation {
 				if (!room) return;
 				const result = this.store.messages.mutate({
 					userId: "~room", ipKey: FEDERATION_IP_KEY, method: "message", now: this.now(), system: true,
-					params: { room_id: roomId, body: { text } }, identity: { user_id: "~room", name: room.title },
+					params: { room_id: roomId, body: { text } }, identity: { user_id: "~room", name: room.title === undefined ? undefined : cleanName(room.title) },
 				});
 				for (const record of result.broadcasts) this.host.broadcastRecord(record);
 			} catch (error) {
@@ -1581,7 +1581,7 @@ export class Federation {
 		try {
 			ensured = this.remote.ensureUser({
 				server: place.server, remoteId: place.remoteId, ...(place.via ? { via: place.via } : {}), peerId: place.peerId,
-				name: remoteName(place.name) || fitName(place.remoteId), now: this.now(), ipKey: FEDERATION_IP_KEY,
+				name: remoteName(place.name) || remoteName(place.remoteId), now: this.now(), ipKey: FEDERATION_IP_KEY,
 				candidates: remoteUserIdCandidates(place.remoteId, place.server),
 			});
 		} catch (error) {

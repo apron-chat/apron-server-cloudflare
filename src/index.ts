@@ -1556,6 +1556,11 @@ function botName(owner: string, limits: { maxNameCodePoints: number; maxNameByte
 	return cleanName(fitName(cleanName(`Bot of ${owner}`), limits));
 }
 
+/** `text` as a stored name: cleaned, cut to the name limits, and cleaned again (the cut may leave half an emoji's joiner at the end). */
+function storedName(text: string, limits: { maxNameCodePoints: number; maxNameBytes: number }): string {
+	return cleanName(fitName(cleanName(text), limits));
+}
+
 /** `text` cut to the name limits by whole code points. */
 function fitName(text: string, limits: { maxNameCodePoints: number; maxNameBytes: number }): string {
 	const points = [...text].slice(0, limits.maxNameCodePoints);
@@ -13927,7 +13932,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const params = withoutRemoteName(original.params);
 		const request: RequestFrame = params === original.params ? original : { ...original, params };
 		// The name the user is renamed to first, cleaned as a stored name is: not a `me`'s that names the user itself.
-		const renameTo = target.name === undefined || (method === "me" && params.name !== undefined) ? undefined : cleanName(fitName(cleanName(target.name), this.config.limits)) || undefined;
+		const renameTo = target.name === undefined || (method === "me" && params.name !== undefined) ? undefined : storedName(target.name, this.config.limits) || undefined;
 		this.assertMayWrite(attachment);
 		let origin = server;
 		let via: string | undefined;
@@ -13976,7 +13981,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// No remote user is made for a request that would change nothing, or that is refused before it would run.
 		if (!store.user(origin, target.userId) && this.actAsNobody(socket, attachment, request, remote, candidates, renameTo)) return true;
 		const ensured = this.store.remote!.ensureUser({
-			server: origin, remoteId: target.userId, ...(via ? { via } : {}), name: renameTo ?? fitName(target.userId, this.config.limits), now: nowMs(), ipKey: attachment.ipKey,
+			server: origin, remoteId: target.userId, ...(via ? { via } : {}), name: renameTo ?? storedName(target.userId, this.config.limits), now: nowMs(), ipKey: attachment.ipKey,
 			candidates, link,
 		});
 		const userId = ensured.user.userId;
@@ -14040,8 +14045,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		switch (request.method) {
 			case "me": {
 				const change = this.remoteProfileChange(params);
-				// A new remote user is named as its exact ID until a `me` names it otherwise.
-				const name = fitName(String(remote.user_id), this.config.limits);
+				// A new remote user is named as its exact ID, as a stored name, until a `me` names it otherwise.
+				const name = storedName(String(remote.user_id), this.config.limits);
 				if ((change.name !== undefined && change.name !== name) || (sentName !== undefined && sentName !== name) || change.ext) return false;
 				this.reply(socket, request, { you: { user_id: store.freeUserId(candidates), name, roles: [], ext: { remote } } });
 				return true;
@@ -14162,7 +14167,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 	}
 
-	/** A link's act-as `me`'s `name` and `ext` (but `remote`, the server's), checked; `avatar` and `status` are ignored. */
+	/**
+	 * A link's act-as `me`'s `name`, checked and then cleaned as the store
+	 * keeps it (so it compares equal to the stored one it names), and `ext`
+	 * (but `remote`, the server's); `avatar` and `status` are ignored.
+	 */
 	private remoteProfileChange(params: Record<string, unknown>): { name?: string; ext?: Record<string, unknown> } {
 		const name = optionalString(params, "name");
 		optionalString(params, "avatar");
@@ -14173,7 +14182,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (utf8Bytes(name) > maxNameBytes) throw { name: "too_large", message: "name is too large" } satisfies ProtocolError;
 			if ([...name].length > maxNameCodePoints) throw { name: "too_large", message: "name is too long" } satisfies ProtocolError;
 		}
-		return { ...(name !== undefined ? { name } : {}), ...(ext && Object.keys(ext).length ? { ext } : {}) };
+		return { ...(name !== undefined ? { name: cleanName(name) } : {}), ...(ext && Object.keys(ext).length ? { ext } : {}) };
 	}
 
 	/**

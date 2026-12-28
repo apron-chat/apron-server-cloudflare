@@ -968,6 +968,15 @@ it('takes a remote user\'s name from ext.remote.name of each request: a new one 
 		// Nothing left once cleaned is no name.
 		await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'blank' }, ...as('\u200b \u202e') });
 		expect(await nameNow()).toBe('Bob the Builder');
+		// A new user with no name is named as its exact ID, cleaned as a name is.
+		const odd = unique('odd\u202e  id');
+		await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'odd' }, ext: { remote: { user_id: odd } } });
+		const oddName = await runInDurableObject(stub(), (instance) => { const store = (instance as any).store; return store.accounts.get(store.remote.user(server, odd).userId)?.name; });
+		expect(oddName).toBe(odd.replace('\u202e  ', ' '));
+		// A `me` whose name cleans to the stored one changes nothing, and tells no one.
+		const same = await exchange(link, unique('me'), 'me', { name: ' Bob\u200b the  Builder ', ...as() });
+		expect(same.frame.result.you.name).toBe('Bob the Builder');
+		expect(same.skipped.filter((frame) => frame.method === 'user' && frame.params.new?.user_id === bobId)).toEqual([]);
 		// A `me`'s own name wins, and keeps its own rules: an over-long one is refused.
 		expect((await request(link, unique('me'), 'me', { name: 'Bobby', ...as('Ignored') })).result.you.name).toBe('Bobby');
 		expect((await request(link, unique('me'), 'me', { name: long, ...as('Ignored') })).error.code).toBe(-32003);
