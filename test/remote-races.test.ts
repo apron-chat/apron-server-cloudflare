@@ -1357,3 +1357,16 @@ it('a user who leaves while the owner\'s members are compared is not joined ther
 		expect(owner.sent('room_join')).toEqual([]);
 	});
 });
+
+it('a retire asks for the alarm before it starts, so one cut short goes on', async () => {
+	const wakes: number[] = [];
+	await withMirror('retire-alarm', async ({ mirror, mutation }) => {
+		const running = gate();
+		const blocked = mutation(() => running.opened);
+		const retiring = mirror.retire(OWNER);
+		await sleep(20);
+		expect(wakes.some((at) => at <= Date.now() + 1_000)).toBe(true);
+		running.open();
+		await Promise.all([blocked, retiring]);
+	}, { wakeAt: async (at: number) => { wakes.push(at); } });
+});
