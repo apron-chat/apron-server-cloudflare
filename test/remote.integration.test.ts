@@ -989,6 +989,11 @@ it('takes a remote user\'s name from ext.remote.name of each request: a new one 
 		const again = await request(link, id, 'message', { room_id: roomId, body: { text: 'once' }, ...as('Bob C') });
 		expect(again.result.message_id).toBe(sent.result.message_id);
 		expect(await nameNow()).toBe('Bob C');
+		// So is a resent join or leave (kept in accepted_requests): the same id with another name changes nothing more.
+		const joinId = unique('join');
+		expect((await request(link, joinId, 'room_join', { room_id: roomId, ...as('Bob J') })).result).toEqual({});
+		expect((await request(link, joinId, 'room_join', { room_id: roomId, ...as('Bob K') })).result).toEqual({});
+		expect(await nameNow()).toBe('Bob K');
 		// A leave renames first too.
 		expect((await request(link, unique('leave'), 'room_leave', { room_id: roomId, ...as('Bob L') })).result).toEqual({});
 		expect(await nameNow()).toBe('Bob L');

@@ -13956,10 +13956,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (method === "room_leave") {
 			const known = store.user(origin, target.userId);
 			const mine = known && (known.via ?? known.server) === server ? known : undefined;
+			// Renamed first, a resend too: the name is the user's now, not part of the request.
+			if (mine && renameTo !== undefined) await this.remoteRename(attachment, mine.userId, link, renameTo);
 			if (mine && replayed(resent(mine.userId))) return true;
 			const roomId = requiredString(request.params, "room_id");
 			this.assertLinkIn(socket, attachment, roomId);
-			if (mine && renameTo !== undefined) await this.remoteRename(attachment, mine.userId, link, renameTo);
 			await this.runMutation(async () => {
 				if (mine) {
 					this.changeMemberNow({ userId: mine.userId, roomId, join: false, ipKey: attachment.ipKey, link });
@@ -13981,8 +13982,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const userId = ensured.user.userId;
 		if (ensured.changed) this.announceUser(null, this.userOf(userId, "complete")?.user ?? null, this.store.accounts.get(userId)?.rooms ?? []);
 		const accepted = ensured.created ? undefined : resent(userId);
-		if (method === "room_join" && replayed(accepted)) return true;
 		const name = !ensured.created && renameTo !== undefined && renameTo !== ensured.name ? await this.remoteRename(attachment, userId, link, renameTo) : ensured.name;
+		if (method === "room_join" && replayed(accepted)) return true;
 		const actor: ActAs = { identity: { user_id: userId, ...(name ? { name } : {}), tier: "registered" }, link, remote, ...(accepted ? { replay: true } : {}) };
 		if (method === "message") await this.handleMessage(socket, attachment, request, actor);
 		else if (method === "reactions") await this.handleReactions(socket, attachment, request, actor);
