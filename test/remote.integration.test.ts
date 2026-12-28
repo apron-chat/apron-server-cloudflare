@@ -982,3 +982,55 @@ it('gives a remote user the same user_id when its server\'s link is revoked and 
 		expect(squatted.error).toMatchObject({ code: DENIED, message: 'No user_id is free for that remote user' });
 	} finally { admin.close(); link.close(); }
 });
+
+it('takes a remote user\'s name from ext.remote.name of each request: a new one has it, a change renames it first, and it never fails the request', async () => {
+	const server = 'ws://127.0.0.1:8131/ws';
+	const { admin, link, roomId } = await linked(server);
+	const bob = unique('bob');
+	const bobId = `${bob}@127.0.0.1:8131`;
+	const as = (name?: unknown) => ({ ext: { remote: { user_id: bob, ...(name !== undefined ? { name } : {}) } } });
+	const nameNow = () => runInDurableObject(stub(), (instance) => (instance as any).store.accounts.get(bobId)?.name);
+	try {
+		// A `me` that carries only the name the user would have makes nobody; one with another name makes the user so named.
+		const ghost = unique('ghost');
+		expect((await request(link, unique('me'), 'me', { ext: { remote: { user_id: ghost, name: ghost } } })).result.you.name).toBe(ghost);
+		expect(await remoteUser(server, ghost)).toEqual({ account: false });
+		// A new remote user takes the name.
+		const first = await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'hi' }, ...as('Bob') });
+		expect(first.result.message_id).toBeDefined();
+		expect((await until(admin, messageFrom(bobId))).frame.params.from).toEqual({ user_id: bobId, name: 'Bob', ext: { remote: { server, user_id: bob } } });
+		// The same name changes nothing; another renames the user first, announced as a `me` would be, and the message is theirs as renamed.
+		await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'again' }, ...as('Bob') });
+		const renamed = await exchange(link, unique('post'), 'message', { room_id: roomId, body: { text: 'renamed' }, ...as('Robert') });
+		expect(renamed.frame.result.message_id).toBeDefined();
+		expect(renamed.skipped.find((frame) => frame.method === 'user' && frame.params.new?.user_id === bobId)?.params.new).toEqual({ user_id: bobId, name: 'Robert', roles: [], ext: { remote: { server, user_id: bob } } });
+		const told = await until(admin, (frame) => frame.method === 'message' && frame.params.body?.text === 'renamed');
+		expect(told.skipped.filter((frame) => frame.method === 'user' && frame.params.new?.user_id === bobId).map((frame) => frame.params.new.name)).toEqual(['Robert']);
+		expect(told.frame.params.from.name).toBe('Robert');
+		// Absent, empty, or no string: unchanged, and the request goes on.
+		for (const name of [undefined, '', 42]) {
+			expect((await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'same' }, ...as(name) })).result.message_id).toBeDefined();
+			expect(await nameNow()).toBe('Robert');
+		}
+		// Too long: cut to the name limits, never a refusal.
+		const long = 'R'.repeat(400);
+		expect((await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'long' }, ...as(long) })).result.message_id).toBeDefined();
+		const cut = await nameNow();
+		expect(cut.length).toBeGreaterThan(0);
+		expect(long.startsWith(cut) && cut.length < long.length).toBe(true);
+		// A `me`'s own name wins, and keeps its own rules: an over-long one is refused.
+		expect((await request(link, unique('me'), 'me', { name: 'Bobby', ...as('Ignored') })).result.you.name).toBe('Bobby');
+		expect((await request(link, unique('me'), 'me', { name: long, ...as('Ignored') })).error.code).toBe(-32003);
+		// A `me` with the name alone renames.
+		expect((await request(link, unique('me'), 'me', as('Bob B'))).result.you.name).toBe('Bob B');
+		// A resend is the same request whatever name it carries now.
+		const id = unique('resend');
+		const sent = await request(link, id, 'message', { room_id: roomId, body: { text: 'once' }, ...as('Bob B') });
+		const again = await request(link, id, 'message', { room_id: roomId, body: { text: 'once' }, ...as('Bob C') });
+		expect(again.result.message_id).toBe(sent.result.message_id);
+		expect(await nameNow()).toBe('Bob C');
+		// A leave renames first too.
+		expect((await request(link, unique('leave'), 'room_leave', { room_id: roomId, ...as('Bob L') })).result).toEqual({});
+		expect(await nameNow()).toBe('Bob L');
+	} finally { admin.close(); link.close(); }
+});

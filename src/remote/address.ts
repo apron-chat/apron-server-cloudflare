@@ -225,11 +225,25 @@ export function isLinkUser(user: unknown): boolean {
  * without `ext.remote.user_id`; a `user_id` present but not a string is
  * the empty string, which remoteIdError refuses.
  */
-export function actAsTarget(params: Record<string, unknown>): { userId: string; server?: string } | undefined {
+export function actAsTarget(params: Record<string, unknown>): { userId: string; server?: string; name?: string } | undefined {
 	const remote = remoteOf(params) as Record<string, unknown> | undefined;
 	if (!remote || !Object.hasOwn(remote, "user_id")) return undefined;
 	const userId = typeof remote.user_id === "string" ? remote.user_id : "";
-	return typeof remote.server === "string" ? { userId, server: remote.server } : { userId };
+	// A name that is no string, or empty, is none: it never fails the request.
+	const name = typeof remote.name === "string" && remote.name ? remote.name : undefined;
+	return { userId, ...(typeof remote.server === "string" ? { server: remote.server } : {}), ...(name !== undefined ? { name } : {}) };
+}
+
+/**
+ * A link's request params without `ext.remote.name` (the remote user's
+ * name, which the act-as applies first): what the request itself is, for
+ * its checks and its resends' sameness, however the name changed between.
+ */
+export function withoutRemoteName(params: Record<string, unknown>): Record<string, unknown> {
+	const remote = remoteOf(params) as Record<string, unknown> | undefined;
+	if (!remote || !Object.hasOwn(remote, "name")) return params;
+	const { name: _name, ...rest } = remote;
+	return { ...params, ext: { ...(params.ext as Record<string, unknown>), remote: rest } };
 }
 
 /**

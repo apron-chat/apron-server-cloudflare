@@ -134,8 +134,6 @@ const RETIRE_BATCHES = 20;
 const RETIRE_PAUSE_MS = 1_000;
 /** How long a mirror's `/remote revoke` waits at most for the link's leaves of the owner's rooms (leaveOwner). */
 const LEAVE_WAIT_MS = 5_000;
-/** The users' names forgotten at a time (forgetSent). */
-const OWN_PAGE = 128;
 /** How often at most a mirror compares the owner's members of its rooms with its own (rejoinMissing): a full listing of them. */
 const MEMBERS_CHECK_MS = 60 * 60_000;
 /** The rooms whose members a check asks for one at a time, where the owner's list of all left them out. */
@@ -171,7 +169,7 @@ const REGISTRATION_WAIT_MS = 3_000;
 const HISTORY_PAGE = 100;
 /** The IP key the server's own federation writes are charged to (they are `system` writes, which no posting limit counts). */
 const FEDERATION_IP_KEY = "remote-federation";
-/** Key prefix of what this mirror knows of its own users on each owner: their `user_id` there, and the name last sent. */
+/** Key prefix of what this mirror knows of its own users on each owner: their `user_id` there. (Entries from before kept the name sent too, which nothing reads.) */
 const OWN_KEY_PREFIX = "remote-own:";
 /** A webhook call's or verification's `webhook-timestamp` may be this far from now (Standard Webhooks' tolerance). */
 const WEBHOOK_TOLERANCE_SECONDS = 300;
@@ -188,11 +186,8 @@ const GREETING_MS = 10_000;
 
 /** This mirror's user as an owner knows them. */
 interface OwnUser {
-	/** Their `user_id` on the owner, from a `me` result or a record. */
+	/** Their `user_id` on the owner, from a record. */
 	id?: string;
-	/** The name last sent to the owner. */
-	name?: string;
-	sent?: boolean;
 }
 
 /** One owner server's connection, as this mirror holds it: one that this mirror dialed, or one that the owner opened (LinkConnection.inbound). */
@@ -388,8 +383,8 @@ export class Federation {
 	 * refusal there, or in place of one that still signs in), and the mirror
 	 * room goes on from where the mirror stopped reading, as Go's `aprond`
 	 * mirrors a room again. The owner may have forgotten this server's users
-	 * meanwhile: their names go to it again (forgetSent), and the next
-	 * connection compares its members with this server's (rejoinMissing).
+	 * meanwhile: the next connection compares its members with this server's
+	 * (rejoinMissing), and their names go with each request as always.
 	 */
 	private async resumeRoom(socket: unknown, request: RequestFrame, invite: { server: string; room: string; token: string }, room: MirrorRoom): Promise<void> {
 		const { owned } = await this.readInvite(invite);
@@ -408,7 +403,6 @@ export class Federation {
 		});
 		// The owner's members come again, as into a new room: their remote users may have gone here meanwhile (retire).
 		this.membersStale(server);
-		await this.forgetSent(server);
 		await this.host.wakeAt(this.now() + MIRROR_CHECK_MS);
 		this.visit(server);
 		const title = typeof owned.title === "string" && owned.title.trim() ? owned.title : addressAuthority(server);
@@ -423,8 +417,6 @@ export class Federation {
 		this.keepServer(invite.server);
 		const room = await this.makeMirrorRoom(invite.server, owned, latest, client as FederationClient & { userId: string }, invite.token);
 		if (!room) throw { name: "internal_error", message: "Mirror room was not created" } satisfies ProtocolError;
-		// Its users' names go to the owner again, which may have forgotten them.
-		await this.forgetSent(invite.server);
 		await this.host.wakeAt(this.now() + MIRROR_CHECK_MS);
 		await withTimeout(this.fill(invite.server), FORWARD_TIMEOUT_MS).catch(() => undefined);
 		void this.flushQueue(invite.server);
@@ -580,7 +572,6 @@ export class Federation {
 			if (state.accepts) state.accepts = state.accepts.filter((entry) => entry.server !== server);
 			this.remote.setMirror(state, this.now());
 			void this.leaveOwner(server, connection);
-			void this.forgetSent(server);
 			done.push(`This server no longer signs in to ${server}, nor lets it sign in here as an owner; its mirror rooms keep their copies until a new \`/remote connect\` or \`/remote accept\`, and its users there leave them and are removed.`);
 		}
 		this.host.notice(socket, roomId, done.join("\n\n"));
@@ -619,27 +610,6 @@ export class Federation {
 	}
 
 	/**
-	 * Forgets which of this server's users' names an owner has had
-	 * (sendProfile), so each goes to it again with their next write or
-	 * join: the owner may have forgotten them (a revoke, a refusal, a new
-	 * invite, or one that keeps remote users in memory alone).
-	 */
-	private async forgetSent(server: string): Promise<void> {
-		const prefix = `${OWN_KEY_PREFIX}${server}|`;
-		try {
-			for (;;) {
-				const page = await this.store.meter.foreground({ reads: OWN_PAGE }, () => this.host.storage.list<OwnUser>({ prefix, limit: OWN_PAGE }));
-				const keys = [...page.keys()];
-				if (!keys.length) return;
-				await this.store.meter.foreground({ writes: keys.length }, () => this.host.storage.delete(keys));
-				if (keys.length < OWN_PAGE) return;
-			}
-		} catch (error) {
-			console.warn(JSON.stringify({ event: "remote_names_not_forgotten", server, error: message(error) }));
-		}
-	}
-
-	/**
 	 * The owner refused this mirror's sign-in for good (SignInRefused: its
 	 * answer, not a lost connection or `retry_after`), as when it revoked
 	 * the link: the mirror role ends there, as Go's `aprond` ends it. The
@@ -658,7 +628,6 @@ export class Federation {
 			delete entry.members_checked;
 		});
 		console.warn(JSON.stringify({ event: "remote_mirror_refused", server, code: error.code, error: error.message }));
-		void this.forgetSent(server);
 		for (const room of state.rooms.filter((candidate) => candidate.server === server && !candidate.unshared && this.store.rooms.get(candidate.room_id, this.now()))) {
 			this.stoppedNotice(room.room_id, `This room no longer mirrors ${addressAuthority(server)}, which refused this server's sign-in. A new \`/remote connect\` or \`/remote accept\` mirrors it again from where it stopped.`);
 		}
@@ -1309,8 +1278,6 @@ export class Federation {
 					for (const userId of own) {
 						if (there.has(userId) || pending.some((item) => item.user_id === userId && item.owner_room === ownerRoom)) continue;
 						if (pending.length + queued >= MAX_QUEUED) { complete = false; break; }
-						// The owner that lacks them may have forgotten their names too: they go with the join.
-						await this.changeOwnUser(server, userId, { sent: false });
 						this.queueChange(server, { user_id: userId, owner_room: ownerRoom, joined: true });
 						queued += 1;
 					}
@@ -1856,39 +1823,27 @@ export class Federation {
 		if ((await this.ownUser(server, userId))?.id !== ownerId) await this.changeOwnUser(server, userId, { id: ownerId });
 	}
 
-	private readonly naming = new Map<string, Promise<ReplyFrame | undefined>>();
-
 	/**
-	 * Sends this server's user's name to the owner with an act-as `me`, when
-	 * the owner has not had it: before their first write, and after each
-	 * change; and again until the name sent is the one they have, however it
-	 * changed meanwhile. Whoever asks while it is on its way gets that one's
-	 * answer. Each has an `id` of its own: with one made from the name, an
-	 * owner would take a change back to an earlier name for a resend. The
-	 * result's `you` gives their `user_id` there. Its answer, unless the owner
-	 * has the name: an owner that refuses it for good is not asked again.
+	 * This server's user's name as an owner gets it with each of their
+	 * requests (`ext.remote.name`): their current name, kept nowhere else,
+	 * so an owner that forgot them names them again with their next one.
 	 */
-	private sendProfile(connection: LinkConnection, server: string, userId: string): Promise<ReplyFrame | undefined> {
-		const key = this.ownKey(server, userId);
-		const sending = this.naming.get(key) ?? (async () => {
-			for (;;) {
-				const own = await this.ownUser(server, userId);
-				const name = this.store.accounts.get(userId)?.name ?? "";
-				if (own?.sent && own.name === name) return undefined;
-				const answer = await connection.call("me", { ...(name ? { name } : {}), ext: { remote: { user_id: userId } } }, await requestId(`${userId}:me:${crypto.randomUUID()}`));
-				if (undecided(connection, answer)) return answer;
-				const you = answer.result?.you as Record<string, unknown> | undefined;
-				await this.changeOwnUser(server, userId, { ...(typeof you?.user_id === "string" ? { id: you.user_id } : {}), name, sent: true });
-			}
-		})().finally(() => this.naming.delete(key));
-		this.naming.set(key, sending);
-		return sending;
+	private ownExt(userId: string): { remote: { user_id: string; name?: string } } {
+		const name = this.store.accounts.get(userId)?.name;
+		return { remote: { user_id: userId, ...(name ? { name } : {}) } };
 	}
 
-	/** Hook, after this server's user changed their name: each owner that has it gets the new one, now or on its next connection. */
+	/**
+	 * Hook, after this server's user changed their name: each owner whose
+	 * mirror rooms here they are in gets the new one at once, now or on its
+	 * next connection (an act-as `me` with it in `ext.remote.name`), rather
+	 * than with their next request there.
+	 */
 	onProfile(userId: string): void {
 		if (isRemoteForm(userId)) return;
+		const rooms = this.store.accounts.get(userId)?.rooms ?? [];
 		for (const server of this.owners()) {
+			if (!rooms.some((roomId) => this.mirrorOf(roomId)?.room.server === server)) continue;
 			this.queueChange(server, { user_id: userId });
 			void this.flushQueue(server);
 		}
@@ -2035,12 +1990,11 @@ export class Federation {
 		});
 	}
 
-	/** Sends one queued change: the user's name, if the owner has not had it, before their join or leave; their name alone only to an owner that has them. */
+	/** Sends one queued change: a join or leave, or a new name alone (a `me`), each with the user's name as it is now. */
 	private async sendChange(connection: LinkConnection, server: string, item: QueuedChange): Promise<ReplyFrame | undefined> {
-		if (item.owner_room === undefined && !(await this.ownUser(server, item.user_id))?.sent) return undefined;
-		const named = await this.sendProfile(connection, server, item.user_id);
-		if (item.owner_room === undefined || (named && unanswered(connection, named))) return named;
-		return connection.call(item.joined ? "room_join" : "room_leave", { room_id: item.owner_room, ext: { remote: { user_id: item.user_id } } }, await requestId(item.id));
+		const ext = this.ownExt(item.user_id);
+		if (item.owner_room === undefined) return ext.remote.name ? connection.call("me", { ext }, await requestId(item.id)) : undefined;
+		return connection.call(item.joined ? "room_join" : "room_leave", { room_id: item.owner_room, ext }, await requestId(item.id));
 	}
 
 	// ─────────────────────────── mirror: copies ───────────────────────────
@@ -2342,9 +2296,6 @@ export class Federation {
 				throw unreachable(server);
 			}
 			const userId = client.userId;
-			// The user's remote user has its name on the owner before their first write, unless the owner does not take it: that is no reason to refuse the write.
-			const named = await this.sendProfile(connection, server, userId);
-			if (named && unanswered(connection, named)) throw unreachable(server);
 			const params = await this.mapOut(server, request, mirror.ownerRoom, client);
 			const id = await requestId(`${userId}:${request.id ?? this.now()}`);
 			// Kept before it goes, so its record writes as the user however soon it comes, also after a restart.
@@ -2395,7 +2346,7 @@ export class Federation {
 	private async mapOut(server: string, request: RequestFrame, ownerRoom: string, client: FederationClient): Promise<Record<string, unknown>> {
 		const userId = client.userId!;
 		const params = request.params;
-		const ext = { remote: { user_id: userId } };
+		const ext = this.ownExt(userId);
 		// From the copy's row, not its `ext`, which a tombstone lacks (a restore of the user's deleted message).
 		const original = (copy: unknown) => {
 			if (typeof copy !== "string") return undefined;
@@ -2446,8 +2397,8 @@ export class Federation {
 	/**
 	 * A mentioned local user ID as the owner knows the user: a remote user of
 	 * the owner by its exact ID, another remote user by its ID on the owner,
-	 * this server's user by its ID there (from a `me` or a record), else
-	 * their remote user ID, `<user_id>@<this host>`. A mention sends no `me`.
+	 * this server's user by its ID there (from a record), else
+	 * their remote user ID, `<user_id>@<this host>`.
 	 */
 	private async ownerIdOf(server: string, userId: string): Promise<string> {
 		if (isRemoteForm(userId)) {
@@ -2564,7 +2515,6 @@ export class Federation {
 			this.keepServer(server);
 			// Its members come again into the rooms mirrored already, as into a new one: their remote users may have gone meanwhile (retire).
 			this.membersStale(server);
-			void this.forgetSent(server);
 		}
 		return { server, you };
 	}

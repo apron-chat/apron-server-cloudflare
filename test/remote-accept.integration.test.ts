@@ -234,7 +234,7 @@ it('makes a mirror room for each room the link joins later, on the owner\'s conn
 	}
 });
 
-it('revoke leaves the owner\'s rooms on the owner\'s connection, and a new /remote accept goes on in the same room, names sent again', async () => {
+it('revoke leaves the owner\'s rooms on the owner\'s connection, and a new /remote accept goes on in the same room, names sent with each request', async () => {
 	const stub = await server('accept-relink');
 	const owner = new FakeOwner();
 	// Erin never posts.
@@ -246,8 +246,7 @@ it('revoke leaves the owner\'s rooms on the owner\'s connection, and a new /remo
 		await owner.dialIn(stub, first.token);
 		const made = await until(boss, (frame) => frame.method === 'message' && /^Mirroring Ops from a\.example in room `/.test(frame.params.body?.text ?? ''));
 		const roomId = made.frame.params.body.text.match(/`([^`]+)`/)[1];
-		const names = () => owner.sent('me').filter((params) => params.ext?.remote?.user_id === 'admin').length;
-		await eventually('the admin\'s name and join there', () => names() === 1 && owner.sent('room_join').some((params) => params.ext?.remote?.user_id === 'admin'));
+		await eventually('the admin\'s join there, with their name', () => owner.names.has('admin') && owner.sent('room_join').some((params) => params.ext?.remote?.user_id === 'admin'));
 		owner.post('ops', 'o1', 'hello from a');
 		expect((await until(boss, fromUser('carol@a.example'))).frame.params.room_id).toBe(roomId);
 		await waitFor('the owner\'s members', async () => (await remotes(roomId)).length === 2);
@@ -274,9 +273,12 @@ it('revoke leaves the owner\'s rooms on the owner\'s connection, and a new /remo
 		await waitFor('the owner\'s members again', async () => (await remotes(roomId)).length === 2);
 		expect(await remotes(roomId)).toEqual(['carol@a.example', 'erin@a.example']);
 		expect(await runInDurableObject(stub, (instance) => (instance as any).store.accounts.get('erin@a.example')?.name)).toBe('erin');
-		// The admin's name goes to the owner again with their next write.
+		// The admin's next write carries their name; no `me` goes for it.
 		await exchange(boss, 'post-again', 'message', { room_id: roomId, body: { text: 'back' } });
-		await eventually('the admin\'s name again', () => names() === 2);
+		const sentNames = (method: string) => owner.sent(method).filter((params) => params.ext?.remote?.user_id === 'admin').map((params) => params.ext.remote.name);
+		expect(sentNames('message').at(-1)).toBe(owner.names.get('admin'));
+		expect(sentNames('message').at(-1)).toBeTruthy();
+		expect(sentNames('me')).toEqual([]);
 	} finally {
 		boss.close();
 		owner.close();

@@ -290,6 +290,8 @@ it('a mirror tells the members of a room or thread whose owner stopped sharing i
 it('a mirror sends a rename made while disconnected on its next connection', async () => {
 	await mirrorOf('mirror-rename', async (mirror, store, state) => {
 		addUser(state, 'bob', 'Bob');
+		store.rooms.changeMembership({ userId: 'bob', roomId: 'general', join: true, ipKey: 'ip', system: true });
+		// What an earlier version kept of the names it sent: nothing reads it now.
 		await state.storage.put(`remote-own:${OWNER}|bob`, { id: 'bob@demo.test', name: 'Bobby', sent: true });
 		// Queued by an earlier version, which kept names apart, or by this one.
 		const old = JSON.parse(JSON.stringify(store.remote!.mirror()));
@@ -303,9 +305,9 @@ it('a mirror sends a rename made while disconnected on its next connection', asy
 			const connection = await LinkConnection.open(OWNER, 't');
 			mirror.sessions.set(OWNER, { server: OWNER, connection, inflight: 0 });
 			await mirror.flushQueue(OWNER);
-			expect(owner.requests.filter((frame) => frame.method === 'me').map((frame) => frame.params)).toEqual([{ name: 'Bob', ext: { remote: { user_id: 'bob' } } }]);
+			expect(owner.requests.filter((frame) => frame.method === 'me').map((frame) => frame.params)).toEqual([{ ext: { remote: { user_id: 'bob', name: 'Bob' } } }]);
 			expect(store.remote!.mirror().servers[OWNER].memberships).toBeUndefined();
-			expect(await state.storage.get(`remote-own:${OWNER}|bob`)).toEqual({ id: 'bob@demo.test', name: 'Bob', sent: true });
+			expect(await state.storage.get(`remote-own:${OWNER}|bob`)).toEqual({ id: 'bob@demo.test', name: 'Bobby', sent: true });
 			connection.close();
 		} finally { vi.restoreAllMocks(); }
 	});

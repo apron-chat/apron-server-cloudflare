@@ -165,7 +165,7 @@ import { noAuditSink, type AuditSink } from "./commands/audit";
 import { type AdminCapability, assertAdmin, assertRoles, type CommandIdentity, isAdmin, isOwner, type RoleCapability } from "./commands/capability";
 import { commandList, defineCommands, dispatchCommand, helpText, type OfferedCommand } from "./commands/registry";
 import { ACCEPT_TOKEN_PREFIX, Federation, WAKE_BODY_BYTES, WAKE_ROUTE, type FederationClient, type FederationHost, type MemberChange } from "./remote/federation";
-import { actAsTarget, addressAuthority, isLinkUser, isRemoteForm, linkWebhookUrlError, normalizeAddress, remoteIdError, remoteOf, remoteUserIdCandidate, sameAddress } from "./remote/address";
+import { actAsTarget, addressAuthority, isLinkUser, isRemoteForm, linkWebhookUrlError, normalizeAddress, remoteIdError, remoteOf, remoteUserIdCandidate, sameAddress, withoutRemoteName } from "./remote/address";
 import {
 	authorizationServerMetadata,
 	AUTHORIZE_PATH,
@@ -13983,17 +13983,29 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * the link). Its result and records reach the link's connection as
 	 * usual, each record before the result. False for any other request,
 	 * which runs as the link itself; a link's own `room_set` is `denied`.
+	 *
+	 * `ext.remote.name`, the user's name on the mirror, which a mirror sends
+	 * with each request: a new remote user takes it, and one whose name
+	 * differs is renamed first, as by a `me` with it (remoteRename). It never
+	 * fails the request: cut to the name limits, and left out where a rename
+	 * is refused; one that is no string, or empty, is none. A `me`'s own
+	 * `name` wins over it. The request is handled without it, so a resend is
+	 * the same request however the name changed meanwhile.
 	 */
-	private async actAs(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, link: string, server: string): Promise<boolean> {
-		const method = request.method;
+	private async actAs(socket: WebSocketConnection, attachment: ConnectionAttachment, original: RequestFrame, link: string, server: string): Promise<boolean> {
+		const method = original.method;
 		if (method !== "message" && method !== "reactions" && method !== "me" && method !== "room_leave" && method !== "room_set" && method !== "room_join") return false;
-		const target = actAsTarget(request.params);
+		const target = actAsTarget(original.params);
 		if (target === undefined) {
 			if (method === "room_set") throw { name: "denied", message: "Links make and save threads as their remote users, not with their own room_set" } satisfies ProtocolError;
 			return false;
 		}
 		const problem = remoteIdError(target.userId);
 		if (problem) throw { name: "invalid_params", message: problem } satisfies ProtocolError;
+		const params = withoutRemoteName(original.params);
+		const request: RequestFrame = params === original.params ? original : { ...original, params };
+		// The name the user is renamed to first: not a `me`'s that names the user itself.
+		const renameTo = target.name === undefined || (method === "me" && params.name !== undefined) ? undefined : fitName(target.name, this.config.limits) || undefined;
 		this.assertMayWrite(attachment);
 		let origin = server;
 		let via: string | undefined;
@@ -14025,6 +14037,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (mine && replayed(resent(mine.userId))) return true;
 			const roomId = requiredString(request.params, "room_id");
 			this.assertLinkIn(socket, attachment, roomId);
+			if (mine && renameTo !== undefined) await this.remoteRename(attachment, mine.userId, link, renameTo);
 			await this.runMutation(async () => {
 				if (mine) {
 					this.changeMemberNow({ userId: mine.userId, roomId, join: false, ipKey: attachment.ipKey, link });
@@ -14038,16 +14051,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!authorityFitsRemote(origin)) throw { name: "invalid_params", message: `Host of ${origin} cannot end a user_id` } satisfies ProtocolError;
 		const candidate = (n: number) => remoteUserIdCandidate(target.userId, origin, n);
 		// No remote user is made for a request that would change nothing, or that is refused before it would run.
-		if (!store.user(origin, target.userId) && this.actAsNobody(socket, attachment, request, remote, candidate)) return true;
+		if (!store.user(origin, target.userId) && this.actAsNobody(socket, attachment, request, remote, candidate, renameTo)) return true;
 		const ensured = this.store.remote!.ensureUser({
-			server: origin, remoteId: target.userId, ...(via ? { via } : {}), name: fitName(target.userId, this.config.limits), now: nowMs(), ipKey: attachment.ipKey,
+			server: origin, remoteId: target.userId, ...(via ? { via } : {}), name: renameTo ?? fitName(target.userId, this.config.limits), now: nowMs(), ipKey: attachment.ipKey,
 			candidate, link,
 		});
 		const userId = ensured.user.userId;
 		if (ensured.changed) this.announceUser(null, this.userOf(userId, "complete")?.user ?? null, this.store.accounts.get(userId)?.rooms ?? []);
 		const accepted = ensured.created ? undefined : resent(userId);
 		if (method === "room_join" && replayed(accepted)) return true;
-		const actor: ActAs = { identity: { user_id: userId, ...(ensured.name ? { name: ensured.name } : {}), tier: "registered" }, link, remote, ...(accepted ? { replay: true } : {}) };
+		const name = !ensured.created && renameTo !== undefined && renameTo !== ensured.name ? await this.remoteRename(attachment, userId, link, renameTo) : ensured.name;
+		const actor: ActAs = { identity: { user_id: userId, ...(name ? { name } : {}), tier: "registered" }, link, remote, ...(accepted ? { replay: true } : {}) };
 		if (method === "message") await this.handleMessage(socket, attachment, request, actor);
 		else if (method === "reactions") await this.handleReactions(socket, attachment, request, actor);
 		else if (method === "room_set") await this.remoteRoomSet(socket, attachment, request, actor);
@@ -14061,6 +14075,32 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
+	 * Renames a link's remote user to the `ext.remote.name` of its request
+	 * (actAs), as its `me` would: a logged profile change charged at its
+	 * link's limits, announced as `user` `new` to those who share a room
+	 * with it, the link's connection included. One refused (a limit, say) is
+	 * left out, and the request goes on. The user's name after.
+	 */
+	private async remoteRename(attachment: ConnectionAttachment, userId: string, link: string, name: string): Promise<string | undefined> {
+		try {
+			await this.runMutation(async () => {
+				const before = this.store.accounts.get(userId);
+				if (!before || before.name === name) return;
+				this.store.messages.commit({
+					userId, ipKey: attachment.ipKey, method: "me", now: nowMs(), params: { name },
+					identity: { user_id: userId, ...(before.name ? { name: before.name } : {}), tier: "registered" }, remote: { link },
+				});
+				const after = this.store.accounts.get(userId);
+				if (after && after.name !== before.name) this.announceUser(null, { user_id: userId, name: after.name ?? "", roles: after.roles }, after.rooms);
+			});
+		} catch (error) {
+			if (!(error instanceof StoreError) || error.code === "internal_error") throw error;
+			console.warn(JSON.stringify({ event: "remote_name_left_out", user_id: userId, error: error.message }));
+		}
+		return this.store.accounts.get(userId)?.name;
+	}
+
+	/**
 	 * A link's act-as request for a remote user that does not exist yet
 	 * (ext:remote): checks what it can before one is made, so that a request
 	 * which would change nothing, or would be refused, makes none. A `me`
@@ -14071,7 +14111,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * reactions set, a `room_join` or a `room_set` is checked as far as no
 	 * user is needed (the room, the body, the set). False: go on and make it.
 	 */
-	private actAsNobody(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, remote: Record<string, unknown>, candidate: (n: number) => string | undefined): boolean {
+	private actAsNobody(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, remote: Record<string, unknown>, candidate: (n: number) => string | undefined, sentName?: string): boolean {
 		const store = this.store.remote!;
 		const params = request.params;
 		switch (request.method) {
@@ -14079,7 +14119,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				const change = this.remoteProfileChange(params);
 				// A new remote user is named as its exact ID until a `me` names it otherwise.
 				const name = fitName(String(remote.user_id), this.config.limits);
-				if ((change.name !== undefined && change.name !== name) || change.ext) return false;
+				if ((change.name !== undefined && change.name !== name) || (sentName !== undefined && sentName !== name) || change.ext) return false;
 				this.reply(socket, request, { you: { user_id: store.freeUserId(candidate), name, roles: [], ext: { remote } } });
 				return true;
 			}
