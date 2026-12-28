@@ -2228,7 +2228,8 @@ export class SqliteStore {
     if (size > RESTORE_ENTRIES_BATCH) throw new StoreError("invalid_params", `At most ${RESTORE_ENTRIES_BATCH} members are restored a call`);
     const isPrivate = isPrivateRoomId(roomId);
     // Per join, the user's memberships counted against MAX_MEMBERSHIPS_PER_USER (and for a private room, their private rooms).
-    const cost = { reads: 16 + 4 * size + changes.join.length * (MEMBERSHIP_COUNT_READS + (isPrivate ? this.userRoomsReads() : 0)), writes: 8 + 3 * size };
+    // Per change, the membership and its index rows: one more where ext:remote keeps the local members' index (MEMBERSHIPS_LOCAL_INDEX).
+    const cost = { reads: 16 + 4 * size + changes.join.length * (MEMBERSHIP_COUNT_READS + (isPrivate ? this.userRoomsReads() : 0)), writes: 8 + (this.config.remote ? 4 : 3) * size };
     return this.reserved("restoreMembers", cost, true, now, () => this.transaction(() => {
       if (!this.roomRow(roomId)) throw new StoreError("invalid_params", `Room ${roomId} does not exist. Room must exist before restoring its members`.slice(0, 200));
       const member = (userId: string) => this.rawRows("SELECT 1 FROM memberships WHERE room_id = ? AND user_id = ? LIMIT 1", roomId, userId).length > 0;
