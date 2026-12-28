@@ -22,7 +22,7 @@
  * this module needs of it.
  */
 import type { Broadcast, MessageSnapshot, MirrorFilling, MirrorRoom, MirrorServer, MirrorState, QueuedChange, Remote as RemoteStore, RemoteUserRecord, RoomRecord, SentRequest, Store, StoreMutationInput, StoreMutationResult } from "../store";
-import { OPERATION_PAUSED, STORAGE_UNAVAILABLE, StoreError } from "../store";
+import { OPERATION_PAUSED, queuedChangeId, STORAGE_UNAVAILABLE, StoreError } from "../store";
 import type { ProtocolError, RequestFrame } from "../protocol";
 import { apronLink } from "../protocol";
 import { base64Decode, verificationResponse, verifyWebhookSignature, WEBHOOK_PUBLIC_KEY_PREFIX } from "../webhook";
@@ -1767,8 +1767,7 @@ export class Federation {
 	 */
 	private queueChange(server: string, change: Omit<QueuedChange, "id">): void {
 		this.updateServer(server, (entry) => {
-			const id = `${change.user_id}:${change.owner_room === undefined ? "name" : `${change.joined ? "join" : "leave"}:${change.owner_room}`}:${this.now()}`;
-			entry.memberships = [...(entry.memberships ?? []).filter((item) => item.owner_room !== change.owner_room || item.user_id !== change.user_id), { ...change, id }].slice(-MAX_QUEUED);
+			entry.memberships = [...(entry.memberships ?? []).filter((item) => item.owner_room !== change.owner_room || item.user_id !== change.user_id), { ...change, id: queuedChangeId(change, this.now()) }].slice(-MAX_QUEUED);
 		});
 	}
 
