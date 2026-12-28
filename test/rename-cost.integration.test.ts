@@ -3,12 +3,13 @@ import { expect, it } from 'vitest';
 import { CALIBRATED_THREAD_LIMIT } from '../src/budget';
 import { withStore } from './helpers/store';
 import type { Store } from '../src/store';
+import { cleanName } from '../src/content/user';
 
 it('/rename stays within its reservation with the most membership rows a user can have', async () => {
 	await runInDurableObject(env.DEMO.getByName(`rename-cost-${crypto.randomUUID()}`), (instance, state) => {
 		const { store } = instance as unknown as { store: Store };
 		store.accounts.register({
-			userId: 'big_1', name: 'Big', userHandle: 'h', now: Date.now(), ipKey: 'ip',
+			userId: 'big_1', name: cleanName('Big'), userHandle: 'h', now: Date.now(), ipKey: 'ip',
 			credential: { credentialId: 'c-big', userId: 'big_1', publicKey: 'AAAA', counter: 0 },
 		});
 		// `general` plus one row per other room and per removed room awaiting purge.
@@ -23,12 +24,12 @@ it('/rename stays within its reservation with the most membership rows a user ca
 it('/rename and /purge reserve by the records retained, not by how old the oldest one is', async () => {
 	await withStore('rename-old-log', {}, (store, clock) => {
 		store.accounts.register({
-			userId: 'old_1', name: 'Old', userHandle: 'h-old', now: clock.value, ipKey: 'ip',
+			userId: 'old_1', name: cleanName('Old'), userHandle: 'h-old', now: clock.value, ipKey: 'ip',
 			credential: { credentialId: 'c-old', userId: 'old_1', publicKey: 'AAAA', counter: 0 },
 		});
 		const post = (requestId: string) => store.messages.mutate({
 			userId: 'old_1', ipKey: 'ip', requestId, method: 'message', now: clock.value,
-			params: { room_id: 'general', body: { text: requestId } }, identity: { user_id: 'old_1', name: 'Old' },
+			params: { room_id: 'general', body: { text: requestId } }, identity: { user_id: 'old_1', name: cleanName('Old') },
 		});
 		post('first');
 		// A log id is a commit time: days apart, two records span billions of ids.
@@ -43,12 +44,12 @@ it('/rename and /purge reserve by the records retained, not by how old the oldes
 it('/purge, an admin command, is charged to the day\'s budget but not refused by it', async () => {
 	await withStore('purge-unchecked', { foregroundWritesPerDay: 1_500 }, (store, clock) => {
 		store.accounts.register({
-			userId: 'gone_1', name: 'Gone', userHandle: 'h-gone', now: clock.value, ipKey: 'ip',
+			userId: 'gone_1', name: cleanName('Gone'), userHandle: 'h-gone', now: clock.value, ipKey: 'ip',
 			credential: { credentialId: 'c-gone', userId: 'gone_1', publicKey: 'AAAA', counter: 0 },
 		});
 		store.messages.mutate({
 			userId: 'gone_1', ipKey: 'ip', requestId: 'post', method: 'message', now: clock.value,
-			params: { room_id: 'general', body: { text: 'bye' } }, identity: { user_id: 'gone_1', name: 'Gone' },
+			params: { room_id: 'general', body: { text: 'bye' } }, identity: { user_id: 'gone_1', name: cleanName('Gone') },
 		});
 		// Its reservation alone is past the day's foreground writes.
 		expect(store.accounts.purge({ userIds: ['gone_1'], now: clock.value }).messages).toBe(1);

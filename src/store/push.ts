@@ -16,6 +16,7 @@ import { JOINED_WAKE_CONDITION } from "./schema";
 import type { MessageSnapshot, PushCandidate, PushClaim, PushRegistrationState, UnreadPushClaim } from "./types";
 import type { Sql, StoreCore } from "./core";
 import { PUSH_FAILURE_COLUMN_DDL, PUSH_FAILURE_COLUMN_PROBE } from "./schema";
+import { GLOBAL_PRINCIPAL, userPrincipal } from "../principals";
 
 /** Longest `failure` kept, in bytes. */
 const MAX_FAILURE_BYTES = 200;
@@ -274,14 +275,14 @@ export class PushModule {
         // that wakes no one writes nothing. Reuse posts_day as the counts; the
         // scope separates them.
         if (!counters) {
-          const server = sql.limitRow("push", "global", effective);
-          const sender = sql.limitRow("push", `user:${input.senderId}`, effective);
+          const server = sql.limitRow("push", GLOBAL_PRINCIPAL, effective);
+          const sender = sql.limitRow("push", userPrincipal(input.senderId), effective);
           const charged = dayCount(sender, "posts_day", day);
           counters = { server, sender, sent: dayCount(server, "posts_day", day), charged, chargedBefore: charged };
         }
         const recipientScope = joinedOnly ? "push_joined_recipient" : PUSH_UNREAD_SCOPE;
         const recipient = sql.rows<{ day: string; posts_day: number; uploads_day: number; registrations_day: number }>(
-          "SELECT day, posts_day, uploads_day, registrations_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1", recipientScope, `user:${userId}`,
+          "SELECT day, posts_day, uploads_day, registrations_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1", recipientScope, userPrincipal(userId),
         )[0];
         const received = dayCount(recipient, "posts_day", day);
         // The same row's `uploads_day` is the user's `unread` (PUSH_UNREAD_SCOPE). A push for `joined` alone
@@ -293,7 +294,7 @@ export class PushModule {
         const standingCount = () => standing ??= recipientScope === PUSH_UNREAD_SCOPE
           ? dayCount(recipient, "uploads_day", day)
           : dayCount(sql.rows<{ day: string; uploads_day: number }>(
-            "SELECT day, uploads_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1", PUSH_UNREAD_SCOPE, `user:${userId}`,
+            "SELECT day, uploads_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1", PUSH_UNREAD_SCOPE, userPrincipal(userId),
           )[0], "uploads_day", day);
         const allowed = input.alert ? rows.length : Math.max(0, Math.min(
           rows.length,
@@ -312,7 +313,7 @@ export class PushModule {
         if (!joinedOnly) counters.charged += allowed;
         woken += 1;
         // Every day column as of `day`, so a count from an earlier day never carries into it.
-        sql.updateLimitRow(sql.limitRow(recipientScope, `user:${userId}`, effective), {
+        sql.updateLimitRow(sql.limitRow(recipientScope, userPrincipal(userId), effective), {
           day, posts_day: received + allowed, uploads_day: unread ?? dayCount(recipient, "uploads_day", day), registrations_day: dayCount(recipient, "registrations_day", day),
         }, effective);
         sql.exec(
@@ -350,7 +351,7 @@ export class PushModule {
    * is a change of the count (protocol §4.9.2, trigger `unread`).
    */
   zeroPushUnread(sql: Sql, userId: string): boolean {
-    const key = `user:${userId}`;
+    const key = userPrincipal(userId);
     const row = sql.rows<{ uploads_day: number }>(
       "SELECT uploads_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1", PUSH_UNREAD_SCOPE, key,
     )[0];
@@ -410,8 +411,8 @@ export class PushModule {
   /** The counters of claimUnreadPushes, for `rows`, the user's registrations with `unread`: within its transaction. */
   private chargeUnreadPushes(sql: Sql, userId: string, rows: RawPushRow[], asked: number, policy: PushPolicy, effective: number): UnreadPushClaim {
     const day = dayFor(effective);
-    const recipient = sql.limitRow(PUSH_UNREAD_SCOPE, `user:${userId}`, effective);
-    const server = sql.limitRow("push", "global", effective);
+    const recipient = sql.limitRow(PUSH_UNREAD_SCOPE, userPrincipal(userId), effective);
+    const server = sql.limitRow("push", GLOBAL_PRINCIPAL, effective);
     const unread = dayCount(recipient, "uploads_day", day);
     const spent = dayCount(recipient, "registrations_day", day);
     const sent = dayCount(server, "posts_day", day);
@@ -536,7 +537,7 @@ export class PushModule {
       const rows = sql.rows<{ day: string; posts_day: number }>(
         "SELECT day, posts_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1",
         "push",
-        "global",
+        GLOBAL_PRINCIPAL,
       );
       return dayCount(rows[0], "posts_day", dayFor(this.core.effectiveNow(now)));
     });

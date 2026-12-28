@@ -7,6 +7,7 @@ import { DEFAULT_LIMITS } from '../src/budget';
 import { recordMetric } from '../src/metrics';
 import { StallMeter } from '../src/stalls';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 type Runtime = { store: Store };
 
@@ -20,7 +21,7 @@ it('tells the admins of the day\'s first overrun, and the server stays open', as
 		const store = (instance as unknown as Runtime).store;
 		const now = Date.now();
 		store.accounts.register({
-			userId: bossId, name: 'Boss', userHandle: `handle-${bossId}`, now, ipKey: `ip-${bossId}`,
+			userId: bossId, name: cleanName('Boss'), userHandle: `handle-${bossId}`, now, ipKey: `ip-${bossId}`,
 			credential: { credentialId: `cred-${bossId}`, userId: bossId, publicKey: 'AAAA', counter: 0 },
 		});
 		store.accounts.setRole({ userId: bossId, role: 'admin', on: true });
@@ -276,14 +277,14 @@ it('tells the admins once when long room descriptions fill their total, naming t
 		// Small limits, so a few rooms fill the total.
 		Object.assign(store.ops.config, { roomMetadataBytes: 1_000, roomMetadataMinBytes: 200, roomMetadataTotalBytes: 1_800 });
 		const now = Date.now();
-		store.accounts.createInvited({ userId: 'mia', name: 'mia', now, ipKey: 'ip-test' });
+		store.accounts.createInvited({ userId: 'mia', name: cleanName('mia'), now, ipKey: 'ip-test' });
 		let request = 0;
 		// A room_set as handleRoomSet makes it, then the alert check it runs either way; the error code, if any.
 		const save = async (params: Record<string, unknown>): Promise<string> => {
 			let outcome = 'ok';
 			let committed = false;
 			try {
-				const result = store.messages.mutate({ userId: 'mia', ipKey: 'ip-test', requestId: `r${++request}`, method: 'room_set', now: Date.now(), params, identity: { user_id: 'mia', name: 'mia' } });
+				const result = store.messages.mutate({ userId: 'mia', ipKey: 'ip-test', requestId: `r${++request}`, method: 'room_set', now: Date.now(), params, identity: { user_id: 'mia', name: cleanName('mia') } });
 				outcome = String(result.result.room_id);
 				committed = true;
 			} catch (error) {
@@ -337,7 +338,7 @@ it('tells the admins when a room_set over a WebSocket is refused for the room no
 		Object.assign(runtime.store.ops.config, { roomMetadataBytes: 1_000, roomMetadataMinBytes: 200, roomMetadataTotalBytes: 300 });
 		vi.spyOn(runtime, 'notifyAdmins').mockImplementation(async (text) => { told.push(text); });
 		runtime.store.accounts.register({
-			userId: 'noter', name: 'Noter', userHandle: 'handle-noter', now: Date.now(), ipKey: 'ip-noter',
+			userId: 'noter', name: cleanName('Noter'), userHandle: 'handle-noter', now: Date.now(), ipKey: 'ip-noter',
 			credential: { credentialId: 'cred-noter', userId: 'noter', publicKey: 'AAAA', counter: 0 },
 		});
 		return runtime.issueSession('noter', 'http://localhost:5173', Date.now());

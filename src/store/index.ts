@@ -54,7 +54,7 @@ export type {
   Accounts, Admission, Credentials, History, Lifecycle, LiveText, Messages, Meter, Ops, Push, Reads, Remote, Rooms, Server, Store, Uploads, Webhooks,
 } from "./parts";
 export type { AcceptedInvite, MirrorFilling, MirrorRoom, MirrorServer, MirrorState, QueuedChange, RemoteLinkRecord, RemoteUserRecord, SentRequest } from "./remote";
-export { MAX_LINKS } from "./remote";
+export { MAX_LINKS, queuedChangeId } from "./remote";
 export type { PushFilters, WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
 export { REACTIONS_TRIGGER, RECORDS_TRIGGER, webhookAccount, webhookStopped } from "./webhooks";
 export type {

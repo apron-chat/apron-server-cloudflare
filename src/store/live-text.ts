@@ -7,6 +7,7 @@
  * The LiveText part delegates here.
  */
 
+import type { CleanName } from "../content/user";
 import { uploadTitle } from "../content/embeds";
 import { LIVE_TEXT_LONG_ROLES } from "../domain";
 import { type LiveKind, keepAppend, keepLast, liveDeadline, liveHolds, liveTextString, terminalOutput } from "../live-text";
@@ -18,6 +19,7 @@ import type { Broadcast, Identity, LiveEntry, LiveFinish, MessageSnapshot, Store
 import type { Sql, StoreCore } from "./core";
 import type { AdmissionModule } from "./admission";
 import type { UploadsModule } from "./uploads";
+import { GLOBAL_PRINCIPAL, guestsPrincipal, ipPrincipal, userPrincipal } from "../principals";
 
 /** Live text over the store's core: the LiveText part's implementation, and the live embeds the commit path starts and drops. */
 export class LiveTextModule {
@@ -62,7 +64,7 @@ export class LiveTextModule {
    * user holds one at a time, so a merge of two who both hold one is
    * refused until one of them ends.
    */
-  moveOwner(sql: Sql, from: string, to: string, name: string, now: number): void {
+  moveOwner(sql: Sql, from: string, to: string, name: CleanName, now: number): void {
     const entries = this.liveTexts(sql);
     if (!entries.some((entry) => entry.owner === from)) return;
     const holding = entries.filter((entry) => liveHolds(entry, now));
@@ -117,12 +119,12 @@ export class LiveTextModule {
     const limit = kind === "terminal" ? policy.terminalKeepBytes : Math.min(policy.appendMaxBytes, this.core.config.maxTextBytes - utf8Bytes(link.text));
     if (limit <= 0) throw new StoreError("too_large", "Message text leaves no room to append to");
     const registered = sql.identityRow(input.userId) !== null;
-    const principal = registered ? `user:${input.userId}` : `anonymous:${input.ipKey}`;
+    const principal = registered ? userPrincipal(input.userId) : guestsPrincipal(input.ipKey);
     const window = policy.startWindowMinutes;
     this.admission.chargeEvent(sql, "live", principal, now, { perMinute: policy.startsPerUser / window, burst: policy.startsPerUser }, "Live text limit reached",
       { limit: policy.startsPerUserDay, message: "Daily live text limit reached" });
-    this.admission.chargeEvent(sql, "live", `ip:${input.ipKey}`, now, { perMinute: policy.startsPerIp / window, burst: policy.startsPerIp }, "Live text limit reached");
-    this.admission.chargeEvent(sql, "live", "global", now, { perMinute: policy.startsPerDay }, "Daily live text limit reached for the server",
+    this.admission.chargeEvent(sql, "live", ipPrincipal(input.ipKey), now, { perMinute: policy.startsPerIp / window, burst: policy.startsPerIp }, "Live text limit reached");
+    this.admission.chargeEvent(sql, "live", GLOBAL_PRINCIPAL, now, { perMinute: policy.startsPerDay }, "Daily live text limit reached for the server",
       { limit: policy.startsPerDay, message: "Daily live text limit reached for the server" });
     const long = registered && sql.holdsRole(input.userId, LIVE_TEXT_LONG_ROLES);
     const entry: LiveEntry = {

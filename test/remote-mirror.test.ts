@@ -6,6 +6,7 @@ import { remoteUserIdCandidates, wakeKey } from '../src/remote/address';
 import { importWebhookSigningKey, signWebhook, checkVerificationResponse } from '../src/webhook';
 import { LIVE_TEXT_POLICY, UPLOAD_POLICY } from '../src/budget';
 import { addUser, eventually, mirrorOps, OWNER, SELF, snapshotOf, type Started, withMirror } from './helpers/mirror';
+import { cleanName } from '../src/content/user';
 
 // The mirror's side of extension `ext:remote` (src/remote/federation.ts),
 // against a stand-in owner: the copies, users, threads and memberships it
@@ -644,11 +645,11 @@ it('a mirror room\'s links leave out the link to the owner that hosts it: it has
 	await mirrorOf('mirror-links', async (mirror, store) => {
 		const links = () => (store.rooms.get('general')?.ext?.remote as Record<string, unknown> | undefined)?.links;
 		// This server's link for the owner (for rooms it shares there) is in the mirror room of the owner's room.
-		store.remote!.createLink({ server: OWNER, name: 'Link bot for a.example', roomId: 'general', now: Date.now(), ipKey: 'ip' });
+		store.remote!.createLink({ server: OWNER, name: cleanName('Link bot for a.example'), roomId: 'general', now: Date.now(), ipKey: 'ip' });
 		await mirror.syncLinks('general');
 		expect(links()).toBeUndefined();
 		// Another server's link shares it on.
-		store.remote!.createLink({ server: 'wss://c.example/ws', name: 'Link bot for c.example', roomId: 'general', now: Date.now(), ipKey: 'ip' });
+		store.remote!.createLink({ server: 'wss://c.example/ws', name: cleanName('Link bot for c.example'), roomId: 'general', now: Date.now(), ipKey: 'ip' });
 		await mirror.syncLinks('general');
 		expect(links()).toEqual(['wss://c.example/ws']);
 	});
@@ -893,7 +894,7 @@ it('gives the second of two remote users the same ignoring case the hashed form'
 it('keeps the user_ids of remote users made before the derived ones, and gives the next the hashed form where its own is taken', async () => {
 	await mirrorOf('mirror-legacy-ids', async (mirror, store) => {
 		// Made by the scheme before, in order: `a b` took a_b@a.example.
-		store.remote!.ensureUser({ server: OWNER, remoteId: 'a b', name: 'a b', now: Date.now(), ipKey: 'ip', candidates: ['a_b@a.example'] });
+		store.remote!.ensureUser({ server: OWNER, remoteId: 'a b', name: cleanName('a b'), now: Date.now(), ipKey: 'ip', candidates: ['a_b@a.example'] });
 		await mirror.copyMember(OWNER, 'general', { user_id: 'a b', name: 'a b' }, true);
 		await mirror.copyMember(OWNER, 'general', { user_id: 'a_b', name: 'a_b' }, true);
 		expect(store.remote!.user(OWNER, 'a b')?.userId).toBe('a_b@a.example');

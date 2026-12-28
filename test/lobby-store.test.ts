@@ -7,6 +7,7 @@ import type { Store } from '../src/store';
 import { sqliteOf } from '../src/store/open';
 import { connect, exchange, request } from './helpers/socket';
 import { type TestClock, withStore } from './helpers/store';
+import { cleanName } from '../src/content/user';
 
 /**
  * What the store decides about the lobby (`ACCESS=lobby`) and its waiting
@@ -20,7 +21,7 @@ const PRIVATE = { lobby: null, waitingRefused: true };
 
 function register(store: Store, clock: TestClock, userId: string, waiting = false): void {
 	store.accounts.register({
-		userId, name: userId, userHandle: `h-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+		userId, name: cleanName(userId), userHandle: `h-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 		credential: { credentialId: `c-${userId}`, userId, publicKey: 'AAAA', counter: 0 }, waiting, ...(waiting ? { rooms: ['lobby'] } : {}),
 	});
 }
@@ -38,7 +39,7 @@ it('posts a waiting account in the lobby only, under the guests\' limits, while 
 		register(store, clock, 'member');
 		const post = (userId: string, n: number, roomId = 'lobby') => store.messages.mutate({
 			userId, tier: 'registered', ipKey: `ip-${userId}`, requestId: `${userId}-${n}`, method: 'message', now: clock.value,
-			params: { room_id: roomId, body: { text: `post ${n}` } }, identity: { user_id: userId, name: userId, tier: 'registered' },
+			params: { room_id: roomId, body: { text: `post ${n}` } }, identity: { user_id: userId, name: cleanName(userId), tier: 'registered' },
 		});
 		expect(() => post('waiter', 0, 'general')).toThrow(/Unknown room/);
 		post('waiter', 1);
@@ -76,7 +77,7 @@ it('pushes to a waiting account only from the lobby, and nothing where it cannot
 it('refuses a registration that does not say whether the account waits, where newcomers are restricted', async () => {
 	await withStore('lobby-unsaid', {}, (store, clock) => {
 		const unsaid = (userId: string) => store.accounts.register({
-			userId, name: userId, userHandle: `h-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+			userId, name: cleanName(userId), userHandle: `h-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 			credential: { credentialId: `c-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 		for (const access of [LOBBY, PRIVATE]) {

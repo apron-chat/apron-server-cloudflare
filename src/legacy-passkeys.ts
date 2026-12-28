@@ -14,6 +14,7 @@
  * is one made before this server first ran with AUTH_PASSKEY_LEGACY_RP_ID (`since`).
  */
 import type { StoredCredential } from "./domain";
+import type { CleanName } from "./content/user";
 
 /**
  * `AUTH_PASSKEY_LEGACY_RP_ID`: unset or empty for none, else a host name that `rpId` is
@@ -86,7 +87,7 @@ export interface StoredUpgrade extends UpgradeBinding {
 
 /** An account as this module sees it. */
 export interface LegacyAccount {
-	name: string;
+	name: CleanName;
 	userHandle?: string;
 	/** Its passkeys, with when each was made. */
 	passkeys: Array<{ credentialId: string; createdMs: number }>;
@@ -201,7 +202,7 @@ export function passkeysForRpId(passkeys: readonly { credentialId: string; creat
  * else undefined.
  */
 export async function beginUpgrade(port: LegacyPort, token: string, binding: UpgradeBinding, now: number):
-	Promise<{ key: string; userId: string; name: string; userHandle: string; existing: string[] } | undefined> {
+	Promise<{ key: string; userId: string; name: CleanName; userHandle: string; existing: string[] } | undefined> {
 	const key = await upgradeKey(token);
 	const record = await port.read(key);
 	if (record?.v !== 1 || !(record.expiresMs > now) || !sameBinding(record, binding)) return undefined;

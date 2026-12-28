@@ -6,6 +6,7 @@ import { dayFor } from '../src/store/rows';
 import { sqliteOf } from '../src/store/open';
 import { testBrowser } from './helpers/webpush';
 import type { Store } from '../src/store';
+import { cleanName } from '../src/content/user';
 
 // Push kind `webhook` (protocol §4.9.4) against the real Durable Object: a
 // bot registers its URL, the server verifies it, calls it on a mention or a
@@ -29,7 +30,7 @@ type Runtime = {
 async function register(userId: string): Promise<void> {
 	await runInDurableObject(stub(), (instance) => {
 		(instance as unknown as Runtime).store.accounts.register({
-			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 	});
@@ -71,7 +72,7 @@ async function roleBot(): Promise<{ peer: Peer; botId: string }> {
 	const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token)))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 	await runInDurableObject(stub(), async (instance, state) => {
 		const runtime = instance as unknown as Runtime;
-		runtime.store.accounts.createInvited({ userId: botId, name: `${botId} bot`, now: Date.now(), ipKey: `ip-${botId}` });
+		runtime.store.accounts.createInvited({ userId: botId, name: cleanName(`${botId} bot`), now: Date.now(), ipKey: `ip-${botId}` });
 		runtime.store.accounts.setRole({ userId: botId, role: 'bot' });
 		await state.storage.put(`invite-token:${digest}`, { v: 1, userId: botId });
 		await state.storage.put(`invite:${botId}`, { v: 1, tokenKey: `invite-token:${digest}` });

@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { connect as open, exchange, request, type Peer } from './helpers/socket';
 import { importWebhookSigningKey, verificationResponse } from '../src/webhook';
 import type { Store } from '../src/store';
+import { cleanName } from '../src/content/user';
 
 // Push kind `webhook` (protocol §4.9.4) across the object's restarts: in a
 // file of its own, since an eviction waits for the work earlier suites left
@@ -20,7 +21,7 @@ async function signedIn(userId: string): Promise<Peer> {
 	const token = await runInDurableObject(stub(), (instance) => {
 		const runtime = instance as unknown as Runtime;
 		runtime.store.accounts.register({
-			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 		return runtime.issueSession(userId, 'http://localhost:5173', Date.now());

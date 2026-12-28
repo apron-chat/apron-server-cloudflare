@@ -17,6 +17,7 @@ import { bucketOf, bucketRow, dayCount, dayFor, integerColumn } from "./rows";
 import type { Tier } from "./types";
 import { WAITING_TIER } from "../domain";
 import type { Sql, StoreCore } from "./core";
+import { GLOBAL_PRINCIPAL, addressPrincipal, guestsPrincipal, ipPrincipal, linkMessagesPrincipal, linkPrincipal, linkUsersPrincipal, prefixPrincipal, userPrincipal, type PrincipalKey } from "../principals";
 
 /** Admission control over the store's core: the Admission part's implementation, and the charges the commit path makes. */
 export class AdmissionModule {
@@ -116,11 +117,11 @@ export class AdmissionModule {
     const perIp = trusted
       ? { minute: Math.max(this.core.config.ipPostsPerMinute, this.core.config.trustedPostsPerMinute), day: Math.max(this.core.config.ipPostsPerDay, this.core.config.trustedPostsPerDay) }
       : { minute: this.core.config.ipPostsPerMinute, day: this.core.config.ipPostsPerDay };
-    const principal = tier === "registered" ? `user:${userId}` : `anonymous:${ipKey}`;
+    const principal = tier === "registered" ? userPrincipal(userId) : guestsPrincipal(ipKey);
     const rows = [
       sql.limitRow("post", principal, now),
-      sql.limitRow("post", input.link !== undefined ? `link:${input.link}` : `ip:${ipKey}`, now),
-      sql.limitRow("post", "global", now),
+      sql.limitRow("post", input.link !== undefined ? linkPrincipal(input.link) : ipPrincipal(ipKey), now),
+      sql.limitRow("post", GLOBAL_PRINCIPAL, now),
     ];
     const daily = dayFor(now);
     let retryAfterMs = 0;
@@ -169,7 +170,7 @@ export class AdmissionModule {
   chargeLinkMessage(sql: Sql, link: string, now: number): void {
     const perMinute = this.core.config.remoteMirrorMessagesPerMinute;
     if (!(perMinute > 0)) return;
-    this.chargeEvent(sql, "post", `link-messages:${link}`, now, { perMinute }, "Link message limit reached");
+    this.chargeEvent(sql, "post", linkMessagesPrincipal(link), now, { perMinute }, "Link message limit reached");
   }
 
   /**
@@ -182,7 +183,7 @@ export class AdmissionModule {
   chargeLinkUser(sql: Sql, link: string, now: number): void {
     const perMinute = this.core.config.remoteNewUsersPerMinute;
     if (!(perMinute > 0)) return;
-    this.chargeEvent(sql, "post", `link-users:${link}`, now, { perMinute }, "Link remote user limit reached");
+    this.chargeEvent(sql, "post", linkUsersPrincipal(link), now, { perMinute }, "Link remote user limit reached");
   }
 
   /**
@@ -191,7 +192,7 @@ export class AdmissionModule {
    * separates it from posts), or neither when either is full. A refusal
    * names `category`, if any, as `ext.limits` (limitData).
    */
-  chargeEvent(sql: Sql, scope: string, principalKey: string, now: number, rate: Rate, message: string, perDay?: { limit: number; message: string }, category?: LimitCategory): void {
+  chargeEvent(sql: Sql, scope: string, principalKey: PrincipalKey, now: number, rate: Rate, message: string, perDay?: { limit: number; message: string }, category?: LimitCategory): void {
     const data = category ? limitData(category) : undefined;
     const row = sql.limitRow(scope, principalKey, now);
     const day = dayFor(now);
@@ -212,7 +213,7 @@ export class AdmissionModule {
     this.core.reserved("reserveAuthAttempt", { ...this.core.config.authCost, frames: 0, reads: Math.max(32, this.core.config.authCost.reads ?? 0), writes: Math.max(16, this.core.config.authCost.writes ?? 0) }, false, input.now, (sql) => {
       const effective = this.core.effectiveNow(input.now);
       sql.transaction(() => {
-        this.chargeEvent(sql, "auth", `ip:${input.ipKey}`, effective, { perMinute: this.core.config.authAttemptsPerIpMinute }, "Authentication attempts limited");
+        this.chargeEvent(sql, "auth", ipPrincipal(input.ipKey), effective, { perMinute: this.core.config.authAttemptsPerIpMinute }, "Authentication attempts limited");
       });
     });
   }
@@ -229,13 +230,13 @@ export class AdmissionModule {
     const { policy } = input;
     this.core.reserved("chargeEmailSend", { reads: 32, writes: 16 }, false, input.now, (sql) => {
       const effective = this.core.effectiveNow(input.now);
-      const charge = (key: string, rate: Rate, limit: number, message: string, often = message) =>
+      const charge = (key: PrincipalKey, rate: Rate, limit: number, message: string, often = message) =>
         this.chargeEvent(sql, "email", key, effective, rate, often, { limit, message });
       sql.transaction(() => {
-        charge("global", { perMinute: policy.sendsPerDay }, policy.sendsPerDay, "Sign-in emails are used up for today");
-        charge(`ip:${input.ipKey}`, { perMinute: 1, burst: 3 }, policy.sendsPerIpDay, "Sign-in emails are used up for this network today", "Sign-in emails are limited for this network");
-        if (input.prefixKey) charge(`prefix:${input.prefixKey}`, { perMinute: policy.sendsPerPrefixDay }, policy.sendsPerPrefixDay, "Sign-in emails are used up for this network today");
-        charge(`address:${input.addressKey}`, { perMinute: policy.sendsPerAddressDay }, policy.sendsPerAddressDay, "Sign-in emails to this address are used up for today");
+        charge(GLOBAL_PRINCIPAL, { perMinute: policy.sendsPerDay }, policy.sendsPerDay, "Sign-in emails are used up for today");
+        charge(ipPrincipal(input.ipKey), { perMinute: 1, burst: 3 }, policy.sendsPerIpDay, "Sign-in emails are used up for this network today", "Sign-in emails are limited for this network");
+        if (input.prefixKey) charge(prefixPrincipal(input.prefixKey), { perMinute: policy.sendsPerPrefixDay }, policy.sendsPerPrefixDay, "Sign-in emails are used up for this network today");
+        charge(addressPrincipal(input.addressKey), { perMinute: policy.sendsPerAddressDay }, policy.sendsPerAddressDay, "Sign-in emails to this address are used up for today");
       });
     });
   }
@@ -273,13 +274,13 @@ export class AdmissionModule {
     this.core.reserved("reserveFrames", { reads: 16 + count * 4, writes: 16, frames: count }, false, input.now, (sql) => {
       const effective = this.core.effectiveNow(input.now);
       sql.transaction(() => {
-        const row = sql.limitRow("frames", input.link ? `link:${input.link.id}` : `ip:${input.ipKey}`, effective);
+        const row = sql.limitRow("frames", input.link ? linkPrincipal(input.link.id) : ipPrincipal(input.ipKey), effective);
         const charged = chargeBucket(bucketOf(row), effective, { perMinute: input.link?.perMinute ?? this.core.config.framesPerIpMinute }, count);
         if ("retryAfterMs" in charged) {
           throw new StoreError("retry_after", "Frame rate limit reached", { retryAfterMs: Math.max(1000, charged.retryAfterMs) });
         }
         sql.updateLimitRow(row, bucketRow(charged.bucket), effective, count);
-        const global = sql.limitRow("frames", "global", effective);
+        const global = sql.limitRow("frames", GLOBAL_PRINCIPAL, effective);
         const day = dayFor(effective);
         const globalCount = dayCount(global, "posts_day", day);
         // An admin's frames (alert) are counted but never refused, so `/status` answers on a spent day.
@@ -293,8 +294,8 @@ export class AdmissionModule {
 
   chargeRegistration(sql: Sql, ipKey: string, now: number): void {
     const day = dayFor(now);
-    const ip = sql.limitRow("registration", `ip:${ipKey}`, now);
-    const global = sql.limitRow("registration", "global", now);
+    const ip = sql.limitRow("registration", ipPrincipal(ipKey), now);
+    const global = sql.limitRow("registration", GLOBAL_PRINCIPAL, now);
     const ipCount = dayCount(ip, "registrations_day", day);
     const globalCount = dayCount(global, "registrations_day", day);
     const retryAfterMs = Math.max(1, 86_400_000 - now % 86_400_000);
@@ -314,12 +315,12 @@ export class AdmissionModule {
     this.core.reserved("reserveConnection", { reads: 64, writes: 32, admissions: 1 }, false, input.now, (sql) => {
       const now = this.core.effectiveNow(input.now);
       sql.transaction(() => {
-        this.chargeEvent(sql, "admission", `ip:${input.ipKey}`, now, { perMinute: this.core.config.connectionAdmissionsPerIpMinute }, "Connection admission limit reached");
+        this.chargeEvent(sql, "admission", ipPrincipal(input.ipKey), now, { perMinute: this.core.config.connectionAdmissionsPerIpMinute }, "Connection admission limit reached");
         const day = dayFor(now);
         // The daily admission ceiling is global. The per-IP control above is a
         // rolling minute gate; using it as a daily counter would make a quiet
         // IP permanently consume global capacity independently.
-        const global = sql.limitRow("admission", "global", now);
+        const global = sql.limitRow("admission", GLOBAL_PRINCIPAL, now);
         const admissions = dayCount(global, "posts_day", day);
         // Until the UTC day ends, when the counts reset.
         const untilReset = Math.max(1_000, 86_400_000 - now % 86_400_000);
@@ -330,7 +331,7 @@ export class AdmissionModule {
         // open counters become stale after a lost close and can permanently
         // deny admission, so only the durable admission/day and frame budget
         // controls are maintained here.
-        const frames = sql.limitRow("frames", "global", now);
+        const frames = sql.limitRow("frames", GLOBAL_PRINCIPAL, now);
         const frameCount = dayCount(frames, "posts_day", day);
         if (frameCount >= this.core.config.processedFramesPerDay) {
           throw new StoreError("retry_after", "Daily frame budget exhausted", { retryAfterMs: untilReset, data: { reason: "frame_budget" } });
@@ -344,7 +345,7 @@ export class AdmissionModule {
    * scopes other than posts reuse), as the store holds it: a cached row
    * (limiter-cache.ts) may not be written yet. Zero for none.
    */
-  limiterDay(scope: string, principalKey: string, now = this.core.clock.now()): { day: string; posts_day: number } {
+  limiterDay(scope: string, principalKey: PrincipalKey, now = this.core.clock.now()): { day: string; posts_day: number } {
     this.core.ensureReady();
     return this.core.reserved("limiterDay", { reads: 8 }, false, now, (sql) => {
       const row = sql.peekLimitRow(scope, principalKey) ?? sql.rows<{ day: string; posts_day: number }>(

@@ -31,7 +31,7 @@ import { IMAGE_TYPES, sniffImage } from "./content/media/image";
 import { TEXT_CONTENT_TYPE, TEXT_TYPES, sniffText } from "./content/media/text";
 import { emojiIdentity, isEmojiKey, MAX_EMOJI_BYTES, MAX_EMOJI_NAME_CHARS, qualifyEmoji } from "./content/emoji";
 import { liveInputLimit, liveResultEmbed, uploadResultEmbed } from "./content/embeds";
-import { MAX_USER_EXT_BYTES, cleanName, clientUserExt, mergeExt, userExtFits, withoutRemoteExt } from "./content/user";
+import { MAX_USER_EXT_BYTES, NO_NAME, cleanName, clientUserExt, fitName, mergeExt, sameName, userExtFits, withoutRemoteExt, type CleanName } from "./content/user";
 import { EMPTY_MESSAGE, limitData, unknownParentRoom, unknownRoom } from "./store-error";
 import { ADMIN_USER_ID, BOT_ID_PREFIX, externalUserId, isBotId } from "./user-ids";
 import { looksLikeUploadToken, signUploadToken, verifyUploadToken } from "./upload-token";
@@ -202,6 +202,7 @@ import { pageHeaders, renderErrorPage, renderSignInPage, type NewAccountView, ty
 import { Deadline } from "./deadline";
 import { AccountAdmin, type AccountAdminHost, type AdminRequest } from "./admin/accounts";
 import { AUTH_RESET_KEY_PREFIX, BOT_KEY_PREFIX, BOT_TOKEN_KEY_PREFIX, BOT_TOKEN_PREFIX, CREDENTIAL_KEY_PATTERN, DEVICES_KEY_PREFIX, DEVICE_ID_PATTERN, DEVICE_TOKEN_KEY_PREFIX, DEVICE_TOKEN_PREFIX, INVITE_KEY_PREFIX, INVITE_TOKEN_KEY_PREFIX, INVITE_TOKEN_PREFIX, MAX_DEVICE_TOKENS, type TokenMoveReport, TokenStore, inviteSignsIn, storedDevices, type StoredAuthReset, type StoredBot, type StoredBotToken, type StoredDeviceToken, type StoredDevices, type StoredInvitePointer, type StoredInviteToken, bytesToBase64Url, sha256Hex } from "./tokens";
+import { ipPrincipal, principalUserId, userPrincipal, type PrincipalKey } from "./principals";
 
 const OBJECT_NAME = "public-demo-v1";
 /** Characters of finished terminals' outputs the object keeps in memory (Store.finishLiveText, withOutputs): about 8 MB. */
@@ -334,7 +335,7 @@ interface ConnectionAttachment {
 	prefixKey?: string;
 	tier: "pending" | "anonymous" | "registered";
 	userId?: string;
-	name?: string;
+	name?: CleanName;
 	/** The user's avatar (§4.8.7), for current user objects; never in `from`. */
 	avatar?: string;
 	/**
@@ -1151,7 +1152,7 @@ const LOBBY_MODERATOR_ROLES = ROOM_CREATOR_ROLES;
  * is always an admin. Registered users are `<name>_<digits>` or `u_…`, so no
  * registered user can take its id, and it never holds a passkey.
  */
-const ADMIN_USER_NAME = "Admin";
+const ADMIN_USER_NAME = cleanName("Admin");
 /** `Retry-After` on a 503 that names no delay of its own: a minute. */
 const UNAVAILABLE_RETRY_MS = 60_000;
 /** Whether a user id is a guest's (`guest_<n>`); no registered user_id may start so. */
@@ -1226,7 +1227,7 @@ const MAX_LINK_TOKENS = 16;
  * user's identity, the link's `user_id`, and the remote user's `ext.remote`.
  */
 interface ActAs {
-	identity: { user_id: string; name?: string; tier: "registered" };
+	identity: { user_id: string; name?: CleanName; tier: "registered" };
 	link: string;
 	remote: Record<string, unknown>;
 	/** A resend of a request the remote user made already (§1.2): the store answers it, and nothing runs before it (no join). */
@@ -1299,7 +1300,7 @@ interface StoredSignInCode extends AuthorizationRequest {
 	userId: string;
 	/** A sign-in's passkey, which must still be on the account when the code is redeemed. */
 	credentialId?: string;
-	register?: { name: string; userHandle: string; credential: StoredCredential };
+	register?: { name: CleanName; userHandle: string; credential: StoredCredential };
 	adds?: boolean;
 	/**
 	 * `/oauth/authorize`'s other sign-ins: the Ethereum address or AT
@@ -1320,7 +1321,7 @@ interface ExternalSignIn {
 }
 
 /** What a verified external sign-in does: signs in to `userId` (`login`), or is added to it (`adds`) or creates it (`register`). */
-type ExternalOutcome = Pick<StoredSignInCode, "action" | "userId" | "adds"> & { register?: { name: string; userHandle: string } };
+type ExternalOutcome = Pick<StoredSignInCode, "action" | "userId" | "adds"> & { register?: { name: CleanName; userHandle: string } };
 
 /** A pending email proposal (§4.11.1), until it is approved, fails too often, or expires. */
 interface StoredEmailProposal {
@@ -1335,7 +1336,7 @@ interface StoredEmailProposal {
 	/** The account it adds the address to, under the user handle it had, which `/invite-reset` clears; without it, it signs in or up. */
 	adds?: { userId: string; userHandle: string };
 	/** A new account's name, as the proposal asked. */
-	name?: string;
+	name?: CleanName;
 	expiresMs: number;
 }
 
@@ -1446,7 +1447,7 @@ interface PasskeySignIn {
 
 interface IdentityShape {
 	user_id: string;
-	name?: string;
+	name?: CleanName;
 	tier?: "anonymous" | "registered";
 }
 
@@ -1575,17 +1576,19 @@ function endpointOf(request: Request): string | undefined {
 	return endpoint.length <= MAX_ENDPOINT_CHARS ? endpoint : undefined;
 }
 
-/** "Bot of <owner>", cut to the name limits by whole code points. */
-function botName(owner: string, limits: { maxNameCodePoints: number; maxNameBytes: number }): string {
-	// Cleaned again: the cut may leave half an emoji's joiner at the end.
-	return cleanName(fitName(cleanName(`Bot of ${owner}`), limits));
+/** A guest's generated name, `Guest <n>` of its `guest_<n>`, cut to the name limits. */
+function guestName(userId: string, limits: { maxNameCodePoints: number; maxNameBytes: number }): CleanName {
+	return cleanName(`Guest ${userId.slice("guest_".length)}`.slice(0, Math.min(limits.maxNameCodePoints, limits.maxNameBytes)));
 }
 
-/** `text` cut to the name limits by whole code points. */
-function fitName(text: string, limits: { maxNameCodePoints: number; maxNameBytes: number }): string {
-	const points = [...text].slice(0, limits.maxNameCodePoints);
-	while (utf8Bytes(points.join("")) > limits.maxNameBytes) points.pop();
-	return points.join("");
+/** "Bot of <owner>", cut to the name limits by whole code points. */
+function botName(owner: string, limits: { maxNameCodePoints: number; maxNameBytes: number }): CleanName {
+	return fitName(cleanName(`Bot of ${owner}`), limits);
+}
+
+/** `text` as a stored name: cleaned, then cut to the name limits. */
+function storedName(text: string, limits: { maxNameCodePoints: number; maxNameBytes: number }): CleanName {
+	return fitName(cleanName(text), limits);
 }
 
 /** Whether the host and port of a remote user's server may end its `user_id` here (extension `ext:remote`). */
@@ -2116,15 +2119,15 @@ function evictionNotice(open: number, limit: number, evicted: EvictedConnection[
  * runs outside it and has none. Read when asked, so a frame that signs in
  * is held to the user it signed in as.
  */
-const ACTOR = new AsyncLocalStorage<() => readonly string[]>();
+const ACTOR = new AsyncLocalStorage<() => readonly PrincipalKey[]>();
 
 /** The principals a connection's events act for: its address, and its user once it has one. */
-function connectionActor(socket: WebSocketConnection, fallback: ConnectionAttachment): () => readonly string[] {
+function connectionActor(socket: WebSocketConnection, fallback: ConnectionAttachment): () => readonly PrincipalKey[] {
 	return () => attachmentPrincipals(connectionAttachment(socket) ?? fallback);
 }
 
-function attachmentPrincipals(attachment: Pick<ConnectionAttachment, "ipKey" | "userId">): string[] {
-	return [`ip:${attachment.ipKey}`, ...(attachment.userId ? [`user:${attachment.userId}`] : [])];
+function attachmentPrincipals(attachment: Pick<ConnectionAttachment, "ipKey" | "userId">): PrincipalKey[] {
+	return [ipPrincipal(attachment.ipKey), ...(attachment.userId ? [userPrincipal(attachment.userId)] : [])];
 }
 
 /**
@@ -2234,7 +2237,7 @@ function passkeyCredentialParam(params: Record<string, unknown>, action: "regist
 }
 
 /** The wire identity (section 3.3), as a recorded object; the internal quota tier stays private. */
-function publicIdentity(attachment: ConnectionAttachment): { user_id: string; name?: string } | null {
+function publicIdentity(attachment: ConnectionAttachment): { user_id: string; name?: CleanName } | null {
 	const facts = attachmentFacts(attachment);
 	return facts && userObject(facts, "recorded");
 }
@@ -2253,7 +2256,7 @@ type UserDetail = "recorded" | "current" | "complete";
 /** What is known of a user, from a connection or an identity row: `roles` only for a registered user (the lobby's computed ones: factsOf). */
 interface UserFacts {
 	user_id: string;
-	name?: string;
+	name?: CleanName;
 	avatar?: string;
 	roles?: readonly string[];
 	ext?: Record<string, unknown>;
@@ -2337,7 +2340,7 @@ function identityOf(attachment: ConnectionAttachment): IdentityShape | null {
  * A user object as this server sends it (§3.3): `user_id` and `name`, and in
  * current objects `avatar`, `roles`, `ext` (complete objects only) and `status`.
  */
-type PublicUser = { user_id: string; name?: string; avatar?: string; roles?: string[]; ext?: Record<string, unknown>; status?: Status | StatusChoice; seen?: string };
+type PublicUser = { user_id: string; name?: CleanName; avatar?: string; roles?: string[]; ext?: Record<string, unknown>; status?: Status | StatusChoice; seen?: string };
 
 /** What a listing read of a registered member's status (Store.roomMembers): the status they chose, and their `seen`. */
 type StoredStatus = { choice: StatusChoice; seen?: number };
@@ -2464,7 +2467,7 @@ function webhookResult(hook: WebhookRecord): Record<string, unknown> {
 }
 
 /** The account a webhook call or verification is for, as `you` (§4.9.4): its user object with `roles`. */
-function webhookYou(identity: { userId: string; name: string; roles: string[]; avatar?: string }): { user_id: string; name: string; roles: string[]; avatar?: string } {
+function webhookYou(identity: { userId: string; name: CleanName; roles: string[]; avatar?: string }): { user_id: string; name: CleanName; roles: string[]; avatar?: string } {
 	return { user_id: identity.userId, name: identity.name, roles: identity.roles, ...(identity.avatar ? { avatar: identity.avatar } : {}) };
 }
 
@@ -3929,7 +3932,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// The day's first, and an essential operation's at most once an hour (it never pauses).
 			const essential = notice.essential && !notice.maintenance && this.claimTrip("server", `overrun:${notice.operation}`, nowMs());
 			if (notice.firstToday || essential) {
-				const users = notice.principals.filter((principal) => principal.startsWith("user:")).map((principal) => principal.slice(5));
+				const users = notice.principals.map(principalUserId).filter((userId) => userId !== undefined);
 				this.announce({ kind: "overrun", operation: notice.operation, message: notice.message, users, ...(notice.essential ? { essential: true } : {}) });
 			}
 			this.evaluateTier(nowMs());
@@ -4024,7 +4027,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (this.accountUsage.stops(nowMs())) return responseError(503, "Server account capacity reached", 300_000);
 		const origin = request.headers.get("Origin");
 		if (!isAllowedOrigin(this.config, origin)) return responseError(403, "Origin not allowed");
-		const refused = ACTOR.run(() => [`ip:${ipKey}`], () => this.admit(ipKey, status));
+		const refused = ACTOR.run(() => [ipPrincipal(ipKey)], () => this.admit(ipKey, status));
 		if (refused) return refused;
 		const pair = new WebSocketPair();
 		const server = pair[1] as WebSocketConnection;
@@ -5224,7 +5227,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			attachment.tier = "anonymous";
 			attachment.userId = `guest_${number}`;
 			setSignInClient(attachment, params);
-			attachment.name = `Guest ${number}`.slice(0, Math.min(this.config.limits.maxNameCodePoints, this.config.limits.maxNameBytes));
+			attachment.name = guestName(attachment.userId, this.config.limits);
 			delete attachment.ext;
 			// A new guest has joined the default room (§3.4): the lobby, where there is one.
 			const lobbyRoom = this.lobby()?.defaultRoom;
@@ -5434,7 +5437,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * Deliveries are held from before the account was written.
 	 */
 	private async completePasskeySignIn(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame,
-		finished: { identity: { user_id: string; name?: string }; credential?: StoredCredential; external?: string }, signIn: PasskeySignIn,
+		finished: { identity: { user_id: string; name?: CleanName }; credential?: StoredCredential; external?: string }, signIn: PasskeySignIn,
 		options: { adds: boolean; newAccount: boolean; origin?: string; added?: ExternalKind }): Promise<void> {
 		const method = options.added ?? "passkey";
 		if (options.adds) {
@@ -5615,7 +5618,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * since, or for `requestedName`, which replaces the page's name); or the
 	 * passkey added to an addition's account.
 	 */
-	private async redeemPasskeyCode(code: StoredSignInCode, repository: CredentialRepository, ipKey: string, requestedName?: string): Promise<{ identity: { user_id: string; name?: string }; credential?: StoredCredential; external?: string }> {
+	private async redeemPasskeyCode(code: StoredSignInCode, repository: CredentialRepository, ipKey: string, requestedName?: CleanName): Promise<{ identity: { user_id: string; name?: CleanName }; credential?: StoredCredential; external?: string }> {
 		if (code.external) return await this.redeemExternalCode(code, code.external, repository, ipKey);
 		const gone = { name: "denied", message: "This passkey is no longer on the account" } satisfies ProtocolError;
 		if (code.action === "login") {
@@ -5648,7 +5651,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * for its sessions as a passkey account has. Its credential ID comes back
 	 * as `external`, for a last check that the account still has it.
 	 */
-	private async redeemExternalCode(code: ExternalOutcome, external: ExternalSignIn, repository: CredentialRepository, ipKey: string): Promise<{ identity: { user_id: string; name?: string }; external: string }> {
+	private async redeemExternalCode(code: ExternalOutcome, external: ExternalSignIn, repository: CredentialRepository, ipKey: string): Promise<{ identity: { user_id: string; name?: CleanName }; external: string }> {
 		const credentialId = externalCredentialId(external.kind, external.subject);
 		if (code.action === "login") {
 			const gone = { name: "denied", message: "This sign-in is no longer on the account" } satisfies ProtocolError;
@@ -5663,7 +5666,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (code.adds) {
 			const handle = this.store.accounts.get(code.userId)?.userHandle || this.store.credentials.ensureHandle(code.userId, bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16))), nowMs());
 			if (!handle) throw { name: "denied", message: "Your account changed; reconnect and try again" } satisfies ProtocolError;
-			const identity = await repository.registerCredential({ userId: code.userId, name: "", userHandle: handle, credential, ipKey, now: nowMs(), adds: true });
+			const identity = await repository.registerCredential({ userId: code.userId, name: NO_NAME, userHandle: handle, credential, ipKey, now: nowMs(), adds: true });
 			return { identity, external: credentialId };
 		}
 		const created = code.register;
@@ -6111,7 +6114,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const now = nowMs();
 		this.store.admission.reserveAuthAttempt({ ipKey, now });
 		await this.noteLegacySince();
-		let adds: { userId: string; name: string; userHandle?: string; existing: string[] } | undefined;
+		let adds: { userId: string; name: CleanName; userHandle?: string; existing: string[] } | undefined;
 		// After a sign-in with a passkey for AUTH_PASSKEY_LEGACY_RP_ID: the upgrade it offered (src/legacy-passkeys.ts).
 		let upgradeKey: string | undefined;
 		if (upgrade) {
@@ -6126,11 +6129,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (!found) return pageJson(400, { error: "This link to add a passkey has expired. Start again from the app." });
 			if (this.store.credentials.signIns(found.identity.userId).length >= MAX_PASSKEYS_PER_USER) return pageJson(400, { error: `Accounts hold at most ${MAX_PASSKEYS_PER_USER} passkeys and other sign-ins.` });
 			const existing = await this.excludedPasskeys(found.identity.userId);
-			adds = { userId: found.identity.userId, name: found.identity.name || found.identity.userId, existing, ...(found.record.userHandle ? { userHandle: found.record.userHandle } : {}) };
+			adds = { userId: found.identity.userId, name: found.identity.name || cleanName(found.identity.userId), existing, ...(found.record.userHandle ? { userHandle: found.record.userHandle } : {}) };
 		}
 		const begun = await this.webAuthn.begin(action, origin, now,
 			adds ? { user_id: adds.userId, name: adds.name, tier: "registered" } : undefined, adds?.existing ?? [], undefined, {
-				...(value.name !== undefined ? { name: value.name } : {}),
+				...(cleaned ? { name: cleaned } : {}),
 				userIdTaken: (userId) => this.store.accounts.idTaken(userId),
 				...(adds ? { adds: adds.userHandle ? { userHandle: adds.userHandle } : {} } : {}),
 			}, { page: true, ...(legacy ? { legacy: true } : {}) });
@@ -6210,7 +6213,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		} catch {
 			return out(400, { error: "The passkey's answer was not understood. Try again." });
 		}
-		let created: { userId: string; name: string; userHandle: string; credential: StoredCredential } | undefined;
+		let created: { userId: string; name: CleanName; userHandle: string; credential: StoredCredential } | undefined;
 		const repository: CredentialRepository = {
 			getCredential: (credentialId) => this.store.credentials.get(credentialId),
 			getIdentity: (userId) => {
@@ -6288,7 +6291,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (!identity) return undefined;
 				const passkeys = this.store.credentials.passkeys(userId).map(({ credentialId, createdMs }) => ({ credentialId, createdMs }));
 				const mayAddPasskey = identity.userId !== ADMIN_USER_ID && !(identity.roles ?? []).includes("bot") && !isBotId(identity.userId) && passkeys.length < MAX_PASSKEYS_PER_USER;
-				return { name: identity.name || identity.userId, ...(identity.userHandle ? { userHandle: identity.userHandle } : {}), passkeys, mayAddPasskey };
+				return { name: identity.name || cleanName(identity.userId), ...(identity.userHandle ? { userHandle: identity.userHandle } : {}), passkeys, mayAddPasskey };
 			},
 			// Recorded on first use as when this object woke: a deploy restarts it, and its
 			// clients sign in again (afterSignIn) before they can make a passkey on it.
@@ -6650,7 +6653,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * The display name a passkey registration asks for, if any: trimmed, and
 	 * within the name limits. It also seeds the new `user_id` (`foo_1234`).
 	 */
-	private requestedName(params: Record<string, unknown>): string | undefined {
+	private requestedName(params: Record<string, unknown>): CleanName | undefined {
 		const requested = optionalString(params, "name");
 		// Cleaned as every display name is; one that cleans to nothing is none.
 		const name = requested === undefined ? undefined : cleanName(requested);
@@ -7066,7 +7069,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * APRON_ADMIN_TOKEN) are stored, and nothing else (SIGN_IN_FIELDS).
 	 */
 	private becomeRegistered(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame,
-		identity: { userId: string; name?: string; avatar?: string; roles: string[]; ext?: Record<string, unknown>; waiting?: boolean }, rooms: string[], credential: string | undefined): void {
+		identity: { userId: string; name?: CleanName; avatar?: string; roles: string[]; ext?: Record<string, unknown>; waiting?: boolean }, rooms: string[], credential: string | undefined): void {
 		// A waiting account (made in the lobby, never welcomed in) does not
 		// sign in where only invite links let people in; its data stays.
 		if (identity.waiting && this.config.access === "private") throw { name: "denied", message: WAITING_REFUSED } satisfies ProtocolError;
@@ -7110,7 +7113,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * invite, or a user's other `device`): the connection becomes the
 	 * identity, and the guest it replaces leaves as guestLeaves has it.
 	 */
-	private async signInKeyless(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, identity: { userId: string; name: string; rooms: string[]; avatar?: string; roles: string[]; ext?: Record<string, unknown>; seen?: number }, token?: string, created = false, credential?: string, status?: { stored: SignInStatus | undefined }): Promise<void> {
+	private async signInKeyless(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, identity: { userId: string; name: CleanName; rooms: string[]; avatar?: string; roles: string[]; ext?: Record<string, unknown>; seen?: number }, token?: string, created = false, credential?: string, status?: { stored: SignInStatus | undefined }): Promise<void> {
 		if (connectionAttachment(socket)?.closing || !openSocket(socket)) return;
 		// Read before the connection changes, so a failure leaves it as it was;
 		// `status` when the caller read them before spending something.
@@ -7647,14 +7650,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const current = connectionAttachment(socket);
 			if (!current) return;
 			// A removed name is announced as its empty value (§3.3).
-			const cleared = { ...(current.name ? {} : { name: "" }), ...(removeAvatar ? { avatar: "" } : {}) };
+			const cleared = { ...(current.name ? {} : { name: NO_NAME }), ...(removeAvatar ? { avatar: "" } : {}) };
 			this.reply(socket, request, { you: { ...this.you(current), ...cleared } });
 			if (result.deduplicated || (name === undefined && !changed)) return;
 			// ext:remote hook: the owners this server mirrors get the user's new name.
 			if (name !== undefined) this.remote?.onProfile(identity.user_id);
 			// §3.3: `you` to the user's other connections, `new` to those who share
 			// a room with the user, with the ext keys that changed (§4.13).
-			const user = { ...this.current(current)!, ...(current.name ? {} : { name: "" }), ...(changed ? { ext: changed } : {}) };
+			const user = { ...this.current(current)!, ...(current.name ? {} : { name: NO_NAME }), ...(changed ? { ext: changed } : {}) };
 			this.announceUser(socket, user, current.rooms ?? []);
 		});
 	}
@@ -7671,10 +7674,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private renameGuest(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, name: string, removeAvatar: boolean): void {
 		const userId = attachment.userId!;
-		const generated = `Guest ${userId.slice("guest_".length)}`.slice(0, Math.min(this.config.limits.maxNameCodePoints, this.config.limits.maxNameBytes));
+		const generated = guestName(userId, this.config.limits);
 		const next = name === "" ? generated : this.store.admission.checkGuestName({ name, ipKey: attachment.ipKey, now: nowMs() });
 		const current = connectionAttachment(socket) ?? attachment;
-		const changed = current.name !== next;
+		const changed = !sameName(current.name, next);
 		for (const peer of this.connectionsOf(userId)) {
 			const state = connectionAttachment(peer);
 			if (!state) continue;
@@ -10458,7 +10461,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * runs none of the frames left, and gets no error call.
 	 */
 	private async runWebhookFrames(
-		hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; rooms: string[]; avatar?: string; ext?: Record<string, unknown> },
+		hook: WebhookRecord, identity: { userId: string; name: CleanName; roles: string[]; rooms: string[]; avatar?: string; ext?: Record<string, unknown> },
 		text: string, until: number, callRooms: readonly string[] = [], records = 0,
 	): Promise<void> {
 		const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => this.webhookLine(line));
@@ -10565,7 +10568,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * still called (webhookCallable): not one removed, paused, stopped or
 	 * sent to be verified again meanwhile. Never throws.
 	 */
-	private async sendWebhookErrors(hook: WebhookRecord, identity: { userId: string; name: string; roles: string[]; avatar?: string }, errors: readonly Record<string, unknown>[]): Promise<void> {
+	private async sendWebhookErrors(hook: WebhookRecord, identity: { userId: string; name: CleanName; roles: string[]; avatar?: string }, errors: readonly Record<string, unknown>[]): Promise<void> {
 		const keys = this.webhookSigning;
 		if (!keys || !errors.length) return;
 		try {
@@ -12764,7 +12767,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async liveFetch(request: Request, path: string): Promise<Response> {
 		const ipKey = trustedIpKey(request);
 		if (!this.config.liveText || !ipKey) return liveAnswer(404, "Not found");
-		return ACTOR.run(() => [`ip:${ipKey}`], () => this.liveRequest(request, path));
+		return ACTOR.run(() => [ipPrincipal(ipKey)], () => this.liveRequest(request, path));
 	}
 
 	private async liveRequest(request: Request, path: string): Promise<Response> {
@@ -14005,7 +14008,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const params = withoutRemoteName(original.params);
 		const request: RequestFrame = params === original.params ? original : { ...original, params };
 		// The name the user is renamed to first, cleaned as a stored name is: not a `me`'s that names the user itself.
-		const renameTo = target.name === undefined || (method === "me" && params.name !== undefined) ? undefined : cleanName(fitName(cleanName(target.name), this.config.limits)) || undefined;
+		const renameTo = target.name === undefined || (method === "me" && params.name !== undefined) ? undefined : storedName(target.name, this.config.limits) || undefined;
 		this.assertMayWrite(attachment);
 		let origin = server;
 		let via: string | undefined;
@@ -14054,13 +14057,13 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// No remote user is made for a request that would change nothing, or that is refused before it would run.
 		if (!store.user(origin, target.userId) && this.actAsNobody(socket, attachment, request, remote, candidates, renameTo)) return true;
 		const ensured = this.store.remote!.ensureUser({
-			server: origin, remoteId: target.userId, ...(via ? { via } : {}), name: renameTo ?? fitName(target.userId, this.config.limits), now: nowMs(), ipKey: attachment.ipKey,
+			server: origin, remoteId: target.userId, ...(via ? { via } : {}), name: renameTo ?? storedName(target.userId, this.config.limits), now: nowMs(), ipKey: attachment.ipKey,
 			candidates, link,
 		});
 		const userId = ensured.user.userId;
 		if (ensured.changed) this.announceUser(null, this.userOf(userId, "complete")?.user ?? null, this.store.accounts.get(userId)?.rooms ?? []);
 		const accepted = ensured.created ? undefined : resent(userId);
-		const name = !ensured.created && renameTo !== undefined && renameTo !== ensured.name ? await this.remoteRename(attachment, userId, link, renameTo) : ensured.name;
+		const name = !ensured.created && renameTo !== undefined && !sameName(renameTo, ensured.name) ? await this.remoteRename(attachment, userId, link, renameTo) : ensured.name;
 		if (method === "room_join" && replayed(accepted)) return true;
 		const actor: ActAs = { identity: { user_id: userId, ...(name ? { name } : {}), tier: "registered" }, link, remote, ...(accepted ? { replay: true } : {}) };
 		if (method === "message") await this.handleMessage(socket, attachment, request, actor);
@@ -14082,17 +14085,17 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * with it, the link's connection included. One refused (a limit, say) is
 	 * left out, and the request goes on. The user's name after.
 	 */
-	private async remoteRename(attachment: ConnectionAttachment, userId: string, link: string, name: string): Promise<string | undefined> {
+	private async remoteRename(attachment: ConnectionAttachment, userId: string, link: string, name: CleanName): Promise<CleanName | undefined> {
 		try {
 			await this.runMutation(async () => {
 				const before = this.store.accounts.get(userId);
-				if (!before || before.name === name) return;
+				if (!before || sameName(before.name, name)) return;
 				this.store.messages.commit({
 					userId, ipKey: attachment.ipKey, method: "me", now: nowMs(), params: { name },
 					identity: { user_id: userId, ...(before.name ? { name: before.name } : {}), tier: "registered" }, remote: { link },
 				});
 				const after = this.store.accounts.get(userId);
-				if (after && after.name !== before.name) this.announceUser(null, { user_id: userId, name: after.name ?? "", roles: after.roles }, after.rooms);
+				if (after && !sameName(after.name, before.name)) this.announceUser(null, { user_id: userId, name: after.name ?? "", roles: after.roles }, after.rooms);
 			});
 		} catch (error) {
 			if (!(error instanceof StoreError) || error.code === "internal_error") throw error;
@@ -14112,15 +14115,15 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * reactions set, a `room_join` or a `room_set` is checked as far as no
 	 * user is needed (the room, the body, the set). False: go on and make it.
 	 */
-	private actAsNobody(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, remote: Record<string, unknown>, candidates: readonly string[], sentName?: string): boolean {
+	private actAsNobody(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, remote: Record<string, unknown>, candidates: readonly string[], sentName?: CleanName): boolean {
 		const store = this.store.remote!;
 		const params = request.params;
 		switch (request.method) {
 			case "me": {
 				const change = this.remoteProfileChange(params);
-				// A new remote user is named as its exact ID until a `me` names it otherwise.
-				const name = fitName(String(remote.user_id), this.config.limits);
-				if ((change.name !== undefined && change.name !== name) || (sentName !== undefined && sentName !== name) || change.ext) return false;
+				// A new remote user is named as its exact ID, as a stored name, until a `me` names it otherwise.
+				const name = storedName(String(remote.user_id), this.config.limits);
+				if ((change.name !== undefined && !sameName(change.name, name)) || (sentName !== undefined && !sameName(sentName, name)) || change.ext) return false;
 				this.reply(socket, request, { you: { user_id: store.freeUserId(candidates), name, roles: [], ext: { remote } } });
 				return true;
 			}
@@ -14240,8 +14243,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 	}
 
-	/** A link's act-as `me`'s `name` and `ext` (but `remote`, the server's), checked; `avatar` and `status` are ignored. */
-	private remoteProfileChange(params: Record<string, unknown>): { name?: string; ext?: Record<string, unknown> } {
+	/**
+	 * A link's act-as `me`'s `name`, checked and then cleaned as the store
+	 * keeps it (so it compares equal to the stored one it names), and `ext`
+	 * (but `remote`, the server's); `avatar` and `status` are ignored.
+	 */
+	private remoteProfileChange(params: Record<string, unknown>): { name?: CleanName; ext?: Record<string, unknown> } {
 		const name = optionalString(params, "name");
 		optionalString(params, "avatar");
 		optionalString(params, "status");
@@ -14251,7 +14258,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			if (utf8Bytes(name) > maxNameBytes) throw { name: "too_large", message: "name is too large" } satisfies ProtocolError;
 			if ([...name].length > maxNameCodePoints) throw { name: "too_large", message: "name is too long" } satisfies ProtocolError;
 		}
-		return { ...(name !== undefined ? { name } : {}), ...(ext && Object.keys(ext).length ? { ext } : {}) };
+		return { ...(name !== undefined ? { name: cleanName(name) } : {}), ...(ext && Object.keys(ext).length ? { ext } : {}) };
 	}
 
 	/**
@@ -14266,7 +14273,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const { name, ext } = this.remoteProfileChange(request.params);
 		const you = () => this.userOf(userId, "complete")?.user ?? { user_id: userId, roles: [] };
 		const before = this.store.accounts.get(userId);
-		if ((name === undefined || name === before?.name) && !(ext && Object.keys(ext).length)) {
+		if ((name === undefined || sameName(name, before?.name)) && !(ext && Object.keys(ext).length)) {
 			this.reply(socket, request, { you: this.withRemote(you()) });
 			return;
 		}
@@ -14278,7 +14285,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const after = this.store.accounts.get(userId);
 			const changed = result.profile?.changed;
 			// The change comes before the result on the link's connection, which shares the rooms (§1).
-			if (!result.deduplicated && after && ((name !== undefined && name !== before?.name) || changed)) {
+			if (!result.deduplicated && after && ((name !== undefined && !sameName(name, before?.name)) || changed)) {
 				this.announceUser(null, { user_id: userId, name: after.name ?? "", roles: after.roles, ...(changed ? { ext: changed } : {}) }, after.rooms);
 			}
 			this.reply(socket, request, { you: this.withRemote(you()) });
@@ -14588,7 +14595,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * events, and `to`'s status, which its own connections decide. For a
 	 * rename, `to` has none, and everything simply moves.
 	 */
-	private moveUserState(from: string, to: string, profile?: { name?: string; avatar?: string; roles: string[]; ext?: Record<string, unknown> }): void {
+	private moveUserState(from: string, to: string, profile?: { name?: CleanName; avatar?: string; roles: string[]; ext?: Record<string, unknown> }): void {
 		for (const peer of this.connectionsOf(from)) {
 			const state = connectionAttachment(peer);
 			if (!state) continue;
@@ -15164,7 +15171,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const requested: BotIdArg | undefined = named.length ? botIdArg(named[0]) : undefined;
 		const botId = requested ?? BOT_ID_PREFIX + ownerId;
 		const custom = botId !== BOT_ID_PREFIX + ownerId;
-		const name = custom ? fitName(botId, this.config.limits) : botName(attachment.name || ownerId, this.config.limits);
+		const name = custom ? fitName(cleanName(botId), this.config.limits) : botName(attachment.name || ownerId, this.config.limits);
 		let bot!: ReturnType<Accounts["registerBot"]>;
 		await this.runMutation(async () => {
 			bot = this.store.accounts.registerBot({ ownerId, botId, name, now: nowMs(), ipKey: attachment.ipKey, custom, adopt: inviter });
@@ -15397,7 +15404,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * everyone else who shares one of `rooms` with the user. Joins and leaves
 	 * are memberships, never `user` notifications (§4.2.2).
 	 */
-	private announceUser(origin: WebSocketConnection | null, user: PublicUser | null, rooms: readonly string[], old?: { user_id: string; name?: string } | null): void {
+	private announceUser(origin: WebSocketConnection | null, user: PublicUser | null, rooms: readonly string[], old?: { user_id: string; name?: CleanName } | null): void {
 		if (!user) return;
 		// ext:remote hook: a link's or remote user's every user object carries its `remote`, a change of name alone included.
 		const identity = this.remote ? this.withRemote(user) : user;
@@ -16029,7 +16036,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private asUploadOwner<T>(uploads: Uploads, key: string, fn: () => T): T {
 		let owner: string | undefined;
 		try { owner = uploads.owner(key, nowMs()); } catch { /* fn meets the same refusal */ }
-		return ACTOR.run(() => (owner && !owner.startsWith("~") ? [`user:${owner}`] : []), fn);
+		return ACTOR.run(() => (owner && !owner.startsWith("~") ? [userPrincipal(owner)] : []), fn);
 	}
 
 	/**

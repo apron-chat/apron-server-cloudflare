@@ -181,6 +181,14 @@ export interface QueuedChange {
 }
 
 /**
+ * The `id` of a queued change, queued at `at`: `<user_id>:name:<at>`, or
+ * `<user_id>:join:<owner room>:<at>` (`leave`), the one way it is made.
+ */
+export function queuedChangeId(change: Pick<QueuedChange, "user_id" | "owner_room" | "joined">, at: number): string {
+  return `${change.user_id}:${change.owner_room === undefined ? "name" : `${change.joined ? "join" : "leave"}:${change.owner_room}`}:${at}`;
+}
+
+/**
  * A write this mirror sent the owner for one of its users, kept until the
  * owner's record of it arrives (the recipe's Attribution): only such a
  * record, or one that deletes a copy of the user's message, writes as this
@@ -693,7 +701,7 @@ export class RemoteModule {
         if (!Array.isArray(value.rooms) || !isPlainObject(value.servers)) return undefined;
         for (const entry of Object.values(value.servers as MirrorState["servers"]) as Array<MirrorServer & { renames?: string[] }>) {
           // Names yet to send had a list of their own once: they join the queue.
-          for (const user_id of entry.renames ?? []) (entry.memberships ??= []).push({ user_id, id: `${user_id}:name:0` });
+          for (const user_id of entry.renames ?? []) (entry.memberships ??= []).push({ user_id, id: queuedChangeId({ user_id }, 0) });
           delete entry.renames;
         }
         return value as MirrorState;

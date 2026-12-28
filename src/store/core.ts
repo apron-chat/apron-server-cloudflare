@@ -14,6 +14,7 @@
 
 import type { CostEstimate } from "../budget-ledger";
 import type { RawLimitRow } from "../limiter-cache";
+import type { PrincipalKey } from "../principals";
 import type { StoreConfig } from "./config";
 import type { LobbyRooms } from "../lobby-rooms";
 import type { RawIdentityRow, RawLogState, RawMaintenanceRow, RawMessageRow, RawRoomRow } from "./rows";
@@ -88,9 +89,9 @@ export interface Sql {
   /** Refuses (or pauses on) a write that would grow the database past its targets by `additionalBytes`. */
   ensureGrowthCapacity(additionalBytes: number): void;
   /** A limiter row (`principal_limits`), from the cache or read. */
-  limitRow(scope: string, principalKey: string, now: number): RawLimitRow;
+  limitRow(scope: string, principalKey: PrincipalKey, now: number): RawLimitRow;
   /** A limiter row held in the cache, without reading it. */
-  peekLimitRow(scope: string, principalKey: string): RawLimitRow | undefined;
+  peekLimitRow(scope: string, principalKey: PrincipalKey): RawLimitRow | undefined;
   /** Writes a limiter row's changes, through the cache. */
   updateLimitRow(row: RawLimitRow, updates: Partial<RawLimitRow>, now: number, weight?: number): void;
 }

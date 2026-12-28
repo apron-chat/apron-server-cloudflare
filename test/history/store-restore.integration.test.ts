@@ -14,6 +14,7 @@ import { HistoryChain } from "../../src/history/chain";
 import { MemoryChainStateStore, MemoryHead } from "./support/memory-tiers";
 import { errorCode, withStore, type TestClock } from "../helpers/store";
 import { sqliteOf } from "../../src/store/open";
+import { cleanName } from "../../src/content/user";
 
 const DAY_MS = 86_400_000;
 
@@ -33,7 +34,7 @@ function watched(store: Store): string[] {
 
 function input(clock: TestClock, userId: string, method: string, params: Record<string, unknown>): StoreMutationInput {
 	clock.value += 1_000;
-	return { userId, ipKey: `${userId}-ip`, method, now: clock.value, params, identity: { user_id: userId, name: userId.toUpperCase() } };
+	return { userId, ipKey: `${userId}-ip`, method, now: clock.value, params, identity: { user_id: userId, name: cleanName(userId.toUpperCase()) } };
 }
 
 const ARCHIVED_USERS: ArchivedUser[] = [
@@ -63,7 +64,7 @@ async function source(): Promise<Source> {
 	return withStore("restore-source", CONFIG, (store, clock) => {
 		// Past the target's own `general`, created later in real time.
 		clock.value += DAY_MS;
-		for (const userId of ["ada", "bob", "carol"]) store.accounts.createInvited({ userId, name: userId.toUpperCase(), now: (clock.value += 1_000), ipKey: "ip" });
+		for (const userId of ["ada", "bob", "carol"]) store.accounts.createInvited({ userId, name: cleanName(userId.toUpperCase()), now: (clock.value += 1_000), ipKey: "ip" });
 		store.accounts.setRole({ userId: "ada", role: "admin", on: true, now: clock.value });
 		const lobby = store.messages.mutate(input(clock, "ada", "room_set", { title: "Lobby", description: "Plans" })).result.room_id as string;
 		store.rooms.changeMembership({ userId: "bob", ipKey: "bob-ip", roomId: lobby, join: true, now: (clock.value += 1_000) });
@@ -113,7 +114,7 @@ function identityCount(state: DurableObjectState): number {
 it("restores users as unclaimed placeholders, skipping existing, retired and unissuable IDs, all or nothing against the cap", async () => {
 	await withStore("restore-users", { ...CONFIG, registeredAccounts: 5 }, (store, clock, state) => {
 		const overruns = watched(store);
-		store.accounts.createInvited({ userId: "dan", name: "Dan", now: clock.value, ipKey: "ip" });
+		store.accounts.createInvited({ userId: "dan", name: cleanName("Dan"), now: clock.value, ipKey: "ip" });
 		state.storage.sql.exec("INSERT INTO _meta (key, value) VALUES ('purged:gone', '5'), ('renamed:moved', 'elsewhere')");
 		expect(sqliteOf(store).isRetiredUserId("gone")).toBe(true);
 		expect(sqliteOf(store).isRetiredUserId("moved")).toBe(true);
@@ -279,9 +280,9 @@ it("never takes an unclaimed placeholder for dormant, until the claim takes the 
 		const overruns = watched(store);
 		const sql = state.storage.sql;
 		expect(sqliteOf(store).restoreUsers(ARCHIVED_USERS, clock.value)).toEqual(["ada", "bob", "carol"]);
-		store.accounts.createInvited({ userId: "modder", name: "Modder", now: clock.value, ipKey: "ip" });
+		store.accounts.createInvited({ userId: "modder", name: cleanName("Modder"), now: clock.value, ipKey: "ip" });
 		store.accounts.setRole({ userId: "modder", role: "mod", on: true, now: clock.value });
-		store.accounts.createInvited({ userId: "plain", name: "Plain", now: clock.value, ipKey: "ip" });
+		store.accounts.createInvited({ userId: "plain", name: cleanName("Plain"), now: clock.value, ipKey: "ip" });
 		for (const userId of ["ada", "bob", "carol", "modder", "plain"]) sql.exec("INSERT OR IGNORE INTO memberships (room_id, user_id) VALUES ('general', ?)", userId);
 		const listed = () => (store.rooms.members(["general"], 100, clock.value, undefined, false, true).get("general") ?? []).map((member) => member.user_id);
 
@@ -376,7 +377,7 @@ it("refuses records past the clock, and raises the log head only by records it s
 it("takes a message here for the same one only in a room the import adds, never by the snapshot's say", async () => {
 	await withStore("restore-collide", CONFIG, (store, clock, state) => {
 		const overruns = watched(store);
-		store.accounts.createInvited({ userId: "ada", name: "Ada", now: clock.value, ipKey: "ip" });
+		store.accounts.createInvited({ userId: "ada", name: cleanName("Ada"), now: clock.value, ipKey: "ip" });
 		const native = store.messages.mutate(input(clock, "ada", "message", { room_id: "general", body: { format: "plain", text: "mine" } })).message!;
 		const stateOf = (messageId: string) => state.storage.sql.exec<{ room_id: string; latest_log_id: number }>("SELECT room_id, latest_log_id FROM message_state WHERE message_id = ?", messageId).toArray()[0];
 		const before = stateOf(native.message_id);
@@ -450,7 +451,7 @@ it("takes a room with only joins and leaves past its creation as empty, so a fre
 		expect(sqliteOf(store).roomIsEmpty("no-such-room")).toBe(false);
 		// Signing in joins general: a logged membership, and still empty.
 		for (const userId of ["ada", "bob"]) {
-			store.accounts.register({ userId, name: userId, userHandle: `handle-${userId}`, now: clock.value, ipKey: `${userId}-ip`, credential: { credentialId: `cred-${userId}`, userId, publicKey: "AAAA", counter: 0 } });
+			store.accounts.register({ userId, name: cleanName(userId), userHandle: `handle-${userId}`, now: clock.value, ipKey: `${userId}-ip`, credential: { credentialId: `cred-${userId}`, userId, publicKey: "AAAA", counter: 0 } });
 		}
 		const membership = (userId: string, join: boolean) => {
 			clock.value += 1_000;
@@ -524,7 +525,7 @@ it("imports through the Store: IDs that cannot stand here become placeholders, a
 
 it("exports a room's whole history after a retitle: the listing's creation, not its latest room record, starts it", async () => {
 	const exported = await withStore("export-retitle", CONFIG, async (store, clock) => {
-		store.accounts.createInvited({ userId: "ada", name: "Ada", now: clock.value, ipKey: "ip" });
+		store.accounts.createInvited({ userId: "ada", name: cleanName("Ada"), now: clock.value, ipKey: "ip" });
 		store.accounts.setRole({ userId: "ada", role: "admin", on: true, now: clock.value });
 		const lobby = store.messages.mutate(input(clock, "ada", "room_set", { title: "Lobby" })).result.room_id as string;
 		for (const text of ["one", "two"]) store.messages.mutate(input(clock, "ada", "message", { room_id: lobby, body: { format: "plain", text } }));

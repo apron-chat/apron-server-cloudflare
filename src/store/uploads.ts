@@ -15,6 +15,7 @@ import { type RawUploadRow, dayCount, dayFor, emojiObjectKey, integerColumn, isP
 import type { Broadcast, EmojiDraft, EmojiEdit, EmojiEntry, LiveEntry, PendingUpload, StoredServerMetadata, TerminalStored, UploadFinish, UploadPurpose, UploadWrite } from "./types";
 import type { TerminalOutputRef } from "../content/output-ref";
 import type { Sql, StoreCore } from "./core";
+import { GLOBAL_PRINCIPAL, userPrincipal } from "../principals";
 
 /** Uploads and the server's settings over the store's core: the Uploads part's implementation, and the Server part's. */
 export class UploadsModule {
@@ -69,7 +70,7 @@ export class UploadsModule {
     // The server's avatar is an avatar in size.
     const maxBytes = purpose === "file" ? policy.maxFileBytes : purpose === "emoji" ? policy.maxEmojiBytes : policy.maxAvatarBytes;
     const day = dayFor(now);
-    const rows = [sql.limitRow("upload", `user:${userId}`, now), sql.limitRow("upload", "global", now)];
+    const rows = [sql.limitRow("upload", userPrincipal(userId), now), sql.limitRow("upload", GLOBAL_PRINCIPAL, now)];
     const counts = rows.map((row) => dayCount(row, "uploads_day", day));
     const untilReset = Math.max(1, 86_400_000 - now % 86_400_000);
     if (counts[1] >= policy.uploadsPerDay) throw new StoreError("retry_after", "Daily upload limit reached for the server", { retryAfterMs: untilReset, data: limitData("upload") });
@@ -455,7 +456,7 @@ export class UploadsModule {
       const policy = this.core.config.uploads;
       if (policy) {
         const day = dayFor(effective);
-        const global = sql.limitRow("upload", "global", effective);
+        const global = sql.limitRow("upload", GLOBAL_PRINCIPAL, effective);
         const count = dayCount(global, "uploads_day", day);
         if (count >= policy.uploadsPerDay) return "closed";
         sql.updateLimitRow(global, { day, uploads_day: count + 1 }, effective);

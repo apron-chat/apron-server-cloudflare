@@ -14,6 +14,7 @@ import { type Broadcast, type MovedIdentity, type Store, StoreError } from "../s
 import { MAX_DEVICE_TOKENS, newInviteToken, type TokenMoveReport, type TokenStore } from "../tokens";
 import { ADMIN_USER_ID, BOT_ID_PREFIX, isBotId } from "../user-ids";
 import { apronLink } from "../protocol";
+import { cleanName, type CleanName } from "../content/user";
 
 /** The lease `/purge`, `/rename` and `/merge-accounts` hold (HistorySchedule): no import runs beside them. */
 export type RewriteLease = HistoryLease<{ kind: "rewrite" }>;
@@ -27,7 +28,7 @@ const TOKENS_OWED = "\n\nSome tokens could not be moved yet: they move before an
 /** A user object as `user` notifications carry it (§3.3). */
 export interface AnnouncedUser {
 	user_id: string;
-	name?: string;
+	name?: CleanName;
 	avatar?: string;
 	roles?: string[];
 	ext?: Record<string, unknown>;
@@ -85,13 +86,13 @@ export interface AccountAdminHost {
 	 */
 	announceRemoved(userId: string, rooms: readonly string[]): void;
 	/** Sends an identity change (§3.3) to the user's connections and those sharing one of `rooms`; `old` for a new `user_id`. */
-	announceUser(user: AnnouncedUser, rooms: readonly string[], old?: { user_id: string; name?: string }): void;
+	announceUser(user: AnnouncedUser, rooms: readonly string[], old?: { user_id: string; name?: CleanName }): void;
 	/**
 	 * Moves what the object keeps in memory under `from` to `to` (index.ts
 	 * moveUserState), its connections included. With `profile` (a merge),
 	 * those connections take `to`'s name, avatar, roles and `ext`.
 	 */
-	moveUserState(from: string, to: string, profile?: { name?: string; avatar?: string; roles: string[]; ext?: Record<string, unknown> }): void;
+	moveUserState(from: string, to: string, profile?: { name?: CleanName; avatar?: string; roles: string[]; ext?: Record<string, unknown> }): void;
 	/** `userId`'s open connections (opaque here), to close after moveUserState has made them another's. */
 	socketsOf(userId: string): unknown[];
 	/** Closes these connections (1008, `reason`), as the user they are now. */
@@ -378,7 +379,7 @@ export class AccountAdmin {
 		assertAdmin(cap);
 		const { host } = this;
 		await host.runMutation(async () => {
-			const created = host.store.accounts.createInvited({ userId, name: userId, now: Date.now(), ipKey: admin.ipKey });
+			const created = host.store.accounts.createInvited({ userId, name: cleanName(userId), now: Date.now(), ipKey: admin.ipKey });
 			// The new user's logged join of `general` goes to its members (§4.2.2).
 			for (const record of created.broadcasts) host.broadcastRecord(record);
 		});

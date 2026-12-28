@@ -25,12 +25,12 @@
  * this module needs of it.
  */
 import type { Broadcast, MessageSnapshot, MirrorFilling, MirrorRoom, MirrorServer, MirrorState, QueuedChange, Remote as RemoteStore, RemoteUserRecord, RoomRecord, SentRequest, Store, StoreMutationInput, StoreMutationResult } from "../store";
-import { OPERATION_PAUSED, STORAGE_UNAVAILABLE, StoreError } from "../store";
+import { OPERATION_PAUSED, queuedChangeId, STORAGE_UNAVAILABLE, StoreError } from "../store";
 import type { ProtocolError, RequestFrame } from "../protocol";
 import { apronLink } from "../protocol";
 import { base64Decode, verificationResponse, verifyWebhookSignature, WEBHOOK_PUBLIC_KEY_PREFIX } from "../webhook";
 import { isEmojiKey } from "../content/emoji";
-import { cleanName } from "../content/user";
+import { cleanName, fitName, sameName, type CleanName } from "../content/user";
 import { isPlainObject as isObject } from "../content/verdict";
 import {
 	addressAuthority, authorityFitsId, isLinkUser, isRemoteForm, normalizeAddress, normalizeServerAddress, parseInvite, type Remote, remoteIdError, remoteOf,
@@ -42,7 +42,7 @@ import { LinkConnection, remoteReason, SignInRefused, type ReplyFrame } from "./
 export interface FederationClient {
 	userId?: string;
 	tier: string;
-	name?: string;
+	name?: CleanName;
 	roles?: string[];
 	ipKey: string;
 }
@@ -304,7 +304,7 @@ export class Federation {
 		this.keepServer(server);
 		if (linkId === undefined) {
 			await this.host.runMutation(async () => {
-				const created = this.remote.createLink({ server, name: `Link bot for ${addressAuthority(server)}`.slice(0, 64), roomId, now: this.now(), ipKey: actor.ipKey });
+				const created = this.remote.createLink({ server, name: cleanName(`Link bot for ${addressAuthority(server)}`.slice(0, 64)), roomId, now: this.now(), ipKey: actor.ipKey });
 				linkId = created.userId;
 				for (const record of created.broadcasts) this.host.broadcastRecord(record);
 			});
@@ -436,7 +436,7 @@ export class Federation {
 	 * `token`, the link's token there is that one. The mirror's connection
 	 * then brings its members and threads (fill).
 	 */
-	private async makeMirrorRoom(server: string, owned: Record<string, unknown>, latest: number, creator: { userId: string; name?: string; ipKey: string }, token?: string): Promise<RoomRecord | undefined> {
+	private async makeMirrorRoom(server: string, owned: Record<string, unknown>, latest: number, creator: { userId: string; name?: CleanName; ipKey: string }, token?: string): Promise<RoomRecord | undefined> {
 		const ownerRoom = String(owned.room_id);
 		const title = typeof owned.title === "string" && owned.title.trim() ? owned.title : addressAuthority(server);
 		const description = typeof owned.description === "string" && owned.description ? owned.description : undefined;
@@ -1060,7 +1060,7 @@ export class Federation {
 				if (!room) return;
 				const result = this.store.messages.mutate({
 					userId: "~room", ipKey: FEDERATION_IP_KEY, method: "message", now: this.now(), system: true,
-					params: { room_id: roomId, body: { text } }, identity: { user_id: "~room", name: room.title },
+					params: { room_id: roomId, body: { text } }, identity: { user_id: "~room", name: room.title === undefined ? undefined : cleanName(room.title) },
 				});
 				for (const record of result.broadcasts) this.host.broadcastRecord(record);
 			} catch (error) {
@@ -1734,11 +1734,11 @@ export class Federation {
 			if (typeof from?.user_id === "string") await this.noteOwnId(server, place.own, from.user_id);
 			return { userId: place.own };
 		}
-		let ensured: { user: RemoteUserRecord; name: string; created: boolean; changed: boolean };
+		let ensured: { user: RemoteUserRecord; name: CleanName; created: boolean; changed: boolean };
 		try {
 			ensured = this.remote.ensureUser({
 				server: place.server, remoteId: place.remoteId, ...(place.via ? { via: place.via } : {}), peerId: place.peerId,
-				name: remoteName(place.name) || fitName(place.remoteId), now: this.now(), ipKey: FEDERATION_IP_KEY,
+				name: remoteName(place.name) || remoteName(place.remoteId), now: this.now(), ipKey: FEDERATION_IP_KEY,
 				candidates: remoteUserIdCandidates(place.remoteId, place.server),
 			});
 		} catch (error) {
@@ -1749,13 +1749,13 @@ export class Federation {
 		const user = ensured.user;
 		if (!ensured.created && user.peerId !== place.peerId && (user.via ?? user.server) === (place.via ?? place.server)) this.remote.notePeer(user, place.peerId, this.now());
 		const name = remoteName(place.name);
-		if (name && ensured.name !== name) await this.rename(user.userId, name);
+		if (name && !sameName(ensured.name, name)) await this.rename(user.userId, name);
 		else if (ensured.changed) this.host.userChanged(user.userId);
 		return { userId: user.userId, remote: { server: user.server, user_id: user.remoteId, ...(user.via ? { via: user.via } : {}) } };
 	}
 
 	/** A remote user's new name (remoteName), from the owner's records. One this server refuses, such as a bot's that does not say so, costs nothing else. */
-	private async rename(userId: string, name: string): Promise<void> {
+	private async rename(userId: string, name: CleanName): Promise<void> {
 		await this.host.runMutation(async () => {
 			this.store.messages.mutate({
 				userId, tier: "registered", ipKey: FEDERATION_IP_KEY, method: "me", now: this.now(), system: true,
@@ -1776,7 +1776,7 @@ export class Federation {
 		if (!place || "own" in place) return;
 		const known = this.remote.user(place.server, place.remoteId, this.now());
 		if (!known) return;
-		if (this.store.accounts.get(known.userId)?.name !== name) await this.rename(known.userId, name);
+		if (!sameName(this.store.accounts.get(known.userId)?.name, name)) await this.rename(known.userId, name);
 	}
 
 	private ownKey(server: string, userId: string): string {
@@ -1923,8 +1923,7 @@ export class Federation {
 	 */
 	private queueChange(server: string, change: Omit<QueuedChange, "id">): void {
 		this.updateServer(server, (entry) => {
-			const id = `${change.user_id}:${change.owner_room === undefined ? "name" : `${change.joined ? "join" : "leave"}:${change.owner_room}`}:${this.now()}`;
-			entry.memberships = [...(entry.memberships ?? []).filter((item) => item.owner_room !== change.owner_room || item.user_id !== change.user_id), { ...change, id }].slice(-MAX_QUEUED);
+			entry.memberships = [...(entry.memberships ?? []).filter((item) => item.owner_room !== change.owner_room || item.user_id !== change.user_id), { ...change, id: queuedChangeId(change, this.now()) }].slice(-MAX_QUEUED);
 		});
 		// The alarm sends it, if no connection does first (onAlarm).
 		void this.host.wakeAt(this.now() + MIRROR_CHECK_MS).catch(() => undefined);
@@ -2923,13 +2922,8 @@ function message(error: unknown): string {
  * An owner's name for a user as a remote user keeps it: cleaned as this server's own are (which can make it longer),
  * and at most 64 code points. So a name from a record compares equal to the one it gave.
  */
-function remoteName(name: string): string {
-	return cleanName(fitName(cleanName(name)));
-}
-
-/** A name cut to 64 code points. */
-function fitName(name: string): string {
-	return [...name].slice(0, 64).join("");
+function remoteName(name: string): CleanName {
+	return fitName(cleanName(name), { maxNameCodePoints: 64 });
 }
 
 /**

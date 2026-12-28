@@ -17,6 +17,7 @@ import { WAKE_SCOPES } from "../../src/domain";
 import type { Store } from "../../src/store";
 import { sqliteOf } from "../../src/store/open";
 import { withStore, type TestClock } from "../helpers/store";
+import { cleanName } from "../../src/content/user";
 
 type Ledger = { reserve: (...args: unknown[]) => { operation?: string }; reserveControl: (...args: unknown[]) => { operation?: string } };
 
@@ -43,7 +44,7 @@ const CONFIG = {
 
 function register(store: Store, clock: TestClock, userId: string): void {
 	store.accounts.register({
-		userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+		userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 		credential: { credentialId: `cred-${userId}`, userId, publicKey: "AAAA", counter: 0 },
 	});
 }

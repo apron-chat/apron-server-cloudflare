@@ -88,12 +88,13 @@ import {
   type ArchivedRoom, type ArchivedUser, type MembershipDrops, parseLogId, renamedRecord, type ReplayedMembership, replayRecords, roomClientFields, type RoomListing,
 } from "@apron/archive";
 import { WEBHOOK_LIMITS } from "../webhook";
-import { cleanName, clientUserExt, MAX_USER_EXT_BYTES, mergeExt, recordedUser, userExtFits, withoutRemoteExt } from "../content/user";
+import { cleanName, clientUserExt, MAX_USER_EXT_BYTES, mergeExt, NO_NAME, recordedUser, sameName, userExtFits, withoutRemoteExt, type CleanName } from "../content/user";
 import { isEmptyBody, type MessageBody } from "../content/body";
 import { hasAppend, messageContent, sharesText, withEditedBy } from "../content/snapshot";
 import { liveResultEmbed, terminalOg, uploadResultEmbed, uploadTitle } from "../content/embeds";
 import type { LiveKind } from "../live-text";
 import { emojiIdentity, isEmojiKey } from "../content/emoji";
+import { ipPrincipal, userPrincipal, type PrincipalKey } from "../principals";
 
 export class SqliteStore {
   readonly config: StoreConfig;
@@ -198,11 +199,11 @@ export class SqliteStore {
    */
   onAccounting?: (change: "overrun" | "uncertain" | "recovered", message?: string) => void;
   /**
-   * The principals the operation running now acts for (`user:<id>`,
-   * `ip:<key>`), from the runtime; none for the server's own work (alarms,
+   * The principals the operation running now acts for (userPrincipal,
+   * ipPrincipal), from the runtime; none for the server's own work (alarms,
    * sweeps). Overruns are logged with them.
    */
-  actor?: () => readonly string[] | undefined;
+  actor?: () => readonly PrincipalKey[] | undefined;
   /** What overruns have set off, read on wake (META_ACCOUNTING_GUARD). */
   private guard: AccountingGuard = emptyGuard();
   /** The guard as stored, written only when it changes and never rolled back (persistSettled). */
@@ -2986,18 +2987,18 @@ export class SqliteStore {
     this.moveBotOwners(from, to, identity.tier === "bot", merging && target.tier === "bot");
     // Limiter rows move in SQL: their cached copies are written out and dropped first, both users'.
     for (const scope of scopes) {
-      this.limiters.writeOut(scope, `user:${from}`, now);
-      this.limiters.writeOut(scope, `user:${to}`, now);
-      this.rawExec("UPDATE OR IGNORE principal_limits SET principal_key = ? WHERE scope = ? AND principal_key = ?", `user:${to}`, scope, `user:${from}`);
+      this.limiters.writeOut(scope, userPrincipal(from), now);
+      this.limiters.writeOut(scope, userPrincipal(to), now);
+      this.rawExec("UPDATE OR IGNORE principal_limits SET principal_key = ? WHERE scope = ? AND principal_key = ?", userPrincipal(to), scope, userPrincipal(from));
     }
     const scopeMarks = scopes.map(() => "?").join(", ");
-    const leftover = count(`SELECT COUNT(*) AS count FROM principal_limits WHERE scope IN (${scopeMarks}) AND principal_key = ?`, ...scopes, `user:${from}`);
+    const leftover = count(`SELECT COUNT(*) AS count FROM principal_limits WHERE scope IN (${scopeMarks}) AND principal_key = ?`, ...scopes, userPrincipal(from));
     if (leftover) {
-      this.rawExec(`DELETE FROM principal_limits WHERE scope IN (${scopeMarks}) AND principal_key = ?`, ...scopes, `user:${from}`);
+      this.rawExec(`DELETE FROM principal_limits WHERE scope IN (${scopeMarks}) AND principal_key = ?`, ...scopes, userPrincipal(from));
       this.adjustCount("principal_limit_count", -leftover);
     }
-    this.limiters.dropPrincipal(`user:${from}`);
-    this.limiters.dropPrincipal(`user:${to}`);
+    this.limiters.dropPrincipal(userPrincipal(from));
+    this.limiters.dropPrincipal(userPrincipal(to));
     const kept = merging ? target : { ...identity, user_id: to };
     this.live.moveOwner(this.sqlHandle, from, to, kept.name, this.effectiveNow(now));
     this.writeMeta(META_RENAMED_PREFIX + from, to);
@@ -3145,13 +3146,13 @@ export class SqliteStore {
       const orphanedBots = this.orphanBots(JSON.stringify(ids));
       // Their limiter rows, by primary key, and the count the cap reads lowered by as many.
       const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (${marks})`;
-      const limiterKeys = [...USER_LIMIT_SCOPES, ...ids.map((id) => `user:${id}`)];
+      const limiterKeys = [...USER_LIMIT_SCOPES, ...ids.map((id) => userPrincipal(id))];
       const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
       if (limiters) {
         this.rawExec(`DELETE FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys);
         this.adjustCount("principal_limit_count", -limiters);
       }
-      for (const id of ids) this.limiters.dropPrincipal(`user:${id}`);
+      for (const id of ids) this.limiters.dropPrincipal(userPrincipal(id));
       // Removed for good, and announced as such: those with an identity, and
       // ids a purge or the dormant prune retired before (what that prune kept is gone now).
       const removed = ids.filter((id) => retired.includes(id) || this.metaValue(META_PURGED_PREFIX + id) !== "");
@@ -3338,13 +3339,13 @@ export class SqliteStore {
         // Another bot of theirs (a mod's) keeps running, an orphan.
         this.orphanBots(list);
         const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (SELECT value FROM json_each(?))`;
-        const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(ids.map((id) => `user:${id}`))];
+        const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(ids.map((id) => userPrincipal(id)))];
         const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
         if (limiters) {
           this.rawExec(`DELETE FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys);
           this.adjustCount("principal_limit_count", -limiters);
         }
-        for (const id of ids) this.limiters.dropPrincipal(`user:${id}`);
+        for (const id of ids) this.limiters.dropPrincipal(userPrincipal(id));
         for (const id of ids) this.writeMeta(META_PURGED_PREFIX + id, String(this.logState().last_log_id));
         this.adjustCount("identity_count", -ids.length);
         const day = dayFor(now);
@@ -3790,7 +3791,7 @@ export class SqliteStore {
           const avatar = liveAvatar(row, now);
           const ext = parseUserExt(row.ext_json);
           return {
-            user_id: row.user_id, name: row.name ?? "", ...(avatar ? { avatar } : {}), roles: this.shownRoles(row.roles_json, row.tier),
+            user_id: row.user_id, name: row.name ?? NO_NAME, ...(avatar ? { avatar } : {}), roles: this.shownRoles(row.roles_json, row.tier),
             ...(ext ? { ext } : {}),
             ...(withStatus ? statusColumns(row) : {}),
           };
@@ -3819,7 +3820,7 @@ export class SqliteStore {
       const avatar = liveAvatar(row, now);
       const ext = this.userExt(row.user_id, row.ext_json);
       return {
-        user_id: row.user_id, name: row.name ?? "", ...(avatar ? { avatar } : {}), roles: this.shownRoles(row.roles_json, row.tier),
+        user_id: row.user_id, name: row.name ?? NO_NAME, ...(avatar ? { avatar } : {}), roles: this.shownRoles(row.roles_json, row.tier),
         ...(ext ? { ext } : {}),
         ...(withStatus ? statusColumns(row) : {}),
       };
@@ -3937,7 +3938,7 @@ export class SqliteStore {
     return rows[0] ?? null;
   }
 
-  private limitRow(scope: string, principalKey: string, now: number): RawLimitRow {
+  private limitRow(scope: string, principalKey: PrincipalKey, now: number): RawLimitRow {
     const hit = this.limiters.get(scope, principalKey);
     if (hit) return hit;
     const rows = this.rawRows<RawLimitRow>(
@@ -4021,7 +4022,7 @@ export class SqliteStore {
    */
   registerIdentity(input: {
     userId: string;
-    name: string;
+    name: CleanName;
     userHandle: string;
     credential: StoredCredential;
     now: number;
@@ -4140,7 +4141,7 @@ export class SqliteStore {
    * The identity's sign-ins in `replaces` go in the same transaction, before
    * the cap is counted.
    */
-  addCredential(input: { userId: string; userHandle: string; credential: StoredCredential; now: number; ipKey: string; replaces?: readonly string[] }): { userId: string; name: string } {
+  addCredential(input: { userId: string; userHandle: string; credential: StoredCredential; now: number; ipKey: string; replaces?: readonly string[] }): { userId: string; name: CleanName } {
     this.ensureReady();
     const { credential } = input;
     this.assertAccounting();
@@ -4671,7 +4672,7 @@ export class SqliteStore {
    * chargeGuestMembership charges a guest's own join, in the same
    * transaction: a posting refusal logs nothing.
    */
-  logGuestMembership(input: { roomId: string; userId: string; name?: string; joined: boolean; now?: number; ipKey?: string }): Broadcast | null {
+  logGuestMembership(input: { roomId: string; userId: string; name?: CleanName; joined: boolean; now?: number; ipKey?: string }): Broadcast | null {
     this.ensureReady();
     const now = input.now ?? this.clock.now();
     const charged = input.ipKey !== undefined;
@@ -4682,7 +4683,7 @@ export class SqliteStore {
       const state = this.logState();
       const startLogId = state.last_log_id;
       const context: CommitContext = { state, commitMs: Math.max(effective, state.last_commit_ms), touched: new Map() };
-      const record = this.logMembership(context, input.roomId, recordedUser(input.userId, input.name ?? ""), input.joined);
+      const record = this.logMembership(context, input.roomId, recordedUser(input.userId, input.name), input.joined);
       // A guest is no stored member: the room's count stays as it was.
       context.members?.delete(input.roomId);
       this.finishCommit(context, startLogId);
@@ -4698,7 +4699,7 @@ export class SqliteStore {
    * category. Nothing is stored: the name lives on the guest's connection.
    * Returns the name as checked.
    */
-  checkGuestName(input: { name: string; ipKey: string; now?: number }): string {
+  checkGuestName(input: { name: string; ipKey: string; now?: number }): CleanName {
     this.ensureReady();
     const name = ensureText(cleanName(input.name), "name", this.config.maxNameBytes);
     if ([...name].length > this.config.maxNameCodePoints) throw new StoreError("too_large", "name is too long");
@@ -4762,8 +4763,8 @@ export class SqliteStore {
    * or retired, and not `bot_<user_id>` of another account, which is kept
    * for that account's own bot.
    */
-  registerBot(input: { ownerId: string; botId: string; name: string; now: number; ipKey: string; custom?: boolean; adopt?: boolean }): {
-    userId: string; name: string; created: boolean; renamed: boolean; adopted: boolean; broadcasts: Broadcast[];
+  registerBot(input: { ownerId: string; botId: string; name: CleanName; now: number; ipKey: string; custom?: boolean; adopt?: boolean }): {
+    userId: string; name: CleanName; created: boolean; renamed: boolean; adopted: boolean; broadcasts: Broadcast[];
   } {
     this.ensureReady();
     ensureText(input.name, "name", this.config.maxNameBytes);
@@ -4788,7 +4789,7 @@ export class SqliteStore {
     });
     if (existing) {
       const name = input.custom ? existing.name : input.name;
-      const renamed = existing.name !== name;
+      const renamed = !sameName(existing.name, name);
       this.reserved("registerBot", { reads: 12, writes: 12 }, false, input.now, () => this.transaction(() => {
         if (renamed) this.rawExec("UPDATE identities SET name = ?, updated_ms = ? WHERE user_id = ?", name, this.effectiveNow(input.now), input.botId);
         // Kept for a bot made before owners were (an owner's own bot), or taken over.
@@ -4903,7 +4904,7 @@ export class SqliteStore {
    * `admin` for the `admin` user and `bot` for an owner's bot (tier `bot`),
    * are not taken away.
    */
-  setRole(input: { userId: string; role: string; on?: boolean; now?: number }): { changed: boolean; on: boolean; name: string; roles: string[] } {
+  setRole(input: { userId: string; role: string; on?: boolean; now?: number }): { changed: boolean; on: boolean; name: CleanName; roles: string[] } {
     this.ensureReady();
     if (!ROLE_PATTERN.test(input.role)) throw new StoreError("invalid_params", "Roles must be 1 to 24 lowercase letters, digits, _ or -, starting with a letter");
     return this.reserved("setRole", { reads: 12, writes: 4 }, false, input.now ?? this.clock.now(), () => this.transaction(() => {
@@ -4938,7 +4939,7 @@ export class SqliteStore {
     }));
   }
 
-  private writeRoles(identity: RawIdentityRow, roles: string[], on: boolean): { changed: boolean; on: boolean; name: string; roles: string[] } {
+  private writeRoles(identity: RawIdentityRow, roles: string[], on: boolean): { changed: boolean; on: boolean; name: CleanName; roles: string[] } {
     // `updated_ms` too, so a user just made a bot is not idle (idleBots).
     this.rawExec("UPDATE identities SET roles_json = ?, updated_ms = ? WHERE user_id = ?", JSON.stringify(roles), this.effectiveNow(this.clock.now()), identity.user_id);
     return { changed: true, on, name: identity.name, roles };
@@ -5007,7 +5008,7 @@ export class SqliteStore {
    * `/invite-token`. It starts in `roomId` alone, a private one included,
    * with a logged membership in `broadcasts`. At most MAX_LINKS.
    */
-  createRemoteLink(input: { server: string; name: string; roomId: string; now: number; ipKey: string }): { userId: string; broadcasts: Broadcast[] } {
+  createRemoteLink(input: { server: string; name: CleanName; roomId: string; now: number; ipKey: string }): { userId: string; broadcasts: Broadcast[] } {
     this.ensureReady();
     const userId = this.reserved("createRemoteLink", { reads: 16 + 8 * MAX_LINKS }, false, input.now, () => {
       const links = this.remote.readLinks(this.sqlHandle);
@@ -5046,8 +5047,8 @@ export class SqliteStore {
    * it was copied from (a mirror's).
    */
   ensureRemoteUser(input: {
-    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidates: readonly string[]; link?: string;
-  }): { user: RemoteUserRecord; name: string; created: boolean; changed: boolean } {
+    server: string; remoteId: string; via?: string; peerId?: string; name: CleanName; now: number; ipKey: string; candidates: readonly string[]; link?: string;
+  }): { user: RemoteUserRecord; name: CleanName; created: boolean; changed: boolean } {
     this.ensureReady();
     this.ensureRemoteCounts(input.now);
     const found = this.reserved("ensureRemoteUser", { reads: 32 + 12 * input.candidates.length }, false, input.now, () => {
@@ -5201,7 +5202,7 @@ export class SqliteStore {
       const ids = this.remote.usersOf(this.sqlHandle, owner, users);
       if (!ids.length) return { broadcasts: [], rooms: [], removed: [], more: false };
       const list = JSON.stringify(ids);
-      const batch = this.rawRows<{ user_id: string; name: string; ext_json: string }>("SELECT user_id, name, ext_json FROM identities WHERE user_id IN (SELECT value FROM json_each(?))", list);
+      const batch = this.rawRows<{ user_id: string; name: CleanName; ext_json: string }>("SELECT user_id, name, ext_json FROM identities WHERE user_id IN (SELECT value FROM json_each(?))", list);
       const rows = this.rawRows<{ room_id: string; user_id: string }>(
         "SELECT room_id, user_id FROM memberships INDEXED BY memberships_user_idx WHERE user_id IN (SELECT value FROM json_each(?)) LIMIT ?", list, members + 1,
       );
@@ -5213,7 +5214,7 @@ export class SqliteStore {
         const context: CommitContext = { state, commitMs: Math.max(effective, state.last_commit_ms), touched: new Map() };
         const byId = new Map(batch.map((user) => [user.user_id, user]));
         for (const row of leaving) {
-          const user = byId.get(row.user_id) ?? { user_id: row.user_id, name: "", ext_json: "" };
+          const user = byId.get(row.user_id) ?? { user_id: row.user_id, name: NO_NAME, ext_json: "" };
           this.rawExec("DELETE FROM memberships WHERE room_id = ? AND user_id = ?", row.room_id, row.user_id);
           this.rawExec("DELETE FROM read_cursors WHERE user_id = ? AND room_id = ?", row.user_id, row.room_id);
           broadcasts.push(this.logMembership(context, row.room_id, recordedUser(row.user_id, user.name, this.serverRemote(row.user_id, user.ext_json)), false));
@@ -5232,13 +5233,13 @@ export class SqliteStore {
           this.rawExec(`DELETE FROM ${table} WHERE user_id IN (SELECT value FROM json_each(?))`, gone);
         }
         const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (SELECT value FROM json_each(?))`;
-        const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(removed.map((id) => `user:${id}`))];
+        const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(removed.map((id) => userPrincipal(id)))];
         const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
         if (limiters) {
           this.rawExec(`DELETE FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys);
           this.adjustCount("principal_limit_count", -limiters);
         }
-        for (const id of removed) this.limiters.dropPrincipal(`user:${id}`);
+        for (const id of removed) this.limiters.dropPrincipal(userPrincipal(id));
         this.remoteUserCounts();
         this.remote.addCount(this.sqlHandle, owner, -removed.length);
       }
@@ -5287,7 +5288,7 @@ export class SqliteStore {
    * no credential, created on first use like a bot, against the same caps.
    * `created` is false when it already exists.
    */
-  ensureAdminUser(input: { userId: string; name: string; now: number; ipKey: string }): { created: boolean; broadcasts: Broadcast[] } {
+  ensureAdminUser(input: { userId: string; name: CleanName; now: number; ipKey: string }): { created: boolean; broadcasts: Broadcast[] } {
     this.ensureReady();
     const existing = this.reserved("ensureAdminUser", { reads: 8 }, false, input.now, () => this.identityRow(input.userId));
     if (existing) {
@@ -5304,7 +5305,7 @@ export class SqliteStore {
    * starts in `general` like any other identity, or with `rooms` in those
    * that exist (a guest's it replaces, and `general`).
    */
-  createInvitedIdentity(input: { userId: string; name: string; now: number; ipKey: string; rooms?: readonly string[] }): { broadcasts: Broadcast[] } {
+  createInvitedIdentity(input: { userId: string; name: CleanName; now: number; ipKey: string; rooms?: readonly string[] }): { broadcasts: Broadcast[] } {
     this.ensureReady();
     if (this.reserved("createInvitedIdentity", { reads: 8 }, false, input.now, () => this.idTaken(input.userId))) {
       throw new StoreError("invalid_params", `user_id ${input.userId} is taken`.slice(0, 200));
@@ -5324,7 +5325,7 @@ export class SqliteStore {
    * `onCreate` runs in the same transaction.
    */
   private createKeylessIdentity(input: {
-    userId: string; name: string; tier: "bot" | "registered"; roles?: string[]; now: number; ipKey: string;
+    userId: string; name: CleanName; tier: "bot" | "registered"; roles?: string[]; now: number; ipKey: string;
     rooms?: readonly string[]; ext?: Record<string, unknown>; remote?: boolean; beforeCreate?: () => void; onCreate?: () => void;
   }): { broadcasts: Broadcast[] } {
     ensureText(input.name, "name", this.config.maxNameBytes);
@@ -6046,11 +6047,11 @@ export class SqliteStore {
         }
         this.assertNotDegraded("Loading older history", operationNow);
         this.transaction(() => {
-          this.admission.chargeEvent(this.sqlHandle, "history", `user:${query.userId}`, effective,
+          this.admission.chargeEvent(this.sqlHandle, "history", userPrincipal(query.userId), effective,
             { perMinute: this.config.historyRequestsPerUserMinute, burst: this.config.historyBurstPerUser },
             "History request limit reached",
             { limit: this.config.historyRequestsPerUserDay, message: "Daily history limit reached" }, "read");
-          this.admission.chargeEvent(this.sqlHandle, "history", `ip:${query.ipKey}`, effective,
+          this.admission.chargeEvent(this.sqlHandle, "history", ipPrincipal(query.ipKey), effective,
             { perMinute: this.config.historyRequestsPerIpMinute, burst: this.config.historyBurstPerIp },
             "History request limit reached",
             { limit: this.config.historyRequestsPerIpDay, message: "Daily history limit reached for this network" }, "read");
@@ -6107,7 +6108,7 @@ export class SqliteStore {
     const members = this.roomMemberCount(roomId, now) ?? 0;
     if (!members) return { members: [], total: 0 };
     // Measured: a read each membership walked, and one each member's identity.
-    const dormant = this.reserved("dormantMembers", { reads: 16 + 2 * (members + 1) }, false, now, () => this.rawRows<{ user_id: string; name: string; dormant_ms: number; active_ms: number }>(
+    const dormant = this.reserved("dormantMembers", { reads: 16 + 2 * (members + 1) }, false, now, () => this.rawRows<{ user_id: string; name: CleanName; dormant_ms: number; active_ms: number }>(
       // Memberships first (CROSS JOIN keeps that order), so it never walks every identity.
       `SELECT m.user_id, i.name, i.dormant_ms, MAX(i.created_ms, i.updated_ms, i.seen_ms) AS active_ms
        FROM (SELECT user_id FROM memberships WHERE room_id = ? LIMIT ?) m CROSS JOIN identities i ON i.user_id = m.user_id
@@ -7065,7 +7066,7 @@ export class SqliteStore {
       for (const row of requests) this.rawExec("DELETE FROM accepted_requests WHERE user_id = ? AND request_id = ?", row.user_id, row.request_id);
       remaining -= requests.length;
       const limiterCutoff = this.limiterCutoff(effective);
-      const limiters = remaining > 0 ? this.rawRows<{ scope: string; principal_key: string }>(
+      const limiters = remaining > 0 ? this.rawRows<{ scope: string; principal_key: PrincipalKey }>(
         "SELECT scope, principal_key FROM principal_limits WHERE updated_ms < ? ORDER BY updated_ms LIMIT ?", limiterCutoff, remaining,
       ) : [];
       // A cached copy of a row idle in SQL may hold changes it has not

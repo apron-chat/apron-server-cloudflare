@@ -4,6 +4,7 @@ import { userIdSlug, WebAuthnService, type ChallengeRecord, type CredentialRepos
 import { loadConfig } from '../src/config';
 import { MAX_PASSKEYS_PER_USER } from '../src/domain';
 import { type Store, openStore } from '../src/store';
+import { cleanName } from '../src/content/user';
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const join = (...parts: Uint8Array[]): Uint8Array<ArrayBuffer> => {
@@ -64,7 +65,7 @@ it('verifies signed ceremonies against SQLite identities and rejects challenge, 
 				attestationObject: b64(cbor(new Map<string, any>([['fmt', 'none'], ['attStmt', new Map()], ['authData', authData]]))),
 			}, clientExtensionResults };
 		};
-		const begun = await service.begin('register', 'https://chat.example.test', now, { user_id: 'guest_original', name: 'Guest', tier: 'anonymous' });
+		const begun = await service.begin('register', 'https://chat.example.test', now, { user_id: 'guest_original', name: cleanName('Guest'), tier: 'anonymous' });
 		expect(begun.publicKey.authenticatorSelection).toMatchObject({ residentKey: 'required', requireResidentKey: true, userVerification: 'required' });
 		const refused = await service.begin('register', 'https://chat.example.test', now);
 		await expect(service.finish(refused.challenge, refused.challenge.challengeId, await registration(refused.challenge, { credProps: { rk: false } }), repository, {
@@ -72,7 +73,7 @@ it('verifies signed ceremonies against SQLite identities and rejects challenge, 
 		})).rejects.toThrow('discoverable');
 		// Many clients (Android, password managers) omit credProps; residentKey: "required" already enforces discoverability.
 		const registered = await service.finish(begun.challenge, begun.challenge.challengeId, await registration(begun.challenge, {}), repository, {
-			now, ipKey: 'fixture-ip', identity: { user_id: 'guest_original', name: 'Guest', tier: 'anonymous' },
+			now, ipKey: 'fixture-ip', identity: { user_id: 'guest_original', name: cleanName('Guest'), tier: 'anonymous' },
 		});
 		expect(registered.identity.tier).toBe('registered');
 		expect(registered.identity.user_id).not.toBe('guest_original');
@@ -107,12 +108,12 @@ it('verifies signed ceremonies against SQLite identities and rejects challenge, 
 		expect(store.credentials.get(b64(credentialId))?.counter).toBe(1);
 
 		// A requested name seeds the id, `<slug>_<4 digits>`, skipping taken ones.
-		const named = await service.begin('register', 'https://chat.example.test', now, undefined, [], undefined, { name: 'Foo', userIdTaken: id => store.accounts.exists(id) });
+		const named = await service.begin('register', 'https://chat.example.test', now, undefined, [], undefined, { name: cleanName('Foo'), userIdTaken: id => store.accounts.exists(id) });
 		expect(named.challenge.userId).toMatch(/^foo_\d{4}$/);
 		expect(named.challenge.userName).toBe('Foo');
 		expect(store.accounts.exists(registered.identity.user_id)).toBe(true);
 		const tried: string[] = [];
-		const crowded = await service.begin('register', 'https://chat.example.test', now, undefined, [], undefined, { name: 'Foo', userIdTaken: id => { tried.push(id); return true; } });
+		const crowded = await service.begin('register', 'https://chat.example.test', now, undefined, [], undefined, { name: cleanName('Foo'), userIdTaken: id => { tried.push(id); return true; } });
 		expect(tried).toHaveLength(8);
 		expect(crowded.challenge.userId).toMatch(/^u_/);
 		// Without a name, and no guest's to keep, a new account is a "Member" (not "Guest", which names guests).
@@ -146,7 +147,7 @@ it(`adds passkeys to a registered identity, at most ${MAX_PASSKEYS_PER_USER}, ne
 		const now = Date.now() + 1_000;
 		const store = openStore(state, { registrationsPerIpDay: 100 }, { now: () => now });
 		const credential = (id: string) => ({ credentialId: id, userId: 'keeper', publicKey: 'AAAA', counter: 0 });
-		store.accounts.register({ userId: 'keeper', name: 'Keeper', userHandle: 'keeper-handle', now, ipKey: 'ip', credential: credential('key-0') });
+		store.accounts.register({ userId: 'keeper', name: cleanName('Keeper'), userHandle: 'keeper-handle', now, ipKey: 'ip', credential: credential('key-0') });
 		for (let index = 1; index < MAX_PASSKEYS_PER_USER; index += 1) {
 			expect(store.credentials.add({ userId: 'keeper', userHandle: 'ignored', now, ipKey: 'ip', credential: credential(`key-${index}`) })).toEqual({ userId: 'keeper', name: 'Keeper' });
 		}
@@ -154,7 +155,7 @@ it(`adds passkeys to a registered identity, at most ${MAX_PASSKEYS_PER_USER}, ne
 		expect(store.credentials.get('key-3')?.userId).toBe('keeper');
 		const code = (fn: () => unknown) => { try { fn(); return 'ok'; } catch (error) { return (error as { code?: string }).code; } };
 		expect(code(() => store.credentials.add({ userId: 'keeper', userHandle: 'x', now, ipKey: 'ip', credential: credential('key-extra') }))).toBe('denied');
-		store.accounts.register({ userId: 'other', name: 'Other', userHandle: 'other-handle', now, ipKey: 'ip', credential: { ...credential('other-0'), userId: 'other' } });
+		store.accounts.register({ userId: 'other', name: cleanName('Other'), userHandle: 'other-handle', now, ipKey: 'ip', credential: { ...credential('other-0'), userId: 'other' } });
 		expect(code(() => store.credentials.add({ userId: 'other', userHandle: 'x', now, ipKey: 'ip', credential: credential('key-1') }))).toBe('denied');
 		state.storage.sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms) VALUES ('bot_keeper', '', 'Bot', 'bot', 1, 1)");
 		expect(code(() => store.credentials.add({ userId: 'bot_keeper', userHandle: 'x', now, ipKey: 'ip', credential: credential('bot-key') }))).toBe('denied');
