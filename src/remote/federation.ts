@@ -339,6 +339,8 @@ export class Federation {
 			delete entry.refused;
 			delete entry.members_checked;
 		});
+		// The owner's members come again, as into a new room: their remote users may have gone here meanwhile (retire).
+		this.membersStale(server);
 		await this.forgetSent(server);
 		await this.host.wakeAt(this.now() + MIRROR_CHECK_MS);
 		this.visit(server);
@@ -569,11 +571,29 @@ export class Federation {
 	async retire(server: string): Promise<void> {
 		try {
 			this.remote.noteRetiring(server, false, this.now());
+			// The owner's members in its mirror rooms here go: a later connection takes them from the owner again.
+			this.membersStale(server);
 		} catch (error) {
 			console.warn(JSON.stringify({ event: "remote_retire_failed", server, error: message(error) }));
 			return;
 		}
 		await this.drainRetiring();
+	}
+
+	/**
+	 * This mirror's copy of the owner's members of its rooms and threads of
+	 * `server` is stale (its remote users retired, or the mirror resumed):
+	 * each is to ask the owner for again (askMembers), as a new room's fill
+	 * does, on the next connection, and its members join anew as remote users.
+	 */
+	private membersStale(server: string, only?: (ownerRoom: string) => boolean): void {
+		for (const room of this.remote.mirror(this.now()).rooms.filter((candidate) => candidate.server === server && !candidate.unshared)) {
+			const ownerRooms = [room.owner_room, ...Object.keys(room.threads).filter((id) => !room.stopped?.includes(id))].filter((id) => !only || only(id));
+			if (!ownerRooms.length) continue;
+			this.changeRoom(room.room_id, (state) => {
+				for (const ownerRoom of ownerRooms) (state.members ??= {})[ownerRoom] ??= {};
+			});
+		}
 	}
 
 	/** Stops removing `server`'s remote users (retire): it is linked or mirrored again. */
@@ -1054,8 +1074,8 @@ export class Federation {
 	/** What waits for a connection: the mirror rooms being filled in, the members still to ask for, and the joins, leaves and names the owner has not answered. */
 	private attend(server: string): void {
 		void this.fill(server);
-		void this.askMembers(server);
-		void this.rejoinMissing(server).then(() => this.flushQueue(server));
+		// The owner's members first: the comparison passes over a room whose members are still to take.
+		void this.askMembers(server).then(() => this.rejoinMissing(server)).then(() => this.flushQueue(server));
 	}
 
 	/**
@@ -1078,16 +1098,23 @@ export class Federation {
 			if ((state.servers[server]?.members_checked ?? 0) > this.now() - MEMBERS_CHECK_MS) return;
 			// This server's own members of each owner room it mirrors, read here first: with none, there is nothing to ask the owner.
 			const ours = new Map<string, string[]>();
+			// How many remote users each has here, against the owner's: fewer, and the owner's members are taken again (membersStale).
+			const remotes = new Map<string, number>();
+			let waiting = false;
 			for (const room of state.rooms.filter((candidate) => candidate.server === server && !candidate.unshared && !candidate.filling)) {
 				for (const [ownerRoom, local] of [[room.owner_room, room.room_id], ...Object.entries(room.threads)] as Array<[string, string]>) {
-					// One whose members this mirror has yet to take from the owner, or stopped here, is not compared.
-					if (room.stopped?.includes(ownerRoom) || room.members?.[ownerRoom]) continue;
-					const own = (this.store.rooms.members([local], REMOTE_MEMBERS_LIMIT, this.now()).get(local) ?? []).map((member) => member.user_id)
-						.filter((userId) => !isRemoteForm(userId) && !userId.startsWith("~") && !this.linkServer(userId));
-					if (own.length) ours.set(ownerRoom, own);
+					if (room.stopped?.includes(ownerRoom)) continue;
+					// One whose members this mirror has yet to take from the owner is compared once it has.
+					if (room.members?.[ownerRoom]) { waiting = true; continue; }
+					const members = (this.store.rooms.members([local], REMOTE_MEMBERS_LIMIT, this.now()).get(local) ?? []).map((member) => member.user_id);
+					const own = members.filter((userId) => !isRemoteForm(userId) && !userId.startsWith("~") && !this.linkServer(userId));
+					if (own.length) {
+						ours.set(ownerRoom, own);
+						remotes.set(ownerRoom, members.filter((userId) => isRemoteForm(userId)).length);
+					}
 				}
 			}
-			const checked = () => this.updateServer(server, (entry) => { entry.members_checked = this.now(); });
+			const checked = () => { if (!waiting) this.updateServer(server, (entry) => { entry.members_checked = this.now(); }); };
 			if (!ours.size) return checked();
 			const session = this.session(server);
 			const connection = session.connection;
@@ -1119,9 +1146,17 @@ export class Federation {
 					}
 					if (!connection.open) return;
 					const there = new Set<string>();
+					let theirs = 0;
 					for (const member of record.members as Array<Record<string, unknown>>) {
 						const place = this.placeOf(server, users.get(member.user_id) ?? member);
 						if (place && "own" in place) there.add(place.own);
+						else if (place) theirs += 1;
+					}
+					// Fewer of the owner's members here than it lists (within what a list holds): those it lacks join.
+					if (theirs > (remotes.get(ownerRoom) ?? 0) && (remotes.get(ownerRoom) ?? 0) < REMOTE_MEMBERS_LIMIT) {
+						console.log(JSON.stringify({ event: "remote_members_stale", server, owner_room: ownerRoom, here: remotes.get(ownerRoom) ?? 0, there: theirs }));
+						const listedRecord = record;
+						await connection.holding(() => this.joinListed(server, listedRecord, [...users.values()]));
 					}
 					for (const userId of own) {
 						if (there.has(userId) || pending.some((item) => item.user_id === userId && item.owner_room === ownerRoom)) continue;
