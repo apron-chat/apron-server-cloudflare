@@ -1001,7 +1001,7 @@ it('a link invited back as its leave is still being followed keeps the room\'s t
 		const invite = () => mirror.invite({}, boss, { id: 'invite', method: 'command', params: {} } as never, 'general', there);
 		await invite();
 		const link = Object.keys(store.remote!.links())[0];
-		const zed = store.remote!.ensureUser({ server: there, remoteId: 'zed', name: 'Zed', now, ipKey: 'ip', candidate: () => 'zed@m.example' }).user.userId;
+		const zed = store.remote!.ensureUser({ server: there, remoteId: 'zed', name: 'Zed', now, ipKey: 'ip', candidates: ['zed@m.example'] }).user.userId;
 		store.rooms.changeMembership({ userId: zed, roomId: 'general', join: true, ipKey: 'ip', system: true });
 		const joined = () => ['general', ...threads].map((room) => membersOf(store, room));
 		const shared = [[link, zed].sort(), [link], [link], [link]];

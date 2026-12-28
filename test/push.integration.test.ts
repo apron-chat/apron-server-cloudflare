@@ -790,7 +790,7 @@ describe('triggers', () => {
 				const store = (instance as unknown as Runtime).store;
 				const ids: string[] = [];
 				for (let n = 0; n < 300; n += 1) {
-					const made = store.remote!.ensureUser({ server: 'wss://push-peer.example/ws', remoteId: `a${n}`, name: `a${n}`, now: Date.now(), ipKey: 'ip-peer', candidate: (k) => `a${n}${k > 1 ? `-${k}` : ''}@push-peer.example` });
+					const made = store.remote!.ensureUser({ server: 'wss://push-peer.example/ws', remoteId: `a${n}`, name: `a${n}`, now: Date.now(), ipKey: 'ip-peer', candidates: [`a${n}@push-peer.example`] });
 					store.rooms.changeMembership({ userId: made.user.userId, ipKey: 'ip-peer', roomId, join: true, now: Date.now(), system: true });
 					ids.push(made.user.userId);
 				}
@@ -830,7 +830,7 @@ describe('triggers', () => {
 		await withStore('remote-users-indexes', { remote: true }, (store, clock, state) => {
 			const sql = state.storage.sql;
 			const indexes = () => sql.exec("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('remote_users_via_idx', 'remote_users_folded_idx') ORDER BY name").toArray().map((row) => row.name);
-			store.remote!.ensureUser({ server: 'wss://idx-peer.example/ws', remoteId: 'a', name: 'a', now: clock.value, ipKey: 'ip', candidate: (k) => (k === 1 ? 'a@idx-peer.example' : undefined) });
+			store.remote!.ensureUser({ server: 'wss://idx-peer.example/ws', remoteId: 'a', name: 'a', now: clock.value, ipKey: 'ip', candidates: ['a@idx-peer.example'] });
 			expect(indexes()).toEqual(['remote_users_folded_idx', 'remote_users_via_idx']);
 			// An object from before them, with remote users: the next instance leaves them to cleanup.
 			sql.exec('DROP INDEX remote_users_via_idx');

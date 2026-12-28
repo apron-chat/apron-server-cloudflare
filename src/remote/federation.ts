@@ -31,7 +31,7 @@ import { cleanName } from "../content/user";
 import { isPlainObject as isObject } from "../content/verdict";
 import {
 	addressAuthority, authorityFitsId, isLinkUser, isRemoteForm, normalizeAddress, normalizeServerAddress, parseInvite, type Remote, remoteIdError, remoteOf,
-	remoteUserIdCandidate, requestId, sameAddress, wakeKey, wakeOrigin,
+	remoteUserIdCandidates, requestId, sameAddress, wakeKey, wakeOrigin,
 } from "./address";
 import { LinkConnection, remoteReason, SignInRefused, type ReplyFrame } from "./link-connection";
 
@@ -1585,7 +1585,7 @@ export class Federation {
 			ensured = this.remote.ensureUser({
 				server: place.server, remoteId: place.remoteId, ...(place.via ? { via: place.via } : {}), peerId: place.peerId,
 				name: remoteName(place.name) || fitName(place.remoteId), now: this.now(), ipKey: FEDERATION_IP_KEY,
-				candidate: (n) => remoteUserIdCandidate(place.remoteId, place.server, n),
+				candidates: remoteUserIdCandidates(place.remoteId, place.server),
 			});
 		} catch (error) {
 			if (!(error instanceof StoreError) || holdsLog(error)) throw error;
@@ -1871,7 +1871,7 @@ export class Federation {
 		const self = `@${addressAuthority(this.host.self)}`;
 		if (ownerId.endsWith(self) && !ownerId.slice(0, -self.length).includes("@")) return ownerId.slice(0, -self.length);
 		if (isRemoteForm(ownerId)) return ownerId;
-		return remoteUserIdCandidate(ownerId, server, 1)!;
+		return remoteUserIdCandidates(ownerId, server)[0];
 	}
 
 	/**

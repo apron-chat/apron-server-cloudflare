@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { type MessageSnapshot, openStore, type Store, type StoreConfig } from '../src/store';
 import type { Federation, FederationHost } from '../src/remote/federation';
 import { LinkConnection } from '../src/remote/link-connection';
-import { remoteUserIdCandidate, wakeKey } from '../src/remote/address';
+import { remoteUserIdCandidates, wakeKey } from '../src/remote/address';
 import { importWebhookSigningKey, signWebhook, checkVerificationResponse } from '../src/webhook';
 import { LIVE_TEXT_POLICY, UPLOAD_POLICY } from '../src/budget';
 import { addUser, eventually, mirrorOps, OWNER, SELF, snapshotOf, type Started, withMirror } from './helpers/mirror';
@@ -864,7 +864,7 @@ it('a mirror keeps an owner\'s users while another of its mirror rooms of that o
 });
 
 it('derives a remote user\'s user_id from its server and exact ID alone, readable where the ID is one as it is, as Go\'s aprond does', () => {
-	const at = (exact: string, n = 1) => remoteUserIdCandidate(exact, 'wss://chat.example:8443/ws', n);
+	const at = (exact: string, n = 1) => remoteUserIdCandidates(exact, 'wss://chat.example:8443/ws')[n - 1];
 	expect(at('bob')).toBe('bob@chat.example:8443');
 	expect(at('T0123:U0456')).toBe('T0123:U0456@chat.example:8443');
 	expect(at('a b')).toBe('a_b-zbuhuc@chat.example:8443');
@@ -893,7 +893,7 @@ it('gives the second of two remote users the same ignoring case the hashed form'
 it('keeps the user_ids of remote users made before the derived ones, and gives the next the hashed form where its own is taken', async () => {
 	await mirrorOf('mirror-legacy-ids', async (mirror, store) => {
 		// Made by the scheme before, in order: `a b` took a_b@a.example.
-		store.remote!.ensureUser({ server: OWNER, remoteId: 'a b', name: 'a b', now: Date.now(), ipKey: 'ip', candidate: () => 'a_b@a.example' });
+		store.remote!.ensureUser({ server: OWNER, remoteId: 'a b', name: 'a b', now: Date.now(), ipKey: 'ip', candidates: ['a_b@a.example'] });
 		await mirror.copyMember(OWNER, 'general', { user_id: 'a b', name: 'a b' }, true);
 		await mirror.copyMember(OWNER, 'general', { user_id: 'a_b', name: 'a_b' }, true);
 		expect(store.remote!.user(OWNER, 'a b')?.userId).toBe('a_b@a.example');

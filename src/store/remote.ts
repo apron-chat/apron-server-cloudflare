@@ -383,7 +383,7 @@ export class RemoteModule {
   /**
    * Whether a remote user has `userId` ignoring ASCII case, within the
    * caller's reservation: one read of the index of the folded `user_id`s.
-   * A plain one (remoteUserIdCandidate) is all ASCII.
+   * A plain one (remoteUserIdCandidates) is all ASCII.
    */
   foldedTaken(sql: Sql, userId: string): boolean {
     this.ensureTables(sql);

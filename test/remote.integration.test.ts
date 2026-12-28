@@ -330,16 +330,16 @@ it('never signs a link out as an idle bot, nor takes a remote user for dormant',
 		const sql = state.storage.sql;
 		const { userId: linkId } = store.remote!.createLink({ server: 'ws://a.example/ws', name: 'Link bot', roomId: 'general', now: clock.now, ipKey: 'ip' });
 		expect(store.remote!.links()[linkId]).toEqual({ server: 'ws://a.example/ws' });
-		const candidate = (n: number) => (n === 1 ? 'carol@a.example' : `carol-${n}@a.example`);
-		const carol = store.remote!.ensureUser({ server: 'ws://a.example/ws', remoteId: 'carol', name: 'carol', now: clock.now, ipKey: 'ip', candidate });
+		const candidates = ['carol@a.example', 'carol-2@a.example'];
+		const carol = store.remote!.ensureUser({ server: 'ws://a.example/ws', remoteId: 'carol', name: 'carol', now: clock.now, ipKey: 'ip', candidates });
 		expect(carol).toMatchObject({ created: true, user: { userId: 'carol@a.example', server: 'ws://a.example/ws', remoteId: 'carol' } });
 		// The same exact ID of another server with the same host gets another user_id.
-		expect(store.remote!.ensureUser({ server: 'wss://a.example/ws', remoteId: 'carol', name: 'carol', now: clock.now, ipKey: 'ip', candidate }).user.userId).toBe('carol-2@a.example');
+		expect(store.remote!.ensureUser({ server: 'wss://a.example/ws', remoteId: 'carol', name: 'carol', now: clock.now, ipKey: 'ip', candidates }).user.userId).toBe('carol-2@a.example');
 		// A relayed user belongs to the link that made it: another link's write for it is refused.
-		store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', via: 'ws://a.example/ws', name: 'zed', now: clock.now, ipKey: 'ip', candidate: () => 'zed@z.example' });
-		expect(() => store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', via: 'ws://b.example/ws', name: 'zed', now: clock.now, ipKey: 'ip', candidate: () => 'zed@z.example' })).toThrow(/another link/);
+		store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', via: 'ws://a.example/ws', name: 'zed', now: clock.now, ipKey: 'ip', candidates: ['zed@z.example'] });
+		expect(() => store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', via: 'ws://b.example/ws', name: 'zed', now: clock.now, ipKey: 'ip', candidates: ['zed@z.example'] })).toThrow(/another link/);
 		// The direct link takes it over: it keeps its user_id and loses via.
-		const taken = store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', name: 'zed', now: clock.now, ipKey: 'ip', candidate: () => 'zed@z.example' });
+		const taken = store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', name: 'zed', now: clock.now, ipKey: 'ip', candidates: ['zed@z.example'] });
 		expect(taken).toMatchObject({ changed: true, user: { userId: 'zed@z.example' } });
 		expect(taken.user.via).toBeUndefined();
 		expect(store.accounts.get('zed@z.example')?.ext).toEqual({ remote: { server: 'ws://z.example/ws', user_id: 'zed' } });
@@ -691,7 +691,7 @@ it('keeps a mirror thread whose last member here leaves: its owner\'s thread goe
 		const before = store.remote!.mirror();
 		store.remote!.setMirror({ rooms: [...before.rooms, { room_id: unique('mirror'), server: owner, owner_room: '6999', start: 0, threads: { '7000': thread } }], servers: before.servers });
 		try {
-			const carol = store.remote!.ensureUser({ server: owner, remoteId: 'carol', name: 'Carol', now: Date.now(), ipKey: 'ip', candidate: (n) => `carol${n > 1 ? `-${n}` : ''}@127.0.0.1:8093` });
+			const carol = store.remote!.ensureUser({ server: owner, remoteId: 'carol', name: 'Carol', now: Date.now(), ipKey: 'ip', candidates: ['carol@127.0.0.1:8093'] });
 			expect(server.changeMemberNow({ userId: carol.user.userId, roomId: thread, join: true, ipKey: 'ip', system: true })).toBe(true);
 			expect(server.changeMemberNow({ userId: carol.user.userId, roomId: thread, join: false, ipKey: 'ip', system: true })).toBe(true);
 			expect(store.rooms.get(thread)).not.toBeNull();
@@ -887,7 +887,7 @@ async function manyRemoteUsers(server: string, authority: string, count: number,
 		const store = (instance as unknown as { store: ReturnType<typeof openStore> }).store;
 		const ids: string[] = [];
 		for (let n = 0; n < count; n += 1) {
-			const made = store.remote!.ensureUser({ server, remoteId: `m${n}`, name: `M ${n}`, now: Date.now(), ipKey: 'ip-many', candidate: (k) => `m${n}${k > 1 ? `-${k}` : ''}@${authority}` });
+			const made = store.remote!.ensureUser({ server, remoteId: `m${n}`, name: `M ${n}`, now: Date.now(), ipKey: 'ip-many', candidates: [`m${n}@${authority}`] });
 			for (const roomId of rooms) store.rooms.changeMembership({ userId: made.user.userId, ipKey: 'ip-many', roomId, join: true, now: Date.now(), system: true });
 			ids.push(made.user.userId);
 		}
