@@ -547,8 +547,8 @@ export class Federation {
 			console.warn(JSON.stringify({ event: "remote_retire_failed", server, error: message(error) }));
 			return;
 		}
-		// The alarm goes on with it if this instance stops part way (an eviction).
-		await this.host.wakeAt(this.now() + RETIRE_PAUSE_MS).catch(() => undefined);
+		// The alarm goes on with it if this instance stops part way (an eviction); not awaited, as the alarm's own work may be what retires.
+		void this.host.wakeAt(this.now() + RETIRE_PAUSE_MS).catch(() => undefined);
 		await this.drainRetiring();
 	}
 
