@@ -32,6 +32,32 @@ export class SignInRefused extends Error {
 }
 
 /**
+ * What a mirror makes of the owner's answer to its sign-in, which stated
+ * `self` in `ext.remote.server` (the recipe's sign_in vectors): signed in,
+ * with the link's `you`, when the link there is bound to `self` (compared
+ * once normalized); a refusal, for good, when it is bound to another
+ * address or to none, or for any error but these two; and a retry, later,
+ * for `retry_after` (not now) or `internal_error` (the owner's trouble, as
+ * no answer is).
+ */
+export function signInOutcome(reply: ReplyFrame, self: string | undefined):
+	{ outcome: "signed_in"; you: Record<string, unknown> } | { outcome: "refusal"; message: string; code: number } | { outcome: "retry"; message: string } {
+	if (reply.error) {
+		// `denied` (§1.1): the token no longer signs in.
+		const message = `sign-in ${reply.error.code === -32001 ? "refused" : "failed"}: ${reply.error.message ?? ""}`;
+		if (reply.error.code === -32002 || reply.error.code === -32603) return { outcome: "retry", message };
+		return { outcome: "refusal", message, code: reply.error.code };
+	}
+	const you = (reply.result?.you as Record<string, unknown> | undefined) ?? {};
+	// A link bound to another address is one this server can't use: refused, as a refused token is.
+	const bound = remoteOf(you)?.server;
+	if (self && !sameAddress(bound, self)) {
+		return { outcome: "refusal", message: `sign-in refused: the link there is bound to ${typeof bound === "string" ? bound : "no server"}, not ${self}`, code: -32001 };
+	}
+	return { outcome: "signed_in", you };
+}
+
+/**
  * One connection to an owner, signed in as its link for this server (§3.2,
  * `token` scheme), whichever server opened it. Every frame is handled in arrival
  * order, one at a time: a reply resolves its request, and anything else
@@ -120,21 +146,13 @@ export class LinkConnection {
 		}
 		// The sign-in states this server's address, which the owner binds the link to or checks it against.
 		const auth = await connection.call("auth", { scheme: "token", token, ...(options.self ? { ext: { remote: { server: options.self } } } : {}) }, "auth", timeoutMs);
-		if (auth.error) {
+		const signIn = signInOutcome(auth, options.self);
+		if (signIn.outcome !== "signed_in") {
 			connection.close();
-			// `denied` (§1.1): the token no longer signs in.
-			const text = `sign-in ${auth.error.code === -32001 ? "refused" : "failed"}: ${auth.error.message ?? ""}`;
-			// The owner's own answer, but for not now (`retry_after`) or its trouble (`internal_error`, as this side reports no answer too): for good.
-			if (auth.error.code !== -32002 && auth.error.code !== -32603) throw new SignInRefused(text, auth.error.code, token);
-			throw new Error(text);
+			if (signIn.outcome === "refusal") throw new SignInRefused(signIn.message, signIn.code, token);
+			throw new Error(signIn.message);
 		}
-		connection.you = (auth.result?.you as Record<string, unknown> | undefined) ?? {};
-		// A link bound to another address is one this server can't use: refused, as a refused token is.
-		const bound = remoteOf(connection.you)?.server;
-		if (options.self && !sameAddress(bound, options.self)) {
-			connection.close();
-			throw new SignInRefused(`sign-in refused: the link there is bound to ${typeof bound === "string" ? bound : "no server"}, not ${options.self}`, -32001, token);
-		}
+		connection.you = signIn.you;
 		connection.given = true;
 		return connection;
 	}

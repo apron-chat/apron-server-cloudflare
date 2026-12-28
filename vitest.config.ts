@@ -95,6 +95,7 @@ const SHARED_RUNTIME = [
 	"test/store/operation-names.test.ts",
 	"test/store/push.test.ts",
 	"test/store/table-ownership.test.ts",
+	"test/trusted-federation-vectors.test.ts",
 	"test/upload-token.test.ts",
 	"test/webhook.test.ts",
 	"test/webpush.test.ts",
