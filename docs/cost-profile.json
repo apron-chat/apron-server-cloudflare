@@ -1,6 +1,6 @@
 {
-	"version": "1d25130-dirty",
-	"commit": "1d25130e8909fbbf8cce9a87b433ac8f0b8bf373",
+	"version": "d2cbec9",
+	"commit": "d2cbec991a558243ad1695adc3ed495d91a11af3",
 	"heldAlarms": 0,
 	"steps": [
 		{
@@ -280,9 +280,9 @@
 		},
 		{
 			"step": "message.post (in private room)",
-			"reads": 17,
+			"reads": 15,
 			"writes": 12,
-			"reservedReads": 556,
+			"reservedReads": 1064,
 			"reservedWrites": 216
 		},
 		{
@@ -303,7 +303,7 @@
 			"step": "alarm (full: maintenance due)",
 			"reads": 64,
 			"writes": 27,
-			"reservedReads": 321854,
+			"reservedReads": 421854,
 			"reservedWrites": 6594
 		},
 		{
