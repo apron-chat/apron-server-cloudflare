@@ -190,8 +190,10 @@ export interface SentRequest {
 
 /** What this server mirrors of one owner. */
 export interface MirrorServer {
-  /** The newest link token (from the latest `/remote connect`). */
+  /** The newest link token (from the latest `/remote connect`); empty once revoked here or refused there. */
   token: string;
+  /** When the owner refused the token for good (Federation.refused), until a new `/remote connect`. */
+  refused?: number;
   /** The owner's log ID this mirror has read through. */
   cursor: number;
   /** The owner's webhook for this mirror, once registered: its `endpoint_id`, and the owner's signature keys. */

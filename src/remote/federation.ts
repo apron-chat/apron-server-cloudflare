@@ -33,7 +33,7 @@ import {
 	addressAuthority, authorityFitsId, isLinkUser, isRemoteForm, normalizeAddress, normalizeServerAddress, parseInvite, type Remote, remoteIdError, remoteOf,
 	remoteUserIdCandidate, requestId, sameAddress, wakeKey, wakeOrigin,
 } from "./address";
-import { LinkConnection, remoteReason, type ReplyFrame } from "./link-connection";
+import { LinkConnection, remoteReason, SignInRefused, type ReplyFrame } from "./link-connection";
 
 /** A connection as index.ts holds it: enough to act for its user. */
 export interface FederationClient {
@@ -119,6 +119,10 @@ const REMOTE_MEMBERS_PAGE = 100;
 const RETIRE_BATCHES = 20;
 /** How soon the alarm goes on removing a server's remote users. */
 const RETIRE_PAUSE_MS = 1_000;
+/** How long a mirror's `/remote revoke` waits at most for the link's leaves of the owner's rooms (leaveOwner). */
+const LEAVE_WAIT_MS = 5_000;
+/** The users' names forgotten at a time (forgetSent). */
+const OWN_PAGE = 128;
 /** How often at most a mirror compares the owner's members of its rooms with its own (rejoinMissing): a full listing of them. */
 const MEMBERS_CHECK_MS = 60 * 60_000;
 /** The rooms whose members a check asks for one at a time, where the owner's list of all left them out. */
@@ -263,46 +267,89 @@ export class Federation {
 	 * the owner's room, with the admin in it. It starts at the owner's latest
 	 * record; older ones are not copied. The mirror's own connection then
 	 * brings its members and threads (fill), as any later connection does if
-	 * that one is cut off.
+	 * that one is cut off. A room this server mirrors already (not stopped)
+	 * is mirrored again with the invite's token, from where it stopped
+	 * (resumeRoom): after a `/remote revoke` here, the owner's refusal of the
+	 * token, or with a new invite while it still signs in.
 	 */
 	async connect(socket: unknown, client: FederationClient, request: RequestFrame, link: string): Promise<void> {
 		const invite = parseInvite(link);
 		if (!invite) throw usage("Invite must be a link from /remote invite on the owner, with server, room and token");
 		if (invite.server === this.host.self) throw usage("That invite is this server's own");
-		if (this.remote.mirror(this.now()).rooms.some((room) => room.server === invite.server && room.owner_room === invite.room && !room.unshared)) {
-			throw usage("This server mirrors that room already");
-		}
 		// One at a time for a room: another would make a second mirror room of it.
 		const claim = `${invite.server} ${invite.room}`;
 		if (this.connects.has(claim)) throw usage("This server is connecting to that room already");
 		this.connects.add(claim);
 		try {
-			await this.connectRoom(socket, client, request, invite);
+			const mirrored = this.remote.mirror(this.now()).rooms.find((room) => room.server === invite.server && room.owner_room === invite.room && !room.unshared);
+			if (mirrored) await this.resumeRoom(socket, request, invite, mirrored);
+			else await this.connectRoom(socket, client, request, invite);
 		} finally {
 			this.connects.delete(claim);
 		}
 	}
 
-	private async connectRoom(socket: unknown, client: FederationClient, request: RequestFrame, invite: { server: string; room: string; token: string }): Promise<void> {
-		let owned: Record<string, unknown> | undefined;
-		let latest = 0;
+	/**
+	 * Dials an invite's owner and signs in with its token, checks the link
+	 * is bound to this server, and reads the owner's room and how far its
+	 * log goes: the room's record, which the link must be in.
+	 */
+	private async readInvite(invite: { server: string; room: string; token: string }): Promise<{ owned: Record<string, unknown>; latest: number }> {
 		let connection: LinkConnection | undefined;
 		try {
 			connection = await LinkConnection.open(invite.server, invite.token);
 			const bound = remoteOf(connection.you)?.server;
 			if (!sameAddress(bound, this.host.self)) throw new Error(`the link there is bound to ${typeof bound === "string" ? bound : "no server"}, not ${this.host.self}`);
 			// How far the owner's log goes, before the room is listed: the room's own latest record says nothing of its threads'.
-			latest = Number((await connection.call("history", { limit: 1 }, `mirror-connect-log:${this.now()}`)).result?.latest_log_id) || 0;
+			const latest = Number((await connection.call("history", { limit: 1 }, `mirror-connect-log:${this.now()}`)).result?.latest_log_id) || 0;
 			const listed = await connection.call("room_list", { room_id: invite.room }, `mirror-connect:${this.now()}`);
 			if (listed.error) throw new Error(listed.error.message ?? `error ${listed.error.code}`);
 			// Not one it sees without being in it: the mirror room would stop as soon as it reads (checkRooms).
-			owned = (listed.result?.joined as Array<Record<string, unknown>> | undefined)?.find((room) => room?.room_id === invite.room);
+			const owned = (listed.result?.joined as Array<Record<string, unknown>> | undefined)?.find((room) => room?.room_id === invite.room);
 			if (!owned) throw new Error("the link is not in that room");
+			return { owned, latest };
 		} catch (error) {
 			throw usage(`Could not connect to ${invite.server}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 200));
 		} finally {
 			connection?.close();
 		}
+	}
+
+	/**
+	 * `/remote connect` of a room this server mirrors already: the owner's
+	 * token is the invite's from now on (after a `/remote revoke` here, or a
+	 * refusal there, or in place of one that still signs in), and the mirror
+	 * room goes on from where the mirror stopped reading, as Go's `aprond`
+	 * mirrors a room again. The owner may have forgotten this server's users
+	 * meanwhile: their names go to it again (forgetSent), and the next
+	 * connection compares its members with this server's (rejoinMissing).
+	 */
+	private async resumeRoom(socket: unknown, request: RequestFrame, invite: { server: string; room: string; token: string }, room: MirrorRoom): Promise<void> {
+		const { owned } = await this.readInvite(invite);
+		const server = invite.server;
+		// The connection signed in with the token before (if any) goes; the next signs in with this one.
+		const session = this.session(server);
+		const old = session.connection;
+		session.connection = undefined;
+		old?.close();
+		session.tries = 0;
+		this.keepServer(server);
+		this.updateServer(server, (entry) => {
+			entry.token = invite.token;
+			delete entry.refused;
+			delete entry.members_checked;
+		});
+		await this.forgetSent(server);
+		await this.host.wakeAt(this.now() + MIRROR_CHECK_MS);
+		this.visit(server);
+		const title = typeof owned.title === "string" && owned.title.trim() ? owned.title : addressAuthority(server);
+		console.log(JSON.stringify({ event: "remote_mirror_resumed", server, owner_room: invite.room, room_id: room.room_id }));
+		this.host.notice(socket, room.room_id, `Mirroring ${title} from ${addressAuthority(server)} again in room \`${room.room_id}\`, from where it stopped.`);
+		this.host.reply(socket, request, {});
+	}
+
+	private async connectRoom(socket: unknown, client: FederationClient, request: RequestFrame, invite: { server: string; room: string; token: string }): Promise<void> {
+		const { owned, latest } = await this.readInvite(invite);
 		const title = typeof owned.title === "string" && owned.title.trim() ? owned.title : addressAuthority(invite.server);
 		const description = typeof owned.description === "string" && owned.description ? owned.description : undefined;
 		const isPrivate = owned.private === true;
@@ -324,6 +371,7 @@ export class Federation {
 			const state = this.remote.mirror(this.now());
 			const entry = state.servers[invite.server] ??= { token: invite.token, cursor: start };
 			entry.token = invite.token;
+			delete entry.refused;
 			// A new link (after a revoke, say) has none of this server's users there: the next connection looks.
 			delete entry.members_checked;
 			// With no room mirrored there, what was logged since this mirror last read is of no use to it.
@@ -333,6 +381,8 @@ export class Federation {
 			this.queueChange(invite.server, { user_id: client.userId!, owner_room: invite.room, joined: true });
 		});
 		if (!room) throw { name: "internal_error", message: "Mirror room was not created" } satisfies ProtocolError;
+		// Its users' names go to the owner again, which may have forgotten them.
+		await this.forgetSent(invite.server);
 		await this.host.wakeAt(this.now() + MIRROR_CHECK_MS);
 		await withTimeout(this.fill(invite.server), FORWARD_TIMEOUT_MS).catch(() => undefined);
 		void this.flushQueue(invite.server);
@@ -399,13 +449,96 @@ export class Federation {
 			done.push(`Revoked the link \`${linkId}\` for ${server}: its tokens no longer sign in. Its account and its remote users' posts stay; its remote users leave their rooms and are removed.`);
 		}
 		if (mirrored) {
-			this.updateServer(server, (entry) => { entry.token = ""; });
-			this.sessions.get(server)?.connection?.close();
+			const session = this.sessions.get(server);
+			const connection = session?.connection;
+			// Its frames apply no more (onFrame), nor does its close.
+			if (session) session.connection = undefined;
+			this.updateServer(server, (entry) => {
+				entry.token = "";
+				delete entry.members_checked;
+			});
+			void this.leaveOwner(server, connection);
+			void this.forgetSent(server);
 			done.push(`This server no longer signs in to ${server}; its mirror rooms keep their copies until a new \`/remote connect\`, and its users there leave them and are removed.`);
 		}
 		this.host.notice(socket, roomId, done.join("\n\n"));
 		this.host.reply(socket, request, {});
 		void this.retire(server);
+	}
+
+	/**
+	 * Tells an owner that this server stops mirroring it (`/remote revoke`),
+	 * best effort, while `connection` is still open: the link leaves each
+	 * owner room and thread it mirrors (`room_leave` without `ext.remote`),
+	 * as an owner that keeps no state of its own (ssh-chat) has no other
+	 * way to know, and an Apron owner takes it as the end of the share
+	 * there. At most LEAVE_WAIT_MS, then the connection closes; with none
+	 * open, nothing is sent.
+	 */
+	private async leaveOwner(server: string, connection: LinkConnection | undefined): Promise<void> {
+		if (!connection?.open) return connection?.close();
+		const rooms = this.remote.mirror(this.now()).rooms.filter((room) => room.server === server && !room.unshared);
+		// Threads first: a room's leave can take its threads with it.
+		const ownerRooms = [...rooms.flatMap((room) => Object.keys(room.threads).filter((id) => !room.stopped?.includes(id))), ...rooms.map((room) => room.owner_room)];
+		try {
+			await withTimeout((async () => {
+				for (const ownerRoom of ownerRooms) {
+					const answer = await connection.call("room_leave", { room_id: ownerRoom }, await requestId(`mirror-revoke:${ownerRoom}:${this.now()}`));
+					if (answer.error) console.warn(JSON.stringify({ event: "remote_revoke_leave_refused", server, owner_room: ownerRoom, error: answer.error.message ?? answer.error.code }));
+				}
+			})(), LEAVE_WAIT_MS);
+		} catch (error) {
+			console.warn(JSON.stringify({ event: "remote_revoke_leave_failed", server, error: message(error) }));
+		} finally {
+			connection.close();
+		}
+	}
+
+	/**
+	 * Forgets which of this server's users' names an owner has had
+	 * (sendProfile), so each goes to it again with their next write or
+	 * join: the owner may have forgotten them (a revoke, a refusal, a new
+	 * invite, or one that keeps remote users in memory alone).
+	 */
+	private async forgetSent(server: string): Promise<void> {
+		const prefix = `${OWN_KEY_PREFIX}${server}|`;
+		try {
+			for (;;) {
+				const page = await this.store.meter.foreground({ reads: OWN_PAGE }, () => this.host.storage.list<OwnUser>({ prefix, limit: OWN_PAGE }));
+				const keys = [...page.keys()];
+				if (!keys.length) return;
+				await this.store.meter.foreground({ writes: keys.length }, () => this.host.storage.delete(keys));
+				if (keys.length < OWN_PAGE) return;
+			}
+		} catch (error) {
+			console.warn(JSON.stringify({ event: "remote_names_not_forgotten", server, error: message(error) }));
+		}
+	}
+
+	/**
+	 * The owner refused this mirror's sign-in for good (SignInRefused: its
+	 * answer, not a lost connection or `retry_after`), as when it revoked
+	 * the link: the mirror role ends there, as Go's `aprond` ends it. The
+	 * token is forgotten (`refused` notes when), the mirror rooms keep their
+	 * copies and say so, and a new `/remote connect` mirrors them again from
+	 * where they stopped (resumeRoom). The owner's users here go once this
+	 * server's link to it is in no room either (retireIfDone): the owner is
+	 * where they are known, and a new link makes them again.
+	 */
+	private refused(server: string, error: SignInRefused): void {
+		const state = this.remote.mirror(this.now());
+		if (!state.servers[server]?.token) return;
+		this.updateServer(server, (entry) => {
+			entry.token = "";
+			entry.refused = this.now();
+			delete entry.members_checked;
+		});
+		console.warn(JSON.stringify({ event: "remote_mirror_refused", server, code: error.code, error: error.message }));
+		void this.forgetSent(server);
+		for (const room of state.rooms.filter((candidate) => candidate.server === server && !candidate.unshared && this.store.rooms.get(candidate.room_id, this.now()))) {
+			this.stoppedNotice(room.room_id, `This room no longer mirrors ${addressAuthority(server)}, which refused this server's sign-in. A new \`/remote connect\` mirrors it again from where it stopped.`);
+		}
+		this.retireIfDone(server);
 	}
 
 	// ─────────────────────────── retiring a server's remote users ───────────────────────────
@@ -495,7 +628,7 @@ export class Federation {
 		for (const room of state.rooms) {
 			const server = state.servers[room.server];
 			const stopped = Object.keys(room.threads).filter((thread) => room.stopped?.includes(thread)).length;
-			lines.push(`- Mirror of \`${room.owner_room}\` on ${room.server}: room \`${room.room_id}\`${room.unshared ? " (stopped)" : ""}, ${Object.keys(room.threads).length} threads${stopped ? ` (${stopped} stopped)` : ""}; read through log ID ${server?.cursor ?? 0}${server?.token ? "" : ", revoked"}${this.sessions.get(room.server)?.connection?.open ? ", connected" : ""}`);
+			lines.push(`- Mirror of \`${room.owner_room}\` on ${room.server}: room \`${room.room_id}\`${room.unshared ? " (stopped)" : ""}, ${Object.keys(room.threads).length} threads${stopped ? ` (${stopped} stopped)` : ""}; read through log ID ${server?.cursor ?? 0}${server?.token ? "" : server?.refused ? ", refused" : ", revoked"}${this.sessions.get(room.server)?.connection?.open ? ", connected" : ""}`);
 		}
 		this.host.notice(socket, roomId, lines.length ? lines.join("\n") : "Nothing is shared. `/remote invite <address>` shares a room; `/remote connect <invite>` mirrors one.");
 		this.host.reply(socket, request, {});
@@ -870,7 +1003,8 @@ export class Federation {
 		if (session.connection?.open) return session.connection;
 		if (!this.host.mayDial()) throw new Error("this server is paused or out of capacity");
 		session.connecting = this.dial(session).finally(() => { session.connecting = undefined; }).catch((error) => {
-			this.again(session);
+			if (error instanceof SignInRefused) this.refused(server, error);
+			else this.again(session);
 			throw error;
 		});
 		return session.connecting;
@@ -992,6 +1126,8 @@ export class Federation {
 					for (const userId of own) {
 						if (there.has(userId) || pending.some((item) => item.user_id === userId && item.owner_room === ownerRoom)) continue;
 						if (pending.length + queued >= MAX_QUEUED) { complete = false; break; }
+						// The owner that lacks them may have forgotten their names too: they go with the join.
+						await this.changeOwnUser(server, userId, { sent: false });
 						this.queueChange(server, { user_id: userId, owner_room: ownerRoom, joined: true });
 						queued += 1;
 					}
@@ -1330,6 +1466,8 @@ export class Federation {
 
 	/** A frame from the owner that is not a reply, once nothing is being read (LinkConnection.holding). */
 	private async onFrame(session: Session, frame: Record<string, unknown>): Promise<void> {
+		// Revoked here, or refused there: what comes still on the connection mirrors nothing.
+		if (!this.remote.mirror(this.now()).servers[session.server]?.token) return;
 		await this.apply(session.server, frame);
 		this.touch(session.server);
 	}
