@@ -26,8 +26,6 @@ import { MAX_LINKS, RemoteModule, REMOTE_USER_TABLES, remoteOwner, storedRemote,
 import { addressAuthority, isRemoteForm } from "../remote/address";
 /** The `user_id`s a new remote user tries, past its own, before it is refused (SqliteStore.ensureRemoteUser). */
 const MAX_REMOTE_ID_CANDIDATES = 16;
-/** The remote users (ext:remote) a room's list of its own users passes over at most (SqliteStore.localMemberIds), so the read stays bounded. */
-const MAX_LOCAL_MEMBER_SKIP = 256;
 /** The remote users one batch of retireRemoteUsers removes at most, and the memberships of theirs it leaves. */
 const REMOTE_RETIRE_USERS = 50;
 const REMOTE_RETIRE_MEMBERSHIPS = 200;
@@ -63,7 +61,7 @@ import {
 import { SettledMeta } from "../settled-meta";
 import { contentPolicy, type ContentPolicy } from "../content/policy";
 import {
-  BOT_OWNERS_DDL, DORMANT_COLUMNS_PROBE, DORMANT_DDL, MEMBER_TABLES, MEMBERSHIPS_AWAKE_INDEX, privateRange, PUBLIC_ROOMS, ROOM_COLUMNS, ROOM_FIELDS_BYTES, ROOM_FIELDS_TOTAL_DDL, ROOM_INDEX_DDL, roomKind, SCHEMA_10_COPIED_COLUMNS,
+  BOT_OWNERS_DDL, DORMANT_COLUMNS_PROBE, DORMANT_DDL, LOCAL_MEMBER_CONDITION, MEMBER_TABLES, MEMBERSHIPS_AWAKE_INDEX, MEMBERSHIPS_LOCAL_DDL, MEMBERSHIPS_LOCAL_INDEX, privateRange, PUBLIC_ROOMS, ROOM_COLUMNS, ROOM_FIELDS_BYTES, ROOM_FIELDS_TOTAL_DDL, ROOM_INDEX_DDL, roomKind, SCHEMA_10_COPIED_COLUMNS,
   SCHEMA_10_DROPPED_INDEXES, SCHEMA_9_INDEXES, SCHEMA_DDL, SCHEMA_VERSION, SEEN_COLUMN_PROBE, UPGRADABLE_SCHEMA_VERSION,
 } from "./schema";
 import {
@@ -147,6 +145,8 @@ export class SqliteStore {
   private inTransaction = false;
   /** Whether this wake's first cleanup made sure of the rooms' kind indexes (ensureRoomKindIndexes). */
   private roomKindIndexReady = false;
+  /** Whether this wake found the local members' index (MEMBERSHIPS_LOCAL_INDEX) made: undefined until looked for. */
+  private localMembersIndexReady: boolean | undefined;
   /** Whether this wake found every room's fields counted for the configured minimum (ensureRoomFieldsTotal). */
   private roomFieldsTotalReady = false;
   private observed = {
@@ -463,6 +463,11 @@ export class SqliteStore {
     this.writeMeta(META_ROOM_FIELDS_MIN, String(this.config.roomMetadataMinBytes));
     this.writeMeta(META_ROOM_FIELDS_EXCESS, "0");
     for (const ddl of ROOM_FIELDS_TOTAL_DDL) this.rawExec(ddl);
+    // Remote users can be members only where ext:remote is on.
+    if (this.config.remote) {
+      this.rawExec(MEMBERSHIPS_LOCAL_DDL);
+      this.localMembersIndexReady = true;
+    }
     this.seedGeneralRoom({ last_log_id: 0, history_floor: 1, last_commit_ms: 0 }, now);
   }
 
@@ -479,6 +484,38 @@ export class SqliteStore {
     if (this.roomKindIndexReady) return;
     for (const ddl of ROOM_INDEX_DDL) this.rawExec(ddl);
     this.roomKindIndexReady = true;
+  }
+
+  /**
+   * Adds the local members' index (MEMBERSHIPS_LOCAL_INDEX) to an object
+   * where `ext:remote` is on that was made before it, or before `ext:remote`
+   * was turned on: run by cleanup, once a wake, never by a wake itself. It
+   * reads every membership once and writes one index row for each of this
+   * server's own, charged to maintenance: first a sum of the rooms' member
+   * counts, which bounds that. Until it is made, localMemberIds reads the
+   * room's first members, remote ones included, as before the index.
+   */
+  private ensureLocalMembersIndex(now: number): void {
+    if (!this.config.remote || this.localMembersIndexReady === true) return;
+    try {
+      if (this.localMembersIndex(now)) return;
+      const members = this.reserved("localMembersIndexCount", { reads: this.roomFieldsTotalReads }, true, now, () =>
+        integerColumn(this.rawRows<{ total: number }>("SELECT COALESCE(SUM(member_count), 0) AS total FROM rooms")[0]?.total));
+      this.reserved("localMembersIndex", { reads: 32 + 2 * members, writes: 16 + members }, true, now, () => this.rawExec(MEMBERSHIPS_LOCAL_DDL));
+      this.localMembersIndexReady = true;
+    } catch (error) {
+      // Over the day's maintenance budget: the next cleanup tries again.
+      if (!(error instanceof StoreError && error.code === "retry_after")) throw error;
+    }
+  }
+
+  /** Whether the local members' index is made, looked for once a wake (sqlite_master's rows: a few dozen). */
+  private localMembersIndex(now: number): boolean {
+    if (this.localMembersIndexReady === undefined) {
+      this.localMembersIndexReady = this.reserved("localMembersIndexProbe", { reads: 256 }, false, now, () =>
+        this.rawRows("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", MEMBERSHIPS_LOCAL_INDEX).length > 0);
+    }
+    return this.localMembersIndexReady;
   }
 
   /**
@@ -3652,13 +3689,22 @@ export class SqliteStore {
    * `now` on every call, so a reused row is never more out of date than a
    * fresh read.
    */
-  /** Rooms.localMemberIds: one range of the room's memberships, of which at most MAX_LOCAL_MEMBER_SKIP remote users are passed over. */
+  /**
+   * Rooms.localMemberIds: one range of the room's memberships. Where
+   * `ext:remote` is on, of the local members' partial index
+   * (MEMBERSHIPS_LOCAL_INDEX), so the remote ones cost nothing however many
+   * they are; until cleanup has made it, the room's first `limit` members,
+   * less the remote users among them.
+   */
   localMemberIds(roomId: string, limit: number, now = this.clock.now()): string[] {
     this.ensureReady();
-    const scanned = limit + (this.config.remote ? MAX_LOCAL_MEMBER_SKIP : 0);
-    return this.reserved("localMemberIds", { reads: 8 + 2 * scanned }, false, now, () => this.rawRows<{ user_id: string }>(
-      "SELECT user_id FROM (SELECT user_id FROM memberships WHERE room_id = ? ORDER BY user_id LIMIT ?) WHERE instr(user_id, '@') = 0 LIMIT ?", roomId, scanned, limit,
-    ).map((row) => row.user_id));
+    const indexed = !this.config.remote || this.localMembersIndex(now);
+    return this.reserved("localMemberIds", { reads: 8 + 2 * limit }, false, now, () => this.rawRows<{ user_id: string }>(
+      indexed
+        ? `SELECT user_id FROM memberships WHERE room_id = ? AND ${LOCAL_MEMBER_CONDITION} ORDER BY user_id LIMIT ?`
+        : "SELECT user_id FROM memberships WHERE room_id = ? ORDER BY user_id LIMIT ?",
+      roomId, limit,
+    ).map((row) => row.user_id).filter((userId) => !isRemoteForm(userId)));
   }
 
   roomMembers(
@@ -6838,6 +6884,7 @@ export class SqliteStore {
     }
     const { maintenance, state, effective } = gate;
     this.ensureRoomFieldsTotal(effective);
+    this.ensureLocalMembersIndex(effective);
     const previousFloor = state.history_floor;
     const previousPublished = gate.published;
     // A start the watermark made is due now, whatever the schedule says.
