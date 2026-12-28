@@ -1060,7 +1060,8 @@ it('a mirror whose link left and came back while it was away joins its users the
 		await mirror.ensure(OWNER);
 		await eventually('the queue to be sent', () => !server(store).memberships);
 		expect(owner.sent('room_join').map((params) => [params.room_id, params.ext.remote.user_id]).sort()).toEqual([['ops', 'bob'], ['ops', 'dan']]);
-		expect(membersOf(store, 'general')).toEqual(['bob', 'dan']);
+		// Carol, whom the owner lists and this mirror lacked, joins too.
+		expect(membersOf(store, 'general')).toEqual(['bob', 'carol@a.example', 'dan']);
 	});
 });
 
@@ -1105,8 +1106,8 @@ it('a mirror joins its users, those who never posted too, to an owner that forgo
 		expect(owner.sent('me').map((params) => params.ext.remote.user_id).sort()).toEqual(['bob', 'dan']);
 		expect(owner.sent('room_list').length - lists).toBe(2);
 		expect(owner.rooms.get('ops')!.members.sort()).toEqual(['bob@demo.test', 'carol', 'dan@demo.test']);
-		// Nothing changes here: their joins come back as the owner's records of users this mirror has.
-		expect(membersOf(store, 'general')).toEqual(['bob', 'dan']);
+		// Nothing changes here: their joins come back as the owner's records of users this mirror has. Carol, whom the owner lists and this mirror lacked, joined on the first look.
+		expect(membersOf(store, 'general')).toEqual(['bob', 'carol@a.example', 'dan']);
 		// The next look, with no one missing, sends nothing.
 		owner.close();
 		await sleep(5);
@@ -1292,5 +1293,53 @@ it('the names of a mirror\'s users go to an owner again after a new /remote conn
 		expect([...(await state.storage.list({ prefix: 'remote-own:' })).keys()]).toEqual([]);
 		expect(await write(mirror, bob, 'message', { room_id: 'general', body: { text: 'still here' } })).toBe('sent');
 		expect(names()).toEqual([['bob', 'Bob'], ['bob', 'Bob'], ['bob', 'Bob']]);
+	});
+});
+
+it('the owner\'s members join a mirror room again when it goes on after its remote users were removed, by a revoke or a refusal', async () => {
+	for (const how of ['revoke', 'refusal'] as const) {
+		await withMirror(`reseed-${how}`, async (started, state) => {
+			const owner = new FakeOwner();
+			const { mirror, store } = started;
+			const boss = addUser(state, 'boss', 'Boss', ['admin']);
+			// Erin never posts; the thread has her alone.
+			owner.room('ops', { members: ['carol', 'erin'] });
+			owner.room('t1', { parent_room_id: 'ops', title: 'Plans', members: ['erin'] });
+			await connect(started, boss);
+			const roomId = rooms(store)[0].room_id;
+			const thread = () => rooms(store)[0].threads.t1;
+			const remotes = (id: string) => membersOf(store, id).filter((userId) => userId.endsWith('@a.example'));
+			await eventually('the members', () => thread() && remotes(roomId).length === 2 && remotes(thread()).length === 1);
+			if (how === 'revoke') await mirror.revoke({}, { id: 'revoke', method: 'command', params: {} } as never, roomId, OWNER);
+			else {
+				owner.close();
+				await sleep(5);
+				owner.refuses.set('auth', { code: -32001, message: 'Token is revoked' });
+				await expect(mirror.ensure(OWNER)).rejects.toThrow(/sign-in refused/);
+				owner.refuses.delete('auth');
+			}
+			await eventually('the remote users to go', () => !store.remote!.user(OWNER, 'erin') && !store.remote!.retiring().length);
+			expect(remotes(roomId)).toEqual([]);
+			expect(remotes(thread())).toEqual([]);
+			// A new invite: the same room goes on, and the owner's members are in it again, with their names, Erin too.
+			await connect(started, boss);
+			await eventually('the members again', () => remotes(roomId).length === 2 && remotes(thread()).length === 1);
+			expect(remotes(roomId)).toEqual(['carol@a.example', 'erin@a.example']);
+			expect(remotes(thread())).toEqual(['erin@a.example']);
+			expect(store.accounts.get('erin@a.example')?.name).toBe('erin');
+			expect(rooms(store).map((room) => [room.room_id, room.members])).toEqual([[roomId, undefined]]);
+		});
+	}
+});
+
+it('a mirror that finds fewer of the owner\'s members in a room than the owner lists takes them again', async () => {
+	await withMirror('members-stale', async ({ mirror, store }, state) => {
+		const owner = new FakeOwner();
+		addUser(state, 'boss', 'Boss', ['admin']);
+		owner.room('ops', { members: ['carol', 'erin', 'boss@demo.test'] });
+		mirrorOps(store, owner.head);
+		store.rooms.changeMembership({ userId: 'boss', roomId: 'general', join: true, ipKey: 'ip', system: true });
+		await mirror.ensure(OWNER);
+		await eventually('the owner\'s members', () => ['carol@a.example', 'erin@a.example'].every((userId) => membersOf(store, 'general').includes(userId)));
 	});
 });

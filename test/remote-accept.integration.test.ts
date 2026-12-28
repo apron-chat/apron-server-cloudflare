@@ -237,7 +237,10 @@ it('makes a mirror room for each room the link joins later, on the owner\'s conn
 it('revoke leaves the owner\'s rooms on the owner\'s connection, and a new /remote accept goes on in the same room, names sent again', async () => {
 	const stub = await server('accept-relink');
 	const owner = new FakeOwner();
+	// Erin never posts.
+	owner.room('ops', { members: ['carol', 'erin'] });
 	const boss = await admin(stub);
+	const remotes = (roomId: string) => runInDurableObject(stub, (instance) => ((instance as any).store.rooms.members([roomId], 50).get(roomId) ?? []).map((member: any) => member.user_id).filter((userId: string) => userId.endsWith('@a.example')).sort());
 	try {
 		const first = await accept(boss);
 		await owner.dialIn(stub, first.token);
@@ -247,6 +250,7 @@ it('revoke leaves the owner\'s rooms on the owner\'s connection, and a new /remo
 		await eventually('the admin\'s name and join there', () => names() === 1 && owner.sent('room_join').some((params) => params.ext?.remote?.user_id === 'admin'));
 		owner.post('ops', 'o1', 'hello from a');
 		expect((await until(boss, fromUser('carol@a.example'))).frame.params.room_id).toBe(roomId);
+		await waitFor('the owner\'s members', async () => (await remotes(roomId)).length === 2);
 
 		// The link leaves the owner's room on the connection the owner opened, then it closes.
 		const [socket] = owner.open;
@@ -266,6 +270,10 @@ it('revoke leaves the owner\'s rooms on the owner\'s connection, and a new /remo
 		const state = await mirrorState(stub);
 		expect(state.rooms.map((room: any) => [room.room_id, room.unshared])).toEqual([[roomId, undefined]]);
 		expect(state.servers[OWNER]).toMatchObject({ token: second.token, accepted: true });
+		// The owner's members are in it again, Erin too, with their names.
+		await waitFor('the owner\'s members again', async () => (await remotes(roomId)).length === 2);
+		expect(await remotes(roomId)).toEqual(['carol@a.example', 'erin@a.example']);
+		expect(await runInDurableObject(stub, (instance) => (instance as any).store.accounts.get('erin@a.example')?.name)).toBe('erin');
 		// The admin's name goes to the owner again with their next write.
 		await exchange(boss, 'post-again', 'message', { room_id: roomId, body: { text: 'back' } });
 		await eventually('the admin\'s name again', () => names() === 2);
