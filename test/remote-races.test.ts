@@ -1064,6 +1064,62 @@ it('a mirror whose link left and came back while it was away joins its users the
 	});
 });
 
+it('a mirror joins its users, those who never posted too, to an owner that forgot them, and sends nothing when the owner lacks no one', async () => {
+	await withMirror('owner-forgot', async ({ mirror, store }, state) => {
+		const owner = new FakeOwner();
+		owner.room('t1', { parent_room_id: 'ops', title: 'Plans', members: ['carol'] });
+		mirrorOps(store, owner.head);
+		const thread = store.messages.mutate({ userId: 'bob', ipKey: 'ip', method: 'room_set', now: Date.now(), params: { parent_room_id: 'general', title: 'Plans' }, identity: { user_id: 'bob', tier: 'registered' }, system: true } as never).room!.room_id;
+		const mirrored = store.remote!.mirror();
+		mirrored.rooms[0].threads = { t1: thread };
+		store.remote!.setMirror(mirrored);
+		for (const userId of ['bob', 'dan']) {
+			addUser(state, userId, userId);
+			store.rooms.changeMembership({ userId, roomId: 'general', join: true, ipKey: 'ip', system: true });
+		}
+		store.rooms.changeMembership({ userId: 'dan', roomId: thread, join: true, ipKey: 'ip', system: true });
+		// The owner has them all: a connection asks once, and sends nothing.
+		owner.rooms.get('ops')!.members.push('bob@demo.test', 'dan@demo.test');
+		owner.rooms.get('t1')!.members.push('dan@demo.test');
+		await mirror.ensure(OWNER);
+		await eventually('the check', () => server(store).members_checked !== undefined);
+		expect(owner.sent('room_join')).toEqual([]);
+		// The owner restarts, and keeps no remote users: it logs no leave of them.
+		owner.close();
+		await sleep(5);
+		owner.rooms.get('ops')!.members = ['carol'];
+		owner.rooms.get('t1')!.members = ['carol'];
+		// Within the hour a connection does not look again.
+		await mirror.ensure(OWNER);
+		await sleep(20);
+		expect(owner.sent('room_join')).toEqual([]);
+		owner.close();
+		await sleep(5);
+		const later = store.remote!.mirror();
+		later.servers[OWNER].members_checked = Date.now() - 61 * 60_000;
+		store.remote!.setMirror(later);
+		const lists = owner.sent('room_list').length;
+		await mirror.ensure(OWNER);
+		await eventually('their joins', () => owner.sent('room_join').length === 3 && !server(store).memberships);
+		expect(owner.sent('room_join').map((params) => [params.room_id, params.ext.remote.user_id]).sort()).toEqual([['ops', 'bob'], ['ops', 'dan'], ['t1', 'dan']]);
+		expect(owner.sent('me').map((params) => params.ext.remote.user_id).sort()).toEqual(['bob', 'dan']);
+		expect(owner.sent('room_list').length - lists).toBe(2);
+		expect(owner.rooms.get('ops')!.members.sort()).toEqual(['bob@demo.test', 'carol', 'dan@demo.test']);
+		// Nothing changes here: their joins come back as the owner's records of users this mirror has.
+		expect(membersOf(store, 'general')).toEqual(['bob', 'dan']);
+		// The next look, with no one missing, sends nothing.
+		owner.close();
+		await sleep(5);
+		const again = store.remote!.mirror();
+		again.servers[OWNER].members_checked = Date.now() - 61 * 60_000;
+		store.remote!.setMirror(again);
+		await mirror.ensure(OWNER);
+		await eventually('the check', () => (server(store).members_checked ?? 0) > Date.now() - 60_000);
+		await sleep(20);
+		expect(owner.sent('room_join')).toHaveLength(3);
+	});
+});
+
 it('a join, or a name, that the owner refuses for now goes again, holding up no one else\'s, and not for ever', async () => {
 	await withMirror('refused-for-now', async ({ mirror, store }, state) => {
 		const owner = new FakeOwner();

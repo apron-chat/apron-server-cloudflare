@@ -218,6 +218,11 @@ export class FakeOwner {
 			this.post(params.room_id, messageId, params.body.text, { user_id: `${user}@demo.test`, name: user, ext: { remote: { server: SELF, user_id: user } } });
 			return { message_id: messageId };
 		}
+		// A remote user's join or leave, logged as the owner logs it, unless it changes nothing.
+		if ((method === 'room_join' || method === 'room_leave') && typeof params.ext?.remote?.user_id === 'string' && this.rooms.has(params.room_id)) {
+			const userId = `${params.ext.remote.user_id}@demo.test`;
+			if (this.rooms.get(params.room_id)!.members.includes(userId) !== (method === 'room_join')) this.member(params.room_id, userId, method === 'room_join');
+		}
 		return {};
 	}
 }

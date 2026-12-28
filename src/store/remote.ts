@@ -199,6 +199,12 @@ export interface MirrorServer {
   keys?: string[];
   /** Joins, leaves and names not yet answered. */
   memberships?: QueuedChange[];
+  /**
+   * When this mirror last found every one of its users in the owner's
+   * rooms that it is in here, or joined there again those it did not
+   * (Federation.rejoinMissing); absent, not since the latest `/remote connect`.
+   */
+  members_checked?: number;
   /** Writes sent for this server's users whose records have not arrived yet (SentRequest). */
   sent?: SentRequest[];
 }

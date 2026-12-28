@@ -119,6 +119,10 @@ const REMOTE_MEMBERS_PAGE = 100;
 const RETIRE_BATCHES = 20;
 /** How soon the alarm goes on removing a server's remote users. */
 const RETIRE_PAUSE_MS = 1_000;
+/** How often at most a mirror compares the owner's members of its rooms with its own (rejoinMissing): a full listing of them. */
+const MEMBERS_CHECK_MS = 60 * 60_000;
+/** The rooms whose members a check asks for one at a time, where the owner's list of all left them out. */
+const MEMBERS_CHECK_ROOMS = 20;
 /** Joins, leaves and names the queue of one owner keeps while it cannot be reached (the oldest go first). */
 const MAX_QUEUED = 200;
 /** Writes sent to one owner whose records this mirror waits for (SentRequest; the oldest go first). */
@@ -320,6 +324,8 @@ export class Federation {
 			const state = this.remote.mirror(this.now());
 			const entry = state.servers[invite.server] ??= { token: invite.token, cursor: start };
 			entry.token = invite.token;
+			// A new link (after a revoke, say) has none of this server's users there: the next connection looks.
+			delete entry.members_checked;
 			// With no room mirrored there, what was logged since this mirror last read is of no use to it.
 			if (!state.rooms.some((other) => other.server === invite.server && !other.unshared)) entry.cursor = Math.max(entry.cursor, start);
 			state.rooms.push({ room_id: room.room_id, server: invite.server, owner_room: invite.room, start, threads: {}, filling: { read: start } });
@@ -915,8 +921,92 @@ export class Federation {
 	private attend(server: string): void {
 		void this.fill(server);
 		void this.askMembers(server);
-		void this.flushQueue(server);
+		void this.rejoinMissing(server).then(() => this.flushQueue(server));
 	}
+
+	/**
+	 * Joins this server's users to the owner's rooms again where the owner
+	 * lacks them: after a `/remote revoke` and a new invite there, or an
+	 * owner that keeps remote users in memory alone and restarted. Compares
+	 * the owner's members of each room and thread mirrored here (a list of
+	 * the rooms the link is in, with members; one a room at a time, at most
+	 * MEMBERS_CHECK_ROOMS, where the list left them out) with this server's
+	 * own members of its mirror, and queues a join (with the user's name)
+	 * for each the owner lacks, which goes as the queue does, waiting out a
+	 * `retry_after`. Once a MEMBERS_CHECK_MS at most, as each connection is
+	 * made, and on the first after a `/remote connect`; a check cut short
+	 * (the queue full, or rooms not listed) looks again on the next. A
+	 * reconnect that finds no one missing sends nothing more.
+	 */
+	private rejoinMissing(server: string): Promise<void> {
+		return this.inTurn(`rejoin ${server}`, async () => {
+			const state = this.remote.mirror(this.now());
+			if ((state.servers[server]?.members_checked ?? 0) > this.now() - MEMBERS_CHECK_MS) return;
+			// This server's own members of each owner room it mirrors, read here first: with none, there is nothing to ask the owner.
+			const ours = new Map<string, string[]>();
+			for (const room of state.rooms.filter((candidate) => candidate.server === server && !candidate.unshared && !candidate.filling)) {
+				for (const [ownerRoom, local] of [[room.owner_room, room.room_id], ...Object.entries(room.threads)] as Array<[string, string]>) {
+					// One whose members this mirror has yet to take from the owner, or stopped here, is not compared.
+					if (room.stopped?.includes(ownerRoom) || room.members?.[ownerRoom]) continue;
+					const own = (this.store.rooms.members([local], REMOTE_MEMBERS_LIMIT, this.now()).get(local) ?? []).map((member) => member.user_id)
+						.filter((userId) => !isRemoteForm(userId) && !userId.startsWith("~") && !this.linkServer(userId));
+					if (own.length) ours.set(ownerRoom, own);
+				}
+			}
+			const checked = () => this.updateServer(server, (entry) => { entry.members_checked = this.now(); });
+			if (!ours.size) return checked();
+			const session = this.session(server);
+			const connection = session.connection;
+			if (!connection?.open) return;
+			session.inflight += 1;
+			try {
+				const answer = await connection.call("room_list", { filter: "joined", members: true }, await requestId(`mirror-rejoin:${this.now()}`), 30_000);
+				if (!Array.isArray(answer.result?.joined)) {
+					console.warn(JSON.stringify({ event: "remote_members_not_checked", server, error: answer.error?.message ?? answer.error?.code }));
+					return;
+				}
+				const listed = new Map((answer.result.joined as Array<Record<string, unknown>>).map((room) => [room.room_id, room]));
+				const users = new Map(((answer.result.users as Array<Record<string, unknown>> | undefined) ?? []).map((user) => [user.user_id, user]));
+				const pending = this.remote.mirror(this.now()).servers[server]?.memberships ?? [];
+				let complete = true;
+				let asked = 0;
+				let queued = 0;
+				for (const [ownerRoom, own] of ours) {
+					// One the link is not in stops (checkRooms).
+					let record = listed.get(ownerRoom);
+					if (!record) continue;
+					if (!Array.isArray(record.members)) {
+						if (asked >= MEMBERS_CHECK_ROOMS) { complete = false; continue; }
+						asked += 1;
+						const one = await connection.call("room_list", { room_id: ownerRoom, members: true }, await requestId(`mirror-rejoin:${ownerRoom}:${this.now()}`), 30_000);
+						record = (Array.isArray(one.result?.joined) ? one.result.joined : []).find((other) => isObject(other) && other.room_id === ownerRoom) as Record<string, unknown> | undefined;
+						if (!record || !Array.isArray(record.members)) { complete = false; continue; }
+						for (const user of (one.result!.users as Array<Record<string, unknown>> | undefined) ?? []) users.set(user.user_id, user);
+					}
+					if (!connection.open) return;
+					const there = new Set<string>();
+					for (const member of record.members as Array<Record<string, unknown>>) {
+						const place = this.placeOf(server, users.get(member.user_id) ?? member);
+						if (place && "own" in place) there.add(place.own);
+					}
+					for (const userId of own) {
+						if (there.has(userId) || pending.some((item) => item.user_id === userId && item.owner_room === ownerRoom)) continue;
+						if (pending.length + queued >= MAX_QUEUED) { complete = false; break; }
+						this.queueChange(server, { user_id: userId, owner_room: ownerRoom, joined: true });
+						queued += 1;
+					}
+				}
+				if (queued) console.log(JSON.stringify({ event: "remote_members_rejoined", server, users: queued }));
+				if (complete) checked();
+			} finally {
+				session.inflight -= 1;
+				this.touch(server);
+			}
+		}).catch((error) => {
+			console.warn(JSON.stringify({ event: "remote_rejoin_failed", server, error: message(error) }));
+		});
+	}
+
 
 	/**
 	 * Registers this mirror's webhook on the owner (the recipe: kind
