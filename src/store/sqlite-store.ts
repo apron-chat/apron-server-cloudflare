@@ -510,6 +510,26 @@ export class SqliteStore {
   }
 
   /** Whether the local members' index is made, looked for once a wake (sqlite_master's rows: a few dozen). */
+  /**
+   * Adds the remote users' indexes (RemoteModule.makeIndexes) to an object
+   * with remote users made before them: run by cleanup, once a wake, never
+   * by a wake itself, charged to maintenance: a read of each remote user's
+   * row and two index rows, as their counts bound them.
+   */
+  private ensureRemoteIndexes(now: number): void {
+    if (!this.config.remote || this.remote.indexesReady) return;
+    try {
+      const missing = this.reserved("remoteIndexesProbe", { reads: 4 }, true, now, () => this.remote.indexesMissing(this.sqlHandle));
+      if (!missing) return;
+      this.ensureRemoteCounts(now);
+      const users = Object.values(this.remoteUserCounts()).reduce((sum, n) => sum + n, 0);
+      this.reserved("remoteIndexes", { reads: 32 + 2 * users, writes: 16 + 2 * users }, true, now, () => this.remote.makeIndexes(this.sqlHandle));
+    } catch (error) {
+      // Over the day's maintenance budget: the next cleanup tries again.
+      if (!(error instanceof StoreError && error.code === "retry_after")) throw error;
+    }
+  }
+
   private localMembersIndex(now: number): boolean {
     if (this.localMembersIndexReady === undefined) {
       this.localMembersIndexReady = this.reserved("localMembersIndexProbe", { reads: 256 }, false, now, () =>
@@ -6895,6 +6915,7 @@ export class SqliteStore {
     const { maintenance, state, effective } = gate;
     this.ensureRoomFieldsTotal(effective);
     this.ensureLocalMembersIndex(effective);
+    this.ensureRemoteIndexes(effective);
     const previousFloor = state.history_floor;
     const previousPublished = gate.published;
     // A start the watermark made is due now, whatever the schedule says.

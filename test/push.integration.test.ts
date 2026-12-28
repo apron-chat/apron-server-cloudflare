@@ -826,6 +826,26 @@ describe('triggers', () => {
 		});
 	});
 
+	it('makes the remote users\' indexes with their tables when there are none, else on the first cleanup, charged to maintenance', async () => {
+		await withStore('remote-users-indexes', { remote: true }, (store, clock, state) => {
+			const sql = state.storage.sql;
+			const indexes = () => sql.exec("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('remote_users_via_idx', 'remote_users_folded_idx') ORDER BY name").toArray().map((row) => row.name);
+			store.remote!.ensureUser({ server: 'wss://idx-peer.example/ws', remoteId: 'a', name: 'a', now: clock.value, ipKey: 'ip', candidate: (k) => (k === 1 ? 'a@idx-peer.example' : undefined) });
+			expect(indexes()).toEqual(['remote_users_folded_idx', 'remote_users_via_idx']);
+			// An object from before them, with remote users: the next instance leaves them to cleanup.
+			sql.exec('DROP INDEX remote_users_via_idx');
+			sql.exec('DROP INDEX remote_users_folded_idx');
+			const again = sqliteOf(store) as unknown as { remote: { indexesReady: boolean; tablesReady: boolean } };
+			again.remote.indexesReady = false;
+			again.remote.tablesReady = false;
+			expect(store.remote!.user('wss://idx-peer.example/ws', 'a')?.userId).toBe('a@idx-peer.example');
+			expect(indexes()).toEqual([]);
+			store.lifecycle.runCleanup(clock.value);
+			expect(indexes()).toEqual(['remote_users_folded_idx', 'remote_users_via_idx']);
+			expect(again.remote.indexesReady).toBe(true);
+		});
+	});
+
 	it('wakes a moderator who kept joined for every message in a room they joined, at normal urgency, and nobody else for it', async () => {
 		const pushes = capturePushes();
 		const moderatorId = unique('jmod');
