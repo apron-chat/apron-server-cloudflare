@@ -591,8 +591,8 @@ it('/remote revoke ends a connection that is being made, and undoes nothing else
 	}, { forgetLinkTokens: () => signOut.opened });
 });
 
-it('the owner gets the name a user has, however it changes while another is sent', async () => {
-	await withMirror('names', async ({ mirror, store }, state) => {
+it('each request of a user carries their name as it is now, and a rename goes at once to the owners of their mirror rooms, the latest winning', async () => {
+	await withMirror('names', async ({ mirror, store, replies }, state) => {
 		const owner = new FakeOwner();
 		addUser(state, 'bob', 'Bob');
 		mirrorOps(store, owner.head);
@@ -600,63 +600,36 @@ it('the owner gets the name a user has, however it changes while another is sent
 			state.storage.sql.exec('UPDATE identities SET name = ? WHERE user_id = ?', name, 'bob');
 			mirror.onProfile('bob');
 		};
-		// As an owner does: a `me` with an id it had before is a resend, and changes nothing.
-		const seen = new Set<string>();
-		let name = '';
-		let sending = gate();
-		sending.open();
-		owner.before = (frame) => {
-			if (frame.method !== 'me') return undefined;
-			if (!seen.has(frame.id)) name = frame.params.name;
-			seen.add(frame.id);
-			return sending.opened;
-		};
-		const settled = async (wanted: string) => {
-			await eventually(`the owner to have ${wanted}`, () => name === wanted);
-			await eventually('nothing left to send', () => !server(store).memberships);
-		};
-		// His first name goes with his first write, and changes as it does.
-		sending = gate();
-		const posting = mirror.forward({}, { userId: 'bob', tier: 'registered', ipKey: 'ip' }, { id: 'p1', method: 'message', params: { room_id: 'general', body: { text: 'hi' } } } as never, () => false);
-		await eventually('his name', () => name === 'Bob');
-		rename('Bobby');
-		await sleep(20);
-		sending.open();
-		await posting;
-		await settled('Bobby');
-		// Again, as the one before is on its way.
-		sending = gate();
-		rename('Robert');
-		await eventually('his name', () => name === 'Robert');
-		rename('Rob');
-		await sleep(20);
-		sending.open();
-		await settled('Rob');
-		// And back to one the owner had before.
-		rename('Bob');
-		await settled('Bob');
-		rename('Rob');
-		await settled('Rob');
-	});
-});
-
-it('a write goes to an owner that does not take its user\'s name now, and those that wait for the name wait at once', async () => {
-	await withMirror('name-refused', async ({ mirror, store, replies }, state) => {
-		const owner = new FakeOwner();
-		addUser(state, 'bob', 'Bob');
-		mirrorOps(store, owner.head);
 		const say = (id: string) => mirror.forward({}, { userId: 'bob', tier: 'registered', ipKey: 'ip' }, { id, method: 'message', params: { room_id: 'general', body: { text: id } } } as never, () => false);
+		// Not in a mirror room of the owner: a rename sends it nothing.
+		rename('Bob');
+		await sleep(20);
+		expect(owner.requests).toEqual([]);
+		// His write carries his name; nothing goes before it, and an owner that would refuse a `me` holds up nothing.
 		owner.refuses.set('me', LATER);
 		await say('p1');
 		expect(replies).toHaveLength(1);
+		expect(owner.sent('message').map((params) => params.ext.remote)).toEqual([{ user_id: 'bob', name: 'Bob' }]);
+		expect(owner.sent('me')).toEqual([]);
 		owner.refuses.clear();
-		owner.before = (frame) => (frame.method === 'me' ? new Promise(() => undefined) : undefined);
-		const saying = Promise.allSettled(['p2', 'p3', 'p4'].map(say));
-		await eventually('his name', () => owner.sent('me').length === 2);
-		await sleep(250);
-		owner.close();
-		expect((await saying).map((result) => result.status === 'rejected' && result.reason.name)).toEqual(['retry_after', 'retry_after', 'retry_after']);
-		expect(owner.sent('me')).toHaveLength(2);
+		const { membership } = store.rooms.changeMembership({ userId: 'bob', roomId: 'general', join: true, ipKey: 'ip', system: true });
+		mirror.onRecord({ method: 'membership', params: membership!.params as Record<string, unknown> });
+		await eventually('his join', () => owner.sent('room_join').length === 1);
+		expect(owner.sent('room_join')[0].ext.remote).toEqual({ user_id: 'bob', name: 'Bob' });
+		// A rename goes by itself, as a `me` with the name in ext.remote; renames on their way give way to the latest.
+		rename('Bobby');
+		await eventually('his new name there', () => owner.names.get('bob') === 'Bobby' && !server(store).memberships);
+		const held = gate();
+		owner.before = (frame) => (frame.method === 'me' ? held.opened : undefined);
+		rename('Robert');
+		await eventually('the rename on its way', () => owner.sent('me').length === 2);
+		rename('Rob');
+		held.open();
+		await eventually('the latest there', () => owner.names.get('bob') === 'Rob' && !server(store).memberships);
+		expect(owner.sent('me').every((params) => params.name === undefined)).toBe(true);
+		// And his next write carries it too.
+		await say('p2');
+		expect(owner.sent('message').at(-1)!.ext.remote).toEqual({ user_id: 'bob', name: 'Rob' });
 	});
 });
 
@@ -1103,7 +1076,8 @@ it('a mirror joins its users, those who never posted too, to an owner that forgo
 		await mirror.ensure(OWNER);
 		await eventually('their joins', () => owner.sent('room_join').length === 3 && !server(store).memberships);
 		expect(owner.sent('room_join').map((params) => [params.room_id, params.ext.remote.user_id]).sort()).toEqual([['ops', 'bob'], ['ops', 'dan'], ['t1', 'dan']]);
-		expect(owner.sent('me').map((params) => params.ext.remote.user_id).sort()).toEqual(['bob', 'dan']);
+		expect(owner.sent('room_join').map((params) => params.ext.remote.name).sort()).toEqual(['bob', 'dan', 'dan']);
+		expect(owner.sent('me')).toEqual([]);
 		expect(owner.sent('room_list').length - lists).toBe(2);
 		expect(owner.rooms.get('ops')!.members.sort()).toEqual(['bob@demo.test', 'carol', 'dan@demo.test']);
 		// Nothing changes here: their joins come back as the owner's records of users this mirror has. Carol, whom the owner lists and this mirror lacked, joined on the first look.
@@ -1121,7 +1095,7 @@ it('a mirror joins its users, those who never posted too, to an owner that forgo
 	});
 });
 
-it('a join, or a name, that the owner refuses for now goes again, holding up no one else\'s, and not for ever', async () => {
+it('a join that the owner refuses for now goes again, holding up no one else\'s, and not for ever', async () => {
 	await withMirror('refused-for-now', async ({ mirror, store }, state) => {
 		const owner = new FakeOwner();
 		mirrorOps(store, owner.head);
@@ -1153,8 +1127,10 @@ it('a join, or a name, that the owner refuses for now goes again, holding up no 
 		waited(store);
 		await mirror.onAlarm(Date.now());
 		await eventually('his join to be taken', () => !server(store).memberships);
-		expect(sent('me')).toEqual(['bob', 'dan', 'eve', 'bob']);
+		// Each join carries the user's name: no `me` goes before it.
+		expect(sent('me')).toEqual([]);
 		expect(sent('room_join')).toEqual(['bob', 'dan', 'eve', 'bob']);
+		expect(owner.sent('room_join').map((params) => params.ext.remote.name)).toEqual(['bob', 'dan', 'eve', 'bob']);
 		// One that the owner never takes is given up.
 		refused = true;
 		mirror.onRecord({ method: 'membership', params: { room_id: 'general', members: [{ user: { user_id: 'bob' }, joined: true }] } });
@@ -1266,7 +1242,7 @@ it('an owner that refuses the sign-in for good ends the mirror there: its users 
 	});
 });
 
-it('the names of a mirror\'s users go to an owner again after a new /remote connect, and with each join of an owner that forgot them', async () => {
+it('the names of a mirror\'s users reach an owner that forgot them with their next join or write, with nothing kept of what was sent', async () => {
 	await withMirror('names-again', async (started, state) => {
 		const owner = new FakeOwner();
 		const { mirror, store } = started;
@@ -1276,23 +1252,26 @@ it('the names of a mirror\'s users go to an owner again after a new /remote conn
 		await mirror.ensure(OWNER);
 		const { membership } = store.rooms.changeMembership({ userId: 'bob', roomId: 'general', join: true, ipKey: 'ip', system: true });
 		mirror.onRecord({ method: 'membership', params: membership!.params as Record<string, unknown> });
-		const names = () => owner.sent('me').map((params) => [params.ext.remote.user_id, params.name]);
-		await eventually('his name and join', () => names().length === 1 && owner.sent('room_join').length === 1);
-		// The owner forgets him (as one that keeps remote users in memory alone does on a restart).
+		await eventually('his join', () => owner.sent('room_join').length === 1);
+		expect(owner.names.get('bob')).toBe('Bob');
+		// The owner forgets him, name and all (as one that keeps remote users in memory alone does on a restart).
 		owner.close();
 		await sleep(5);
+		owner.names.clear();
 		owner.rooms.get('ops')!.members = owner.rooms.get('ops')!.members.filter((id) => id !== 'bob@demo.test');
 		const later = store.remote!.mirror();
 		later.servers[OWNER].members_checked = 0;
 		store.remote!.setMirror(later);
 		await mirror.ensure(OWNER);
-		await eventually('his name and join again', () => names().length === 2 && owner.sent('room_join').length === 2);
-		expect(names()).toEqual([['bob', 'Bob'], ['bob', 'Bob']]);
-		// A new invite: his name goes again with his next write.
+		await eventually('his join again', () => owner.sent('room_join').length === 2);
+		expect(owner.names.get('bob')).toBe('Bob');
+		// Again, after a new invite: his next write names him.
+		owner.names.clear();
 		await connect(started, boss);
-		expect([...(await state.storage.list({ prefix: 'remote-own:' })).keys()]).toEqual([]);
 		expect(await write(mirror, bob, 'message', { room_id: 'general', body: { text: 'still here' } })).toBe('sent');
-		expect(names()).toEqual([['bob', 'Bob'], ['bob', 'Bob'], ['bob', 'Bob']]);
+		expect(owner.names.get('bob')).toBe('Bob');
+		expect(owner.sent('me')).toEqual([]);
+		expect([...(await state.storage.list({ prefix: 'remote-own:' })).values()].every((own: any) => own.name === undefined && own.sent === undefined)).toBe(true);
 	});
 });
 

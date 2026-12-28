@@ -116,6 +116,8 @@ export class FakeOwner {
 	/** Whether its list of all rooms leaves out their members, as too long with them (§4.2.1). */
 	brief = false;
 	before: (frame: Frame) => Promise<unknown> | 'close' | undefined = () => undefined;
+	/** The mirror's users' names, as this owner has them: from `ext.remote.name` of their requests, or a `me`'s `name`. */
+	readonly names = new Map<string, string>();
 	private last = 1_000;
 
 	constructor() {
@@ -188,7 +190,12 @@ export class FakeOwner {
 			return { you: { user_id: 'link_1', ext: { remote: { server: SELF } } } };
 		}
 		if (method === 'push_register') return { endpoint_id: `wh_${id}` };
-		if (method === 'me') return { you: { user_id: `${params.ext.remote.user_id}@demo.test`, name: params.name } };
+		const remoteId = params?.ext?.remote?.user_id;
+		if (typeof remoteId === 'string') {
+			const name = method === 'me' && typeof params.name === 'string' ? params.name : params.ext.remote.name;
+			if (typeof name === 'string' && name) this.names.set(remoteId, name);
+		}
+		if (method === 'me') return { you: { user_id: `${params.ext.remote.user_id}@demo.test`, name: this.names.get(params.ext.remote.user_id) ?? params.ext.remote.user_id } };
 		if (method === 'room_list') {
 			const members = params.members && !(this.brief && !params.room_id);
 			const listed = [...this.rooms.values()].filter((room) => room.joined && (params.room_id ? room.room_id === params.room_id : !params.parent_room_id || room.parent_room_id === params.parent_room_id));
@@ -215,7 +222,7 @@ export class FakeOwner {
 		if (method === 'message') {
 			const messageId = params.message_id ?? `sent-${id}`;
 			const user = params.ext.remote.user_id;
-			this.post(params.room_id, messageId, params.body.text, { user_id: `${user}@demo.test`, name: user, ext: { remote: { server: SELF, user_id: user } } });
+			this.post(params.room_id, messageId, params.body.text, { user_id: `${user}@demo.test`, name: this.names.get(user) ?? user, ext: { remote: { server: SELF, user_id: user } } });
 			return { message_id: messageId };
 		}
 		// A remote user's join or leave, logged as the owner logs it, unless it changes nothing.
