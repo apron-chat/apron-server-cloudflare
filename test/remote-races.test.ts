@@ -1322,3 +1322,28 @@ it('a mirror that finds fewer of the owner\'s members in a room than the owner l
 		await eventually('the owner\'s members', () => ['carol@a.example', 'erin@a.example'].every((userId) => membersOf(store, 'general').includes(userId)));
 	});
 });
+
+it('a refusal of a token that a new /remote connect replaced while its sign-in was on its way ends nothing', async () => {
+	await withMirror('late-refusal', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store } = started;
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		mirrorOps(store, owner.head);
+		// The old token's sign-in is refused, and its answer is slow to come.
+		owner.refuses.set('auth', { code: -32001, message: 'Token is revoked' });
+		const slow = gate();
+		owner.before = (frame) => (frame.method === 'auth' && frame.params.token === 't' ? slow.opened : undefined);
+		const dialing = mirror.ensure(OWNER);
+		dialing.catch(() => undefined);
+		await eventually('the old sign-in', () => owner.sent('auth').length === 1);
+		owner.refuses.delete('auth');
+		await connect(started, boss);
+		expect(server(store).token).toBe('apron_invite_x');
+		slow.open();
+		await expect(dialing).rejects.toThrow(/sign-in refused/);
+		await sleep(20);
+		expect(server(store).token).toBe('apron_invite_x');
+		expect(server(store).refused).toBeUndefined();
+		expect(store.remote!.retiring()).toEqual([]);
+	});
+});

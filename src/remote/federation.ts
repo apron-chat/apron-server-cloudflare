@@ -499,7 +499,8 @@ export class Federation {
 	 */
 	private refused(server: string, error: SignInRefused): void {
 		const state = this.remote.mirror(this.now());
-		if (!state.servers[server]?.token) return;
+		// A token that a new `/remote connect` (or a revoke) replaced while its sign-in was on its way ends nothing.
+		if (!error.token || state.servers[server]?.token !== error.token) return;
 		this.updateServer(server, (entry) => {
 			entry.token = "";
 			entry.refused = this.now();

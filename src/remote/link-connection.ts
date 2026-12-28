@@ -21,6 +21,13 @@ const MAX_IN_FLIGHT = 4;
 /** …and at most one frame sent this often (10 a second). */
 const SEND_INTERVAL_MS = 100;
 
+/** An owner's answer to the sign-in with `token` that refuses it for good (LinkConnection.open): not one for now, nor no answer. */
+export class SignInRefused extends Error {
+	constructor(message: string, readonly code: number, readonly token: string) {
+		super(message);
+	}
+}
+
 /**
  * One outbound connection to a remote server, signed in as its link for
  * this server (§3.2, `token` scheme). Every frame is handled in arrival
@@ -34,13 +41,6 @@ const SEND_INTERVAL_MS = 100;
  * not read all it had to, closes: what it missed is in the owner's log, and
  * a later record handled after it would move the mirror's place past it.
  */
-/** An owner's answer to the sign-in that refuses the token for good (LinkConnection.open): not one for now, nor no answer. */
-export class SignInRefused extends Error {
-	constructor(message: string, readonly code: number) {
-		super(message);
-	}
-}
-
 export class LinkConnection {
 	private socket: WebSocket | undefined;
 	private readonly waiting = new Map<string, (frame: ReplyFrame) => void>();
@@ -130,7 +130,7 @@ export class LinkConnection {
 			// `denied` (§1.1): the token no longer signs in.
 			const text = `sign-in ${auth.error.code === -32001 ? "refused" : "failed"}: ${auth.error.message ?? ""}`;
 			// The owner's own answer, but for not now (`retry_after`) or its trouble (`internal_error`, as this side reports no answer too): for good.
-			if (auth.error.code !== -32002 && auth.error.code !== -32603) throw new SignInRefused(text, auth.error.code);
+			if (auth.error.code !== -32002 && auth.error.code !== -32603) throw new SignInRefused(text, auth.error.code, token);
 			throw new Error(text);
 		}
 		connection.you = (auth.result?.you as Record<string, unknown> | undefined) ?? {};
