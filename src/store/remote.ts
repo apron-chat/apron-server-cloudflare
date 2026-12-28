@@ -255,7 +255,7 @@ export function remoteOwner(user: { server: string; via?: string }): string {
 }
 
 /** The SQL condition on `remote_users` (two `?`, both the owner) of an owner's remote users, by the primary key or the index of `via`. */
-export const REMOTE_OWNER_WHERE = "((server = ? AND via = '') OR (via = ? AND via != ''))";
+const REMOTE_OWNER_WHERE = "((server = ? AND via = '') OR (via = ? AND via != ''))";
 
 /** The tables of ext:remote with a `user_id` column, which /purge and the dormant prune clear of the users they remove. */
 export const REMOTE_USER_TABLES = ["remote_users", "remote_left"] as const;
@@ -508,7 +508,7 @@ export class RemoteModule {
     this.ensureTables(sql);
     return sql.rows<{ user_id: string }>(
       `SELECT m.user_id FROM memberships m JOIN remote_users r ON r.user_id = m.user_id
-       WHERE m.room_id = ? AND instr(m.user_id, '@') > 0 AND ((r.server = ? AND r.via = '') OR r.via = ?) LIMIT ?`,
+       WHERE m.room_id = ? AND instr(m.user_id, '@') > 0 AND ${REMOTE_OWNER_WHERE} LIMIT ?`,
       roomId, owner, owner, limit,
     ).map((row) => row.user_id);
   }
