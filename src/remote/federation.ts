@@ -156,7 +156,7 @@ const REGISTRATION_WAIT_MS = 3_000;
 const HISTORY_PAGE = 100;
 /** The IP key the server's own federation writes are charged to (they are `system` writes, which no posting limit counts). */
 const FEDERATION_IP_KEY = "remote-federation";
-/** Key prefix of what this mirror knows of its own users on each owner: their `user_id` there. (Entries from before kept the name sent too, which nothing reads.) */
+/** Key prefix of what this mirror knows of its own users on each owner: their `user_id` there. */
 const OWN_KEY_PREFIX = "remote-own:";
 /** A webhook call's or verification's `webhook-timestamp` may be this far from now (Standard Webhooks' tolerance). */
 const WEBHOOK_TOLERANCE_SECONDS = 300;
@@ -1633,14 +1633,6 @@ export class Federation {
 		return this.store.meter.foreground({ reads: 1 }, () => this.host.storage.get<OwnUser>(this.ownKey(server, userId)));
 	}
 
-	/** Changes the given fields of what is kept of this server's user on an owner, one change at a time. */
-	private changeOwnUser(server: string, userId: string, change: OwnUser): Promise<void> {
-		return this.inTurn(this.ownKey(server, userId), async () => {
-			const own = { ...await this.ownUser(server, userId), ...change };
-			await this.store.meter.foreground({ writes: 1 }, () => this.host.storage.put(this.ownKey(server, userId), own));
-		});
-	}
-
 	private readonly turns = new Map<string, Promise<unknown>>();
 
 	/** Runs `run` once whatever else `key` has under way is done, failed or not. */
@@ -1655,7 +1647,8 @@ export class Federation {
 
 	/** Notes this server's user's `user_id` on an owner, as a record of the owner's shows it. */
 	private async noteOwnId(server: string, userId: string, ownerId: string): Promise<void> {
-		if ((await this.ownUser(server, userId))?.id !== ownerId) await this.changeOwnUser(server, userId, { id: ownerId });
+		if ((await this.ownUser(server, userId))?.id === ownerId) return;
+		await this.store.meter.foreground({ writes: 1 }, () => this.host.storage.put<OwnUser>(this.ownKey(server, userId), { id: ownerId }));
 	}
 
 	/**
