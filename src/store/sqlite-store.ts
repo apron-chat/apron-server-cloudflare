@@ -24,8 +24,6 @@ import { PushModule } from "./push";
 import { WEBHOOK_CALL_SCOPE, WebhooksModule } from "./webhooks";
 import { MAX_LINKS, RemoteModule, REMOTE_USER_TABLES, remoteOwner, storedRemote, type RemoteUserRecord } from "./remote";
 import { addressAuthority, isRemoteForm } from "../remote/address";
-/** The `user_id`s a new remote user tries before it is refused (SqliteStore.ensureRemoteUser): remoteUserIdCandidate gives two at most. */
-const MAX_REMOTE_ID_CANDIDATES = 2;
 /** The remote users one batch of retireRemoteUsers removes at most, and the memberships of theirs it leaves. */
 const REMOTE_RETIRE_USERS = 50;
 const REMOTE_RETIRE_MEMBERSHIPS = 200;
@@ -510,6 +508,26 @@ export class SqliteStore {
   }
 
   /** Whether the local members' index is made, looked for once a wake (sqlite_master's rows: a few dozen). */
+  /**
+   * Adds the remote users' indexes (RemoteModule.makeIndexes) to an object
+   * with remote users made before them: run by cleanup, once a wake, never
+   * by a wake itself, charged to maintenance: a read of each remote user's
+   * row and two index rows, as their counts bound them.
+   */
+  private ensureRemoteIndexes(now: number): void {
+    if (!this.config.remote || this.remote.indexesReady) return;
+    try {
+      const missing = this.reserved("remoteIndexesProbe", { reads: 4 }, true, now, () => this.remote.indexesMissing(this.sqlHandle));
+      if (!missing) return;
+      this.ensureRemoteCounts(now);
+      const users = Object.values(this.remoteUserCounts()).reduce((sum, n) => sum + n, 0);
+      this.reserved("remoteIndexes", { reads: 32 + 2 * users, writes: 16 + 2 * users }, true, now, () => this.remote.makeIndexes(this.sqlHandle));
+    } catch (error) {
+      // Over the day's maintenance budget: the next cleanup tries again.
+      if (!(error instanceof StoreError && error.code === "retry_after")) throw error;
+    }
+  }
+
   private localMembersIndex(now: number): boolean {
     if (this.localMembersIndexReady === undefined) {
       this.localMembersIndexReady = this.reserved("localMembersIndexProbe", { reads: 256 }, false, now, () =>
@@ -5010,8 +5028,8 @@ export class SqliteStore {
   /**
    * The remote user of `server`'s user `remoteId` (its exact ID; extension
    * `ext:remote`), made on first use: a registered user with no role,
-   * passkey or token, with the first of `candidate`'s `user_id`s that is
-   * free (remoteUserIdCandidate: a function of its server and exact ID, so
+   * passkey or token, with the first of `candidates` that is free
+   * (remoteUserIdCandidates: a function of its server and exact ID, so
    * one made again takes the one it had), whose `ext.remote` is
    * `{server, user_id, via?}`.
    * Its making is no registration, joins no room and makes no account: it
@@ -5025,22 +5043,16 @@ export class SqliteStore {
    * `server`; a remote user belongs to the link that made it: another
    * link's is `denied`, but the direct link to `server` takes over one that
    * another relayed (it loses `via`). `peerId` notes its ID on the server
-   * it was copied from (a mirror's). `candidate(n)` gives the `user_id`s.
+   * it was copied from (a mirror's).
    */
   ensureRemoteUser(input: {
-    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidate: (n: number) => string | undefined; link?: string;
+    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidates: readonly string[]; link?: string;
   }): { user: RemoteUserRecord; name: string; created: boolean; changed: boolean } {
     this.ensureReady();
     this.ensureRemoteCounts(input.now);
-    const found = this.reserved("ensureRemoteUser", { reads: 32 + 12 * MAX_REMOTE_ID_CANDIDATES }, false, input.now, () => {
+    const found = this.reserved("ensureRemoteUser", { reads: 32 + 12 * input.candidates.length }, false, input.now, () => {
       const user = this.remote.userIn(this.sqlHandle, input.server, input.remoteId);
-      if (user) return { user, row: this.identityRow(user.userId) };
-      for (let n = 1; n <= MAX_REMOTE_ID_CANDIDATES; n += 1) {
-        const userId = input.candidate(n);
-        if (userId === undefined) break;
-        if (!this.remoteIdTaken(userId)) return { userId };
-      }
-      throw new StoreError("denied", "No user_id is free for that remote user");
+      return user ? { user, row: this.identityRow(user.userId) } : { userId: this.freeRemoteId(input.candidates) };
     });
     if ("user" in found && found.user) {
       const user = found.user;
@@ -5121,26 +5133,21 @@ export class SqliteStore {
     this.reserved("remoteUserCounts", { reads: 16 + 6 * this.config.registeredAccounts, writes: 16 }, false, now, () => this.transaction(() => { this.remoteUserCounts(); }));
   }
 
-  /** Whether a new remote user may not take `userId`: anyone has it, or a remote user has it ignoring case (remoteUserIdCandidate). */
-  private remoteIdTaken(userId: string): boolean {
-    return this.idTaken(userId) || this.remote.foldedTaken(this.sqlHandle, userId);
+  /** The first of `candidates` that a new remote user may take: none has it, nor a remote user ignoring case (remoteUserIdCandidates). */
+  private freeRemoteId(candidates: readonly string[]): string {
+    const free = candidates.find((userId) => !this.idTaken(userId) && !this.remote.foldedTaken(this.sqlHandle, userId));
+    if (free === undefined) throw new StoreError("denied", "No user_id is free for that remote user");
+    return free;
   }
 
   /**
-   * The `user_id` a new remote user of `candidate` would take now
+   * The `user_id` a new remote user of `candidates` would take now
    * (ensureRemoteUser), making nothing: for an act-as `me` that changes
-   * nothing, which makes no remote user. Up to MAX_REMOTE_ID_CANDIDATES reads.
+   * nothing, which makes no remote user.
    */
-  remoteFreeUserId(candidate: (n: number) => string | undefined, now = this.clock.now()): string {
+  remoteFreeUserId(candidates: readonly string[], now = this.clock.now()): string {
     this.ensureReady();
-    return this.reserved("remoteFreeUserId", { reads: 8 + 12 * MAX_REMOTE_ID_CANDIDATES }, false, now, () => {
-      for (let n = 1; n <= MAX_REMOTE_ID_CANDIDATES; n += 1) {
-        const userId = candidate(n);
-        if (userId === undefined) break;
-        if (!this.remoteIdTaken(userId)) return userId;
-      }
-      throw new StoreError("denied", "No user_id is free for that remote user");
-    });
+    return this.reserved("remoteFreeUserId", { reads: 8 + 12 * candidates.length }, false, now, () => this.freeRemoteId(candidates));
   }
 
   /**
@@ -5220,10 +5227,10 @@ export class SqliteStore {
       const removed = ids.filter((id) => !staying.has(id));
       if (removed.length) {
         const gone = JSON.stringify(removed);
-        for (const table of ["read_cursors", "push_subscriptions", "push_wakes", "webhooks", "user_status", "room_mutes", "accepted_requests", ...REMOTE_USER_TABLES, "identities"]) {
+        // A remote user has no connection of its own, so no push, webhook, status or mute rows to delete.
+        for (const table of ["read_cursors", "accepted_requests", ...REMOTE_USER_TABLES, "identities"]) {
           this.rawExec(`DELETE FROM ${table} WHERE user_id IN (SELECT value FROM json_each(?))`, gone);
         }
-        this.webhooks.invalidate();
         const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (SELECT value FROM json_each(?))`;
         const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(removed.map((id) => `user:${id}`))];
         const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
@@ -6895,6 +6902,7 @@ export class SqliteStore {
     const { maintenance, state, effective } = gate;
     this.ensureRoomFieldsTotal(effective);
     this.ensureLocalMembersIndex(effective);
+    this.ensureRemoteIndexes(effective);
     const previousFloor = state.history_floor;
     const previousPublished = gate.published;
     // A start the watermark made is due now, whatever the schedule says.

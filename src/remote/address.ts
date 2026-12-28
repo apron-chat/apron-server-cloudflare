@@ -128,7 +128,7 @@ export function authorityFitsId(authority: string): boolean {
 	return /^[a-z0-9_.+:-]*[a-z0-9]$/.test(authority);
 }
 
-/** The base32 characters of an exact remote ID's SHA-256 that its `user_id` ends with when it needs them (remoteUserIdCandidate): 30 bits. */
+/** The base32 characters of an exact remote ID's SHA-256 that its `user_id` ends with when it needs them (remoteUserIdCandidates): 30 bits. */
 const REMOTE_HASH_CHARS = 6;
 /** RFC 4648's base32 alphabet, lowercased. */
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
@@ -141,25 +141,16 @@ const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
  * (`remoteHash`): `foo[bar` is `aahtrx`.
  */
 function remoteHash(exact: string): string {
-	const digest: Uint8Array = createHash("sha256").update(exact, "utf8").digest();
+	// Six characters are the top 30 bits of the digest's first 4 bytes.
+	const top = createHash("sha256").update(exact, "utf8").digest().readUInt32BE(0);
 	let out = "";
-	let bits = 0;
-	let value = 0;
-	for (const byte of digest) {
-		value = ((value << 8) | byte) & 0xffff;
-		bits += 8;
-		while (bits >= 5 && out.length < REMOTE_HASH_CHARS) {
-			out += BASE32[(value >>> (bits - 5)) & 31];
-			bits -= 5;
-		}
-		if (out.length === REMOTE_HASH_CHARS) break;
-	}
+	for (let n = 0; n < REMOTE_HASH_CHARS; n += 1) out += BASE32[(top >>> (27 - 5 * n)) & 31];
 	return out;
 }
 
 /**
- * The `user_id` candidate `n` (from 1) of a remote user whose exact ID is
- * `exact` on the server at `address`, the same whenever it is made, so that
+ * The `user_id`s a remote user whose exact ID is `exact` on the server at
+ * `address` may take, in order, the same whenever it is made, so that
  * one made again (after its server's link ended and a new one began, or an
  * owner that keeps remote users in memory alone lost it) takes the one it
  * had, as Go's `aprond` derives it:
@@ -167,25 +158,22 @@ function remoteHash(exact: string): string {
  * - `<exact>@<host[:port]>` when the exact ID is a local part as it is
  *   (Appendix A.3: letters, digits, `_ . + : -`, starting with a letter,
  *   a digit or `_`): `bob@chat.example`;
- * - otherwise, and as candidate 2 of one whose own is taken,
+ * - otherwise, and second for one whose own is taken,
  *   `<local part>-<hash>@<host[:port]>`, the local part (remoteLocalPart)
  *   cut so that it and the hash fit MAX_REMOTE_ID_BYTES, and the hash
  *   remoteHash's: `foo[bar` is `foo_bar-aahtrx@chat.example`.
  *
- * Undefined past those: a remote user none of whose candidates is free
- * is refused. A plain one is taken only by another exact ID equal to it
+ * A remote user none of which is free is refused. A plain one is taken only by another exact ID equal to it
  * ignoring case (as only a bridge's network makes: `Alice` and `alice`;
  * the one made second takes the hashed form), or by a remote user made
  * before this scheme, which keeps its own.
  */
-export function remoteUserIdCandidate(exact: string, address: string, n: number): string | undefined {
+export function remoteUserIdCandidates(exact: string, address: string): string[] {
 	const local = remoteLocalPart(exact);
-	const plain = local === exact;
-	if (plain && n === 1) return `${exact}@${addressAuthority(address)}`;
-	if (n !== (plain ? 2 : 1)) return undefined;
 	const suffix = `-${remoteHash(exact)}`;
 	// The local part is ASCII (remoteLocalPart), a byte a character.
-	return `${local.slice(0, MAX_REMOTE_ID_BYTES - suffix.length)}${suffix}@${addressAuthority(address)}`;
+	const hashed = `${local.slice(0, MAX_REMOTE_ID_BYTES - suffix.length)}${suffix}@${addressAuthority(address)}`;
+	return local === exact ? [`${exact}@${addressAuthority(address)}`, hashed] : [hashed];
 }
 
 /** Whether a `user_id` has the form of a remote user's (an `@`, which no local `user_id` here has). */

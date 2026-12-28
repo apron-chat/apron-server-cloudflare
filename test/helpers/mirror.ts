@@ -116,8 +116,10 @@ export class FakeOwner {
 	online = true;
 	/** Whether its list of all rooms leaves out their members, as too long with them (§4.2.1). */
 	brief = false;
+	/** The address the link signs in bound to (`you.ext.remote.server`). */
+	bound = SELF;
 	before: (frame: Frame) => Promise<unknown> | 'close' | undefined = () => undefined;
-	/** The mirror's users' names, as this owner has them: from `ext.remote.name` of their requests, or a `me`'s `name`. */
+	/** The mirror's users' names, as this owner has them: from `ext.remote.name` of their requests. */
 	readonly names = new Map<string, string>();
 	private last = 1_000;
 
@@ -220,15 +222,12 @@ export class FakeOwner {
 	private result(socket: WebSocket, { method, params, id }: Frame): Frame {
 		if (method === 'auth') {
 			this.open.add(socket);
-			return { you: { user_id: 'link_1', ext: { remote: { server: SELF } } } };
+			return { you: { user_id: 'link_1', ext: { remote: { server: this.bound } } } };
 		}
 		if (method === 'push_register') return { endpoint_id: `wh_${id}` };
-		const remoteId = params?.ext?.remote?.user_id;
-		if (typeof remoteId === 'string') {
-			const name = method === 'me' && typeof params.name === 'string' ? params.name : params.ext.remote.name;
-			if (typeof name === 'string' && name) this.names.set(remoteId, name);
-		}
-		if (method === 'me') return { you: { user_id: `${params.ext.remote.user_id}@demo.test`, name: this.names.get(params.ext.remote.user_id) ?? params.ext.remote.user_id } };
+		const remote = params?.ext?.remote;
+		if (typeof remote?.user_id === 'string' && typeof remote.name === 'string' && remote.name) this.names.set(remote.user_id, remote.name);
+		if (method === 'me') return { you: { user_id: `${params.ext.remote.user_id}@demo.test` } };
 		if (method === 'room_list') {
 			const members = params.members && !(this.brief && !params.room_id);
 			const listed = [...this.rooms.values()].filter((room) => room.joined && (params.room_id ? room.room_id === params.room_id : !params.parent_room_id || room.parent_room_id === params.parent_room_id));

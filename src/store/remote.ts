@@ -71,8 +71,6 @@ export const REMOTE_DDL = `
   ) WITHOUT ROWID;
   CREATE UNIQUE INDEX IF NOT EXISTS remote_users_user_idx ON remote_users (user_id);
   CREATE INDEX IF NOT EXISTS remote_users_peer_idx ON remote_users (peer_id) WHERE peer_id != '';
-  CREATE INDEX IF NOT EXISTS remote_users_via_idx ON remote_users (via) WHERE via != '';
-  CREATE INDEX IF NOT EXISTS remote_users_folded_idx ON remote_users (lower(user_id));
   CREATE TABLE IF NOT EXISTS remote_copies (
     message_id TEXT PRIMARY KEY,
     server TEXT NOT NULL,
@@ -94,6 +92,21 @@ export const REMOTE_DDL = `
 `;
 
 /** Finds whether `remote_copies` has its columns `seen` and `reactions_seen`, reading no row; and what adds them. */
+/**
+ * The remote users' indexes of the relayed ones and of their `user_id`s
+ * lowercased: made with the tables while there are no remote users, else
+ * by cleanup, charged to maintenance (SqliteStore.ensureRemoteIndexes), as
+ * an object from before them may hold many.
+ */
+const REMOTE_INDEXES_DDL = `
+  CREATE INDEX IF NOT EXISTS remote_users_via_idx ON remote_users (via) WHERE via != '';
+  CREATE INDEX IF NOT EXISTS remote_users_folded_idx ON remote_users (lower(user_id));
+`;
+/** Fails with "no such index" (or table) unless the remote users' indexes are there; reads no row. */
+const REMOTE_INDEXES_PROBES = [
+  "SELECT 1 FROM remote_users INDEXED BY remote_users_folded_idx WHERE lower(user_id) = '' LIMIT 0",
+  "SELECT 1 FROM remote_users INDEXED BY remote_users_via_idx WHERE via = '-' AND via != '' LIMIT 0",
+];
 const REMOTE_SEEN_PROBE = "SELECT reactions_seen FROM remote_copies LIMIT 0";
 const REMOTE_SEEN_DDL = [
   "ALTER TABLE remote_copies ADD COLUMN seen INTEGER NOT NULL DEFAULT 0",
@@ -262,7 +275,7 @@ export function remoteOwner(user: { server: string; via?: string }): string {
 }
 
 /** The SQL condition on `remote_users` (two `?`, both the owner) of an owner's remote users, by the primary key or the index of `via`. */
-export const REMOTE_OWNER_WHERE = "((server = ? AND via = '') OR (via = ? AND via != ''))";
+const REMOTE_OWNER_WHERE = "((server = ? AND via = '') OR (via = ? AND via != ''))";
 
 /** The tables of ext:remote with a `user_id` column, which /purge and the dormant prune clear of the users they remove. */
 export const REMOTE_USER_TABLES = ["remote_users", "remote_left"] as const;
@@ -271,6 +284,8 @@ export const REMOTE_USER_TABLES = ["remote_users", "remote_left"] as const;
 export class RemoteModule {
   /** Whether this instance has made sure the tables exist (REMOTE_DDL). */
   private tablesReady = false;
+  /** Whether the remote users' indexes (REMOTE_INDEXES_DDL) are known to be there. */
+  indexesReady = false;
   /** `_meta` `remote_links`, once read. */
   private linksCache: Record<string, RemoteLinkRecord> | undefined;
   /** `_meta` `remote_mirror`, once read. */
@@ -281,13 +296,14 @@ export class RemoteModule {
   constructor(private readonly core: StoreCore) {
     // Tables made in a transaction that rolls back are made again; so are the records read in one.
     let ready = false;
+    let indexed = false;
     let links: Record<string, RemoteLinkRecord> | undefined;
     let mirror: MirrorState | undefined;
     let counts: Record<string, number> | undefined;
     core.journal({
-      begin: () => { ready = this.tablesReady; links = this.linksCache; mirror = this.mirrorCache; counts = this.countsCache; },
+      begin: () => { ready = this.tablesReady; indexed = this.indexesReady; links = this.linksCache; mirror = this.mirrorCache; counts = this.countsCache; },
       commit: () => {},
-      rollback: () => { this.tablesReady = ready; this.linksCache = links; this.mirrorCache = mirror; this.countsCache = counts; },
+      rollback: () => { this.tablesReady = ready; this.indexesReady = indexed; this.linksCache = links; this.mirrorCache = mirror; this.countsCache = counts; },
     });
   }
 
@@ -301,7 +317,28 @@ export class RemoteModule {
       if (!/no such column/i.test(error instanceof Error ? error.message : String(error))) throw error;
       for (const ddl of REMOTE_SEEN_DDL) sql.exec(ddl);
     }
+    if (!this.indexesReady && !sql.rows("SELECT 1 FROM remote_users LIMIT 1").length) this.makeIndexes(sql);
     this.tablesReady = true;
+  }
+
+  /** Whether the remote users' table is there without its indexes (REMOTE_INDEXES_DDL), reading no row. With no table, ensureTables makes both. */
+  indexesMissing(sql: Sql): boolean {
+    try {
+      for (const probe of REMOTE_INDEXES_PROBES) sql.rows(probe);
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      if (/no such table/i.test(text)) return false;
+      if (/no such index/i.test(text)) return true;
+      throw error;
+    }
+    this.indexesReady = true;
+    return false;
+  }
+
+  /** Makes the remote users' indexes: a read of every remote user's row, and an index row each. */
+  makeIndexes(sql: Sql): void {
+    sql.exec(REMOTE_INDEXES_DDL);
+    this.indexesReady = true;
   }
 
   // ---- links ----
@@ -366,7 +403,7 @@ export class RemoteModule {
   /**
    * Whether a remote user has `userId` ignoring ASCII case, within the
    * caller's reservation: one read of the index of the folded `user_id`s.
-   * A plain one (remoteUserIdCandidate) is all ASCII.
+   * A plain one (remoteUserIdCandidates) is all ASCII.
    */
   foldedTaken(sql: Sql, userId: string): boolean {
     this.ensureTables(sql);
@@ -491,7 +528,7 @@ export class RemoteModule {
     this.ensureTables(sql);
     return sql.rows<{ user_id: string }>(
       `SELECT m.user_id FROM memberships m JOIN remote_users r ON r.user_id = m.user_id
-       WHERE m.room_id = ? AND instr(m.user_id, '@') > 0 AND ((r.server = ? AND r.via = '') OR r.via = ?) LIMIT ?`,
+       WHERE m.room_id = ? AND instr(m.user_id, '@') > 0 AND ${REMOTE_OWNER_WHERE} LIMIT ?`,
       roomId, owner, owner, limit,
     ).map((row) => row.user_id);
   }

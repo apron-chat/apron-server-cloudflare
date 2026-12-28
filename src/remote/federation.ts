@@ -34,7 +34,7 @@ import { cleanName } from "../content/user";
 import { isPlainObject as isObject } from "../content/verdict";
 import {
 	addressAuthority, authorityFitsId, isLinkUser, isRemoteForm, normalizeAddress, normalizeServerAddress, parseInvite, type Remote, remoteIdError, remoteOf,
-	remoteUserIdCandidate, requestId, sameAddress, wakeKey, wakeOrigin,
+	remoteUserIdCandidates, requestId, sameAddress, wakeKey, wakeOrigin,
 } from "./address";
 import { LinkConnection, remoteReason, SignInRefused, type ReplyFrame } from "./link-connection";
 
@@ -169,7 +169,7 @@ const REGISTRATION_WAIT_MS = 3_000;
 const HISTORY_PAGE = 100;
 /** The IP key the server's own federation writes are charged to (they are `system` writes, which no posting limit counts). */
 const FEDERATION_IP_KEY = "remote-federation";
-/** Key prefix of what this mirror knows of its own users on each owner: their `user_id` there. (Entries from before kept the name sent too, which nothing reads.) */
+/** Key prefix of what this mirror knows of its own users on each owner: their `user_id` there. */
 const OWN_KEY_PREFIX = "remote-own:";
 /** A webhook call's or verification's `webhook-timestamp` may be this far from now (Standard Webhooks' tolerance). */
 const WEBHOOK_TOLERANCE_SECONDS = 300;
@@ -188,6 +188,13 @@ const GREETING_MS = 10_000;
 interface OwnUser {
 	/** Their `user_id` on the owner, from a record. */
 	id?: string;
+}
+
+/** An owner's new token (`/remote connect`): not refused, and a new link there (after a revoke, say) may have none of this server's users, so the next connection looks (rejoinMissing). */
+function freshToken(entry: MirrorServer, token: string): void {
+	entry.token = token;
+	delete entry.refused;
+	delete entry.members_checked;
 }
 
 /** One owner server's connection, as this mirror holds it: one that this mirror dialed, or one that the owner opened (LinkConnection.inbound). */
@@ -345,9 +352,12 @@ export class Federation {
 		if (this.connects.has(claim)) throw usage("This server is connecting to that room already");
 		this.connects.add(claim);
 		try {
+			const read = await this.readInvite(invite);
+			// Mirrored again: the owner's users that the mirror room copies stay.
+			this.keepServer(invite.server);
 			const mirrored = this.remote.mirror(this.now()).rooms.find((room) => room.server === invite.server && room.owner_room === invite.room && !room.unshared);
-			if (mirrored) await this.resumeRoom(socket, request, invite, mirrored);
-			else await this.connectRoom(socket, client, request, invite);
+			if (mirrored) await this.resumeRoom(socket, request, invite, read.owned, mirrored);
+			else await this.connectRoom(socket, client, request, invite, read);
 		} finally {
 			this.connects.delete(claim);
 		}
@@ -386,8 +396,7 @@ export class Federation {
 	 * meanwhile: the next connection compares its members with this server's
 	 * (rejoinMissing), and their names go with each request as always.
 	 */
-	private async resumeRoom(socket: unknown, request: RequestFrame, invite: { server: string; room: string; token: string }, room: MirrorRoom): Promise<void> {
-		const { owned } = await this.readInvite(invite);
+	private async resumeRoom(socket: unknown, request: RequestFrame, invite: { server: string; room: string; token: string }, owned: Record<string, unknown>, room: MirrorRoom): Promise<void> {
 		const server = invite.server;
 		// The connection signed in with the token before (if any) goes; the next signs in with this one.
 		const session = this.session(server);
@@ -395,12 +404,7 @@ export class Federation {
 		session.connection = undefined;
 		old?.close();
 		session.tries = 0;
-		this.keepServer(server);
-		this.updateServer(server, (entry) => {
-			entry.token = invite.token;
-			delete entry.refused;
-			delete entry.members_checked;
-		});
+		this.updateServer(server, (entry) => freshToken(entry, invite.token));
 		// The owner's members come again, as into a new room: their remote users may have gone here meanwhile (retire).
 		this.membersStale(server);
 		await this.host.wakeAt(this.now() + MIRROR_CHECK_MS);
@@ -411,10 +415,7 @@ export class Federation {
 		this.host.reply(socket, request, {});
 	}
 
-	private async connectRoom(socket: unknown, client: FederationClient, request: RequestFrame, invite: { server: string; room: string; token: string }): Promise<void> {
-		const { owned, latest } = await this.readInvite(invite);
-		// Mirrored again: the owner's users that the new mirror room copies stay.
-		this.keepServer(invite.server);
+	private async connectRoom(socket: unknown, client: FederationClient, request: RequestFrame, invite: { server: string; room: string; token: string }, { owned, latest }: { owned: Record<string, unknown>; latest: number }): Promise<void> {
 		const room = await this.makeMirrorRoom(invite.server, owned, latest, client as FederationClient & { userId: string }, invite.token);
 		if (!room) throw { name: "internal_error", message: "Mirror room was not created" } satisfies ProtocolError;
 		await this.host.wakeAt(this.now() + MIRROR_CHECK_MS);
@@ -457,12 +458,9 @@ export class Federation {
 			// In the same step, so no room is left that says it mirrors one and does not.
 			const state = this.remote.mirror(this.now());
 			const entry = state.servers[server] ??= { token: token ?? "", cursor: start };
-			if (token !== undefined) {
-				entry.token = token;
-				delete entry.refused;
-			}
+			if (token !== undefined) freshToken(entry, token);
 			// A new room (after a revoke, say) has none of this server's users there: the next connection looks.
-			delete entry.members_checked;
+			else delete entry.members_checked;
 			// With no room mirrored there, what was logged since this mirror last read is of no use to it.
 			if (!state.rooms.some((other) => other.server === server && !other.unshared)) entry.cursor = Math.max(entry.cursor, start);
 			state.rooms.push({ room_id: room.room_id, server, owner_room: ownerRoom, start, threads: {}, filling: { read: start } });
@@ -621,7 +619,8 @@ export class Federation {
 	 */
 	private refused(server: string, error: SignInRefused): void {
 		const state = this.remote.mirror(this.now());
-		if (!state.servers[server]?.token) return;
+		// A token that a new `/remote connect` (or a revoke) replaced while its sign-in was on its way ends nothing.
+		if (!error.token || state.servers[server]?.token !== error.token) return;
 		this.updateServer(server, (entry) => {
 			entry.token = "";
 			entry.refused = this.now();
@@ -668,6 +667,8 @@ export class Federation {
 			console.warn(JSON.stringify({ event: "remote_retire_failed", server, error: message(error) }));
 			return;
 		}
+		// The alarm goes on with it if this instance stops part way (an eviction); not awaited, as the alarm's own work may be what retires.
+		void this.host.wakeAt(this.now() + RETIRE_PAUSE_MS).catch(() => undefined);
 		await this.drainRetiring();
 	}
 
@@ -922,7 +923,7 @@ export class Federation {
 				}
 				for (const target of [roomId, ...threads]) await this.syncLinks(target);
 				// In no room any more: its remote users go, unless this server still mirrors that server's rooms.
-				if (gone() && !(this.store.accounts.get(linkId)?.rooms.length)) this.retireIfDone(server);
+				if (gone()) this.retireIfDone(server);
 			})().catch((error) => {
 				console.warn(JSON.stringify({ event: "remote_link_change_failed", link: linkId, room_id: roomId, error: message(error) }));
 			});
@@ -1214,21 +1215,16 @@ export class Federation {
 			const state = this.remote.mirror(this.now());
 			if ((state.servers[server]?.members_checked ?? 0) > this.now() - MEMBERS_CHECK_MS) return;
 			// This server's own members of each owner room it mirrors, read here first: with none, there is nothing to ask the owner.
-			const ours = new Map<string, string[]>();
-			// How many remote users each has here, against the owner's: fewer, and the owner's members are taken again (membersStale).
-			const remotes = new Map<string, number>();
+			const ours = new Map<string, { local: string; own: string[] }>();
 			let waiting = false;
 			for (const room of state.rooms.filter((candidate) => candidate.server === server && !candidate.unshared && !candidate.filling)) {
 				for (const [ownerRoom, local] of [[room.owner_room, room.room_id], ...Object.entries(room.threads)] as Array<[string, string]>) {
 					if (room.stopped?.includes(ownerRoom)) continue;
 					// One whose members this mirror has yet to take from the owner is compared once it has.
 					if (room.members?.[ownerRoom]) { waiting = true; continue; }
-					const members = (this.store.rooms.members([local], REMOTE_MEMBERS_LIMIT, this.now()).get(local) ?? []).map((member) => member.user_id);
-					const own = members.filter((userId) => !isRemoteForm(userId) && !userId.startsWith("~") && !this.linkServer(userId));
-					if (own.length) {
-						ours.set(ownerRoom, own);
-						remotes.set(ownerRoom, members.filter((userId) => isRemoteForm(userId)).length);
-					}
+					const own = (this.store.rooms.members([local], REMOTE_MEMBERS_LIMIT, this.now()).get(local) ?? []).map((member) => member.user_id)
+						.filter((userId) => !isRemoteForm(userId) && !userId.startsWith("~") && !this.linkServer(userId));
+					if (own.length) ours.set(ownerRoom, { local, own });
 				}
 			}
 			const checked = () => { if (!waiting) this.updateServer(server, (entry) => { entry.members_checked = this.now(); }); };
@@ -1249,7 +1245,7 @@ export class Federation {
 				let complete = true;
 				let asked = 0;
 				let queued = 0;
-				for (const [ownerRoom, own] of ours) {
+				for (const [ownerRoom, { local, own }] of ours) {
 					// One the link is not in stops (checkRooms).
 					let record = listed.get(ownerRoom);
 					if (!record) continue;
@@ -1263,20 +1259,14 @@ export class Federation {
 					}
 					if (!connection.open) return;
 					const there = new Set<string>();
-					let theirs = 0;
 					for (const member of record.members as Array<Record<string, unknown>>) {
 						const place = this.placeOf(server, users.get(member.user_id) ?? member);
 						if (place && "own" in place) there.add(place.own);
-						else if (place) theirs += 1;
-					}
-					// Fewer of the owner's members here than it lists (within what a list holds): those it lacks join.
-					if (theirs > (remotes.get(ownerRoom) ?? 0) && (remotes.get(ownerRoom) ?? 0) < REMOTE_MEMBERS_LIMIT) {
-						console.log(JSON.stringify({ event: "remote_members_stale", server, owner_room: ownerRoom, here: remotes.get(ownerRoom) ?? 0, there: theirs }));
-						const listedRecord = record;
-						await connection.holding(() => this.joinListed(server, listedRecord, [...users.values()]));
 					}
 					for (const userId of own) {
 						if (there.has(userId) || pending.some((item) => item.user_id === userId && item.owner_room === ownerRoom)) continue;
+						// Read before the owner's lists: one who left meanwhile is not joined there again.
+						if (!this.isMember(local, userId)) continue;
 						if (pending.length + queued >= MAX_QUEUED) { complete = false; break; }
 						this.queueChange(server, { user_id: userId, owner_room: ownerRoom, joined: true });
 						queued += 1;
@@ -1292,7 +1282,6 @@ export class Federation {
 			console.warn(JSON.stringify({ event: "remote_rejoin_failed", server, error: message(error) }));
 		});
 	}
-
 
 	/**
 	 * Registers this mirror's webhook on the owner (the recipe: kind
@@ -1750,7 +1739,7 @@ export class Federation {
 			ensured = this.remote.ensureUser({
 				server: place.server, remoteId: place.remoteId, ...(place.via ? { via: place.via } : {}), peerId: place.peerId,
 				name: remoteName(place.name) || fitName(place.remoteId), now: this.now(), ipKey: FEDERATION_IP_KEY,
-				candidate: (n) => remoteUserIdCandidate(place.remoteId, place.server, n),
+				candidates: remoteUserIdCandidates(place.remoteId, place.server),
 			});
 		} catch (error) {
 			if (!(error instanceof StoreError) || holdsLog(error)) throw error;
@@ -1798,14 +1787,6 @@ export class Federation {
 		return this.store.meter.foreground({ reads: 1 }, () => this.host.storage.get<OwnUser>(this.ownKey(server, userId)));
 	}
 
-	/** Changes the given fields of what is kept of this server's user on an owner, one change at a time. */
-	private changeOwnUser(server: string, userId: string, change: OwnUser): Promise<void> {
-		return this.inTurn(this.ownKey(server, userId), async () => {
-			const own = { ...await this.ownUser(server, userId), ...change };
-			await this.store.meter.foreground({ writes: 1 }, () => this.host.storage.put(this.ownKey(server, userId), own));
-		});
-	}
-
 	private readonly turns = new Map<string, Promise<unknown>>();
 
 	/** Runs `run` once whatever else `key` has under way is done, failed or not. */
@@ -1820,7 +1801,8 @@ export class Federation {
 
 	/** Notes this server's user's `user_id` on an owner, as a record of the owner's shows it. */
 	private async noteOwnId(server: string, userId: string, ownerId: string): Promise<void> {
-		if ((await this.ownUser(server, userId))?.id !== ownerId) await this.changeOwnUser(server, userId, { id: ownerId });
+		if ((await this.ownUser(server, userId))?.id === ownerId) return;
+		await this.store.meter.foreground({ writes: 1 }, () => this.host.storage.put<OwnUser>(this.ownKey(server, userId), { id: ownerId }));
 	}
 
 	/**
@@ -2037,7 +2019,7 @@ export class Federation {
 		const self = `@${addressAuthority(this.host.self)}`;
 		if (ownerId.endsWith(self) && !ownerId.slice(0, -self.length).includes("@")) return ownerId.slice(0, -self.length);
 		if (isRemoteForm(ownerId)) return ownerId;
-		return remoteUserIdCandidate(ownerId, server, 1)!;
+		return remoteUserIdCandidates(ownerId, server)[0];
 	}
 
 	/**

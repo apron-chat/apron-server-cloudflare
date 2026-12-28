@@ -330,16 +330,16 @@ it('never signs a link out as an idle bot, nor takes a remote user for dormant',
 		const sql = state.storage.sql;
 		const { userId: linkId } = store.remote!.createLink({ server: 'ws://a.example/ws', name: 'Link bot', roomId: 'general', now: clock.now, ipKey: 'ip' });
 		expect(store.remote!.links()[linkId]).toEqual({ server: 'ws://a.example/ws' });
-		const candidate = (n: number) => (n === 1 ? 'carol@a.example' : `carol-${n}@a.example`);
-		const carol = store.remote!.ensureUser({ server: 'ws://a.example/ws', remoteId: 'carol', name: 'carol', now: clock.now, ipKey: 'ip', candidate });
+		const candidates = ['carol@a.example', 'carol-2@a.example'];
+		const carol = store.remote!.ensureUser({ server: 'ws://a.example/ws', remoteId: 'carol', name: 'carol', now: clock.now, ipKey: 'ip', candidates });
 		expect(carol).toMatchObject({ created: true, user: { userId: 'carol@a.example', server: 'ws://a.example/ws', remoteId: 'carol' } });
 		// The same exact ID of another server with the same host gets another user_id.
-		expect(store.remote!.ensureUser({ server: 'wss://a.example/ws', remoteId: 'carol', name: 'carol', now: clock.now, ipKey: 'ip', candidate }).user.userId).toBe('carol-2@a.example');
+		expect(store.remote!.ensureUser({ server: 'wss://a.example/ws', remoteId: 'carol', name: 'carol', now: clock.now, ipKey: 'ip', candidates }).user.userId).toBe('carol-2@a.example');
 		// A relayed user belongs to the link that made it: another link's write for it is refused.
-		store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', via: 'ws://a.example/ws', name: 'zed', now: clock.now, ipKey: 'ip', candidate: () => 'zed@z.example' });
-		expect(() => store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', via: 'ws://b.example/ws', name: 'zed', now: clock.now, ipKey: 'ip', candidate: () => 'zed@z.example' })).toThrow(/another link/);
+		store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', via: 'ws://a.example/ws', name: 'zed', now: clock.now, ipKey: 'ip', candidates: ['zed@z.example'] });
+		expect(() => store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', via: 'ws://b.example/ws', name: 'zed', now: clock.now, ipKey: 'ip', candidates: ['zed@z.example'] })).toThrow(/another link/);
 		// The direct link takes it over: it keeps its user_id and loses via.
-		const taken = store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', name: 'zed', now: clock.now, ipKey: 'ip', candidate: () => 'zed@z.example' });
+		const taken = store.remote!.ensureUser({ server: 'ws://z.example/ws', remoteId: 'zed', name: 'zed', now: clock.now, ipKey: 'ip', candidates: ['zed@z.example'] });
 		expect(taken).toMatchObject({ changed: true, user: { userId: 'zed@z.example' } });
 		expect(taken.user.via).toBeUndefined();
 		expect(store.accounts.get('zed@z.example')?.ext).toEqual({ remote: { server: 'ws://z.example/ws', user_id: 'zed' } });
@@ -731,7 +731,7 @@ it('keeps a mirror thread whose last member here leaves: its owner\'s thread goe
 		const before = store.remote!.mirror();
 		store.remote!.setMirror({ rooms: [...before.rooms, { room_id: unique('mirror'), server: owner, owner_room: '6999', start: 0, threads: { '7000': thread } }], servers: before.servers });
 		try {
-			const carol = store.remote!.ensureUser({ server: owner, remoteId: 'carol', name: 'Carol', now: Date.now(), ipKey: 'ip', candidate: (n) => `carol${n > 1 ? `-${n}` : ''}@127.0.0.1:8093` });
+			const carol = store.remote!.ensureUser({ server: owner, remoteId: 'carol', name: 'Carol', now: Date.now(), ipKey: 'ip', candidates: ['carol@127.0.0.1:8093'] });
 			expect(server.changeMemberNow({ userId: carol.user.userId, roomId: thread, join: true, ipKey: 'ip', system: true })).toBe(true);
 			expect(server.changeMemberNow({ userId: carol.user.userId, roomId: thread, join: false, ipKey: 'ip', system: true })).toBe(true);
 			expect(store.rooms.get(thread)).not.toBeNull();
@@ -872,17 +872,18 @@ it('holds a link to REMOTE_NEW_USERS new remote users a minute and its server to
 	} finally { await remoteConfig(previous); admin.close(); link.close(); }
 });
 
-it('/remote revoke removes the server\'s remote users from every room, keeps their posts, and a new link makes them again', async () => {
+it('/remote revoke removes the server\'s remote users from every room, keeps their posts, and a new link makes them again with the same user_ids, in whatever order', async () => {
 	const server = 'ws://127.0.0.1:8103/ws';
 	const { peer: admin } = await freshAdmin();
 	const roomId = (await request(admin, unique('room'), 'room_set', { title: unique('Shared') })).result.room_id as string;
 	const thread = (await request(admin, unique('thread'), 'room_set', { parent_room_id: roomId, title: 'Side' })).result.room_id as string;
 	const invite = async () => (await command(admin, unique('invite'), `/remote invite ${server}`, roomId)).notice!.params.body.text.match(/&token=(apron_invite_[A-Za-z0-9_-]{43})/)![1];
 	let link = (await signIn(await invite())).peer;
-	const previous = await remoteConfig({ remoteUsersPerServer: 2 });
-	const [carol, dave] = [unique('carol'), unique('dave')];
-	const carolId = `${carol}@127.0.0.1:8103`;
-	const daveId = `${dave}@127.0.0.1:8103`;
+	const previous = await remoteConfig({ remoteUsersPerServer: 3 });
+	// `a b` cannot be a user_id as it is: it takes the hashed form; `a_b` can, and takes itself.
+	const [carol, dave] = ['a b', 'a_b'];
+	const carolId = 'a_b-zbuhuc@127.0.0.1:8103';
+	const daveId = 'a_b@127.0.0.1:8103';
 	const members = async (room: string) => {
 		const listed = (await request(admin, unique('members'), 'room_list', { room_id: room, members: true })).result;
 		const record = [...(listed.joined ?? []), ...(listed.not_joined ?? [])][0];
@@ -893,6 +894,10 @@ it('/remote revoke removes the server\'s remote users from every room, keeps the
 		expect(posted.result.message_id).toBeDefined();
 		for (const room of [roomId, thread]) expect((await request(link, unique('join'), 'room_join', { room_id: room, ext: { remote: { user_id: dave } } })).result).toEqual({});
 		expect(await members(roomId)).toEqual(expect.arrayContaining([carolId, daveId]));
+		// An exact ID that a user_id holds as it is takes itself, a dash and all.
+		const dashed = await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'x' }, ext: { remote: { user_id: 'a_b-zbuhub' } } });
+		expect(dashed.result.message_id).toBeDefined();
+		expect(await remoteUser(server, 'a_b-zbuhub')).toEqual({ userId: 'a_b-zbuhub@127.0.0.1:8103', account: true });
 
 		// A link that only disconnects keeps its remote users.
 		link.close();
@@ -911,13 +916,17 @@ it('/remote revoke removes the server\'s remote users from every room, keeps the
 		const leaves = (history.memberships as Array<{ members: Array<{ user: { user_id: string }; joined: boolean }> }>).flatMap((record) => record.members).filter((member) => !member.joined);
 		expect(leaves.map((member) => member.user.user_id)).toEqual(expect.arrayContaining([carolId, daveId]));
 
-		// A new link of the server makes them again, with the same user_ids, as many as the cap allows anew.
+		// A new link of the server makes them again, in the other order, with the same user_ids, as many as the cap allows anew.
 		link = (await signIn(await invite())).peer;
-		expect((await request(link, unique('again'), 'message', { room_id: roomId, body: { text: 'back' }, ext: { remote: { user_id: carol } } })).result.message_id).toBeDefined();
 		expect((await request(link, unique('again'), 'room_join', { room_id: roomId, ext: { remote: { user_id: dave } } })).result).toEqual({});
+		expect((await request(link, unique('again'), 'message', { room_id: roomId, body: { text: 'back' }, ext: { remote: { user_id: carol } } })).result.message_id).toBeDefined();
 		expect(await remoteUser(server, carol)).toEqual({ userId: carolId, account: true });
 		expect(await remoteUser(server, dave)).toEqual({ userId: daveId, account: true });
 		expect(await members(roomId)).toEqual(expect.arrayContaining([carolId, daveId]));
+		// One that takes another's hashed user_id first leaves that other refused, never named as someone else.
+		expect((await request(link, unique('squat'), 'message', { room_id: roomId, body: { text: 'x' }, ext: { remote: { user_id: 'c_d-wvq7dh' } } })).result.message_id).toBeDefined();
+		const squatted = await request(link, unique('squatted'), 'message', { room_id: roomId, body: { text: 'x' }, ext: { remote: { user_id: 'c d' } } });
+		expect(squatted.error).toMatchObject({ code: DENIED, message: 'No user_id is free for that remote user' });
 	} finally { await remoteConfig(previous); admin.close(); link.close(); }
 });
 
@@ -927,7 +936,7 @@ async function manyRemoteUsers(server: string, authority: string, count: number,
 		const store = (instance as unknown as { store: ReturnType<typeof openStore> }).store;
 		const ids: string[] = [];
 		for (let n = 0; n < count; n += 1) {
-			const made = store.remote!.ensureUser({ server, remoteId: `m${n}`, name: `M ${n}`, now: Date.now(), ipKey: 'ip-many', candidate: (k) => `m${n}${k > 1 ? `-${k}` : ''}@${authority}` });
+			const made = store.remote!.ensureUser({ server, remoteId: `m${n}`, name: `M ${n}`, now: Date.now(), ipKey: 'ip-many', candidates: [`m${n}@${authority}`] });
 			for (const roomId of rooms) store.rooms.changeMembership({ userId: made.user.userId, ipKey: 'ip-many', roomId, join: true, now: Date.now(), system: true });
 			ids.push(made.user.userId);
 		}
@@ -949,37 +958,6 @@ it('takes every one of a link\'s remote users out of a room it leaves, page by p
 		expect((await request(link, unique('leave'), 'room_leave', { room_id: roomId })).result).toEqual({});
 		await vi.waitFor(async () => expect(await count()).toEqual({ inRoom: 0, inGeneral: 0, users: 0 }), { timeout: 10_000 });
 		expect(await runInDurableObject(stub(), (instance) => (instance as unknown as { store: ReturnType<typeof openStore> }).store.accounts.get(linkId)?.rooms)).toEqual([]);
-	} finally { admin.close(); link.close(); }
-});
-
-it('gives a remote user the same user_id when its server\'s link is revoked and a new one makes it again, in whatever order', async () => {
-	const server = 'ws://127.0.0.1:8105/ws';
-	const { peer: admin } = await freshAdmin();
-	const roomId = (await request(admin, unique('room'), 'room_set', { title: unique('Shared') })).result.room_id as string;
-	const invite = async () => (await command(admin, unique('invite'), `/remote invite ${server}`, roomId)).notice!.params.body.text.match(/&token=(apron_invite_[A-Za-z0-9_-]{43})/)![1];
-	let link = (await signIn(await invite())).peer;
-	const post = async (remoteId: string) => {
-		const posted = await exchange(link, unique('post'), 'message', { room_id: roomId, body: { text: `by ${remoteId}` }, ext: { remote: { user_id: remoteId } } });
-		return posted.skipped.find((frame) => frame.method === 'message' && frame.params.message_id === posted.frame.result.message_id)!.params.from.user_id as string;
-	};
-	try {
-		// `a b` cannot be a user_id as it is: it takes the hashed form; `a_b` can, and takes itself.
-		const first = { spaced: await post('a b'), plain: await post('a_b') };
-		expect(first).toEqual({ spaced: 'a_b-zbuhuc@127.0.0.1:8105', plain: 'a_b@127.0.0.1:8105' });
-		// An exact ID that a user_id holds as it is takes itself, a dash and all.
-		expect(await post('a_b-zbuhub')).toBe('a_b-zbuhub@127.0.0.1:8105');
-		await command(admin, unique('revoke'), `/remote revoke ${server}`, roomId);
-		await vi.waitFor(async () => expect(await remoteUser(server, 'a_b')).toEqual({ account: false }), { timeout: 5_000 });
-		expect(await remoteUser(server, 'a b')).toEqual({ account: false });
-		// A new link, its users in the other order: each takes its own user_id again.
-		link.close();
-		link = (await signIn(await invite())).peer;
-		expect(await post('a_b')).toBe(first.plain);
-		expect(await post('a b')).toBe(first.spaced);
-		// One that takes another's hashed user_id first leaves that other refused, never named as someone else.
-		expect(await post('c_d-wvq7dh')).toBe('c_d-wvq7dh@127.0.0.1:8105');
-		const squatted = await request(link, unique('squatted'), 'message', { room_id: roomId, body: { text: 'x' }, ext: { remote: { user_id: 'c d' } } });
-		expect(squatted.error).toMatchObject({ code: DENIED, message: 'No user_id is free for that remote user' });
 	} finally { admin.close(); link.close(); }
 });
 
@@ -1018,6 +996,18 @@ it('takes a remote user\'s name from ext.remote.name of each request: a new one 
 		const cut = await nameNow();
 		expect(cut.length).toBeGreaterThan(0);
 		expect(long.startsWith(cut) && cut.length < long.length).toBe(true);
+		// Cleaned as any name is: no bidi controls, zero-width characters or runs of spaces; and once stored, the same raw name renames no more.
+		const messy = '  Bob\u202e  the\u200b  Builder ';
+		await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'messy' }, ...as(messy) });
+		expect(await nameNow()).toBe('Bob the Builder');
+		const quiet = await exchange(link, unique('post'), 'message', { room_id: roomId, body: { text: 'messy again' }, ...as(messy) });
+		expect(quiet.skipped.filter((frame) => frame.method === 'user' && frame.params.new?.user_id === bobId)).toEqual([]);
+		const fresh = unique('fresh');
+		await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'new' }, ext: { remote: { user_id: fresh, name: messy } } });
+		expect(await runInDurableObject(stub(), (instance) => (instance as any).store.accounts.get(`${fresh}@127.0.0.1:8131`)?.name)).toBe('Bob the Builder');
+		// Nothing left once cleaned is no name.
+		await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'blank' }, ...as('\u200b \u202e') });
+		expect(await nameNow()).toBe('Bob the Builder');
 		// A `me`'s own name wins, and keeps its own rules: an over-long one is refused.
 		expect((await request(link, unique('me'), 'me', { name: 'Bobby', ...as('Ignored') })).result.you.name).toBe('Bobby');
 		expect((await request(link, unique('me'), 'me', { name: long, ...as('Ignored') })).error.code).toBe(-32003);

@@ -165,7 +165,7 @@ import { noAuditSink, type AuditSink } from "./commands/audit";
 import { type AdminCapability, assertAdmin, assertRoles, type CommandIdentity, isAdmin, isOwner, type RoleCapability } from "./commands/capability";
 import { commandList, defineCommands, dispatchCommand, helpText, type OfferedCommand } from "./commands/registry";
 import { ACCEPT_TOKEN_PREFIX, Federation, WAKE_BODY_BYTES, WAKE_ROUTE, type FederationClient, type FederationHost, type MemberChange } from "./remote/federation";
-import { actAsTarget, addressAuthority, isLinkUser, isRemoteForm, linkWebhookUrlError, normalizeAddress, remoteIdError, remoteOf, remoteUserIdCandidate, sameAddress, withoutRemoteName } from "./remote/address";
+import { actAsTarget, addressAuthority, isLinkUser, isRemoteForm, linkWebhookUrlError, normalizeAddress, remoteIdError, remoteOf, remoteUserIdCandidates, sameAddress, withoutRemoteName } from "./remote/address";
 import {
 	authorizationServerMetadata,
 	AUTHORIZE_PATH,
@@ -14004,8 +14004,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (problem) throw { name: "invalid_params", message: problem } satisfies ProtocolError;
 		const params = withoutRemoteName(original.params);
 		const request: RequestFrame = params === original.params ? original : { ...original, params };
-		// The name the user is renamed to first: not a `me`'s that names the user itself.
-		const renameTo = target.name === undefined || (method === "me" && params.name !== undefined) ? undefined : fitName(target.name, this.config.limits) || undefined;
+		// The name the user is renamed to first, cleaned as a stored name is: not a `me`'s that names the user itself.
+		const renameTo = target.name === undefined || (method === "me" && params.name !== undefined) ? undefined : cleanName(fitName(cleanName(target.name), this.config.limits)) || undefined;
 		this.assertMayWrite(attachment);
 		let origin = server;
 		let via: string | undefined;
@@ -14050,12 +14050,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return true;
 		}
 		if (!authorityFitsRemote(origin)) throw { name: "invalid_params", message: `Host of ${origin} cannot end a user_id` } satisfies ProtocolError;
-		const candidate = (n: number) => remoteUserIdCandidate(target.userId, origin, n);
+		const candidates = remoteUserIdCandidates(target.userId, origin);
 		// No remote user is made for a request that would change nothing, or that is refused before it would run.
-		if (!store.user(origin, target.userId) && this.actAsNobody(socket, attachment, request, remote, candidate, renameTo)) return true;
+		if (!store.user(origin, target.userId) && this.actAsNobody(socket, attachment, request, remote, candidates, renameTo)) return true;
 		const ensured = this.store.remote!.ensureUser({
 			server: origin, remoteId: target.userId, ...(via ? { via } : {}), name: renameTo ?? fitName(target.userId, this.config.limits), now: nowMs(), ipKey: attachment.ipKey,
-			candidate, link,
+			candidates, link,
 		});
 		const userId = ensured.user.userId;
 		if (ensured.changed) this.announceUser(null, this.userOf(userId, "complete")?.user ?? null, this.store.accounts.get(userId)?.rooms ?? []);
@@ -14112,7 +14112,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * reactions set, a `room_join` or a `room_set` is checked as far as no
 	 * user is needed (the room, the body, the set). False: go on and make it.
 	 */
-	private actAsNobody(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, remote: Record<string, unknown>, candidate: (n: number) => string | undefined, sentName?: string): boolean {
+	private actAsNobody(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, remote: Record<string, unknown>, candidates: readonly string[], sentName?: string): boolean {
 		const store = this.store.remote!;
 		const params = request.params;
 		switch (request.method) {
@@ -14121,7 +14121,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 				// A new remote user is named as its exact ID until a `me` names it otherwise.
 				const name = fitName(String(remote.user_id), this.config.limits);
 				if ((change.name !== undefined && change.name !== name) || (sentName !== undefined && sentName !== name) || change.ext) return false;
-				this.reply(socket, request, { you: { user_id: store.freeUserId(candidate), name, roles: [], ext: { remote } } });
+				this.reply(socket, request, { you: { user_id: store.freeUserId(candidates), name, roles: [], ext: { remote } } });
 				return true;
 			}
 			case "message": {
