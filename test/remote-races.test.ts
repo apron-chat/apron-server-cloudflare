@@ -1334,3 +1334,26 @@ it('a refusal of a token that a new /remote connect replaced while its sign-in w
 		expect(store.remote!.retiring()).toEqual([]);
 	});
 });
+
+it('a user who leaves while the owner\'s members are compared is not joined there again', async () => {
+	await withMirror('rejoin-leave', async ({ mirror, store }, state) => {
+		const owner = new FakeOwner();
+		owner.brief = true;
+		mirrorOps(store, owner.head);
+		addUser(state, 'bob', 'Bob');
+		store.rooms.changeMembership({ userId: 'bob', roomId: 'general', join: true, ipKey: 'ip', system: true });
+		// The owner lacks him, and its list of his room is slow to come.
+		const slow = gate();
+		owner.before = (frame) => (frame.method === 'room_list' && frame.params.room_id === 'ops' && frame.params.members ? slow.opened : undefined);
+		await mirror.ensure(OWNER);
+		await eventually('the room\'s list', () => owner.sent('room_list').some((params) => params.room_id === 'ops' && params.members));
+		const { membership } = store.rooms.changeMembership({ userId: 'bob', roomId: 'general', join: false, ipKey: 'ip', system: true });
+		mirror.onRecord({ method: 'membership', params: membership!.params as Record<string, unknown> });
+		await eventually('his leave', () => owner.sent('room_leave').length === 1 && !server(store).memberships);
+		slow.open();
+		await eventually('the check', () => server(store).members_checked !== undefined);
+		await sleep(50);
+		expect(server(store).memberships).toBeUndefined();
+		expect(owner.sent('room_join')).toEqual([]);
+	});
+});

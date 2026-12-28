@@ -1067,7 +1067,7 @@ export class Federation {
 			const state = this.remote.mirror(this.now());
 			if ((state.servers[server]?.members_checked ?? 0) > this.now() - MEMBERS_CHECK_MS) return;
 			// This server's own members of each owner room it mirrors, read here first: with none, there is nothing to ask the owner.
-			const ours = new Map<string, string[]>();
+			const ours = new Map<string, { local: string; own: string[] }>();
 			let waiting = false;
 			for (const room of state.rooms.filter((candidate) => candidate.server === server && !candidate.unshared && !candidate.filling)) {
 				for (const [ownerRoom, local] of [[room.owner_room, room.room_id], ...Object.entries(room.threads)] as Array<[string, string]>) {
@@ -1076,7 +1076,7 @@ export class Federation {
 					if (room.members?.[ownerRoom]) { waiting = true; continue; }
 					const own = (this.store.rooms.members([local], REMOTE_MEMBERS_LIMIT, this.now()).get(local) ?? []).map((member) => member.user_id)
 						.filter((userId) => !isRemoteForm(userId) && !userId.startsWith("~") && !this.linkServer(userId));
-					if (own.length) ours.set(ownerRoom, own);
+					if (own.length) ours.set(ownerRoom, { local, own });
 				}
 			}
 			const checked = () => { if (!waiting) this.updateServer(server, (entry) => { entry.members_checked = this.now(); }); };
@@ -1097,7 +1097,7 @@ export class Federation {
 				let complete = true;
 				let asked = 0;
 				let queued = 0;
-				for (const [ownerRoom, own] of ours) {
+				for (const [ownerRoom, { local, own }] of ours) {
 					// One the link is not in stops (checkRooms).
 					let record = listed.get(ownerRoom);
 					if (!record) continue;
@@ -1117,6 +1117,8 @@ export class Federation {
 					}
 					for (const userId of own) {
 						if (there.has(userId) || pending.some((item) => item.user_id === userId && item.owner_room === ownerRoom)) continue;
+						// Read before the owner's lists: one who left meanwhile is not joined there again.
+						if (!this.isMember(local, userId)) continue;
 						if (pending.length + queued >= MAX_QUEUED) { complete = false; break; }
 						this.queueChange(server, { user_id: userId, owner_room: ownerRoom, joined: true });
 						queued += 1;
