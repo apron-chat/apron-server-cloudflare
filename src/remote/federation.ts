@@ -1068,20 +1068,15 @@ export class Federation {
 			if ((state.servers[server]?.members_checked ?? 0) > this.now() - MEMBERS_CHECK_MS) return;
 			// This server's own members of each owner room it mirrors, read here first: with none, there is nothing to ask the owner.
 			const ours = new Map<string, string[]>();
-			// How many remote users each has here, against the owner's: fewer, and the owner's members are taken again (membersStale).
-			const remotes = new Map<string, number>();
 			let waiting = false;
 			for (const room of state.rooms.filter((candidate) => candidate.server === server && !candidate.unshared && !candidate.filling)) {
 				for (const [ownerRoom, local] of [[room.owner_room, room.room_id], ...Object.entries(room.threads)] as Array<[string, string]>) {
 					if (room.stopped?.includes(ownerRoom)) continue;
 					// One whose members this mirror has yet to take from the owner is compared once it has.
 					if (room.members?.[ownerRoom]) { waiting = true; continue; }
-					const members = (this.store.rooms.members([local], REMOTE_MEMBERS_LIMIT, this.now()).get(local) ?? []).map((member) => member.user_id);
-					const own = members.filter((userId) => !isRemoteForm(userId) && !userId.startsWith("~") && !this.linkServer(userId));
-					if (own.length) {
-						ours.set(ownerRoom, own);
-						remotes.set(ownerRoom, members.filter((userId) => isRemoteForm(userId)).length);
-					}
+					const own = (this.store.rooms.members([local], REMOTE_MEMBERS_LIMIT, this.now()).get(local) ?? []).map((member) => member.user_id)
+						.filter((userId) => !isRemoteForm(userId) && !userId.startsWith("~") && !this.linkServer(userId));
+					if (own.length) ours.set(ownerRoom, own);
 				}
 			}
 			const checked = () => { if (!waiting) this.updateServer(server, (entry) => { entry.members_checked = this.now(); }); };
@@ -1116,17 +1111,9 @@ export class Federation {
 					}
 					if (!connection.open) return;
 					const there = new Set<string>();
-					let theirs = 0;
 					for (const member of record.members as Array<Record<string, unknown>>) {
 						const place = this.placeOf(server, users.get(member.user_id) ?? member);
 						if (place && "own" in place) there.add(place.own);
-						else if (place) theirs += 1;
-					}
-					// Fewer of the owner's members here than it lists (within what a list holds): those it lacks join.
-					if (theirs > (remotes.get(ownerRoom) ?? 0) && (remotes.get(ownerRoom) ?? 0) < REMOTE_MEMBERS_LIMIT) {
-						console.log(JSON.stringify({ event: "remote_members_stale", server, owner_room: ownerRoom, here: remotes.get(ownerRoom) ?? 0, there: theirs }));
-						const listedRecord = record;
-						await connection.holding(() => this.joinListed(server, listedRecord, [...users.values()]));
 					}
 					for (const userId of own) {
 						if (there.has(userId) || pending.some((item) => item.user_id === userId && item.owner_room === ownerRoom)) continue;
