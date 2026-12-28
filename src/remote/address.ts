@@ -128,39 +128,64 @@ export function authorityFitsId(authority: string): boolean {
 	return /^[a-z0-9_.+:-]*[a-z0-9]$/.test(authority);
 }
 
-/** The hex digits of an exact remote ID's SHA-256 that its `user_id` ends with when it needs them (remoteUserIdCandidate): 48 bits. */
-const REMOTE_ID_HASH_DIGITS = 12;
-/** A local part that ends as a hashed one does (`+` and REMOTE_ID_HASH_DIGITS hex digits), which a plain one may not, so the two never meet. */
-const HASHED_LOCAL = new RegExp(`\\+[0-9a-f]{${REMOTE_ID_HASH_DIGITS}}$`);
+/** The base32 characters of an exact remote ID's SHA-256 that its `user_id` ends with when it needs them (remoteUserIdCandidate): 30 bits. */
+const REMOTE_HASH_CHARS = 6;
+/** RFC 4648's base32 alphabet, lowercased. */
+const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
+
+/**
+ * The hash that tells apart the `user_id`s of remote users whose exact IDs
+ * a `user_id` does not hold as they are: the first REMOTE_HASH_CHARS
+ * characters of the lowercase base32 (RFC 4648, without padding) of the
+ * SHA-256 of the exact ID's UTF-8 bytes, as Go's `aprond` derives it
+ * (`remoteHash`): `foo[bar` is `aahtrx`.
+ */
+function remoteHash(exact: string): string {
+	const digest: Uint8Array = createHash("sha256").update(exact, "utf8").digest();
+	let out = "";
+	let bits = 0;
+	let value = 0;
+	for (const byte of digest) {
+		value = ((value << 8) | byte) & 0xffff;
+		bits += 8;
+		while (bits >= 5 && out.length < REMOTE_HASH_CHARS) {
+			out += BASE32[(value >>> (bits - 5)) & 31];
+			bits -= 5;
+		}
+		if (out.length === REMOTE_HASH_CHARS) break;
+	}
+	return out;
+}
 
 /**
  * The `user_id` candidate `n` (from 1) of a remote user whose exact ID is
- * `exact` on the server at `address`, a function of the two alone, so that
- * a remote user made again (after its server's link ended and a new one
- * began) takes the `user_id` it had, whatever order its server's users
- * come back in:
+ * `exact` on the server at `address`, the same whenever it is made, so that
+ * one made again (after its server's link ended and a new one began, or an
+ * owner that keeps remote users in memory alone lost it) takes the one it
+ * had, as Go's `aprond` derives it:
  *
- * - 1: `<exact>@<host[:port]>` when the exact ID is a local part as it is
- *   (Appendix A.3: `bob@chat.example`) and does not end as a hashed one
- *   does; otherwise the hashed form, `<local part>+<hash>@<host[:port]>`,
- *   the local part (remoteLocalPart, cut to fit) and the first 12 hex
- *   digits of the exact ID's SHA-256 (`a b` and `a_b+…` are
- *   `a_b+2c0b9e8f4d31@chat.example` and so on, each its own).
- * - 2: the hashed form, for a plain one whose `user_id` is taken (by a
- *   remote user made before this scheme, which kept its `user_id`).
- * - 3 and on: the hashed form with `-<n>`, only where even that is taken.
+ * - `<exact>@<host[:port]>` when the exact ID is a local part as it is
+ *   (Appendix A.3: letters, digits, `_ . + : -`, starting with a letter,
+ *   a digit or `_`): `bob@chat.example`;
+ * - otherwise, and as candidate 2 of one whose own is taken,
+ *   `<local part>-<hash>@<host[:port]>`, the local part (remoteLocalPart)
+ *   cut so that it and the hash fit MAX_REMOTE_ID_BYTES, and the hash
+ *   remoteHash's: `foo[bar` is `foo_bar-aahtrx@chat.example`.
  *
- * Plain and hashed forms never meet, and two hashed ones only for two
- * exact IDs whose hashes agree in 48 bits.
+ * Undefined past those: a remote user none of whose candidates is free
+ * is refused. A plain one is taken only by another exact ID equal to it
+ * ignoring case (as only a bridge's network makes: `Alice` and `alice`;
+ * the one made second takes the hashed form), or by a remote user made
+ * before this scheme, which keeps its own.
  */
-export function remoteUserIdCandidate(exact: string, address: string, n: number): string {
-	const plain = remoteLocalPart(exact);
-	if (n === 1 && plain === exact && !HASHED_LOCAL.test(exact)) return `${exact}@${addressAuthority(address)}`;
-	const hash = `+${createHash("sha256").update(exact, "utf8").digest("hex").slice(0, REMOTE_ID_HASH_DIGITS)}`;
-	const extra = n > 2 ? `-${n}` : "";
+export function remoteUserIdCandidate(exact: string, address: string, n: number): string | undefined {
+	const local = remoteLocalPart(exact);
+	const plain = local === exact;
+	if (plain && n === 1) return `${exact}@${addressAuthority(address)}`;
+	if (n !== (plain ? 2 : 1)) return undefined;
+	const suffix = `-${remoteHash(exact)}`;
 	// The local part is ASCII (remoteLocalPart), a byte a character.
-	const local = plain.slice(0, MAX_REMOTE_ID_BYTES - hash.length - extra.length);
-	return `${local}${hash}${extra}@${addressAuthority(address)}`;
+	return `${local.slice(0, MAX_REMOTE_ID_BYTES - suffix.length)}${suffix}@${addressAuthority(address)}`;
 }
 
 /** Whether a `user_id` has the form of a remote user's (an `@`, which no local `user_id` here has). */

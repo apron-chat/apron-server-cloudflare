@@ -1665,7 +1665,7 @@ export class Federation {
 		const self = `@${addressAuthority(this.host.self)}`;
 		if (ownerId.endsWith(self) && !ownerId.slice(0, -self.length).includes("@")) return ownerId.slice(0, -self.length);
 		if (isRemoteForm(ownerId)) return ownerId;
-		return remoteUserIdCandidate(ownerId, server, 1);
+		return remoteUserIdCandidate(ownerId, server, 1)!;
 	}
 
 	/**

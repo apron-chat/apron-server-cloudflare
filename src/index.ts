@@ -13993,7 +13993,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * reactions set, a `room_join` or a `room_set` is checked as far as no
 	 * user is needed (the room, the body, the set). False: go on and make it.
 	 */
-	private actAsNobody(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, remote: Record<string, unknown>, candidate: (n: number) => string): boolean {
+	private actAsNobody(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, remote: Record<string, unknown>, candidate: (n: number) => string | undefined): boolean {
 		const store = this.store.remote!;
 		const params = request.params;
 		switch (request.method) {

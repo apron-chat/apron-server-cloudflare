@@ -72,6 +72,7 @@ export const REMOTE_DDL = `
   CREATE UNIQUE INDEX IF NOT EXISTS remote_users_user_idx ON remote_users (user_id);
   CREATE INDEX IF NOT EXISTS remote_users_peer_idx ON remote_users (peer_id) WHERE peer_id != '';
   CREATE INDEX IF NOT EXISTS remote_users_via_idx ON remote_users (via) WHERE via != '';
+  CREATE INDEX IF NOT EXISTS remote_users_folded_idx ON remote_users (lower(user_id));
   CREATE TABLE IF NOT EXISTS remote_copies (
     message_id TEXT PRIMARY KEY,
     server TEXT NOT NULL,
@@ -332,6 +333,16 @@ export class RemoteModule {
     this.ensureTables(sql);
     const row = sql.rows<RawRemoteUserRow>("SELECT server, remote_id, user_id, via, peer_id FROM remote_users WHERE server = ? AND remote_id = ? LIMIT 1", server, remoteId)[0];
     return row ? userRecord(row) : undefined;
+  }
+
+  /**
+   * Whether a remote user has `userId` ignoring ASCII case, within the
+   * caller's reservation: one read of the index of the folded `user_id`s.
+   * A plain one (remoteUserIdCandidate) is all ASCII.
+   */
+  foldedTaken(sql: Sql, userId: string): boolean {
+    this.ensureTables(sql);
+    return sql.rows("SELECT 1 FROM remote_users WHERE lower(user_id) = lower(?) LIMIT 1", userId).length > 0;
   }
 
   /** The remote user whose `user_id` here is `userId`, or undefined: one indexed read. */

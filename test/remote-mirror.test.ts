@@ -848,30 +848,41 @@ it('a mirror keeps an owner\'s users while another of its mirror rooms of that o
 	});
 });
 
-it('derives a remote user\'s user_id from its server and exact ID alone, readable where the ID is one as it is', () => {
+it('derives a remote user\'s user_id from its server and exact ID alone, readable where the ID is one as it is, as Go\'s aprond does', () => {
 	const at = (exact: string, n = 1) => remoteUserIdCandidate(exact, 'wss://chat.example:8443/ws', n);
 	expect(at('bob')).toBe('bob@chat.example:8443');
 	expect(at('T0123:U0456')).toBe('T0123:U0456@chat.example:8443');
-	expect(at('a b')).toBe('a_b+c8687a08aa5d@chat.example:8443');
-	expect(at('élodie')).toBe('_lodie+36bac2631d17@chat.example:8443');
-	expect(at('[bot]')).toBe('_bot_+9669680edc0d@chat.example:8443');
-	// A plain one taken (by a remote user from before this scheme) takes the hashed form, then that with -3 and on.
-	expect(at('a_b', 2)).toBe('a_b+648fa9b31bc7@chat.example:8443');
-	expect(at('a_b', 3)).toBe('a_b+648fa9b31bc7-3@chat.example:8443');
-	// Cut to 256 bytes before the @, the hash kept (an exact ID is at most 256 bytes, so a plain one fits).
-	const long = at('a '.repeat(128));
+	expect(at('a b')).toBe('a_b-zbuhuc@chat.example:8443');
+	expect(at('foo[bar')).toBe('foo_bar-aahtrx@chat.example:8443');
+	expect(at('élodie')).toBe('_lodie-g25mey@chat.example:8443');
+	expect(at('[bot]')).toBe('_bot_-szuwqd@chat.example:8443');
+	// A plain one whose own is taken (another ignoring case, or one from before) takes the hashed form; nothing past it.
+	expect(at('a_b', 2)).toBe('a_b-msh2tm@chat.example:8443');
+	expect(at('a_b', 3)).toBeUndefined();
+	expect(at('a b', 2)).toBeUndefined();
+	// Cut to 256 bytes before the @, the hash kept.
+	const long = at('a '.repeat(128))!;
 	expect(long.split('@')[0]).toHaveLength(256);
-	expect(long.split('@')[0]).toMatch(/^(a_)+a?\+[0-9a-f]{12}$/);
+	expect(long.split('@')[0]).toMatch(/^(a_)+a?-[a-z2-7]{6}$/);
 });
 
-it('keeps the user_ids of remote users made before the hashed ones, and gives the next the hashed form where its own is taken', async () => {
+it('gives the second of two remote users the same ignoring case the hashed form', async () => {
+	await mirrorOf('mirror-folded-ids', async (mirror, store) => {
+		await mirror.copyMember(OWNER, 'general', { user_id: 'Alice', name: 'Alice' }, true);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'alice', name: 'alice' }, true);
+		expect(store.remote!.user(OWNER, 'Alice')?.userId).toBe('Alice@a.example');
+		expect(store.remote!.user(OWNER, 'alice')?.userId).toBe('alice-fpmans@a.example');
+	});
+});
+
+it('keeps the user_ids of remote users made before the derived ones, and gives the next the hashed form where its own is taken', async () => {
 	await mirrorOf('mirror-legacy-ids', async (mirror, store) => {
 		// Made by the scheme before, in order: `a b` took a_b@a.example.
 		store.remote!.ensureUser({ server: OWNER, remoteId: 'a b', name: 'a b', now: Date.now(), ipKey: 'ip', candidate: () => 'a_b@a.example' });
 		await mirror.copyMember(OWNER, 'general', { user_id: 'a b', name: 'a b' }, true);
 		await mirror.copyMember(OWNER, 'general', { user_id: 'a_b', name: 'a_b' }, true);
 		expect(store.remote!.user(OWNER, 'a b')?.userId).toBe('a_b@a.example');
-		expect(store.remote!.user(OWNER, 'a_b')?.userId).toBe('a_b+648fa9b31bc7@a.example');
+		expect(store.remote!.user(OWNER, 'a_b')?.userId).toBe('a_b-msh2tm@a.example');
 	});
 });
 

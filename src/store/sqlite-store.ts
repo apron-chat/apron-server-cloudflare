@@ -24,8 +24,8 @@ import { PushModule } from "./push";
 import { WEBHOOK_CALL_SCOPE, WebhooksModule } from "./webhooks";
 import { MAX_LINKS, RemoteModule, REMOTE_USER_TABLES, remoteOwner, storedRemote, type RemoteUserRecord } from "./remote";
 import { addressAuthority, isRemoteForm } from "../remote/address";
-/** The `user_id`s a new remote user tries, past its own, before it is refused (SqliteStore.ensureRemoteUser). */
-const MAX_REMOTE_ID_CANDIDATES = 16;
+/** The `user_id`s a new remote user tries before it is refused (SqliteStore.ensureRemoteUser): remoteUserIdCandidate gives two at most. */
+const MAX_REMOTE_ID_CANDIDATES = 2;
 /** The remote users one batch of retireRemoteUsers removes at most, and the memberships of theirs it leaves. */
 const REMOTE_RETIRE_USERS = 50;
 const REMOTE_RETIRE_MEMBERSHIPS = 200;
@@ -5028,16 +5028,17 @@ export class SqliteStore {
    * it was copied from (a mirror's). `candidate(n)` gives the `user_id`s.
    */
   ensureRemoteUser(input: {
-    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidate: (n: number) => string; link?: string;
+    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidate: (n: number) => string | undefined; link?: string;
   }): { user: RemoteUserRecord; name: string; created: boolean; changed: boolean } {
     this.ensureReady();
     this.ensureRemoteCounts(input.now);
-    const found = this.reserved("ensureRemoteUser", { reads: 32 + 8 * MAX_REMOTE_ID_CANDIDATES }, false, input.now, () => {
+    const found = this.reserved("ensureRemoteUser", { reads: 32 + 12 * MAX_REMOTE_ID_CANDIDATES }, false, input.now, () => {
       const user = this.remote.userIn(this.sqlHandle, input.server, input.remoteId);
       if (user) return { user, row: this.identityRow(user.userId) };
       for (let n = 1; n <= MAX_REMOTE_ID_CANDIDATES; n += 1) {
         const userId = input.candidate(n);
-        if (!this.idTaken(userId)) return { userId };
+        if (userId === undefined) break;
+        if (!this.remoteIdTaken(userId)) return { userId };
       }
       throw new StoreError("denied", "No user_id is free for that remote user");
     });
@@ -5120,17 +5121,23 @@ export class SqliteStore {
     this.reserved("remoteUserCounts", { reads: 16 + 6 * this.config.registeredAccounts, writes: 16 }, false, now, () => this.transaction(() => { this.remoteUserCounts(); }));
   }
 
+  /** Whether a new remote user may not take `userId`: anyone has it, or a remote user has it ignoring case (remoteUserIdCandidate). */
+  private remoteIdTaken(userId: string): boolean {
+    return this.idTaken(userId) || this.remote.foldedTaken(this.sqlHandle, userId);
+  }
+
   /**
    * The `user_id` a new remote user of `candidate` would take now
    * (ensureRemoteUser), making nothing: for an act-as `me` that changes
    * nothing, which makes no remote user. Up to MAX_REMOTE_ID_CANDIDATES reads.
    */
-  remoteFreeUserId(candidate: (n: number) => string, now = this.clock.now()): string {
+  remoteFreeUserId(candidate: (n: number) => string | undefined, now = this.clock.now()): string {
     this.ensureReady();
-    return this.reserved("remoteFreeUserId", { reads: 8 + 8 * MAX_REMOTE_ID_CANDIDATES }, false, now, () => {
+    return this.reserved("remoteFreeUserId", { reads: 8 + 12 * MAX_REMOTE_ID_CANDIDATES }, false, now, () => {
       for (let n = 1; n <= MAX_REMOTE_ID_CANDIDATES; n += 1) {
         const userId = candidate(n);
-        if (!this.idTaken(userId)) return userId;
+        if (userId === undefined) break;
+        if (!this.remoteIdTaken(userId)) return userId;
       }
       throw new StoreError("denied", "No user_id is free for that remote user");
     });

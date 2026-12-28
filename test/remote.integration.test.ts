@@ -200,7 +200,7 @@ it('acts as a user the link relays from another server, with via the link, and r
 		const members = (await request(admin, unique('members'), 'room_list', { room_id: roomId, members: true })).result.users as Array<{ user_id: string; ext?: { remote?: { user_id?: string } } }>;
 		expect(bracket.result.message_id).toBeDefined();
 		expect(plain.result.message_id).toBeDefined();
-		expect(members.find((user) => user.ext?.remote?.user_id === 'foo[bar')?.user_id).toBe('foo_bar+000f38de8b69@127.0.0.1:8075');
+		expect(members.find((user) => user.ext?.remote?.user_id === 'foo[bar')?.user_id).toBe('foo_bar-aahtrx@127.0.0.1:8075');
 		expect(members.find((user) => user.ext?.remote?.user_id === 'foo_bar')?.user_id).toBe('foo_bar@127.0.0.1:8075');
 	} finally { admin.close(); link.close(); other.admin.close(); }
 });
@@ -925,9 +925,9 @@ it('gives a remote user the same user_id when its server\'s link is revoked and 
 	try {
 		// `a b` cannot be a user_id as it is: it takes the hashed form; `a_b` can, and takes itself.
 		const first = { spaced: await post('a b'), plain: await post('a_b') };
-		expect(first).toEqual({ spaced: 'a_b+c8687a08aa5d@127.0.0.1:8105', plain: 'a_b@127.0.0.1:8105' });
-		// An exact ID that ends as a hashed one does is hashed too, so it never takes another's.
-		expect(await post('a_b+c8687a08aa5d')).toBe('a_b+c8687a08aa5d+e5bf49bbbcbd@127.0.0.1:8105');
+		expect(first).toEqual({ spaced: 'a_b-zbuhuc@127.0.0.1:8105', plain: 'a_b@127.0.0.1:8105' });
+		// An exact ID that a user_id holds as it is takes itself, a dash and all.
+		expect(await post('a_b-zbuhub')).toBe('a_b-zbuhub@127.0.0.1:8105');
 		await command(admin, unique('revoke'), `/remote revoke ${server}`, roomId);
 		await vi.waitFor(async () => expect(await remoteUser(server, 'a_b')).toEqual({ account: false }), { timeout: 5_000 });
 		expect(await remoteUser(server, 'a b')).toEqual({ account: false });
@@ -936,5 +936,9 @@ it('gives a remote user the same user_id when its server\'s link is revoked and 
 		link = (await signIn(await invite())).peer;
 		expect(await post('a_b')).toBe(first.plain);
 		expect(await post('a b')).toBe(first.spaced);
+		// One that takes another's hashed user_id first leaves that other refused, never named as someone else.
+		expect(await post('c_d-wvq7dh')).toBe('c_d-wvq7dh@127.0.0.1:8105');
+		const squatted = await request(link, unique('squatted'), 'message', { room_id: roomId, body: { text: 'x' }, ext: { remote: { user_id: 'c d' } } });
+		expect(squatted.error).toMatchObject({ code: DENIED, message: 'No user_id is free for that remote user' });
 	} finally { admin.close(); link.close(); }
 });
