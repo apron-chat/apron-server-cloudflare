@@ -233,3 +233,44 @@ it('makes a mirror room for each room the link joins later, on the owner\'s conn
 		owner.close();
 	}
 });
+
+it('revoke leaves the owner\'s rooms on the owner\'s connection, and a new /remote accept goes on in the same room, names sent again', async () => {
+	const stub = await server('accept-relink');
+	const owner = new FakeOwner();
+	const boss = await admin(stub);
+	try {
+		const first = await accept(boss);
+		await owner.dialIn(stub, first.token);
+		const made = await until(boss, (frame) => frame.method === 'message' && /^Mirroring Ops from a\.example in room `/.test(frame.params.body?.text ?? ''));
+		const roomId = made.frame.params.body.text.match(/`([^`]+)`/)[1];
+		const names = () => owner.sent('me').filter((params) => params.ext?.remote?.user_id === 'admin').length;
+		await eventually('the admin\'s name and join there', () => names() === 1 && owner.sent('room_join').some((params) => params.ext?.remote?.user_id === 'admin'));
+		owner.post('ops', 'o1', 'hello from a');
+		expect((await until(boss, fromUser('carol@a.example'))).frame.params.room_id).toBe(roomId);
+
+		// The link leaves the owner's room on the connection the owner opened, then it closes.
+		const [socket] = owner.open;
+		let closed = false;
+		socket.addEventListener('close', () => { closed = true; });
+		await command(boss, `/remote revoke ${OWNER}`);
+		await eventually('the link\'s leave there', () => owner.sent('room_leave').some((params) => params.room_id === 'ops' && params.ext === undefined));
+		await eventually('the owner\'s connection closed', () => closed);
+		await waitFor('carol to go', () => runInDurableObject(stub, (instance) => !(instance as any).store.remote.user(OWNER, 'carol')));
+
+		// A new invite: the owner signs in with it, and the same mirror room goes on, with what came meanwhile.
+		owner.post('ops', 'o2', 'while revoked');
+		const second = await accept(boss);
+		expect((await owner.dialIn(stub, second.token)).reply.result).toBeDefined();
+		const copy = (await until(boss, fromUser('carol@a.example'))).frame;
+		expect(copy.params).toMatchObject({ room_id: roomId, body: { text: 'while revoked' } });
+		const state = await mirrorState(stub);
+		expect(state.rooms.map((room: any) => [room.room_id, room.unshared])).toEqual([[roomId, undefined]]);
+		expect(state.servers[OWNER]).toMatchObject({ token: second.token, accepted: true });
+		// The admin's name goes to the owner again with their next write.
+		await exchange(boss, 'post-again', 'message', { room_id: roomId, body: { text: 'back' } });
+		await eventually('the admin\'s name again', () => names() === 2);
+	} finally {
+		boss.close();
+		owner.close();
+	}
+});

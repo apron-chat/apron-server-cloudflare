@@ -55,7 +55,8 @@ new_sqlite_classes = ["ApronDemoServer"]
 # loads this table as the Worker does, so a bad value fails before a deploy.
 
 # ---- Passkeys and origins ----
-# Which sites may connect and sign in. AUTH_PASSKEY_RP_ID is this server's own host, so
+# Any site may connect: ALLOWED_ORIGINS is unset, so *, the default.
+# AUTH_PASSKEY_RP_ID is this server's own host, so
 # nothing else on apron.chat can make or use its passkeys. web.apron.chat is
 # a related origin: browsers that support related origins run its passkeys in
 # place, allowed by https://server.apron.chat/.well-known/webauthn (which the
@@ -67,7 +68,6 @@ AUTH_PASSKEY_RP_ID = "server.apron.chat"
 # has, and offers to save one for AUTH_PASSKEY_RP_ID (docs/guide.md, Moving AUTH_PASSKEY_RP_ID).
 AUTH_PASSKEY_LEGACY_RP_ID = "apron.chat"
 AUTH_PASSKEY_RP_ORIGINS = "https://web.apron.chat"
-ALLOWED_ORIGINS = "*"
 # External sign-in (§4.12): the passkey page's /oauth/authorize for clients
 # that implement `external`, with Ethereum and Bluesky beside the passkey.
 # Each is its own switch, and AUTH_SIWE and AUTH_BLUESKY need
@@ -95,6 +95,10 @@ AUTH_SIWE_ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
 SERVER_TITLE = "Apron Demo"
 SERVER_DESCRIPTION = "The public demo of [Apron](https://github.com/shazow/apron), an open chat protocol."
 SERVER_AVATAR = "https://web.apron.chat/icon-512.png"
+# A browser opening the server's address goes to apron.chat's own web client,
+# with the server prefilled, rather than the default link.apron.chat picker;
+# the generated apron_browser_redirect edge rule follows it (docs/edge-admission.md).
+CLIENT_URL = "https://web.apron.chat/"
 
 # ---- Cloudflare account ----
 # For the budget guard and /status: the account whose usage it reads, the
@@ -261,13 +265,11 @@ crons = ["* * * * *"]
 # apron.chat; every Preview host is under it, so each serves the passkey
 # page. No client is on that RP ID's own origin, which nothing serves: every
 # client, web.apron.chat and apron-web Previews included, signs in through the
-# passkey page (AUTH_PASSKEY_RP_ORIGINS must list one exact origin when ALLOWED_ORIGINS is
-# *). Every Preview shares that RP ID with its own storage, so another
-# Preview's passkey is unknown here but not stale: the page must not ask the
-# device to drop it.
+# passkey page (AUTH_PASSKEY_RP_ORIGINS is unset, so none). Any site may
+# connect, as in production. Every Preview shares that RP ID with its own
+# storage, so another Preview's passkey is unknown here but not stale: the
+# page must not ask the device to drop it.
 AUTH_PASSKEY_RP_ID = "previews.apron.chat"
-AUTH_PASSKEY_RP_ORIGINS = "https://previews.apron.chat"
-ALLOWED_ORIGINS = "*"
 AUTH_PASSKEY_SIGNAL_UNKNOWN = "false"
 # As in production.
 AUTH_EXTERNAL = "true"
@@ -282,6 +284,8 @@ AUTH_SIWE_ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
 SERVER_TITLE = "Apron Demo (preview)"
 SERVER_DESCRIPTION = "The public demo of [Apron](https://github.com/shazow/apron), an open chat protocol."
 SERVER_AVATAR = "https://web.apron.chat/icon-512.png"
+# As in production; the edge rule takes production's.
+CLIENT_URL = "https://web.apron.chat/"
 
 # ---- Cloudflare account ----
 # Inert without the ACCOUNT_ANALYTICS_TOKEN and EDGE_STOP_TOKEN secrets, which

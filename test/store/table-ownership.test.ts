@@ -54,6 +54,7 @@ const EXCEPTIONS: Record<string, Record<string, string>> = {
   },
   "remote.ts": {
     rooms: "ext:remote reads a shared room's threads, and counts those a link's remote users made",
+    memberships: "a link's leave of a room finds its server's remote users among the room's members",
   },
 };
 

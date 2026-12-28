@@ -103,6 +103,20 @@ export const DORMANT_DDL = [
   "ALTER TABLE memberships ADD COLUMN dormant INTEGER NOT NULL DEFAULT 0",
   `CREATE INDEX IF NOT EXISTS ${MEMBERSHIPS_AWAKE_INDEX} ON memberships (room_id, user_id) WHERE dormant = 0`,
 ];
+/**
+ * This server's own members of each room, without the remote users
+ * (extension `ext:remote`, whose `user_id`s alone hold an `@`): a partial
+ * index, so push candidates (Store.localMemberIds) read a room's first local
+ * members whatever the remote ones number, and a remote user's join or leave
+ * writes no row of it. Made only where `ext:remote` is on, where remote
+ * users can be members at all: by bootstrapSchema in a new object and by
+ * the first cleanup of an older one (ensureLocalMembersIndex). Additive,
+ * without a new schema version. Queries must spell the condition exactly so
+ * (LOCAL_MEMBER_CONDITION) for SQLite's planner to use the index.
+ */
+export const MEMBERSHIPS_LOCAL_INDEX = "memberships_local_idx";
+export const LOCAL_MEMBER_CONDITION = "instr(user_id, '@') = 0";
+export const MEMBERSHIPS_LOCAL_DDL = `CREATE INDEX IF NOT EXISTS ${MEMBERSHIPS_LOCAL_INDEX} ON memberships (room_id, user_id) WHERE ${LOCAL_MEMBER_CONDITION}`;
 /** The tables a member listing reads (Store.roomMembers); a write to one invalidates reused listings. */
 export const MEMBER_TABLES = /\b(identities|memberships|user_status)\b/;
 /** Store.ensureSeenColumn's probe: reads no row, and fails to compile where `seen_ms` is missing. */

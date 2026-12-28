@@ -33,6 +33,15 @@
  * - `_meta` `remote_links`: the link accounts, by `user_id`, each with the
  *   server it is bound to; at most MAX_LINKS.
  * - `_meta` `remote_mirror`: what this server mirrors (MirrorState).
+ * - `_meta` `remote_user_counts`: how many remote users each server's link
+ *   (or the owner that relays them) has here, by owner (remoteOwner), for
+ *   the caps on them. Remote users are no accounts: they count here, never
+ *   in `identity_count`. Absent until first read, when it is counted from
+ *   `remote_users` (SqliteStore.remoteUserCounts), and the remote users
+ *   that earlier versions counted as accounts leave `identity_count`.
+ * - `_meta` `remote_retiring`: the servers whose remote users are being
+ *   removed (Federation.retire), page by page, so an eviction part way is
+ *   finished on the next alarm.
  */
 
 import { StoreError } from "../store-error";
@@ -46,6 +55,10 @@ export const MAX_LINKS = 32;
 export const META_REMOTE_LINKS = "remote_links";
 /** `_meta` key of what this server mirrors. */
 const META_REMOTE_MIRROR = "remote_mirror";
+/** `_meta` key of the remote users each owner has here (remoteOwner). */
+const META_REMOTE_USER_COUNTS = "remote_user_counts";
+/** `_meta` key of the servers whose remote users are being removed. */
+const META_REMOTE_RETIRING = "remote_retiring";
 
 export const REMOTE_DDL = `
   CREATE TABLE IF NOT EXISTS remote_users (
@@ -58,6 +71,8 @@ export const REMOTE_DDL = `
   ) WITHOUT ROWID;
   CREATE UNIQUE INDEX IF NOT EXISTS remote_users_user_idx ON remote_users (user_id);
   CREATE INDEX IF NOT EXISTS remote_users_peer_idx ON remote_users (peer_id) WHERE peer_id != '';
+  CREATE INDEX IF NOT EXISTS remote_users_via_idx ON remote_users (via) WHERE via != '';
+  CREATE INDEX IF NOT EXISTS remote_users_folded_idx ON remote_users (lower(user_id));
   CREATE TABLE IF NOT EXISTS remote_copies (
     message_id TEXT PRIMARY KEY,
     server TEXT NOT NULL,
@@ -175,8 +190,10 @@ export interface SentRequest {
 
 /** What this server mirrors of one owner. */
 export interface MirrorServer {
-  /** The newest link token (from the latest `/remote connect`). */
+  /** The newest link token (from the latest `/remote connect`); empty once revoked here or refused there. */
   token: string;
+  /** When the owner refused the token for good (Federation.refused), until a new `/remote connect`. */
+  refused?: number;
   /** The owner's log ID this mirror has read through. */
   cursor: number;
   /** The owner's webhook for this mirror, once registered: its `endpoint_id`, and the owner's signature keys. */
@@ -184,6 +201,12 @@ export interface MirrorServer {
   keys?: string[];
   /** Joins, leaves and names not yet answered. */
   memberships?: QueuedChange[];
+  /**
+   * When this mirror last found every one of its users in the owner's
+   * rooms that it is in here, or joined there again those it did not
+   * (Federation.rejoinMissing); absent, not since the latest `/remote connect`.
+   */
+  members_checked?: number;
   /** Writes sent for this server's users whose records have not arrived yet (SentRequest). */
   sent?: SentRequest[];
   /** Set when the link came from this server's `/remote accept` (AcceptedInvite): the owner connects here, and each room its link joins gets a mirror room. */
@@ -229,6 +252,18 @@ function userRecord(row: RawRemoteUserRow): RemoteUserRecord {
   };
 }
 
+/**
+ * The server whose link writes a remote user, which it belongs to: `via`,
+ * the link that relays it, or else its own server. Its caps, and its
+ * removal when that server's link and mirror both end, go by it.
+ */
+export function remoteOwner(user: { server: string; via?: string }): string {
+  return user.via ?? user.server;
+}
+
+/** The SQL condition on `remote_users` (two `?`, both the owner) of an owner's remote users, by the primary key or the index of `via`. */
+export const REMOTE_OWNER_WHERE = "((server = ? AND via = '') OR (via = ? AND via != ''))";
+
 /** The tables of ext:remote with a `user_id` column, which /purge and the dormant prune clear of the users they remove. */
 export const REMOTE_USER_TABLES = ["remote_users", "remote_left"] as const;
 
@@ -240,16 +275,19 @@ export class RemoteModule {
   private linksCache: Record<string, RemoteLinkRecord> | undefined;
   /** `_meta` `remote_mirror`, once read. */
   private mirrorCache: MirrorState | undefined;
+  /** `_meta` `remote_user_counts`, once read. */
+  private countsCache: Record<string, number> | undefined;
 
   constructor(private readonly core: StoreCore) {
     // Tables made in a transaction that rolls back are made again; so are the records read in one.
     let ready = false;
     let links: Record<string, RemoteLinkRecord> | undefined;
     let mirror: MirrorState | undefined;
+    let counts: Record<string, number> | undefined;
     core.journal({
-      begin: () => { ready = this.tablesReady; links = this.linksCache; mirror = this.mirrorCache; },
+      begin: () => { ready = this.tablesReady; links = this.linksCache; mirror = this.mirrorCache; counts = this.countsCache; },
       commit: () => {},
-      rollback: () => { this.tablesReady = ready; this.linksCache = links; this.mirrorCache = mirror; },
+      rollback: () => { this.tablesReady = ready; this.linksCache = links; this.mirrorCache = mirror; this.countsCache = counts; },
     });
   }
 
@@ -325,6 +363,16 @@ export class RemoteModule {
     return row ? userRecord(row) : undefined;
   }
 
+  /**
+   * Whether a remote user has `userId` ignoring ASCII case, within the
+   * caller's reservation: one read of the index of the folded `user_id`s.
+   * A plain one (remoteUserIdCandidate) is all ASCII.
+   */
+  foldedTaken(sql: Sql, userId: string): boolean {
+    this.ensureTables(sql);
+    return sql.rows("SELECT 1 FROM remote_users WHERE lower(user_id) = lower(?) LIMIT 1", userId).length > 0;
+  }
+
   /** The remote user whose `user_id` here is `userId`, or undefined: one indexed read. */
   userById(userId: string, now = this.core.clock.now()): RemoteUserRecord | undefined {
     this.core.ensureReady();
@@ -364,6 +412,104 @@ export class RemoteModule {
   notePeer(user: RemoteUserRecord, peerId: string, now = this.core.clock.now()): void {
     if (user.peerId === peerId) return;
     this.core.reserved("remoteUserPeer", { reads: 4, writes: 4 }, false, now, (sql) => this.updateUser(sql, { ...user, peerId }));
+  }
+
+  // ---- how many remote users each owner has ----
+
+  /** Whether `_meta` `remote_user_counts` is in memory already (readCounts). */
+  countsKnown(): boolean {
+    return this.countsCache !== undefined;
+  }
+
+  /**
+   * The remote users of each owner (remoteOwner), within the caller's
+   * transaction: from memory once read; absent, `count` counts them, and
+   * that is stored.
+   */
+  readCounts(sql: Sql, count: () => Record<string, number>): Readonly<Record<string, number>> {
+    if (this.countsCache) return this.countsCache;
+    this.ensureTables(sql);
+    let stored = sql.metaJson<Record<string, number> | undefined>(META_REMOTE_USER_COUNTS, (value) => {
+      if (!isPlainObject(value)) return undefined;
+      const counts: Record<string, number> = {};
+      for (const [owner, n] of Object.entries(value)) if (typeof n === "number" && Number.isSafeInteger(n) && n > 0) counts[owner] = n;
+      return counts;
+    }, undefined);
+    if (!stored) {
+      stored = count();
+      sql.writeMeta(META_REMOTE_USER_COUNTS, JSON.stringify(stored));
+    }
+    this.countsCache = stored;
+    return stored;
+  }
+
+  /** Adds `delta` to an owner's count, within the caller's transaction, once readCounts has read it. */
+  addCount(sql: Sql, owner: string, delta: number): void {
+    if (!this.countsCache || delta === 0) return;
+    const counts = { ...this.countsCache };
+    const next = (counts[owner] ?? 0) + delta;
+    if (next > 0) counts[owner] = next;
+    else delete counts[owner];
+    sql.writeMeta(META_REMOTE_USER_COUNTS, JSON.stringify(counts));
+    this.countsCache = counts;
+  }
+
+  /** The remote users of all owners together, from the counts read (readCounts). */
+  static total(counts: Readonly<Record<string, number>>): number {
+    return Object.values(counts).reduce((sum, n) => sum + n, 0);
+  }
+
+  /** Up to `limit` remote users of `owner` (remoteOwner), by the primary key and the index of `via`: their `user_id`s. */
+  usersOf(sql: Sql, owner: string, limit: number): string[] {
+    this.ensureTables(sql);
+    return sql.rows<{ user_id: string }>(`SELECT user_id FROM remote_users WHERE ${REMOTE_OWNER_WHERE} LIMIT ?`, owner, owner, limit).map((row) => row.user_id);
+  }
+
+  /** The remote users of each owner, counted from `remote_users` (readCounts' first count): a read of every row. */
+  countByOwner(sql: Sql): Record<string, number> {
+    this.ensureTables(sql);
+    const counts: Record<string, number> = {};
+    for (const row of sql.rows<{ owner: string; count: number }>("SELECT CASE WHEN via != '' THEN via ELSE server END AS owner, COUNT(*) AS count FROM remote_users GROUP BY owner")) {
+      counts[row.owner] = Number(row.count);
+    }
+    return counts;
+  }
+
+  /** The owners (remoteOwner) of the remote users among `userIds`, one each: by the `user_id` index. */
+  ownersOf(sql: Sql, userIds: readonly string[]): string[] {
+    this.ensureTables(sql);
+    return sql.rows<{ server: string; via: string }>("SELECT server, via FROM remote_users WHERE user_id IN (SELECT value FROM json_each(?))", JSON.stringify(userIds))
+      .map((row) => row.via || row.server);
+  }
+
+  /**
+   * Up to `limit` remote users of `owner` (remoteOwner) who are members of
+   * `roomId`: a read of the room's memberships, each remote one's
+   * `remote_users` row by its `user_id` index.
+   */
+  ownerMembers(sql: Sql, owner: string, roomId: string, limit: number): string[] {
+    this.ensureTables(sql);
+    return sql.rows<{ user_id: string }>(
+      `SELECT m.user_id FROM memberships m JOIN remote_users r ON r.user_id = m.user_id
+       WHERE m.room_id = ? AND instr(m.user_id, '@') > 0 AND ((r.server = ? AND r.via = '') OR r.via = ?) LIMIT ?`,
+      roomId, owner, owner, limit,
+    ).map((row) => row.user_id);
+  }
+
+  // ---- servers whose remote users are being removed ----
+
+  /** The servers whose remote users are being removed (Federation.retire): one `_meta` read. */
+  retiring(now = this.core.clock.now()): string[] {
+    this.core.ensureReady();
+    return this.core.reserved("remoteRetiring", { reads: 4 }, false, now, (sql) => sql.metaJson(META_REMOTE_RETIRING, (stored) => Array.isArray(stored) ? stored.filter((server): server is string => typeof server === "string") : [], [] as string[]));
+  }
+
+  /** Adds a server to those whose remote users are being removed, or with `done`, takes it out: one `_meta` write when that changes them. */
+  noteRetiring(server: string, done: boolean, now = this.core.clock.now()): void {
+    const current = this.retiring(now);
+    const next = done ? current.filter((other) => other !== server) : current.includes(server) ? current : [...current, server];
+    if (next.length === current.length) return;
+    this.core.reserved("remoteNoteRetiring", { reads: 4, writes: 4 }, false, now, (sql) => sql.writeMeta(META_REMOTE_RETIRING, next.length ? JSON.stringify(next) : null));
   }
 
   // ---- removed remote users ----

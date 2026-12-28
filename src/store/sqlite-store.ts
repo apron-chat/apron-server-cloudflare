@@ -22,10 +22,13 @@ import { ReadsModule } from "./reads";
 import { AdmissionModule } from "./admission";
 import { PushModule } from "./push";
 import { WEBHOOK_CALL_SCOPE, WebhooksModule } from "./webhooks";
-import { MAX_LINKS, RemoteModule, REMOTE_USER_TABLES, storedRemote, type RemoteUserRecord } from "./remote";
-import { isRemoteForm } from "../remote/address";
-/** The `user_id`s a new remote user tries, past its own, before it is refused (SqliteStore.ensureRemoteUser). */
-const MAX_REMOTE_ID_CANDIDATES = 16;
+import { MAX_LINKS, RemoteModule, REMOTE_USER_TABLES, remoteOwner, storedRemote, type RemoteUserRecord } from "./remote";
+import { addressAuthority, isRemoteForm } from "../remote/address";
+/** The `user_id`s a new remote user tries before it is refused (SqliteStore.ensureRemoteUser): remoteUserIdCandidate gives two at most. */
+const MAX_REMOTE_ID_CANDIDATES = 2;
+/** The remote users one batch of retireRemoteUsers removes at most, and the memberships of theirs it leaves. */
+const REMOTE_RETIRE_USERS = 50;
+const REMOTE_RETIRE_MEMBERSHIPS = 200;
 import type {
   AccountingGuard, Broadcast, ChangesSince, LobbyRefusal, DormantMember, MovedIdentity, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
   MessageSnapshot, MutationMethod, OlderReference, OlderReferenceQuery, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
@@ -58,7 +61,7 @@ import {
 import { SettledMeta } from "../settled-meta";
 import { contentPolicy, type ContentPolicy } from "../content/policy";
 import {
-  BOT_OWNERS_DDL, DORMANT_COLUMNS_PROBE, DORMANT_DDL, MEMBER_TABLES, MEMBERSHIPS_AWAKE_INDEX, privateRange, PUBLIC_ROOMS, ROOM_COLUMNS, ROOM_FIELDS_BYTES, ROOM_FIELDS_TOTAL_DDL, ROOM_INDEX_DDL, roomKind, SCHEMA_10_COPIED_COLUMNS,
+  BOT_OWNERS_DDL, DORMANT_COLUMNS_PROBE, DORMANT_DDL, LOCAL_MEMBER_CONDITION, MEMBER_TABLES, MEMBERSHIPS_AWAKE_INDEX, MEMBERSHIPS_LOCAL_DDL, MEMBERSHIPS_LOCAL_INDEX, privateRange, PUBLIC_ROOMS, ROOM_COLUMNS, ROOM_FIELDS_BYTES, ROOM_FIELDS_TOTAL_DDL, ROOM_INDEX_DDL, roomKind, SCHEMA_10_COPIED_COLUMNS,
   SCHEMA_10_DROPPED_INDEXES, SCHEMA_9_INDEXES, SCHEMA_DDL, SCHEMA_VERSION, SEEN_COLUMN_PROBE, UPGRADABLE_SCHEMA_VERSION,
 } from "./schema";
 import {
@@ -142,6 +145,8 @@ export class SqliteStore {
   private inTransaction = false;
   /** Whether this wake's first cleanup made sure of the rooms' kind indexes (ensureRoomKindIndexes). */
   private roomKindIndexReady = false;
+  /** Whether this wake found the local members' index (MEMBERSHIPS_LOCAL_INDEX) made: undefined until looked for. */
+  private localMembersIndexReady: boolean | undefined;
   /** Whether this wake found every room's fields counted for the configured minimum (ensureRoomFieldsTotal). */
   private roomFieldsTotalReady = false;
   private observed = {
@@ -458,6 +463,11 @@ export class SqliteStore {
     this.writeMeta(META_ROOM_FIELDS_MIN, String(this.config.roomMetadataMinBytes));
     this.writeMeta(META_ROOM_FIELDS_EXCESS, "0");
     for (const ddl of ROOM_FIELDS_TOTAL_DDL) this.rawExec(ddl);
+    // Remote users can be members only where ext:remote is on.
+    if (this.config.remote) {
+      this.rawExec(MEMBERSHIPS_LOCAL_DDL);
+      this.localMembersIndexReady = true;
+    }
     this.seedGeneralRoom({ last_log_id: 0, history_floor: 1, last_commit_ms: 0 }, now);
   }
 
@@ -474,6 +484,38 @@ export class SqliteStore {
     if (this.roomKindIndexReady) return;
     for (const ddl of ROOM_INDEX_DDL) this.rawExec(ddl);
     this.roomKindIndexReady = true;
+  }
+
+  /**
+   * Adds the local members' index (MEMBERSHIPS_LOCAL_INDEX) to an object
+   * where `ext:remote` is on that was made before it, or before `ext:remote`
+   * was turned on: run by cleanup, once a wake, never by a wake itself. It
+   * reads every membership once and writes one index row for each of this
+   * server's own, charged to maintenance: first a sum of the rooms' member
+   * counts, which bounds that. Until it is made, localMemberIds reads the
+   * room's first members, remote ones included, as before the index.
+   */
+  private ensureLocalMembersIndex(now: number): void {
+    if (!this.config.remote || this.localMembersIndexReady === true) return;
+    try {
+      if (this.localMembersIndex(now)) return;
+      const members = this.reserved("localMembersIndexCount", { reads: this.roomFieldsTotalReads }, true, now, () =>
+        integerColumn(this.rawRows<{ total: number }>("SELECT COALESCE(SUM(member_count), 0) AS total FROM rooms")[0]?.total));
+      this.reserved("localMembersIndex", { reads: 32 + 2 * members, writes: 16 + members }, true, now, () => this.rawExec(MEMBERSHIPS_LOCAL_DDL));
+      this.localMembersIndexReady = true;
+    } catch (error) {
+      // Over the day's maintenance budget: the next cleanup tries again.
+      if (!(error instanceof StoreError && error.code === "retry_after")) throw error;
+    }
+  }
+
+  /** Whether the local members' index is made, looked for once a wake (sqlite_master's rows: a few dozen). */
+  private localMembersIndex(now: number): boolean {
+    if (this.localMembersIndexReady === undefined) {
+      this.localMembersIndexReady = this.reserved("localMembersIndexProbe", { reads: 256 }, false, now, () =>
+        this.rawRows("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", MEMBERSHIPS_LOCAL_INDEX).length > 0);
+    }
+    return this.localMembersIndexReady;
   }
 
   /**
@@ -1345,16 +1387,25 @@ export class SqliteStore {
 
   /**
    * Registered users with `role`, by `user_id`, at most `limit`: one scan
-   * of the identities, for an operator alert. Bots and the admin user are
-   * identities too, so the reservation allows twice the registration cap.
+   * of the identities, for an operator alert (identityRowBound).
    */
   usersWithRole(role: string, limit: number, now = this.clock.now()): string[] {
-    return this.reserved("usersWithRole", { reads: 2 * this.config.registeredAccounts + 64 }, false, now, () =>
+    return this.reserved("usersWithRole", { reads: this.identityRowBound() + 64 }, false, now, () =>
       this.rawRows<{ user_id: string; roles_json: string }>("SELECT user_id, roles_json FROM identities WHERE roles_json LIKE ?", `%${JSON.stringify(role)}%`)
         .filter((row) => parseRoles(row.roles_json).includes(role))
         .map((row) => row.user_id)
         .sort()
         .slice(0, limit));
+  }
+
+  /**
+   * The most identity rows a scan of them all reads: the accounts cap, as
+   * many again for bots and the admin user, which are identities beyond it,
+   * and with ext:remote the remote users, no accounts but at most the
+   * accounts cap of them (SqliteStore.ensureRemoteUser).
+   */
+  private identityRowBound(): number {
+    return (this.config.remote ? 3 : 2) * this.config.registeredAccounts;
   }
 
   /** Explicit boundary for runtime operations that do their own SQL. */
@@ -2177,7 +2228,8 @@ export class SqliteStore {
     if (size > RESTORE_ENTRIES_BATCH) throw new StoreError("invalid_params", `At most ${RESTORE_ENTRIES_BATCH} members are restored a call`);
     const isPrivate = isPrivateRoomId(roomId);
     // Per join, the user's memberships counted against MAX_MEMBERSHIPS_PER_USER (and for a private room, their private rooms).
-    const cost = { reads: 16 + 4 * size + changes.join.length * (MEMBERSHIP_COUNT_READS + (isPrivate ? this.userRoomsReads() : 0)), writes: 8 + 3 * size };
+    // Per change, the membership and its index rows: one more where ext:remote keeps the local members' index (MEMBERSHIPS_LOCAL_INDEX).
+    const cost = { reads: 16 + 4 * size + changes.join.length * (MEMBERSHIP_COUNT_READS + (isPrivate ? this.userRoomsReads() : 0)), writes: 8 + (this.config.remote ? 4 : 3) * size };
     return this.reserved("restoreMembers", cost, true, now, () => this.transaction(() => {
       if (!this.roomRow(roomId)) throw new StoreError("invalid_params", `Room ${roomId} does not exist. Room must exist before restoring its members`.slice(0, 200));
       const member = (userId: string) => this.rawRows("SELECT 1 FROM memberships WHERE room_id = ? AND user_id = ? LIMIT 1", roomId, userId).length > 0;
@@ -3005,6 +3057,9 @@ export class SqliteStore {
     // Every room row is read for its creator, and each one theirs rewritten.
     const roomRows = this.caps.roomRowCount(this.sqlHandle) + MAX_PURGE_ROOMS;
     const cost = { reads: 64 + 5 * records + 2 * roomRows + ids.length * perUser, writes: 64 + 4 * records + 2 * roomRows + ids.length * perUser };
+    // A remote user (ext:remote) leaves its owner's count, not the accounts': read first.
+    const remote = this.config.remote && ids.some(isRemoteForm);
+    if (remote) this.ensureRemoteCounts(now);
     return this.reserved("purgeUsers", cost, false, now, () => this.transaction(() => {
       // Their records may be the newest.
       this.writeLogHead();
@@ -3048,7 +3103,12 @@ export class SqliteStore {
       );
       const deletedUploads = this.uploads.releaseUploadRows(this.sqlHandle, uploads);
       const retired = this.rawRows<{ user_id: string }>(`SELECT user_id FROM identities WHERE user_id IN (${marks})`, ...ids).map((row) => row.user_id);
-      const identities = retired.length;
+      // Remote users (ext:remote) are no accounts: they leave their owners' counts instead.
+      const identities = remote ? retired.filter((id) => !isRemoteForm(id)).length : retired.length;
+      if (remote) {
+        this.remoteUserCounts();
+        for (const owner of this.remote.ownersOf(this.sqlHandle, ids)) this.remote.addCount(this.sqlHandle, owner, -1);
+      }
       // Their rooms' member counts drop by the memberships deleted below.
       this.rawExec(
         `UPDATE rooms SET member_count = MAX(0, member_count - (SELECT COUNT(*) FROM memberships m WHERE m.room_id = rooms.room_id AND m.user_id IN (${marks})))
@@ -3162,9 +3222,8 @@ export class SqliteStore {
         JSON.stringify({ day: today, runs: current.runs + 1, done: done || current.runs + 1 >= IDLE_PRUNE_RUNS_PER_DAY }));
     }, false);
     const cutoff = now - this.config.deleteDormantMs;
-    // A scan of every identity row, each candidate's uploads and bot read;
-    // bots and the admin are identities beyond the cap.
-    const scanned = this.reserved("pruneDormantIdentities", { reads: 64 + 2 * (2 * this.config.registeredAccounts + 1) + 16 * IDLE_PRUNE_BATCH }, true, now, () => {
+    // A scan of every identity row (identityRowBound), each candidate's uploads and bot read.
+    const scanned = this.reserved("pruneDormantIdentities", { reads: 64 + 2 * (this.identityRowBound() + 1) + 16 * IDLE_PRUNE_BATCH }, true, now, () => {
       const candidates = this.rawRows<{ user_id: string }>(
         `SELECT i.user_id FROM identities i
          WHERE i.dormant_ms > 0 AND i.dormant_ms < ? AND i.roles_json = '[]' AND i.user_id != ?
@@ -3631,6 +3690,24 @@ export class SqliteStore {
    * `now` on every call, so a reused row is never more out of date than a
    * fresh read.
    */
+  /**
+   * Rooms.localMemberIds: one range of the room's memberships. Where
+   * `ext:remote` is on, of the local members' partial index
+   * (MEMBERSHIPS_LOCAL_INDEX), so the remote ones cost nothing however many
+   * they are; until cleanup has made it, the room's first `limit` members,
+   * less the remote users among them.
+   */
+  localMemberIds(roomId: string, limit: number, now = this.clock.now()): string[] {
+    this.ensureReady();
+    const indexed = !this.config.remote || this.localMembersIndex(now);
+    return this.reserved("localMemberIds", { reads: 8 + 2 * limit }, false, now, () => this.rawRows<{ user_id: string }>(
+      indexed
+        ? `SELECT user_id FROM memberships WHERE room_id = ? AND ${LOCAL_MEMBER_CONDITION} ORDER BY user_id LIMIT ?`
+        : "SELECT user_id FROM memberships WHERE room_id = ? ORDER BY user_id LIMIT ?",
+      roomId, limit,
+    ).map((row) => row.user_id).filter((userId) => !isRemoteForm(userId)));
+  }
+
   roomMembers(
     roomIds: readonly string[], limit: number, now = this.clock.now(),
     /** Filled, for each room whose listing left members out, with its count of registered members. */
@@ -4885,7 +4962,8 @@ export class SqliteStore {
   idleBots(input: { now: number; before: number; limit: number; intervalMs: number; graceMs: number }): string[] | null {
     this.ensureReady();
     const { due, identities } = this.reserved("idleBots", { reads: 4 }, true, input.now, () => ({
-      due: this.metaValue(META_BOT_SWEEP), identities: this.metaNumber("identity_count"),
+      // Remote users (ext:remote) are identity rows too, though no accounts: at most the accounts cap of them.
+      due: this.metaValue(META_BOT_SWEEP), identities: this.metaNumber("identity_count") + (this.config.remote ? this.config.registeredAccounts : 0),
     }));
     if (due !== "" && this.effectiveNow(input.now) < Number(due)) return null;
     // A scan of every identity row, the sort reading each idle bot's again,
@@ -4932,25 +5010,35 @@ export class SqliteStore {
   /**
    * The remote user of `server`'s user `remoteId` (its exact ID; extension
    * `ext:remote`), made on first use: a registered user with no role,
-   * passkey or token, `<local part>@<host[:port]>` (the first of it, `-2`,
-   * `-3`… that is free), whose `ext.remote` is `{server, user_id, via?}`.
-   * Its making is no registration and joins no room, but counts against the
-   * accounts cap. `via` is the link that writes it, when it is not
+   * passkey or token, with the first of `candidate`'s `user_id`s that is
+   * free (remoteUserIdCandidate: a function of its server and exact ID, so
+   * one made again takes the one it had), whose `ext.remote` is
+   * `{server, user_id, via?}`.
+   * Its making is no registration, joins no room and makes no account: it
+   * counts toward its owner's remote users (remoteOwner: at most
+   * `remoteUsersPerServer`, and all owners' together at most
+   * `registeredAccounts`, a pool apart from the accounts, so no link can close
+   * registration here), and with `link` (a link's act-as, not a mirror's
+   * copy) is charged to that link's new remote users a minute
+   * (`remoteNewUsersPerMinute`); one past either is refused, and none that
+   * exists is ever removed for it. `via` is the link that writes it, when it is not
    * `server`; a remote user belongs to the link that made it: another
    * link's is `denied`, but the direct link to `server` takes over one that
    * another relayed (it loses `via`). `peerId` notes its ID on the server
    * it was copied from (a mirror's). `candidate(n)` gives the `user_id`s.
    */
   ensureRemoteUser(input: {
-    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidate: (n: number) => string;
+    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidate: (n: number) => string | undefined; link?: string;
   }): { user: RemoteUserRecord; name: string; created: boolean; changed: boolean } {
     this.ensureReady();
-    const found = this.reserved("ensureRemoteUser", { reads: 32 + 8 * MAX_REMOTE_ID_CANDIDATES }, false, input.now, () => {
+    this.ensureRemoteCounts(input.now);
+    const found = this.reserved("ensureRemoteUser", { reads: 32 + 12 * MAX_REMOTE_ID_CANDIDATES }, false, input.now, () => {
       const user = this.remote.userIn(this.sqlHandle, input.server, input.remoteId);
       if (user) return { user, row: this.identityRow(user.userId) };
       for (let n = 1; n <= MAX_REMOTE_ID_CANDIDATES; n += 1) {
         const userId = input.candidate(n);
-        if (!this.idTaken(userId)) return { userId };
+        if (userId === undefined) break;
+        if (!this.remoteIdTaken(userId)) return { userId };
       }
       throw new StoreError("denied", "No user_id is free for that remote user");
     });
@@ -4969,6 +5057,12 @@ export class SqliteStore {
       if (changed) {
         this.reserved("ensureRemoteUser", { reads: 8, writes: 8 }, false, input.now, () => this.transaction(() => {
           this.remote.updateUser(this.sqlHandle, next);
+          // Taken over by the link to its own server: it is that server's now (never refused for its cap).
+          if (remoteOwner(next) !== remoteOwner(user)) {
+            this.remoteUserCounts();
+            this.remote.addCount(this.sqlHandle, remoteOwner(user), -1);
+            this.remote.addCount(this.sqlHandle, remoteOwner(next), 1);
+          }
           if (next.via !== user.via) {
             const remote = { server: next.server, user_id: next.remoteId, ...(next.via ? { via: next.via } : {}) };
             const ext = mergeExt(parseUserExt(found.row!.ext_json), { remote });
@@ -4980,12 +5074,169 @@ export class SqliteStore {
     }
     const userId = (found as { userId: string }).userId;
     const user: RemoteUserRecord = { server: input.server, remoteId: input.remoteId, userId, ...(input.via ? { via: input.via } : {}), ...(input.peerId ? { peerId: input.peerId } : {}) };
+    const owner = remoteOwner(user);
     this.createKeylessIdentity({
-      userId, name: input.name, tier: "registered", now: input.now, ipKey: input.ipKey, rooms: [], uncharged: true,
+      userId, name: input.name, tier: "registered", now: input.now, ipKey: input.ipKey, rooms: [], remote: true,
       ext: { remote: { server: input.server, user_id: input.remoteId, ...(input.via ? { via: input.via } : {}) } },
-      onCreate: () => this.remote.insertUser(this.sqlHandle, user),
+      beforeCreate: () => {
+        const counts = this.remoteUserCounts();
+        const authority = addressAuthority(owner);
+        if ((counts[owner] ?? 0) >= this.config.remoteUsersPerServer) throw new StoreError("denied", `Remote users of ${authority} are at their limit of ${this.config.remoteUsersPerServer} here`.slice(0, 200));
+        if (RemoteModule.total(counts) >= this.config.registeredAccounts) throw new StoreError("denied", `Remote users are at their limit of ${this.config.registeredAccounts} here`);
+        if (input.link !== undefined) this.admission.chargeLinkUser(this.sqlHandle, input.link, this.effectiveNow(input.now));
+      },
+      onCreate: () => {
+        this.remote.insertUser(this.sqlHandle, user);
+        this.remote.addCount(this.sqlHandle, owner, 1);
+      },
     });
     return { user, name: input.name, created: true, changed: false };
+  }
+
+  /**
+   * The remote users of each owner (ext:remote, remoteOwner), within the
+   * caller's transaction: from memory once read (RemoteModule.readCounts).
+   * The first read where none are stored counts them from `remote_users`,
+   * and takes those that earlier versions counted as accounts out of
+   * `identity_count`, in the same transaction: ensureRemoteCounts reserves for that.
+   */
+  private remoteUserCounts(): Readonly<Record<string, number>> {
+    return this.remote.readCounts(this.sqlHandle, () => {
+      const counts = this.remote.countByOwner(this.sqlHandle);
+      // Every identity with an `@` in its `user_id` is a remote user (isRemoteForm).
+      const accounts = integerColumn(this.rawRows<{ count: number }>("SELECT COUNT(*) AS count FROM identities WHERE instr(user_id, '@') > 0")[0]?.count);
+      if (accounts) this.adjustCount("identity_count", -accounts);
+      return counts;
+    });
+  }
+
+  /**
+   * Reads the remote users' counts (remoteUserCounts) under a reservation of
+   * their own, so that the one count of an object from before them, which
+   * reads every remote user's rows (no more than the accounts cap, which
+   * held them then), is paid for; nothing once they are in memory.
+   */
+  private ensureRemoteCounts(now: number): void {
+    if (this.remote.countsKnown()) return;
+    this.reserved("remoteUserCounts", { reads: 16 + 6 * this.config.registeredAccounts, writes: 16 }, false, now, () => this.transaction(() => { this.remoteUserCounts(); }));
+  }
+
+  /** Whether a new remote user may not take `userId`: anyone has it, or a remote user has it ignoring case (remoteUserIdCandidate). */
+  private remoteIdTaken(userId: string): boolean {
+    return this.idTaken(userId) || this.remote.foldedTaken(this.sqlHandle, userId);
+  }
+
+  /**
+   * The `user_id` a new remote user of `candidate` would take now
+   * (ensureRemoteUser), making nothing: for an act-as `me` that changes
+   * nothing, which makes no remote user. Up to MAX_REMOTE_ID_CANDIDATES reads.
+   */
+  remoteFreeUserId(candidate: (n: number) => string | undefined, now = this.clock.now()): string {
+    this.ensureReady();
+    return this.reserved("remoteFreeUserId", { reads: 8 + 12 * MAX_REMOTE_ID_CANDIDATES }, false, now, () => {
+      for (let n = 1; n <= MAX_REMOTE_ID_CANDIDATES; n += 1) {
+        const userId = candidate(n);
+        if (userId === undefined) break;
+        if (!this.remoteIdTaken(userId)) return userId;
+      }
+      throw new StoreError("denied", "No user_id is free for that remote user");
+    });
+  }
+
+  /**
+   * Checks an act-as write's content as its commit would (ext:remote), before
+   * any remote user is made for it: a new message's body (normalized, not
+   * empty), or a reactions set. No SQL. Returns whether a reactions set is
+   * empty, which a user with none changes nothing with.
+   */
+  remoteCheckWrite(method: "message" | "reactions", params: Record<string, unknown>): { empty: boolean } {
+    if (method === "reactions") return { empty: must(this.content.emojis(params.emojis)).length === 0 };
+    if (isEmptyBody(must(this.content.body(params.body)))) throw new StoreError("invalid_params", EMPTY_MESSAGE);
+    return { empty: false };
+  }
+
+  /**
+   * Up to `limit` remote users of `owner` (remoteOwner) who are members of
+   * `roomId`: by the room's memberships and the remote users' `user_id`
+   * index, so a room's other members are read but nothing else is (at most
+   * every identity row, identityRowBound).
+   */
+  remoteOwnerMembers(owner: string, roomId: string, limit: number, now = this.clock.now()): string[] {
+    this.ensureReady();
+    return this.reserved("remoteOwnerMembers", { reads: 16 + 3 * (this.identityRowBound() + limit) }, false, now, () => this.remote.ownerMembers(this.sqlHandle, owner, roomId, limit));
+  }
+
+  /**
+   * Removes one batch of `owner`'s remote users (remoteOwner; ext:remote),
+   * once its link and its mirror both ended (Federation.retire): at most
+   * REMOTE_RETIRE_USERS of them, and at most REMOTE_RETIRE_MEMBERSHIPS of their
+   * memberships, each a logged leave by the server (not a removal: they may
+   * come back with a new link), as a leave is recorded. Those left in no
+   * room go entirely: their identity and `remote_users` rows, dedup, read,
+   * push, status, mute and limiter rows, and their removals
+   * (`remote_left`), and their owner's count. Their records stay, each with
+   * its author (`record_json`), and so do their reactions and the threads
+   * they made; their `user_id`s are free again, so a later link of the same
+   * server makes each anew from its exact ID, as the first did. Returns the
+   * leaves to deliver, the rooms left, the users removed, and whether any
+   * remain.
+   */
+  retireRemoteUsers(owner: string, now = this.clock.now()): { broadcasts: Broadcast[]; rooms: string[]; removed: string[]; more: boolean } {
+    this.ensureReady();
+    this.ensureRemoteCounts(now);
+    const users = REMOTE_RETIRE_USERS;
+    const members = REMOTE_RETIRE_MEMBERSHIPS;
+    // Measured: each user's rows and deletes a dozen reads and writes; each
+    // leave its membership, cursor and logged record; each room its head.
+    const cost = { reads: 128 + 24 * users + 12 * members, writes: 128 + 24 * users + 12 * members };
+    return this.reserved("retireRemoteUsers", cost, true, now, () => this.transaction(() => {
+      const effective = this.effectiveNow(now);
+      const ids = this.remote.usersOf(this.sqlHandle, owner, users);
+      if (!ids.length) return { broadcasts: [], rooms: [], removed: [], more: false };
+      const list = JSON.stringify(ids);
+      const batch = this.rawRows<{ user_id: string; name: string; ext_json: string }>("SELECT user_id, name, ext_json FROM identities WHERE user_id IN (SELECT value FROM json_each(?))", list);
+      const rows = this.rawRows<{ room_id: string; user_id: string }>(
+        "SELECT room_id, user_id FROM memberships INDEXED BY memberships_user_idx WHERE user_id IN (SELECT value FROM json_each(?)) LIMIT ?", list, members + 1,
+      );
+      const leaving = rows.slice(0, members);
+      const broadcasts: Broadcast[] = [];
+      if (leaving.length) {
+        const state = this.logState();
+        const startLogId = state.last_log_id;
+        const context: CommitContext = { state, commitMs: Math.max(effective, state.last_commit_ms), touched: new Map() };
+        const byId = new Map(batch.map((user) => [user.user_id, user]));
+        for (const row of leaving) {
+          const user = byId.get(row.user_id) ?? { user_id: row.user_id, name: "", ext_json: "" };
+          this.rawExec("DELETE FROM memberships WHERE room_id = ? AND user_id = ?", row.room_id, row.user_id);
+          this.rawExec("DELETE FROM read_cursors WHERE user_id = ? AND room_id = ?", row.user_id, row.room_id);
+          broadcasts.push(this.logMembership(context, row.room_id, recordedUser(row.user_id, user.name, this.serverRemote(row.user_id, user.ext_json)), false));
+        }
+        this.finishCommit(context, startLogId);
+      }
+      // Those with a membership still left wait for the next batch.
+      const staying = new Set(rows.length > members ? this.rawRows<{ user_id: string }>(
+        "SELECT DISTINCT user_id FROM memberships INDEXED BY memberships_user_idx WHERE user_id IN (SELECT value FROM json_each(?))", list,
+      ).map((row) => row.user_id) : []);
+      const removed = ids.filter((id) => !staying.has(id));
+      if (removed.length) {
+        const gone = JSON.stringify(removed);
+        for (const table of ["read_cursors", "push_subscriptions", "push_wakes", "webhooks", "user_status", "room_mutes", "accepted_requests", ...REMOTE_USER_TABLES, "identities"]) {
+          this.rawExec(`DELETE FROM ${table} WHERE user_id IN (SELECT value FROM json_each(?))`, gone);
+        }
+        this.webhooks.invalidate();
+        const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (SELECT value FROM json_each(?))`;
+        const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(removed.map((id) => `user:${id}`))];
+        const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
+        if (limiters) {
+          this.rawExec(`DELETE FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys);
+          this.adjustCount("principal_limit_count", -limiters);
+        }
+        for (const id of removed) this.limiters.dropPrincipal(`user:${id}`);
+        this.remoteUserCounts();
+        this.remote.addCount(this.sqlHandle, owner, -removed.length);
+      }
+      return { broadcasts, rooms: [...new Set(leaving.map((row) => row.room_id))], removed, more: ids.length >= users || staying.size > 0 };
+    }), false);
   }
 
   /** A user's current reaction set on a retained message (extension `ext:remote`, a mirror's check of an owner's set): one indexed read. */
@@ -5060,12 +5311,14 @@ export class SqliteStore {
    * logged membership (§4.2.2) returned in `broadcasts`. Extension
    * `ext:remote` makes its links and remote users here too: with `rooms`,
    * it starts in those that exist instead (a private one included); with
-   * `ext`, that is its stored `ext`; `uncharged`, it is no registration (a
-   * remote user); `onCreate` runs in the same transaction.
+   * `ext`, that is its stored `ext`; `remote`, it is a remote user: no
+   * registration and no account (not in `identity_count`, nor held to
+   * `registeredAccounts`; its owner's caps are `beforeCreate`'s);
+   * `onCreate` runs in the same transaction.
    */
   private createKeylessIdentity(input: {
     userId: string; name: string; tier: "bot" | "registered"; roles?: string[]; now: number; ipKey: string;
-    rooms?: readonly string[]; ext?: Record<string, unknown>; uncharged?: boolean; beforeCreate?: () => void; onCreate?: () => void;
+    rooms?: readonly string[]; ext?: Record<string, unknown>; remote?: boolean; beforeCreate?: () => void; onCreate?: () => void;
   }): { broadcasts: Broadcast[] } {
     ensureText(input.name, "name", this.config.maxNameBytes);
     if ([...input.name].length > this.config.maxNameCodePoints) throw new StoreError("too_large", "name is too long");
@@ -5077,25 +5330,27 @@ export class SqliteStore {
     // most what a connection's attachment carries (MAX_LISTED_USER_ROOMS).
     const rooms = input.rooms ? [...new Set(input.rooms)].slice(0, MAX_LISTED_USER_ROOMS) : undefined;
     const starting = rooms?.length ?? 1;
-    const reservation = this.reserveCost("createKeylessIdentity", { reads: 122 + 6 * starting, writes: 64 + 8 * starting, registrations: input.uncharged ? 0 : 1 }, false, input.now);
+    const reservation = this.reserveCost("createKeylessIdentity", { reads: 122 + 6 * starting, writes: 64 + 8 * starting, registrations: input.remote ? 0 : 1 }, false, input.now);
     // An operator alert creating the admin user it posts as (alert) is not
     // held to the registration cap, limits, or storage high-water.
     const alerting = this.alerting;
+    // A remote user (ext:remote) is no account: the accounts cap never holds it, so a link cannot close registration here.
+    const capped = !alerting && !input.remote;
     try {
-      if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "Registration closed: Server is not accepting more users at this time", { data: { reason: "registration_closed" } });
+      if (capped && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "Registration closed: Server is not accepting more users at this time", { data: { reason: "registration_closed" } });
       if (!alerting) this.ensureGrowthCapacity(this.config.maxSnapshotBytes);
       const effective = this.effectiveNow(input.now);
       return this.transaction(() => {
         if (this.identityRow(input.userId)) throw new StoreError("invalid_params", "This account already exists");
         input.beforeCreate?.();
-        if (!alerting && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "Registration closed: Server is not accepting more users at this time", { data: { reason: "registration_closed" } });
-        if (!alerting && !input.uncharged) this.admission.chargeRegistration(this.sqlHandle, input.ipKey, effective);
+        if (capped && this.metaNumber("identity_count") >= this.config.registeredAccounts) throw new StoreError("denied", "Registration closed: Server is not accepting more users at this time", { data: { reason: "registration_closed" } });
+        if (capped) this.admission.chargeRegistration(this.sqlHandle, input.ipKey, effective);
         const extJson = input.ext ? JSON.stringify(input.ext) : "";
         this.rawExec(
           "INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json, ext_json) VALUES (?, '', ?, ?, ?, ?, ?, ?)",
           input.userId, input.name, input.tier, effective, effective, JSON.stringify(input.roles ?? []), extJson,
         );
-        this.adjustCount("identity_count", 1);
+        if (!input.remote) this.adjustCount("identity_count", 1);
         input.onCreate?.();
         const broadcasts: Broadcast[] = [];
         const joined = rooms ? rooms.filter((roomId) => this.roomRow(roomId) !== null) : this.existingRooms(DEFAULT_JOINED_ROOMS);
@@ -6639,6 +6894,7 @@ export class SqliteStore {
     }
     const { maintenance, state, effective } = gate;
     this.ensureRoomFieldsTotal(effective);
+    this.ensureLocalMembersIndex(effective);
     const previousFloor = state.history_floor;
     const previousPublished = gate.published;
     // A start the watermark made is due now, whatever the schedule says.

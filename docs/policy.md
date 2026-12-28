@@ -57,7 +57,8 @@ have gaps (see [SPEC section 5](../SPEC.md#guest)). No user ever gets a
 `user_id` starting with `~`, which the protocol reserves for system
 identities such as `~private`.
 
-Production admits guest connections from any frontend origin, including opaque
+The server admits connections from any frontend origin by default
+(`ALLOWED_ORIGINS` `*`), guests' and signed-in users' alike, including opaque
 origins and clients without Origin. This does not relax passkey verification,
 IP attribution, quotas, or the shared `general` room. See the
 [custom frontend example](guide.md#connecting-a-custom-frontend).

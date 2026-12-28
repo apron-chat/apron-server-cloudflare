@@ -777,6 +777,55 @@ describe('triggers', () => {
 		} finally { sender.close(); }
 	});
 
+	it('leaves remote users out of a private room\'s candidates, so they never take its own members\' places', async () => {
+		const pushes = capturePushes();
+		const local = await gone('zlocal', ['private']);
+		const senderId = unique('sender');
+		const sender = await signedIn(senderId);
+		try {
+			const roomId = (await request(sender, 'dm-remote', 'room_set', { private: true })).result.room_id as string;
+			expect((await request(sender, 'add-local', 'room_join', { room_id: roomId, user_id: userOf(local) })).result).toEqual({});
+			// Many more remote users than the candidates, each sorting before the local member (extension `ext:remote`).
+			const remote = await runInDurableObject(stub(), (instance) => {
+				const store = (instance as unknown as Runtime).store;
+				const ids: string[] = [];
+				for (let n = 0; n < 300; n += 1) {
+					const made = store.remote!.ensureUser({ server: 'wss://push-peer.example/ws', remoteId: `a${n}`, name: `a${n}`, now: Date.now(), ipKey: 'ip-peer', candidate: (k) => `a${n}${k > 1 ? `-${k}` : ''}@push-peer.example` });
+					store.rooms.changeMembership({ userId: made.user.userId, ipKey: 'ip-peer', roomId, join: true, now: Date.now(), system: true });
+					ids.push(made.user.userId);
+				}
+				return ids;
+			});
+			expect(remote.every((id) => id < userOf(local))).toBe(true);
+			// The candidates are read from the local members' partial index, past every remote one.
+			const plan = await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ detail: string }>(
+				"EXPLAIN QUERY PLAN SELECT user_id FROM memberships WHERE room_id = ? AND instr(user_id, '@') = 0 ORDER BY user_id LIMIT ?", roomId, 32,
+			).toArray().map((row) => row.detail));
+			expect(plan).toEqual(['SEARCH memberships USING COVERING INDEX memberships_local_idx (room_id=?)']);
+			expect(await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.rooms.localMemberIds(roomId, 32))).toEqual([senderId, userOf(local)].sort());
+			await post(sender, 'dm-remote-post', { room_id: roomId, body: { text: 'for the room' } });
+			await vi.waitFor(() => expect(pushes.map((push) => push.url)).toEqual([local]), { timeout: 5_000 });
+		} finally { sender.close(); }
+	});
+
+	it('reads a room\'s local members the slow way in an object made before their index, until its first cleanup makes it', async () => {
+		await withStore('local-members-index', { remote: true }, (store, clock, state) => {
+			const sql = state.storage.sql;
+			const indexed = () => sql.exec("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'memberships_local_idx'").toArray().length > 0;
+			expect(indexed()).toBe(true);
+			sql.exec('DROP INDEX memberships_local_idx');
+			const again = sqliteOf(store);
+			(again as unknown as { localMembersIndexReady?: boolean }).localMembersIndexReady = undefined;
+			sql.exec("INSERT INTO memberships (room_id, user_id) VALUES ('general', 'a@peer.example'), ('general', 'zed')");
+			// Until then the room's first members, less the remote ones.
+			expect(store.rooms.localMemberIds('general', 32, clock.value)).toEqual(['zed']);
+			expect(store.rooms.localMemberIds('general', 1, clock.value)).toEqual([]);
+			store.lifecycle.runCleanup(clock.value);
+			expect(indexed()).toBe(true);
+			expect(store.rooms.localMemberIds('general', 1, clock.value)).toEqual(['zed']);
+		});
+	});
+
 	it('wakes a moderator who kept joined for every message in a room they joined, at normal urgency, and nobody else for it', async () => {
 		const pushes = capturePushes();
 		const moderatorId = unique('jmod');

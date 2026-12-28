@@ -380,6 +380,13 @@ export interface Rooms {
    * than it lists.
    */
   members(roomIds: readonly string[], limit: number, now?: number, counts?: Map<string, number>, withStatus?: boolean, skipDormant?: boolean): Map<string, RoomMember[]>;
+  /**
+   * The `user_id`s of a room's members that are this server's own users, at
+   * most `limit`, in `user_id` order: a link's remote users (extension
+   * `ext:remote`, an `@` in their `user_id`) are left out, so they never take
+   * the places of a private room's own members among its push candidates.
+   */
+  localMemberIds(roomId: string, limit: number, now?: number): string[];
   /** One registered member of a room, for `room_list` with `user_id` (§4.2.1), or null when they aren't one. */
   member(roomId: string, userId: string, now?: number, withStatus?: boolean): RoomMember | null;
   /**
@@ -1229,8 +1236,20 @@ export interface Remote {
   createLink(input: { server: string; name: string; roomId: string; now: number; ipKey: string }): { userId: string; broadcasts: Broadcast[] };
   /** The remote user of `server`'s exact ID `remoteId`, made on first use (SqliteStore.ensureRemoteUser). */
   ensureUser(input: {
-    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidate: (n: number) => string;
+    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidate: (n: number) => string | undefined; link?: string;
   }): { user: RemoteUserRecord; name: string; created: boolean; changed: boolean };
+  /** The `user_id` a new remote user of `candidate` would take now, making nothing (SqliteStore.remoteFreeUserId). */
+  freeUserId(candidate: (n: number) => string | undefined, now?: number): string;
+  /** Checks an act-as new message's body, or a reactions set, as its commit would; whether the set is empty (SqliteStore.remoteCheckWrite). */
+  checkWrite(method: "message" | "reactions", params: Record<string, unknown>): { empty: boolean };
+  /** Up to `limit` remote users of `owner` (remoteOwner) in `roomId`. */
+  ownerMembers(owner: string, roomId: string, limit: number, now?: number): string[];
+  /** Removes one batch of `owner`'s remote users, leaving their rooms (SqliteStore.retireRemoteUsers). */
+  retireUsers(owner: string, now?: number): { broadcasts: Broadcast[]; rooms: string[]; removed: string[]; more: boolean };
+  /** The servers whose remote users are being removed. */
+  retiring(now?: number): string[];
+  /** Adds a server to those whose remote users are being removed, or with `done`, takes it out. */
+  noteRetiring(server: string, done: boolean, now?: number): void;
   /** The remote user of `server`'s exact ID `remoteId`, or undefined. */
   user(server: string, remoteId: string, now?: number): RemoteUserRecord | undefined;
   /** The remote user whose `user_id` here is `userId`, or undefined. */
