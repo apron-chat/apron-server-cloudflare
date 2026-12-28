@@ -7,6 +7,7 @@ import { connect as open, exchange, request, until, type Frame, type Peer } from
 import { noAuditSink, type AdminAuditEvent, type AuditSink } from '../src/commands/audit';
 import { softPasskey } from './helpers/webauthn';
 import { importWebhookSigningKey, signWebhookToken } from '../src/webhook';
+import { cleanName } from '../src/content/user';
 
 /**
  * Guests, and the access modes that hold them (`ACCESS=lobby` and
@@ -57,7 +58,7 @@ async function signedIn(userId: string, options: { waiting?: boolean; rooms?: st
 	const token = await runInDurableObject(stub(), async (instance) => {
 		const runtime = instance as unknown as Runtime;
 		runtime.store.accounts.register({
-			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 			waiting: options.waiting === true, ...(options.waiting ? { rooms: options.rooms ?? ['lobby'] } : {}),
 		});

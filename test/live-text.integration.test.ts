@@ -4,6 +4,7 @@ import { type Store } from '../src/store';
 import { terminalOg } from '../src/content/embeds';
 import { connect as open, exchange, request, until, type Frame, type Peer } from './helpers/socket';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 // vitest.config.ts sets LIVE_TEXT_MAX_SECONDS 2, LIVE_TEXT_MODERATOR_MAX_SECONDS 3
 // and LIVE_TEXT_WRITE_WINDOW_SECONDS 3, so texts end within the tests.
@@ -42,7 +43,7 @@ async function signedIn(userId: string, roles: string[] = []): Promise<Peer> {
 	const token = await runInDurableObject(stub(), async (instance) => {
 		const runtime = instance as unknown as { store: Store; issueSession(userId: string, origin: string, now: number): Promise<string> };
 		runtime.store.accounts.register({
-			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 		for (const role of roles) runtime.store.accounts.setRole({ userId, role, now: Date.now() });

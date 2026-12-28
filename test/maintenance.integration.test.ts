@@ -4,6 +4,7 @@ import { chainStateStore } from "../src/history/state";
 import { NOT_STALLED } from "../src/history/stall";
 import { BY_AGE, expectRetryAfter, messagesOf, RETENTION_MS, withStore as withNamedStore, type TestClock } from "./helpers/store";
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from "../src/content/user";
 
 const DAY_MS = 86_400_000;
 
@@ -18,7 +19,7 @@ function messageInput(clock: TestClock, requestId: string, text: string): StoreM
 		method: "message",
 		now: clock.value,
 		params: { room_id: "general", body: { format: "plain", text } },
-		identity: { user_id: "maintenance-user", name: "Maintenance Tester" },
+		identity: { user_id: "maintenance-user", name: cleanName("Maintenance Tester") },
 	};
 }
 

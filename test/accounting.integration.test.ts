@@ -6,6 +6,7 @@ import { DEFAULT_LIMITS, PUSH_POLICY, SEEN_WRITE_GRANULARITY_MS, UPLOAD_POLICY }
 import { expectRetryAfter, messagesOf } from './helpers/store';
 import { sqliteOf } from "../src/store/open";
 import type { SqliteStore } from '../src/store/sqlite-store';
+import { cleanName } from '../src/content/user';
 
 // A day's retention with hourly cleanup, for tests that watch records expire.
 const ONE_DAY_RETENTION = { retentionMs: 86_400_000, cleanupIntervalMs: 3_600_000 };
@@ -57,7 +58,7 @@ function messageInput(
 			...(messageId ? { message_id: messageId } : {}),
 			body: { text, format: 'plain' },
 		},
-		identity: { user_id: userId, name: 'Accounting audit' },
+		identity: { user_id: userId, name: cleanName('Accounting audit') },
 	};
 }
 
@@ -388,7 +389,7 @@ describe('measured storage accounting', () => {
 			// stores and logs a membership in each.
 			const beforeRegistration = snapshot(store);
 			const registered = store.accounts.register({
-				userId: 'lister', name: 'Lister', userHandle: 'lister-handle', now: clock.now(), ipKey: 'lister-ip',
+				userId: 'lister', name: cleanName('Lister'), userHandle: 'lister-handle', now: clock.now(), ipKey: 'lister-ip',
 				credential: { credentialId: 'lister-credential', userId: 'lister', publicKey: 'key', counter: 0 },
 				rooms: ['general', ...Array.from({ length: 99 }, (_, index) => `thread-${index + 1}`), 'expired-thread'],
 			});
@@ -478,7 +479,7 @@ describe('measured storage accounting', () => {
 			// A registration that starts in as many rooms as the thread limit.
 			const beforeRegistration = snapshot(store);
 			const registered = store.accounts.register({
-				userId: 'lister', name: 'Lister', userHandle: 'lister-handle', now: clock.now(), ipKey: 'lister-ip',
+				userId: 'lister', name: cleanName('Lister'), userHandle: 'lister-handle', now: clock.now(), ipKey: 'lister-ip',
 				credential: { credentialId: 'lister-credential', userId: 'lister', publicKey: 'key', counter: 0 },
 				rooms: ['general', ...Array.from({ length: maxThreads }, (_, index) => `thread-${index + 1}`)],
 			});
@@ -523,7 +524,7 @@ describe('measured storage accounting', () => {
 			const rooms = ['general', ...Array.from({ length: count }, (_, index) => `thread-${index + 1}`)];
 			const before = snapshot(store);
 			const registered = store.accounts.register({
-				userId: 'carrier', name: 'Carrier', userHandle: 'carrier-handle', now: clock.now(), ipKey: 'carrier-ip',
+				userId: 'carrier', name: cleanName('Carrier'), userHandle: 'carrier-handle', now: clock.now(), ipKey: 'carrier-ip',
 				credential: { credentialId: 'carrier-credential', userId: 'carrier', publicKey: 'key', counter: 0 },
 				// Duplicates count once.
 				rooms: [...rooms, ...rooms.slice(0, 5)],
@@ -620,7 +621,7 @@ describe('measured storage accounting', () => {
 			expect(costSince(store, beforePlainAgain).observed.reads).toBeGreaterThan(0);
 			// Any write to what a listing read ends the reuse.
 			store.accounts.register({
-				userId: 'writer', name: 'Writer', userHandle: 'writer-handle', now: clock.now(), ipKey: 'writer-ip',
+				userId: 'writer', name: cleanName('Writer'), userHandle: 'writer-handle', now: clock.now(), ipKey: 'writer-ip',
 				credential: { credentialId: 'writer-credential', userId: 'writer', publicKey: 'key', counter: 0 },
 			});
 			const beforeWrite = snapshot(store);
@@ -693,7 +694,7 @@ describe('measured storage accounting', () => {
 			const clock = new FakeClock(futureUtcNoon());
 			const store = openStore(state, config, clock);
 			store.lifecycle.initialize();
-			const identity = (userId: string) => ({ user_id: userId, name: 'n'.repeat(config.maxNameBytes) });
+			const identity = (userId: string) => ({ user_id: userId, name: cleanName('n'.repeat(config.maxNameBytes)) });
 			const created = store.messages.commit({
 				userId: 'mover', ipKey: 'move-ip', requestId: 'target', method: 'message', now: clock.now(),
 				params: { room_id: 'general', body: { text: 'moving' } }, identity: identity('mover'),
@@ -1037,7 +1038,7 @@ describe('measured storage accounting', () => {
 			measure('connection admission reservation', () => store.admission.reserveConnection({ ipKey: 'matrix-connection-ip', now: clock.now() }));
 			measure('identity registration', () => store.accounts.register({
 				userId: 'matrix-user',
-				name: 'Matrix user',
+				name: cleanName('Matrix user'),
 				userHandle: 'matrix-handle',
 				credential: { credentialId: 'matrix-credential', userId: 'matrix-user', publicKey: 'matrix-public-key', counter: 0 },
 				now: clock.now(),
@@ -1057,7 +1058,7 @@ describe('measured storage accounting', () => {
 			measure('push registrations clear', () => store.push!.clearSubscriptions('matrix-other', clock.now()));
 			measure('gone push subscription forget', () => store.push!.forgetSubscriptions([{ userId: subscription.userId, url: subscription.url, p256dh: subscription.p256dh }], clock.now()));
 
-			const identity = { user_id: 'matrix-user', name: 'Matrix user', tier: 'registered' as const };
+			const identity = { user_id: 'matrix-user', name: cleanName('Matrix user'), tier: 'registered' as const };
 			const create = measure('message create', () => store.messages.commit({
 				userId: 'matrix-user', ipKey: 'matrix-post-ip', requestId: 'matrix-message', method: 'message', now: clock.now(),
 				params: { room_id: 'general', body: { text: 'matrix message', format: 'plain' } }, identity,
@@ -1083,7 +1084,7 @@ describe('measured storage accounting', () => {
 			expect(measure('push unread claim, four rounds', () => store.push!.claimUnread({ userId: 'matrix-user', rounds: 4, now: clock.now() })).rounds).toBe(4);
 			// A moderator who kept `joined`: the read each message makes for them, and their claim (role and membership checked).
 			store.accounts.register({
-				userId: 'matrix-mod', name: 'Matrix mod', userHandle: 'matrix-mod-handle', now: clock.now(), ipKey: 'matrix-mod-ip',
+				userId: 'matrix-mod', name: cleanName('Matrix mod'), userHandle: 'matrix-mod-handle', now: clock.now(), ipKey: 'matrix-mod-ip',
 				credential: { credentialId: 'matrix-mod-credential', userId: 'matrix-mod', publicKey: 'matrix-public-key', counter: 0 },
 			});
 			store.accounts.setRole({ userId: 'matrix-mod', role: 'mod', on: true, now: clock.now() });

@@ -10,6 +10,7 @@ import type { MessageSnapshot } from "../../src/store";
 import { withStore } from "../helpers/store";
 import { describePush, type PushFixture } from "./conformance/push";
 import { MemoryPush } from "./support/memory-push";
+import { cleanName } from "../../src/content/user";
 
 const BASE = PUSH_POLICY!;
 
@@ -21,7 +22,7 @@ describePush("SQLite", BASE, (policy, body) => withStore("push-conformance", { p
 		advance: (ms) => { clock.value += ms; },
 		user(userId, roles = []) {
 			store.accounts.register({
-				userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+				userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 				credential: { credentialId: `cred-${userId}`, userId, publicKey: "AAAA", counter: 0 },
 			});
 			for (const role of roles) store.accounts.setRole({ userId, role, on: true, now: clock.value });

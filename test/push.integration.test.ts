@@ -11,6 +11,7 @@ import { connect as open, exchange, request, status, until, type Frame, type Pee
 import { pushSubscriptionsOf, withStore, type StoredPushSubscription, type TestClock } from './helpers/store';
 import { decryptPush, testBrowser, type TestBrowser } from './helpers/webpush';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 let nextIp = 1;
 const stub = () => env.DEMO.getByName('public-demo-v1');
@@ -28,7 +29,7 @@ type Runtime = {
 async function register(userId: string): Promise<void> {
 	await runInDurableObject(stub(), (instance) => {
 		(instance as unknown as Runtime).store.accounts.register({
-			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 	});
@@ -675,7 +676,7 @@ describe('push over the socket', () => {
 			const { store } = instance as unknown as Runtime;
 			for (const userId of mentioned) {
 				store.accounts.register({
-					userId, name: userId, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+					userId, name: cleanName(userId), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 					credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 				});
 				const browser = await testBrowser();
@@ -790,7 +791,7 @@ describe('triggers', () => {
 				const store = (instance as unknown as Runtime).store;
 				const ids: string[] = [];
 				for (let n = 0; n < 300; n += 1) {
-					const made = store.remote!.ensureUser({ server: 'wss://push-peer.example/ws', remoteId: `a${n}`, name: `a${n}`, now: Date.now(), ipKey: 'ip-peer', candidates: [`a${n}@push-peer.example`] });
+					const made = store.remote!.ensureUser({ server: 'wss://push-peer.example/ws', remoteId: `a${n}`, name: cleanName(`a${n}`), now: Date.now(), ipKey: 'ip-peer', candidates: [`a${n}@push-peer.example`] });
 					store.rooms.changeMembership({ userId: made.user.userId, ipKey: 'ip-peer', roomId, join: true, now: Date.now(), system: true });
 					ids.push(made.user.userId);
 				}
@@ -830,7 +831,7 @@ describe('triggers', () => {
 		await withStore('remote-users-indexes', { remote: true }, (store, clock, state) => {
 			const sql = state.storage.sql;
 			const indexes = () => sql.exec("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('remote_users_via_idx', 'remote_users_folded_idx') ORDER BY name").toArray().map((row) => row.name);
-			store.remote!.ensureUser({ server: 'wss://idx-peer.example/ws', remoteId: 'a', name: 'a', now: clock.value, ipKey: 'ip', candidates: ['a@idx-peer.example'] });
+			store.remote!.ensureUser({ server: 'wss://idx-peer.example/ws', remoteId: 'a', name: cleanName('a'), now: clock.value, ipKey: 'ip', candidates: ['a@idx-peer.example'] });
 			expect(indexes()).toEqual(['remote_users_folded_idx', 'remote_users_via_idx']);
 			// An object from before them, with remote users: the next instance leaves them to cleanup.
 			sql.exec('DROP INDEX remote_users_via_idx');
@@ -1795,7 +1796,7 @@ describe('security review fixes', () => {
 		await withStore('push-hosts-claim', { push: { ...POLICY, wakesPerMessage: 1 } }, (store, clock, state) => {
 			for (const userId of ['old', 'new']) {
 				store.accounts.register({
-					userId, name: userId, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+					userId, name: cleanName(userId), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 					credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 				});
 			}
@@ -2163,7 +2164,7 @@ describe('push subscriptions in the store', () => {
 	};
 	function registerUser(store: Store, clock: TestClock, userId: string): void {
 		store.accounts.register({
-			userId, name: userId, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+			userId, name: cleanName(userId), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 	}

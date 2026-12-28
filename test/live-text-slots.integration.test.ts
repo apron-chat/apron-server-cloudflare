@@ -3,6 +3,7 @@ import { LIVE_TEXT_POLICY } from '../src/budget';
 import { type StoreLiveTextConfig } from '../src/store/config';
 import { openStore } from '../src/store';
 import { withStore } from './helpers/store';
+import { cleanName } from '../src/content/user';
 
 const LIVE: StoreLiveTextConfig = { ...LIVE_TEXT_POLICY!, publicOrigin: 'https://demo.test', enabled: true, concurrent: 1 };
 
@@ -10,7 +11,7 @@ it('frees a live text\'s slots once its write_url expires, before the alarm ends
 	await withStore('live-slots', { liveText: LIVE }, (store, clock) => {
 		for (const userId of ['owner', 'other']) {
 			store.accounts.register({
-				userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+				userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 				credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 			});
 		}
@@ -36,7 +37,7 @@ it('frees a live text\'s slots once its write_url expires, before the alarm ends
 it('rewrites no message below the retention floor that cleanup has not yet deleted', async () => {
 	await withStore('live-floor', { liveText: LIVE }, (store, clock, state) => {
 		store.accounts.register({
-			userId: 'owner', name: 'Owner', userHandle: 'handle-owner', now: clock.value, ipKey: 'ip-owner',
+			userId: 'owner', name: cleanName('Owner'), userHandle: 'handle-owner', now: clock.value, ipKey: 'ip-owner',
 			credential: { credentialId: 'cred-owner', userId: 'owner', publicKey: 'AAAA', counter: 0 },
 		});
 		const posted = store.messages.commit({

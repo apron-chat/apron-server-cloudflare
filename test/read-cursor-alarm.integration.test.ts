@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 import { type Store } from '../src/store';
 import { connect, exchange, request } from './helpers/socket';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 const stub = () => env.DEMO.getByName('public-demo-v1');
 type Runtime = { store: Store; config: Record<string, unknown>; issueSession(userId: string, origin: string, now: number): Promise<string>; alarmTail: Promise<void> };
@@ -15,7 +16,7 @@ it('schedules the alarm when a connection starts holding read cursors, from its 
 	await runtime((server) => { server.config = { ...server.config, activityEnabled: true }; });
 	const token = await runtime((server) => {
 		server.store.accounts.register({
-			userId, name: 'Reader', userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			userId, name: cleanName('Reader'), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 		return server.issueSession(userId, 'http://localhost:5173', Date.now());

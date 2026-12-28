@@ -11,6 +11,7 @@ import { type StoreLiveTextConfig } from '../src/store/config';
 import { liveInputLimit, liveResultEmbed, terminalOg } from '../src/content/embeds';
 import { errorCode, expectRetryAfter, withStore, type TestClock } from './helpers/store';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const bytes = (...values: number[]) => new Uint8Array(values);
@@ -273,14 +274,14 @@ describe('live text policy', () => {
 
 function register(store: Store, clock: TestClock, userId: string, roles: string[] = []): void {
 	store.accounts.register({
-		userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+		userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 		credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 	});
 	for (const role of roles) store.accounts.setRole({ userId, role, now: clock.value });
 }
 
 function post(store: Store, clock: TestClock, userId: string, params: Record<string, unknown>, ipKey = `ip-${userId}`) {
-	return store.messages.commit({ userId, ipKey, method: 'message', now: clock.value, params, identity: { user_id: userId, name: `Name of ${userId}` } });
+	return store.messages.commit({ userId, ipKey, method: 'message', now: clock.value, params, identity: { user_id: userId, name: cleanName(`Name of ${userId}`) } });
 }
 
 type LiveWrite = { embed_id: string; kind: string; write: { key: string; max_bytes: number; expires_ms: number } };
@@ -481,7 +482,7 @@ describe('store live text', () => {
 		await withStore('live-command', { liveText: LIVE }, (store, clock) => {
 			register(store, clock, 'cy');
 			const parent = post(store, clock, 'cy', { body: { text: 'question' } });
-			const entry = store.liveText!.start({ userId: 'cy', ipKey: 'ip-cy', identity: { user_id: 'cy', name: 'Cy' }, kind: 'append', roomId: 'general', text: '**Answer:** ', replyTo: parent.result.message_id as string, now: clock.value });
+			const entry = store.liveText!.start({ userId: 'cy', ipKey: 'ip-cy', identity: { user_id: 'cy', name: cleanName('Cy') }, kind: 'append', roomId: 'general', text: '**Answer:** ', replyTo: parent.result.message_id as string, now: clock.value });
 			const claimed = store.liveText!.claim(entry.key, clock.value)!;
 			expect(claimed.message).toMatchObject({
 				room_id: 'general', from: { user_id: 'cy', name: 'Cy' }, reply_to: { message_id: parent.result.message_id },

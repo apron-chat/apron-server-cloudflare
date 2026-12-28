@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 import { MUTE_FOREVER, PRIVATE_ROOM_PREFIX } from '../src/domain';
 import { RETIRED_SWEEP_BATCH, type Store, openStore } from '../src/store';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 const day = 86_400_000;
 
@@ -364,7 +365,7 @@ it('frees a retired user id once history has expired past its marker, in two ste
 		let store = first;
 		const post = (text: string) => store.messages.mutate({
 			userId: 'poster', ipKey: 'poster-ip', requestId: text, method: 'message', now: clock.now,
-			params: { room_id: 'general', body: { format: 'plain', text } }, identity: { user_id: 'poster', name: 'Poster' },
+			params: { room_id: 'general', body: { format: 'plain', text } }, identity: { user_id: 'poster', name: cleanName('Poster') },
 		});
 		const markers = () => Object.fromEntries(sql.exec<{ key: string; value: string }>("SELECT key, value FROM _meta WHERE key LIKE 'purged:%' OR key LIKE 'renamed:%'").toArray().map((row) => [row.key, row.value]));
 		post('first');
@@ -420,7 +421,7 @@ for (const [kind, prefix, old] of [['user_id changes', 'renamed_at:', 'old'], ['
 			let store = first;
 			const post = (text: string) => store.messages.mutate({
 				userId: 'poster', ipKey: 'poster-ip', requestId: text, method: 'message', now: clock.now,
-				params: { room_id: 'general', body: { format: 'plain', text } }, identity: { user_id: 'poster', name: 'Poster' },
+				params: { room_id: 'general', body: { format: 'plain', text } }, identity: { user_id: 'poster', name: cleanName('Poster') },
 			});
 			const at = (position: number, userId: string) => `${prefix}${String(position).padStart(16, '0')}:${userId}`;
 			post('first');
@@ -531,7 +532,7 @@ it('keeps every removal by position for a resume, newest first, leaving out ids 
 		// Each from a poster of its own, so no posting limit is reached.
 		const post = (text: string) => store.messages.mutate({
 			userId: `poster ${text}`, ipKey: `ip ${text}`, requestId: text, method: 'message', now,
-			params: { room_id: 'general', body: { format: 'plain', text } }, identity: { user_id: `poster ${text}`, name: 'Poster' },
+			params: { room_id: 'general', body: { format: 'plain', text } }, identity: { user_id: `poster ${text}`, name: cleanName('Poster') },
 		});
 		const ids = Array.from({ length: 40 }, (_, i) => `gone_${String(i).padStart(2, '0')}`);
 		const at: number[] = [];

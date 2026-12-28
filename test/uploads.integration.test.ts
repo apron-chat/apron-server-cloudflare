@@ -9,6 +9,7 @@ import { metricSink } from './helpers/metrics';
 import { connect as open, exchange, request, until, type Frame, type Peer } from './helpers/socket';
 import { errorCode, expectRetryAfter, sqliteIn, type TestClock, withStore } from './helpers/store';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 const MEDIA = 'https://media.test';
 const UPLOADS = { ...UPLOAD_POLICY!, mediaOrigin: MEDIA };
@@ -33,13 +34,13 @@ function webm(bytes = 64): Uint8Array {
 
 function register(store: Store, clock: TestClock, userId: string): void {
 	store.accounts.register({
-		userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+		userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 		credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 	});
 }
 
 function post(store: Store, clock: TestClock, userId: string, params: Record<string, unknown>) {
-	return store.messages.commit({ userId, ipKey: `ip-${userId}`, method: 'message', now: clock.value, params, identity: { user_id: userId, name: `Name of ${userId}` } });
+	return store.messages.commit({ userId, ipKey: `ip-${userId}`, method: 'message', now: clock.value, params, identity: { user_id: userId, name: cleanName(`Name of ${userId}`) } });
 }
 
 type Write = { key: string; max_bytes: number; expires_ms: number };
@@ -50,7 +51,7 @@ describe('store uploads', () => {
 		await withStore('uploads-retry', { uploads: UPLOADS }, (store, clock) => {
 			register(store, clock, 'rita');
 			const params = { body: { text: 'retried', embeds: [{ kind: 'upload', title: 'dot.png' }] } };
-			const send = () => store.messages.commit({ userId: 'rita', ipKey: 'ip-rita', requestId: 'retry-1', method: 'message', now: clock.value, params, identity: { user_id: 'rita', name: 'Name of rita' } });
+			const send = () => store.messages.commit({ userId: 'rita', ipKey: 'ip-rita', requestId: 'retry-1', method: 'message', now: clock.value, params, identity: { user_id: 'rita', name: cleanName('Name of rita') } });
 			const first = send();
 			const write = writeOf(first.result);
 			// Before the write, a retry gets the same grant, and nothing is executed again.
@@ -528,7 +529,7 @@ describe('store uploads', () => {
 			const embedId = (theirs.message!.body!.embeds as Array<{ embed_id: string }>)[0].embed_id;
 			post(store, clock, 'oscar', { message_id: messageId, body: { text: 'mine, edited', embeds: [{ embed_id: embedId, kind: 'upload' }] } });
 			const kept = post(store, clock, 'peggy', { body: { text: 'hello' } });
-			const react = (userId: string, id: string) => store.messages.commit({ userId, ipKey: `ip-${userId}`, method: 'reactions', now: clock.value, params: { message_id: id, emojis: ['👍'] }, identity: { user_id: userId, name: `Name of ${userId}` } });
+			const react = (userId: string, id: string) => store.messages.commit({ userId, ipKey: `ip-${userId}`, method: 'reactions', now: clock.value, params: { message_id: id, emojis: ['👍'] }, identity: { user_id: userId, name: cleanName(`Name of ${userId}`) } });
 			react('oscar', kept.result.message_id as string);
 			react('peggy', kept.result.message_id as string);
 			react('peggy', messageId);
@@ -592,7 +593,7 @@ describe('uploads end to end', () => {
 		const token = await runInDurableObject(stub(), async (instance) => {
 			const runtime = instance as unknown as { store: Store; issueSession(userId: string, origin: string, now: number): Promise<string> };
 			runtime.store.accounts.register({
-				userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+				userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 				credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 			});
 			return runtime.issueSession(userId, 'http://localhost:5173', Date.now());

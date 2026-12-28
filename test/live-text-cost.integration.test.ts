@@ -5,6 +5,7 @@ import { type Store, openStore } from '../src/store';
 import { type StoreLiveTextConfig } from '../src/store/config';
 import { withStore, type TestClock } from './helpers/store';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 // Measures what one live text costs in SQLite rows and bytes, for
 // docs/cost-report.md (Live text). Run with --reporter=verbose to see the
@@ -35,7 +36,7 @@ function measure<T>(store: Store, rows: Row[], operation: string, fn: () => T): 
 
 function register(store: Store, clock: TestClock, userId: string): void {
 	store.accounts.register({
-		userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+		userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 		credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 	});
 }

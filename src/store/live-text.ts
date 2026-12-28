@@ -7,6 +7,7 @@
  * The LiveText part delegates here.
  */
 
+import type { CleanName } from "../content/user";
 import { uploadTitle } from "../content/embeds";
 import { LIVE_TEXT_LONG_ROLES } from "../domain";
 import { type LiveKind, keepAppend, keepLast, liveDeadline, liveHolds, liveTextString, terminalOutput } from "../live-text";
@@ -62,7 +63,7 @@ export class LiveTextModule {
    * user holds one at a time, so a merge of two who both hold one is
    * refused until one of them ends.
    */
-  moveOwner(sql: Sql, from: string, to: string, name: string, now: number): void {
+  moveOwner(sql: Sql, from: string, to: string, name: CleanName, now: number): void {
     const entries = this.liveTexts(sql);
     if (!entries.some((entry) => entry.owner === from)) return;
     const holding = entries.filter((entry) => liveHolds(entry, now));

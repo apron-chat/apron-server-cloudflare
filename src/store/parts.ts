@@ -20,6 +20,7 @@ import type { ChainStatePort } from "../history/state";
 import type { ExportPort, HistoryHead, RestorePort } from "../history/tier";
 import type { LiveKind } from "../live-text";
 import type { StatusChoice } from "../presence";
+import type { CleanName } from "../content/user";
 import type { StoreConfig } from "./config";
 import type { LobbyRooms } from "../lobby-rooms";
 import type {
@@ -96,7 +97,7 @@ export interface Accounts {
    */
   register(input: {
     userId: string;
-    name: string;
+    name: CleanName;
     userHandle: string;
     credential: StoredCredential;
     now: number;
@@ -117,13 +118,13 @@ export interface Accounts {
    * starts in `general` like any other identity, or with `rooms` in those
    * that exist (a guest's it replaces, and `general`).
    */
-  createInvited(input: { userId: string; name: string; now: number; ipKey: string; rooms?: readonly string[] }): { broadcasts: Broadcast[] };
+  createInvited(input: { userId: string; name: CleanName; now: number; ipKey: string; rooms?: readonly string[] }): { broadcasts: Broadcast[] };
   /**
    * The admin user that `APRON_ADMIN_TOKEN` signs in as: a registered identity with
    * no credential, created on first use like a bot, against the same caps.
    * `created` is false when it already exists.
    */
-  ensureAdmin(input: { userId: string; name: string; now: number; ipKey: string }): { created: boolean; broadcasts: Broadcast[] };
+  ensureAdmin(input: { userId: string; name: CleanName; now: number; ipKey: string }): { created: boolean; broadcasts: Broadcast[] };
   /**
    * `/rename`: moves a registered user to a new `user_id` no one holds or
    * held: a move (`move`) with `into: "new"`. Other users' `body.mentions`
@@ -208,7 +209,7 @@ export interface Accounts {
    * `admin` for the `admin` user and `bot` for an owner's bot (tier `bot`),
    * are not taken away.
    */
-  setRole(input: { userId: string; role: string; on?: boolean; now?: number }): { changed: boolean; on: boolean; name: string; roles: string[] };
+  setRole(input: { userId: string; role: string; on?: boolean; now?: number }): { changed: boolean; on: boolean; name: CleanName; roles: string[] };
   /**
    * Registered users with `role`, by `user_id`, at most `limit`: one scan
    * of the identities, for an operator alert. Bots and the admin user are
@@ -227,8 +228,8 @@ export interface Accounts {
    * the owner's, or an orphan that `adopt` lets them take; the owner's own
    * bot takes `name`, a custom one keeps its own.
    */
-  registerBot(input: { ownerId: string; botId: string; name: string; now: number; ipKey: string; custom?: boolean; adopt?: boolean }): {
-    userId: string; name: string; created: boolean; renamed: boolean; adopted: boolean; broadcasts: Broadcast[];
+  registerBot(input: { ownerId: string; botId: string; name: CleanName; now: number; ipKey: string; custom?: boolean; adopt?: boolean }): {
+    userId: string; name: CleanName; created: boolean; renamed: boolean; adopted: boolean; broadcasts: Broadcast[];
   };
   /**
    * Who owns a bot: the registered user who may replace its token
@@ -303,7 +304,7 @@ export interface Credentials {
    * The identity's sign-ins in `replaces` go in the same transaction, before
    * the cap is counted.
    */
-  add(input: { userId: string; userHandle: string; credential: StoredCredential; now: number; ipKey: string; replaces?: readonly string[] }): { userId: string; name: string };
+  add(input: { userId: string; userHandle: string; credential: StoredCredential; now: number; ipKey: string; replaces?: readonly string[] }): { userId: string; name: CleanName };
   /**
    * The WebAuthn user handle an identity's passkeys share: its stored one,
    * or, for an identity with none yet (an invited user), `candidate`, stored
@@ -469,7 +470,7 @@ export interface Rooms {
    * null when the room is gone. With `ipKey`, charged as one post
    * (chargeGuestMembership), in the same transaction.
    */
-  logGuestMembership(input: { roomId: string; userId: string; name?: string; joined: boolean; now?: number; ipKey?: string }): Broadcast | null;
+  logGuestMembership(input: { roomId: string; userId: string; name?: CleanName; joined: boolean; now?: number; ipKey?: string }): Broadcast | null;
   /**
    * Removes a thread or private room that has emptied (§4.2.2): no registered member is
    * left in it, so the last to leave frees its slot instead of leaving it
@@ -718,7 +719,7 @@ export interface Admission {
    */
   reserveGuestNumbers(count: number, now?: number): { first: number; limit: number };
   /** A guest's display name, cleaned and checked as a member's and charged as a `me` is; the name as kept. */
-  checkGuestName(input: { name: string; ipKey: string; now?: number }): string;
+  checkGuestName(input: { name: string; ipKey: string; now?: number }): CleanName;
   /** Charges processed frames to the daily ceiling and the IP's limit; `retry_after` past either. */
   reserveFrames(input: { ipKey: string; now: number; count?: number }): void;
   /** Charges a connection's admission to the daily ceiling and the IP's limit; `retry_after` past either. */
@@ -1233,11 +1234,11 @@ export interface Remote {
   /** The link accounts by `user_id`, from memory once read. */
   links(now?: number): Readonly<Record<string, RemoteLinkRecord>>;
   /** `/remote invite`: a new link account bound to `server`, in `roomId` (SqliteStore.createRemoteLink). */
-  createLink(input: { server: string; name: string; roomId: string; now: number; ipKey: string }): { userId: string; broadcasts: Broadcast[] };
+  createLink(input: { server: string; name: CleanName; roomId: string; now: number; ipKey: string }): { userId: string; broadcasts: Broadcast[] };
   /** The remote user of `server`'s exact ID `remoteId`, made on first use (SqliteStore.ensureRemoteUser). */
   ensureUser(input: {
-    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidates: readonly string[]; link?: string;
-  }): { user: RemoteUserRecord; name: string; created: boolean; changed: boolean };
+    server: string; remoteId: string; via?: string; peerId?: string; name: CleanName; now: number; ipKey: string; candidates: readonly string[]; link?: string;
+  }): { user: RemoteUserRecord; name: CleanName; created: boolean; changed: boolean };
   /** The `user_id` a new remote user of `candidate` would take now, making nothing (SqliteStore.remoteFreeUserId). */
   freeUserId(candidates: readonly string[], now?: number): string;
   /** Checks an act-as new message's body, or a reactions set, as its commit would; whether the set is empty (SqliteStore.remoteCheckWrite). */

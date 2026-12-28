@@ -89,6 +89,16 @@ const MAX_RAW_NAME = 2_048;
 const DROPPED_IN_NAMES = new RegExp(`(?![${SHAPERS}])[\\p{Cc}\\p{Cf}\\p{Co}\\p{Cs}\\p{Cn}\\p{Zl}\\p{Zp}\\p{Default_Ignorable_Code_Point}]`, "gu");
 
 /**
+ * A display name as cleanName leaves it: the only kind the store writes,
+ * that is compared with a stored one (sameName), or that a user object
+ * carries. A raw string is none until cleanName makes it one, so one that
+ * skipped it does not compile. A name read back from storage is typed as
+ * one (rows.ts), as the store's writes take only these; names stored
+ * before cleaning are read as they are.
+ */
+export type CleanName = string & { readonly __brand: "CleanName" };
+
+/**
  * A display name as this server keeps it (protocol §3.3: the server may
  * alter names, and `you.name` is the answer), by the rules the Go server
  * follows too (its `aprond/internal/names`; both run the cases of
@@ -100,12 +110,37 @@ const DROPPED_IN_NAMES = new RegExp(`(?![${SHAPERS}])[\\p{Cc}\\p{Cf}\\p{Co}\\p{C
  * emoji whole. Cleaning a cleaned name changes nothing. `""` means no name: each path treats it as it
  * treats a name left out or removed. The length limits apply to the result.
  * Names stored before are kept as they are.
+ *
+ * The one constructor of CleanName.
  */
-export function cleanName(name: string): string {
+export function cleanName(name: string): CleanName {
 	let text = name.slice(0, MAX_RAW_NAME).replace(DROPPED_IN_NAMES, "").normalize("NFKC");
 	// Again when that changed it: what is dropped may let a mark move between a letter's virama and the joiner kept for it.
 	for (let shaped = ""; (shaped = text.replace(SHAPERS_IN_NAMES, "$1").normalize("NFKC")) !== text; ) text = shaped;
-	return text.replace(/\p{Zs}+/gu, " ").trim();
+	return text.replace(/\p{Zs}+/gu, " ").trim() as CleanName;
+}
+
+/**
+ * Whether two names are the same, for "did the name change": clean on both
+ * sides, so a raw name is never compared with a stored one (it would differ
+ * on every request for a name that cleaning changes).
+ */
+export function sameName(a: CleanName | undefined, b: CleanName | undefined): boolean {
+	return a === b;
+}
+
+/** No name (`""`), which each path treats as a name left out or removed. */
+export const NO_NAME: CleanName = cleanName("");
+
+/**
+ * A clean name cut to `limits` by whole code points (and bytes, where
+ * given), then cleaned again: the cut may leave half an emoji's joiner at
+ * the end.
+ */
+export function fitName(name: CleanName, limits: { maxNameCodePoints: number; maxNameBytes?: number }): CleanName {
+	const points = [...name].slice(0, limits.maxNameCodePoints);
+	if (limits.maxNameBytes !== undefined) while (utf8Bytes(points.join("")) > limits.maxNameBytes) points.pop();
+	return cleanName(points.join(""));
 }
 
 /**
@@ -114,7 +149,7 @@ export function cleanName(name: string): string {
  * (extension `ext:remote`: the server sets it on every user object of
  * theirs, recorded ones included).
  */
-export function recordedUser(userId: string, name: string | null | undefined, remote?: Record<string, unknown>): { user_id: string; name?: string; ext?: { remote: Record<string, unknown> } } {
+export function recordedUser(userId: string, name: CleanName | null | undefined, remote?: Record<string, unknown>): { user_id: string; name?: CleanName; ext?: { remote: Record<string, unknown> } } {
 	return { user_id: userId, ...(name ? { name } : {}), ...(remote ? { ext: { remote: cloneJson(remote) } } : {}) };
 }
 

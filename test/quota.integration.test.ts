@@ -4,6 +4,7 @@ import { DEFAULT_LIMITS } from '../src/budget';
 import { type Store, StoreError, openStore } from '../src/store';
 import { expectRetryAfter } from './helpers/store';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 const DAY = 86_400_000;
 
@@ -39,7 +40,7 @@ it('uses durable registered identities for twenty posts while preserving the agg
 		// Identity fixtures exercise policy only; signed ceremonies are tested in
 		// auth.integration.test.ts and the browser against the real verifier.
 		for (const userId of users) store.accounts.register({
-			userId, name: userId, userHandle: userId, ipKey: 'shared-nat', now,
+			userId, name: cleanName(userId), userHandle: userId, ipKey: 'shared-nat', now,
 			credential: { credentialId: userId, userId, publicKey: 'fixture-policy-only', counter: 0 },
 		});
 		const post = (userId: string) => store.messages.mutate({ userId, ipKey: 'shared-nat', method: 'message', now,
@@ -64,7 +65,7 @@ it('gives users with any role the trusted posting limits, for their IP too, unde
 		// A global minute limit that two trusted users' allowances nearly fill.
 		const store = openStore(state, { globalPostsPerMinute: 2 * trusted + 10 }, { now: () => now });
 		for (const userId of ['mod', 'threader', 'admin-user', 'member']) store.accounts.register({
-			userId, name: userId, userHandle: userId, ipKey: `${userId}-ip`, now,
+			userId, name: cleanName(userId), userHandle: userId, ipKey: `${userId}-ip`, now,
 			credential: { credentialId: userId, userId, publicKey: 'fixture-policy-only', counter: 0 },
 		});
 		store.accounts.setRole({ userId: 'mod', role: 'mod', on: true, now });
@@ -85,13 +86,13 @@ it('gives users with any role the trusted posting limits, for their IP too, unde
 		const now = (Math.floor(Date.now() / DAY) + 1) * DAY + 43_200_000;
 		const store = openStore(state, { globalPostsPerMinute: 1_000 }, { now: () => now });
 		for (const userId of ['pal', 'artist', 'owner']) store.accounts.register({
-			userId, name: userId, userHandle: userId, ipKey: `${userId}-ip`, now,
+			userId, name: cleanName(userId), userHandle: userId, ipKey: `${userId}-ip`, now,
 			credential: { credentialId: userId, userId, publicKey: 'fixture-policy-only', counter: 0 },
 		});
 		// `friend` grants only trust; any other label an admin gives does too.
 		store.accounts.setRole({ userId: 'pal', role: 'friend', on: true, now });
 		store.accounts.setRole({ userId: 'artist', role: 'artist', on: true, now });
-		store.accounts.registerBot({ ownerId: 'owner', botId: 'bot_owner', name: 'owner', now, ipKey: 'owner-ip' });
+		store.accounts.registerBot({ ownerId: 'owner', botId: 'bot_owner', name: cleanName('owner'), now, ipKey: 'owner-ip' });
 		const post = (userId: string) => store.messages.mutate({ userId, ipKey: `${userId}-ip`, method: 'message', now,
 			identity: { user_id: userId }, params: { room_id: 'general', body: { text: 'bounded' } } });
 		for (const userId of ['pal', 'artist']) {
@@ -107,7 +108,7 @@ it('gives users with any role the trusted posting limits, for their IP too, unde
 		const now = (Math.floor(Date.now() / DAY) + 1) * DAY + 43_200_000;
 		const store = openStore(state, {}, { now: () => now });
 		store.accounts.register({
-			userId: 'mod', name: 'mod', userHandle: 'mod', ipKey: 'mod-ip', now,
+			userId: 'mod', name: cleanName('mod'), userHandle: 'mod', ipKey: 'mod-ip', now,
 			credential: { credentialId: 'mod', userId: 'mod', publicKey: 'fixture-policy-only', counter: 0 },
 		});
 		store.accounts.setRole({ userId: 'mod', role: 'mod', on: true, now });
@@ -144,7 +145,7 @@ it('names every posting refusal of the write row `write` (ext:limits), membershi
 			throw new Error('expected a refusal');
 		};
 		for (const userId of ['poster', 'other']) store.accounts.register({
-			userId, name: userId, userHandle: userId, ipKey: `${userId}-ip`, now,
+			userId, name: cleanName(userId), userHandle: userId, ipKey: `${userId}-ip`, now,
 			credential: { credentialId: userId, userId, publicKey: 'fixture-policy-only', counter: 0 },
 		});
 		const write = { ext: { limits: 'write' } };
@@ -201,7 +202,7 @@ it('names no category for refusals that are not posting, reading or upload limit
 		store.admission.reserveFrames({ ipKey: 'ip', now });
 		expect(refusal(() => store.admission.reserveFrames({ ipKey: 'ip', now })).data).toBeUndefined();
 		const register = (userId: string) => store.accounts.register({
-			userId, name: userId, userHandle: userId, ipKey: 'ip', now,
+			userId, name: cleanName(userId), userHandle: userId, ipKey: 'ip', now,
 			credential: { credentialId: userId, userId, publicKey: 'fixture-policy-only', counter: 0 },
 		});
 		register('first');
@@ -279,7 +280,7 @@ describe('history quota', () => {
 			expect(busy.retryAfterMs).toBe(DAY / 2);
 			// Everything else goes on.
 			store.accounts.register({
-				userId: 'poster', name: 'poster', userHandle: 'poster', ipKey: 'poster-ip', now,
+				userId: 'poster', name: cleanName('poster'), userHandle: 'poster', ipKey: 'poster-ip', now,
 				credential: { credentialId: 'poster', userId: 'poster', publicKey: 'fixture-policy-only', counter: 0 },
 			});
 			expect(store.messages.mutate({ userId: 'poster', ipKey: 'poster-ip', method: 'message', now,

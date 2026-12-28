@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_USER_EXT_BYTES, clientUserExt, recordedUser, userExtFits } from '../../src/content/user';
+import { MAX_USER_EXT_BYTES, cleanName, clientUserExt, recordedUser, userExtFits } from '../../src/content/user';
 
 describe('users as records carry them, and their ext (§3.3, §4.13)', () => {
 	it('drops the keys the server owns from a user\'s ext', () => {
@@ -20,8 +20,8 @@ describe('users as records carry them, and their ext (§3.3, §4.13)', () => {
 	});
 
 	it('records a user with a name only when it has one', () => {
-		expect(recordedUser('ada', 'Ada')).toEqual({ user_id: 'ada', name: 'Ada' });
-		expect(recordedUser('ada', '')).toEqual({ user_id: 'ada' });
+		expect(recordedUser('ada', cleanName('Ada'))).toEqual({ user_id: 'ada', name: 'Ada' });
+		expect(recordedUser('ada', cleanName(''))).toEqual({ user_id: 'ada' });
 		expect(recordedUser('ada', null)).toEqual({ user_id: 'ada' });
 	});
 });

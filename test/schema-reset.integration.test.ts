@@ -7,6 +7,7 @@ import { type Store, defaultStoreConfig, openStore } from '../src/store';
 import { toSchema10, toSchema9 } from './helpers/schema9';
 import { messagesOf, pushSubscriptionsOf } from './helpers/store';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 type Runtime = { store: Store };
 
@@ -18,7 +19,7 @@ for (const storedVersion of [UPGRADABLE_SCHEMA_VERSION - 1, SCHEMA_VERSION + 1])
 		const before = await runInDurableObject(stub, async (instance, state) => {
 			const { store } = instance as unknown as Runtime;
 			store.accounts.register({
-				userId: 'user_before_reset', name: 'Before', userHandle: 'handle', now: Date.now(), ipKey: 'reset-ip',
+				userId: 'user_before_reset', name: cleanName('Before'), userHandle: 'handle', now: Date.now(), ipKey: 'reset-ip',
 				credential: { credentialId: 'cred-before', userId: 'user_before_reset', publicKey: 'AAAA', counter: 0 },
 			});
 			store.messages.mutate({
@@ -27,7 +28,7 @@ for (const storedVersion of [UPGRADABLE_SCHEMA_VERSION - 1, SCHEMA_VERSION + 1])
 			});
 			// A second passkey user who left `general`, and a bot (no passkey).
 			store.accounts.register({
-				userId: 'user_left_general', name: 'Leaver', userHandle: 'handle-2', now: Date.now(), ipKey: 'reset-ip-3', rooms: [],
+				userId: 'user_left_general', name: cleanName('Leaver'), userHandle: 'handle-2', now: Date.now(), ipKey: 'reset-ip-3', rooms: [],
 				credential: { credentialId: 'cred-left', userId: 'user_left_general', publicKey: 'BBBB', counter: 7 },
 			});
 			state.storage.sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms) VALUES ('bot_x', '', 'Bot', 'bot', 1, 1)");
@@ -148,7 +149,7 @@ it('adds seen to a schema 9 store from code before it, charged, as it rebuilds t
 		const { store } = instance as unknown as Runtime;
 		const sql = state.storage.sql;
 		store.accounts.register({
-			userId: 'kept_user', name: 'Kept', userHandle: 'handle-kept_user', now, ipKey: 'ip-kept_user',
+			userId: 'kept_user', name: cleanName('Kept'), userHandle: 'handle-kept_user', now, ipKey: 'ip-kept_user',
 			credential: { credentialId: 'cred-kept_user', userId: 'kept_user', publicKey: 'AAAA', counter: 0 },
 		});
 		store.accounts.setStatus({ userId: 'kept_user', choice: 'dnd', now });
@@ -243,7 +244,7 @@ it('upgrades a schema 9 store to the current schema in place: every row kept, re
 		const sql = state.storage.sql;
 		for (const userId of ['ada', 'bob']) {
 			store.accounts.register({
-				userId, name: userId, userHandle: `handle-${userId}`, now, ipKey: `ip-${userId}`,
+				userId, name: cleanName(userId), userHandle: `handle-${userId}`, now, ipKey: `ip-${userId}`,
 				credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 			});
 		}
@@ -312,7 +313,7 @@ it('builds the joined wake index for a schema 9 store from code before it, with 
 		const { store } = instance as unknown as Runtime;
 		const sql = state.storage.sql;
 		store.accounts.register({
-			userId: 'kept_mod', name: 'Mod', userHandle: 'handle-kept_mod', now, ipKey: 'ip-kept_mod',
+			userId: 'kept_mod', name: cleanName('Mod'), userHandle: 'handle-kept_mod', now, ipKey: 'ip-kept_mod',
 			credential: { credentialId: 'cred-kept_mod', userId: 'kept_mod', publicKey: 'AAAA', counter: 0 },
 		});
 		// As code before the index stored it: a registration with the scope's bit, which that code never set or read.
@@ -354,7 +355,7 @@ it('upgrades a schema 10 store to 11 in place: the unread indexes and column go,
 		const { store } = instance as unknown as Runtime;
 		const sql = state.storage.sql;
 		store.accounts.register({
-			userId: 'kept_user', name: 'Kept', userHandle: 'handle-kept_user', now, ipKey: 'ip-kept_user',
+			userId: 'kept_user', name: cleanName('Kept'), userHandle: 'handle-kept_user', now, ipKey: 'ip-kept_user',
 			credential: { credentialId: 'cred-kept_user', userId: 'kept_user', publicKey: 'AAAA', counter: 0 },
 		});
 		const posted = store.messages.mutate({
@@ -400,7 +401,7 @@ it('upgrades a schema 8 store in place: limiter rows trade their timestamp lists
 		const { store } = instance as unknown as Runtime;
 		const sql = state.storage.sql;
 		store.accounts.register({
-			userId: 'kept_user', name: 'Kept', userHandle: 'handle-kept_user', now, ipKey: 'ip-kept_user',
+			userId: 'kept_user', name: cleanName('Kept'), userHandle: 'handle-kept_user', now, ipKey: 'ip-kept_user',
 			credential: { credentialId: 'cred-kept_user', userId: 'kept_user', publicKey: 'AAAA', counter: 0 },
 		});
 		store.messages.mutate({
@@ -456,7 +457,7 @@ it('upgrades a schema 7 store in place: it gains the push and user status tables
 		const { store } = instance as unknown as Runtime;
 		const sql = state.storage.sql;
 		store.accounts.register({
-			userId: 'kept_user', name: 'Kept', userHandle: 'handle-kept_user', now, ipKey: 'ip-kept_user',
+			userId: 'kept_user', name: cleanName('Kept'), userHandle: 'handle-kept_user', now, ipKey: 'ip-kept_user',
 			credential: { credentialId: 'cred-kept_user', userId: 'kept_user', publicKey: 'AAAA', counter: 0 },
 		});
 		store.messages.mutate({
@@ -508,7 +509,7 @@ it('adds push_subscriptions.failure to an object made before it, again after a t
 	await runInDurableObject(stub, (instance, state) => {
 		const { store } = instance as unknown as Runtime;
 		store.accounts.register({
-			userId: 'push_user', name: 'Pusher', userHandle: 'handle-push_user', now, ipKey: 'ip-push_user',
+			userId: 'push_user', name: cleanName('Pusher'), userHandle: 'handle-push_user', now, ipKey: 'ip-push_user',
 			credential: { credentialId: 'cred-push_user', userId: 'push_user', publicKey: 'AAAA', counter: 0 },
 		});
 		// Last: code before the column made the table without it.
@@ -535,7 +536,7 @@ it('makes the webhooks table for an object made before it, again after a /purge 
 	await runInDurableObject(stub, (instance, state) => {
 		const { store } = instance as unknown as Runtime;
 		store.accounts.register({
-			userId: 'purged_user', name: 'Purged', userHandle: 'handle-purged_user', now, ipKey: 'ip-purged_user',
+			userId: 'purged_user', name: cleanName('Purged'), userHandle: 'handle-purged_user', now, ipKey: 'ip-purged_user',
 			credential: { credentialId: 'cred-purged_user', userId: 'purged_user', publicKey: 'AAAA', counter: 0 },
 		});
 		// Last: code before webhooks had no such table.

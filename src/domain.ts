@@ -1,10 +1,11 @@
 /** The durable/runtime boundary shared by the WebSocket server and SQLite store, and the chat's domain rules both apply: rooms, roles, names, caps and mutes. */
 
+import type { CleanName } from "./content/user";
 import { CALIBRATED_THREAD_LIMIT, MAX_CREATED_ROOMS, MAX_LISTED_USER_ROOMS, MAX_LOBBY_ROOMS, MAX_PRIVATE_MEMBERSHIPS_PER_USER, MAX_TOP_LEVEL_ROOMS, MAX_USER_ROOMS, SEEN_WRITE_GRANULARITY_MS } from "./budget";
 
 export interface Identity {
 	user_id: string;
-	name?: string;
+	name?: CleanName;
 	/** Internal quota tier. The wire name of the `anonymous` tier is `guest`. */
 	tier?: "anonymous" | "registered";
 }
@@ -74,7 +75,7 @@ export function externalSubject(credentialId: string): { kind: ExternalKind; sub
 
 export interface StoredIdentity {
 	userId: string;
-	name: string;
+	name: CleanName;
 	userHandle: string;
 	/** When the identity was created, where it was read from its row. */
 	createdMs?: number;

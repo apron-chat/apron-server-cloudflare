@@ -6,6 +6,7 @@ import { type Store, type StoreConfig, StoreError, type StoreMutationInput, type
 import { DEFAULT_LIMITS, UPLOAD_POLICY } from "../src/budget";
 import { BY_AGE, errorCode, expectRetryAfter, messagesOf, RETENTION_MS, withStore as withNamedStore, type TestClock } from "./helpers/store";
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from "../src/content/user";
 
 // Semantics tests use roomy posting windows; quota tests below use tiny ones.
 const ROOMY: Partial<StoreConfig> = {
@@ -28,7 +29,7 @@ function op(clock: TestClock, userId: string, requestId: string, method: string,
 		method,
 		now: clock.value,
 		params,
-		identity: { user_id: userId, name: userId === "alice" ? "Alice" : "Bob" },
+		identity: { user_id: userId, name: cleanName(userId === "alice" ? "Alice" : "Bob") },
 	};
 }
 
@@ -215,7 +216,7 @@ it("lets mentioned users save only the text that the sender shares (ext:editors)
 
 		// A moderator's move keeps edited_by: the text is still Bob's.
 		const threadId = thread(store, clock, "e-thread");
-		store.accounts.createInvited({ userId: "mia", name: "mia", now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "mia", name: cleanName("mia"), now: clock.value, ipKey: "ip-test" });
 		store.accounts.setRole({ userId: "mia", role: "mod", on: true, now: clock.value });
 		store.messages.mutate(op(clock, "mia", "e-move", "message", {
 			message_id: messageId, room_id: threadId, body: saved.message!.body, reply_to: saved.message!.reply_to,
@@ -404,7 +405,7 @@ it("caps the live threads one registered user created; removed and expired ones 
 	await withStore("thread-per-user", (store, clock) => {
 		for (const userId of ["alice", "bob"]) {
 			store.accounts.register({
-				userId, name: userId, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+				userId, name: cleanName(userId), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 				credential: { credentialId: `cred-${userId}`, userId, publicKey: "AAAA", counter: 0 },
 			});
 		}
@@ -435,7 +436,7 @@ it("caps the live threads one registered user created; removed and expired ones 
 it("charges a move one more post per MOVE_REACTION_SETS_PER_POST reaction sets it re-logs, refusing it whole past a limit", async () => {
 	await withStore("move-charge", (store, clock, state) => {
 		store.accounts.register({
-			userId: "alice", name: "Alice", userHandle: "handle-alice", now: clock.value, ipKey: "ip-alice",
+			userId: "alice", name: cleanName("Alice"), userHandle: "handle-alice", now: clock.value, ipKey: "ip-alice",
 			credential: { credentialId: "cred-alice", userId: "alice", publicKey: "AAAA", counter: 0 },
 		});
 		const posted = () => sqliteOf(store).admission.limiterDay("post", "user:alice", clock.value).posts_day;
@@ -683,7 +684,7 @@ it("bounds every room's client fields past the minimum together, refusing only a
 		const { title, description, ext } = sqliteOf(store).getRoomState() as unknown as Record<string, unknown>;
 		const general = excess({ ...(title !== undefined ? { title } : {}), ...(description !== undefined ? { description } : {}), ...(ext !== undefined ? { ext } : {}) });
 		// Quotes, a newline and a non-ASCII letter are counted as JSON.stringify writes them, and a creator not at all.
-		store.accounts.createInvited({ userId: "mia", name: "mia", now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "mia", name: cleanName("mia"), now: clock.value, ipKey: "ip-test" });
 		const note = (length: number) => `"é"\n${"x".repeat(length - 6)}`;
 		const fields = (length: number) => ({ title: "Notes", description: note(length) });
 		const first = String(store.messages.mutate(op(clock, "mia", "first", "room_set", { parent_room_id: "general", ...fields(900) })).result.room_id);
@@ -784,7 +785,7 @@ it("answers count limits with denied and size limits with too_large (§1.1)", as
 
 it("lets an admin or a mod move someone else's message into a thread and back, but not change it", async () => {
 	await withStore("mover-roles", (store, clock) => {
-		const invite = (userId: string) => store.accounts.createInvited({ userId, name: userId, now: clock.value, ipKey: "ip-test" });
+		const invite = (userId: string) => store.accounts.createInvited({ userId, name: cleanName(userId), now: clock.value, ipKey: "ip-test" });
 		for (const userId of ["mia", "ada", "rob"]) invite(userId);
 		store.accounts.setRole({ userId: "mia", role: "mod", on: true, now: clock.value });
 		store.accounts.setRole({ userId: "ada", role: "admin", on: true, now: clock.value });
@@ -850,7 +851,7 @@ it("lets an admin or a mod move someone else's message into a thread and back, b
 
 it("keeps the ids of removed users a move logs again retired until the move expires", async () => {
 	await withStore("relog-retired", (store, clock, state) => {
-		store.accounts.createInvited({ userId: "mia", name: "mia", now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "mia", name: cleanName("mia"), now: clock.value, ipKey: "ip-test" });
 		store.accounts.setRole({ userId: "mia", role: "mod", on: true, now: clock.value });
 		const original = post(store, clock, "alice", "original", { body: { text: "misplaced" } });
 		store.messages.mutate(op(clock, "bob", "react", "reactions", { message_id: original.result.message_id, emojis: ["👍"] }));
@@ -877,7 +878,7 @@ it("drops an output_ref a client sends: only the server refers to stored termina
 
 it("lets a threader move anyone's messages in and out of threads, create threads and save any thread's title and description", async () => {
 	await withStore("threader-role", (store, clock) => {
-		store.accounts.createInvited({ userId: "tia", name: "tia", now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "tia", name: cleanName("tia"), now: clock.value, ipKey: "ip-test" });
 		store.accounts.setRole({ userId: "tia", role: "threader", on: true, now: clock.value });
 		const first = post(store, clock, "alice", "first", { body: { text: "start" } });
 		const second = post(store, clock, "bob", "second", { body: { text: "more" } });
@@ -910,8 +911,8 @@ it("lets a threader move anyone's messages in and out of threads, create threads
 
 it("lets an owner's bot move anyone's messages with threader, but not with mod or admin", async () => {
 	await withStore("bot-threader", (store, clock) => {
-		store.accounts.createInvited({ userId: "owner", name: "owner", now: clock.value, ipKey: "ip-test" });
-		store.accounts.registerBot({ ownerId: "owner", botId: "bot_owner", name: "Bot of owner", now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "owner", name: cleanName("owner"), now: clock.value, ipKey: "ip-test" });
+		store.accounts.registerBot({ ownerId: "owner", botId: "bot_owner", name: cleanName("Bot of owner"), now: clock.value, ipKey: "ip-test" });
 		const posted = post(store, clock, "alice", "start", { body: { text: "start" } }).message!;
 		const threadId = thread(store, clock, "side");
 		const move = (requestId: string, roomId: string) => store.messages.mutate(op(clock, "bot_owner", requestId, "message", { message_id: posted.message_id, room_id: roomId, body: posted.body }));
@@ -933,7 +934,7 @@ it("lets an owner's bot move anyone's messages with threader, but not with mod o
 
 it("keeps a creator who may remove members for threads and private rooms only, and lets no bot own a bot", async () => {
 	await withStore("room-creator-scope", (store, clock) => {
-		store.accounts.createInvited({ userId: "mia", name: "mia", now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "mia", name: cleanName("mia"), now: clock.value, ipKey: "ip-test" });
 		store.accounts.setRole({ userId: "mia", role: "mod", on: true, now: clock.value });
 		const create = (requestId: string, params: Record<string, unknown>) => String(store.messages.mutate(op(clock, "mia", requestId, "room_set", params)).result.room_id);
 		// A mod's top-level room has no creator who may remove members; their thread and private room do.
@@ -943,19 +944,19 @@ it("keeps a creator who may remove members for threads and private rooms only, a
 		expect(store.rooms.creator("general")).toBeUndefined();
 
 		// A user made a bot with /role owns no bot of its own.
-		store.accounts.createInvited({ userId: "script", name: "script", now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "script", name: cleanName("script"), now: clock.value, ipKey: "ip-test" });
 		store.accounts.setRole({ userId: "script", role: "bot", on: true, now: clock.value });
-		expect(errorCode(() => store.accounts.registerBot({ ownerId: "script", botId: "bot_script", name: "Bot of script", now: clock.value, ipKey: "ip-test" }))).toBe("denied");
-		store.accounts.registerBot({ ownerId: "mia", botId: "bot_mia", name: "Bot of mia", now: clock.value, ipKey: "ip-test" });
-		expect(errorCode(() => store.accounts.registerBot({ ownerId: "bot_mia", botId: "bot_bot_mia", name: "Bot of bot", now: clock.value, ipKey: "ip-test" }))).toBe("denied");
+		expect(errorCode(() => store.accounts.registerBot({ ownerId: "script", botId: "bot_script", name: cleanName("Bot of script"), now: clock.value, ipKey: "ip-test" }))).toBe("denied");
+		store.accounts.registerBot({ ownerId: "mia", botId: "bot_mia", name: cleanName("Bot of mia"), now: clock.value, ipKey: "ip-test" });
+		expect(errorCode(() => store.accounts.registerBot({ ownerId: "bot_mia", botId: "bot_bot_mia", name: cleanName("Bot of bot"), now: clock.value, ipKey: "ip-test" }))).toBe("denied");
 	});
 });
 
 it("lets a bot rename itself only to a name with \"bot\" in it, in any case", async () => {
 	await withStore("bot-name", (store, clock) => {
-		store.accounts.createInvited({ userId: "owner", name: "owner", now: clock.value, ipKey: "ip-test" });
-		store.accounts.registerBot({ ownerId: "owner", botId: "bot_owner", name: "Bot of owner", now: clock.value, ipKey: "ip-test" });
-		store.accounts.createInvited({ userId: "script", name: "script", now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "owner", name: cleanName("owner"), now: clock.value, ipKey: "ip-test" });
+		store.accounts.registerBot({ ownerId: "owner", botId: "bot_owner", name: cleanName("Bot of owner"), now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "script", name: cleanName("script"), now: clock.value, ipKey: "ip-test" });
 		store.accounts.setRole({ userId: "script", role: "bot", on: true, now: clock.value });
 		const rename = (userId: string, requestId: string, name: string) => store.messages.mutate(op(clock, userId, requestId, "me", { name }));
 		for (const userId of ["bot_owner", "script"]) {
@@ -971,15 +972,15 @@ it("lets a bot rename itself only to a name with \"bot\" in it, in any case", as
 
 it("lets every moderator role, the built-in admin included, move anyone's message with embeds, an upload and ext, thread to thread", async () => {
 	await withStore("move-any-content", (store, clock) => {
-		store.accounts.createInvited({ userId: "mia", name: "mia", now: clock.value, ipKey: "ip-test" });
-		store.accounts.createInvited({ userId: "tia", name: "tia", now: clock.value, ipKey: "ip-test" });
-		store.accounts.createInvited({ userId: "ada", name: "ada", now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "mia", name: cleanName("mia"), now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "tia", name: cleanName("tia"), now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "ada", name: cleanName("ada"), now: clock.value, ipKey: "ip-test" });
 		store.accounts.setRole({ userId: "mia", role: "mod", on: true, now: clock.value });
 		store.accounts.setRole({ userId: "tia", role: "threader", on: true, now: clock.value });
 		store.accounts.setRole({ userId: "ada", role: "admin", on: true, now: clock.value });
-		store.accounts.ensureAdmin({ userId: ADMIN_USER_ID, name: "Admin", now: clock.value, ipKey: "ip-test" });
+		store.accounts.ensureAdmin({ userId: ADMIN_USER_ID, name: cleanName("Admin"), now: clock.value, ipKey: "ip-test" });
 		store.accounts.register({
-			userId: "rita", name: "rita", userHandle: "handle-rita", now: clock.value, ipKey: "ip-test",
+			userId: "rita", name: cleanName("rita"), userHandle: "handle-rita", now: clock.value, ipKey: "ip-test",
 			credential: { credentialId: "cred-rita", userId: "rita", publicKey: "AAAA", counter: 0 },
 		});
 		const created = post(store, clock, "rita", "rich", {
@@ -1010,7 +1011,7 @@ it("lets every moderator role, the built-in admin included, move anyone's messag
 
 it("lets an admin or a mod create and edit top-level rooms, which hold threads and count against the thread ceiling", async () => {
 	await withStore("room-creators", (store, clock) => {
-		const invite = (userId: string) => store.accounts.createInvited({ userId, name: userId, now: clock.value, ipKey: "ip-test" });
+		const invite = (userId: string) => store.accounts.createInvited({ userId, name: cleanName(userId), now: clock.value, ipKey: "ip-test" });
 		for (const userId of ["mia", "ada", "tia", "reg"]) invite(userId);
 		store.accounts.setRole({ userId: "mia", role: "mod", on: true, now: clock.value });
 		store.accounts.setRole({ userId: "ada", role: "admin", on: true, now: clock.value });
@@ -1050,13 +1051,13 @@ it("lets an admin or a mod create and edit top-level rooms, which hold threads a
 	});
 	// Rooms and threads share the ceiling, and rooms have their own cap within it.
 	await withStore("room-ceiling", (store, clock) => {
-		store.accounts.createInvited({ userId: "ada", name: "ada", now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "ada", name: cleanName("ada"), now: clock.value, ipKey: "ip-test" });
 		store.accounts.setRole({ userId: "ada", role: "admin", on: true, now: clock.value });
 		store.messages.mutate(op(clock, "ada", "room", "room_set", { title: "Only" }));
 		expect(errorCode(() => thread(store, clock, "thread"))).toBe("denied");
 	}, { ...ROOMY, maxThreads: 1 });
 	await withStore("room-cap", (store, clock) => {
-		store.accounts.createInvited({ userId: "ada", name: "ada", now: clock.value, ipKey: "ip-test" });
+		store.accounts.createInvited({ userId: "ada", name: cleanName("ada"), now: clock.value, ipKey: "ip-test" });
 		store.accounts.setRole({ userId: "ada", role: "admin", on: true, now: clock.value });
 		for (let index = 0; index < MAX_CREATED_ROOMS; index += 1) store.messages.mutate(op(clock, "ada", `room-${index}`, "room_set", { title: `Room ${index}` }));
 		try {

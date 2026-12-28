@@ -5,6 +5,7 @@ import { BREAKER_ALERT_ONLY, BREAKER_MS, DEGRADED, OPERATION_PAUSED } from '../s
 import { type OverrunNotice, type Store, type StoreConfig, StoreError, openStore } from '../src/store';
 import { SqliteStore } from '../src/store/sqlite-store';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -220,7 +221,7 @@ it('degrades at 70% of a daily ceiling: live text, uploads and older history are
 		const store = openStore(state, { uploads: { ...UPLOAD_POLICY!, mediaOrigin: 'https://media.test' } }, { now: () => now });
 		store.lifecycle.initialize();
 		const user = store.accounts.register({
-			userId: 'degrade_user', name: 'Degrade', userHandle: 'handle-degrade', now, ipKey: 'ip-degrade',
+			userId: 'degrade_user', name: cleanName('Degrade'), userHandle: 'handle-degrade', now, ipKey: 'ip-degrade',
 			credential: { credentialId: 'cred-degrade', userId: 'degrade_user', publicKey: 'AAAA', counter: 0 },
 		});
 		expect(user).toBeTruthy();
@@ -257,7 +258,7 @@ it('announces every tier change and breaker to the admins, once', async () => {
 		const runtime = instance as unknown as Runtime;
 		const now = Date.now();
 		runtime.store.accounts.register({
-			userId: 'tier_boss', name: 'Boss', userHandle: 'handle-tier-boss', now, ipKey: 'ip-tier-boss',
+			userId: 'tier_boss', name: cleanName('Boss'), userHandle: 'handle-tier-boss', now, ipKey: 'ip-tier-boss',
 			credential: { credentialId: 'cred-tier-boss', userId: 'tier_boss', publicKey: 'AAAA', counter: 0 },
 		});
 		runtime.store.accounts.setRole({ userId: 'tier_boss', role: 'admin', on: true });

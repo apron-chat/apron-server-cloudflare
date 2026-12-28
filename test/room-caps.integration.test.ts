@@ -11,6 +11,7 @@ import { MAX_LISTED_USER_ROOMS } from "../src/domain";
 import { type Store, type StoreConfig, StoreError, type StoreMutationInput } from "../src/store";
 import { messagesOf, withStore, type TestClock } from "./helpers/store";
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from "../src/content/user";
 
 const DAY = 24 * 60 * 60 * 1000;
 const CONFIG: Partial<StoreConfig> = {
@@ -37,7 +38,7 @@ afterEach(() => vi.restoreAllMocks());
 let requests = 0;
 function op(clock: TestClock, userId: string, method: string, params: Record<string, unknown>): StoreMutationInput {
 	requests += 1;
-	return { userId, ipKey: "ip", requestId: `r-${requests}`, method, now: clock.value, params, identity: { user_id: userId, name: userId } };
+	return { userId, ipKey: "ip", requestId: `r-${requests}`, method, now: clock.value, params, identity: { user_id: userId, name: cleanName(userId) } };
 }
 const thread = (store: Store, clock: TestClock, title = "Thread", userId = "alice") =>
 	String(store.messages.mutate(op(clock, userId, "room_set", { parent_room_id: "general", title })).result.room_id);
@@ -55,7 +56,7 @@ const refusal = (fn: () => unknown): string => {
 	throw new Error("expected a refusal");
 };
 const register = (store: Store, clock: TestClock, userId: string) =>
-	store.accounts.register({ userId, name: userId, userHandle: `h-${userId}`, now: clock.value, ipKey: "ip", credential: { credentialId: `c-${userId}`, userId, publicKey: "AAAA", counter: 0 } });
+	store.accounts.register({ userId, name: cleanName(userId), userHandle: `h-${userId}`, now: clock.value, ipKey: "ip", credential: { credentialId: `c-${userId}`, userId, publicKey: "AAAA", counter: 0 } });
 const overruns = (spy: { mock: { calls: unknown[][] } }) =>
 	spy.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('"event":"accounting_overrun"'));
 
@@ -145,7 +146,7 @@ it("a user holding any role is held only to the server's thread cap, not the per
 it("private rooms follow the same rule, with their own caps", async () => {
 	await withStore("caps-private", CONFIG, (store, clock) => {
 		register(store, clock, "carol_1");
-		const open = (title: string) => String(store.messages.mutate({ ...op(clock, "carol_1", "room_set", { private: true, title }), identity: { user_id: "carol_1", name: "carol_1" } }).result.room_id);
+		const open = (title: string) => String(store.messages.mutate({ ...op(clock, "carol_1", "room_set", { private: true, title }), identity: { user_id: "carol_1", name: cleanName("carol_1") } }).result.room_id);
 		const one = open("One");
 		open("Two");
 		expect(refusal(() => open("Three"))).toMatch(/^denied: You can start at most 2 private rooms in 10 days/);

@@ -4,6 +4,7 @@ import { StoreError } from '../src/store';
 import { wakeKey } from '../src/remote/address';
 import { importWebhookSigningKey, signWebhook } from '../src/webhook';
 import { addUser, eventually, FakeOwner, inviteTo, mirrorOps, OWNER, SELF, snapshotOf, withMirror, type Frame, type Mirror, type Started } from './helpers/mirror';
+import { cleanName } from '../src/content/user';
 
 // What a mirror (src/remote/federation.ts) has under way at once, and what
 // stops it halfway: /remote's commands, the owner's records on its
@@ -579,7 +580,7 @@ it('/remote revoke ends a connection that is being made, and undoes nothing else
 		const owner = new FakeOwner();
 		addUser(state, 'boss', 'Boss', ['admin']);
 		mirrorOps(store, owner.head);
-		store.remote!.createLink({ server: OWNER, name: 'Link', roomId: 'general', now: Date.now(), ipKey: 'ip' });
+		store.remote!.createLink({ server: OWNER, name: cleanName('Link'), roomId: 'general', now: Date.now(), ipKey: 'ip' });
 		await mirror.ensure(OWNER);
 		const revoking = mirror.revoke({}, { id: 'revoke', method: 'command', params: {} } as never, 'general', OWNER);
 		owner.room('t1', { parent_room_id: 'ops', title: 'Plans' });
@@ -1004,7 +1005,7 @@ it('a link invited back as its leave is still being followed keeps the room\'s t
 		const invite = () => mirror.invite({}, boss, { id: 'invite', method: 'command', params: {} } as never, 'general', there);
 		await invite();
 		const link = Object.keys(store.remote!.links())[0];
-		const zed = store.remote!.ensureUser({ server: there, remoteId: 'zed', name: 'Zed', now, ipKey: 'ip', candidates: ['zed@m.example'] }).user.userId;
+		const zed = store.remote!.ensureUser({ server: there, remoteId: 'zed', name: cleanName('Zed'), now, ipKey: 'ip', candidates: ['zed@m.example'] }).user.userId;
 		store.rooms.changeMembership({ userId: zed, roomId: 'general', join: true, ipKey: 'ip', system: true });
 		const joined = () => ['general', ...threads].map((room) => membersOf(store, room));
 		const shared = [[link, zed].sort(), [link], [link], [link]];

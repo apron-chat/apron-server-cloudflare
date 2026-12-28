@@ -2,6 +2,7 @@ import { env, runInDurableObject } from 'cloudflare:test';
 import { vi } from 'vitest';
 import { openStore, type MessageSnapshot, type Store, type StoreConfig } from '../../src/store';
 import { Federation, type FederationClient, type FederationHost } from '../../src/remote/federation';
+import { cleanName } from '../../src/content/user';
 
 // A mirror (extension `ext:remote`, src/remote/federation.ts) over a store of
 // its own, and stand-in owners for it to mirror.
@@ -75,7 +76,7 @@ export async function withMirror<T>(
 export function addUser(state: DurableObjectState, userId: string, name: string, roles: string[] = []): FederationClient {
 	const now = Date.now();
 	state.storage.sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES (?, '', ?, 'registered', ?, ?, ?)", userId, name, now, now, JSON.stringify(roles));
-	return { userId, name, roles, tier: 'registered', ipKey: `ip-${userId}` };
+	return { userId, name: cleanName(name), roles, tier: 'registered', ipKey: `ip-${userId}` };
 }
 
 /** A message's latest snapshot, as stored. */

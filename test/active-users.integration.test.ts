@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { type Store } from '../src/store';
 import { objectMetrics, type MetricPoint } from './helpers/metrics';
 import { connect, greeting, request, type Peer } from './helpers/socket';
+import { cleanName } from '../src/content/user';
 
 const stub = () => env.DEMO.getByName('public-demo-v1');
 const unique = (prefix: string) => `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
@@ -26,7 +27,7 @@ async function signedIn(userId: string): Promise<Peer> {
 	const token = await runInDurableObject(stub(), async (instance) => {
 		const runtime = instance as unknown as { store: Store; issueSession(userId: string, origin: string, now: number): Promise<string> };
 		runtime.store.accounts.register({
-			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 		return runtime.issueSession(userId, 'http://localhost:5173', Date.now());
