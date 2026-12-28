@@ -380,6 +380,13 @@ export interface Rooms {
    * than it lists.
    */
   members(roomIds: readonly string[], limit: number, now?: number, counts?: Map<string, number>, withStatus?: boolean, skipDormant?: boolean): Map<string, RoomMember[]>;
+  /**
+   * The `user_id`s of a room's members that are this server's own users, at
+   * most `limit`, in `user_id` order: a link's remote users (extension
+   * `ext:remote`, an `@` in their `user_id`) are left out, so they never take
+   * the places of a private room's own members among its push candidates.
+   */
+  localMemberIds(roomId: string, limit: number, now?: number): string[];
   /** One registered member of a room, for `room_list` with `user_id` (§4.2.1), or null when they aren't one. */
   member(roomId: string, userId: string, now?: number, withStatus?: boolean): RoomMember | null;
   /**

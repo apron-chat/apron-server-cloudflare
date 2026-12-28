@@ -10761,7 +10761,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// Attended users are held instead: pushed if they go idle without having been back since (holdWake).
 		const held = new Map<string, number>();
 		const consider = (userId: unknown, reason: number) => {
-			if (typeof userId !== "string" || userId === sender || userId.startsWith("guest_")) return;
+			// Nor a remote user (ext:remote, an `@` in its `user_id`): it has no push registration here, and would take a local user's place.
+			if (typeof userId !== "string" || userId === sender || userId.startsWith("guest_") || isRemoteForm(userId)) return;
 			for (const map of [reasons, held]) {
 				const known = map.get(userId);
 				if (known !== undefined) return void map.set(userId, known | reason);
@@ -10777,7 +10778,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// wakes only members there, for whatever reason they were considered.
 		if (isPrivateRoomId(message.room_id)) {
 			try {
-				for (const member of this.store.rooms.members([message.room_id], MAX_PUSH_CANDIDATES, now).get(message.room_id) ?? []) consider(member.user_id, WAKE_SCOPES.private);
+				// This server's own members alone: a remote user (ext:remote) is pushed on its own server, if at all.
+				for (const userId of this.store.rooms.localMemberIds(message.room_id, MAX_PUSH_CANDIDATES, now)) consider(userId, WAKE_SCOPES.private);
 			} catch (error) {
 				console.warn(JSON.stringify({ event: "push_members_lookup_failed", reason: errorToProtocol(error).message }));
 			}

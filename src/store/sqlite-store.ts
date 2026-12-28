@@ -26,6 +26,8 @@ import { MAX_LINKS, RemoteModule, REMOTE_USER_TABLES, storedRemote, type RemoteU
 import { isRemoteForm } from "../remote/address";
 /** The `user_id`s a new remote user tries, past its own, before it is refused (SqliteStore.ensureRemoteUser). */
 const MAX_REMOTE_ID_CANDIDATES = 16;
+/** The remote users (ext:remote) a room's list of its own users passes over at most (SqliteStore.localMemberIds), so the read stays bounded. */
+const MAX_LOCAL_MEMBER_SKIP = 256;
 import type {
   AccountingGuard, Broadcast, ChangesSince, LobbyRefusal, DormantMember, MovedIdentity, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
   MessageSnapshot, MutationMethod, OlderReference, OlderReferenceQuery, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
@@ -3631,6 +3633,15 @@ export class SqliteStore {
    * `now` on every call, so a reused row is never more out of date than a
    * fresh read.
    */
+  /** Rooms.localMemberIds: one range of the room's memberships, of which at most MAX_LOCAL_MEMBER_SKIP remote users are passed over. */
+  localMemberIds(roomId: string, limit: number, now = this.clock.now()): string[] {
+    this.ensureReady();
+    const scanned = limit + (this.config.remote ? MAX_LOCAL_MEMBER_SKIP : 0);
+    return this.reserved("localMemberIds", { reads: 8 + 2 * scanned }, false, now, () => this.rawRows<{ user_id: string }>(
+      "SELECT user_id FROM (SELECT user_id FROM memberships WHERE room_id = ? ORDER BY user_id LIMIT ?) WHERE instr(user_id, '@') = 0 LIMIT ?", roomId, scanned, limit,
+    ).map((row) => row.user_id));
+  }
+
   roomMembers(
     roomIds: readonly string[], limit: number, now = this.clock.now(),
     /** Filled, for each room whose listing left members out, with its count of registered members. */

@@ -82,6 +82,7 @@ export function sqliteRooms(sqlite: SqliteStore): Rooms {
     get: (roomId, now) => sqlite.getRoom(roomId, now),
     list: (now, options) => sqlite.listRooms(now, options),
     members: (roomIds, limit, now, counts, withStatus, skipDormant) => sqlite.roomMembers(roomIds, limit, now, counts, withStatus, skipDormant),
+    localMemberIds: (roomId, limit, now) => sqlite.localMemberIds(roomId, limit, now),
     member: (roomId, userId, now, withStatus) => sqlite.roomMember(roomId, userId, now, withStatus),
     creator: (roomId, now) => sqlite.roomCreator(roomId, now),
     counts: (now) => sqlite.caps.roomCounts(now),

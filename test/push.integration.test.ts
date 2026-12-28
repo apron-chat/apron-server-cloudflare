@@ -777,6 +777,31 @@ describe('triggers', () => {
 		} finally { sender.close(); }
 	});
 
+	it('leaves remote users out of a private room\'s candidates, so they never take its own members\' places', async () => {
+		const pushes = capturePushes();
+		const local = await gone('zlocal', ['private']);
+		const senderId = unique('sender');
+		const sender = await signedIn(senderId);
+		try {
+			const roomId = (await request(sender, 'dm-remote', 'room_set', { private: true })).result.room_id as string;
+			expect((await request(sender, 'add-local', 'room_join', { room_id: roomId, user_id: userOf(local) })).result).toEqual({});
+			// More remote users than the candidates, each sorting before the local member (extension `ext:remote`).
+			const remote = await runInDurableObject(stub(), (instance) => {
+				const store = (instance as unknown as Runtime).store;
+				const ids: string[] = [];
+				for (let n = 0; n < 40; n += 1) {
+					const made = store.remote!.ensureUser({ server: 'wss://push-peer.example/ws', remoteId: `a${n}`, name: `a${n}`, now: Date.now(), ipKey: 'ip-peer', candidate: (k) => `a${n}${k > 1 ? `-${k}` : ''}@push-peer.example` });
+					store.rooms.changeMembership({ userId: made.user.userId, ipKey: 'ip-peer', roomId, join: true, now: Date.now(), system: true });
+					ids.push(made.user.userId);
+				}
+				return ids;
+			});
+			expect(remote.every((id) => id < userOf(local))).toBe(true);
+			await post(sender, 'dm-remote-post', { room_id: roomId, body: { text: 'for the room' } });
+			await vi.waitFor(() => expect(pushes.map((push) => push.url)).toEqual([local]), { timeout: 5_000 });
+		} finally { sender.close(); }
+	});
+
 	it('wakes a moderator who kept joined for every message in a room they joined, at normal urgency, and nobody else for it', async () => {
 		const pushes = capturePushes();
 		const moderatorId = unique('jmod');
