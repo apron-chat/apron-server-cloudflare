@@ -14099,7 +14099,10 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const room = this.store.rooms.get(change.roomId, nowMs());
 		if (!room) throw unknownRoom();
 		const totals = new Map<string, number>();
-		const before = change.join ? this.membersOf([change.roomId], totals) : undefined;
+		// The room's members, read only for a joiner who is sent them (a connection, or a bot's webhook):
+		// a mirror's or a link's remote user has neither, and a read of every member would make each join cost the room's size.
+		const listed = change.join && (this.connectionsOf(change.userId).length > 0 || (this.store.webhooks?.of(change.userId).length ?? 0) > 0);
+		const before = listed ? this.membersOf([change.roomId], totals) : new Map<string, PublicUser[]>();
 		const result = this.store.rooms.changeMembership({
 			userId: change.userId, ipKey: change.ipKey, roomId: change.roomId, join: change.join, now: nowMs(),
 			...(change.actorId !== undefined ? { actorId: change.actorId } : {}), ...(change.link !== undefined ? { link: change.link } : {}), ...(change.system ? { system: true } : {}),
