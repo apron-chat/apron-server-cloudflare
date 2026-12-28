@@ -44,6 +44,8 @@ declare global {
 		BACKUP_PRIVATE_ROOMS?: string;
 		ASSETS?: Fetcher;
 		ALLOWED_ORIGINS?: string;
+		/** Where a browser opening the server as a page is sent (src/config.ts, RuntimeConfig.clientUrl). */
+		CLIENT_URL?: string;
 		AUTH_PASSKEY_RP_ID?: string;
 		/** A previous RP ID whose passkeys the passkey page still signs in with (src/legacy-passkeys.ts). */
 		AUTH_PASSKEY_LEGACY_RP_ID?: string;
@@ -114,6 +116,7 @@ declare global {
 			BACKUP_PRIVATE_ROOMS?: string;
 			ASSETS?: Fetcher;
 			ALLOWED_ORIGINS?: string;
+			CLIENT_URL?: string;
 			AUTH_PASSKEY_RP_ID?: string;
 			AUTH_PASSKEY_LEGACY_RP_ID?: string;
 			AUTH_PASSKEY_RP_ORIGINS?: string;

@@ -50,6 +50,7 @@ export async function withMirror<T>(
 					if (result.membership) mirror.onRecord({ method: 'membership', params: result.membership.params as Record<string, unknown> });
 					return result.changed;
 				},
+				remoteUsersLeft: () => undefined,
 				reply: (_socket, _request, result) => { replies.push(result); }, notice: (_socket, _room, text) => { notices.push(text); }, userChanged: () => undefined,
 				mintLinkToken: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
 				wakeAt: async () => undefined, pushFor: () => undefined, reactionsFor: () => undefined, mayDial: () => true, olderOriginal: async () => undefined,
@@ -153,7 +154,7 @@ export class FakeOwner {
 	member(roomId: string, userId: string, joined: boolean): void {
 		const room = this.rooms.get(roomId)!;
 		room.members = [...room.members.filter((id) => id !== userId), ...(joined ? [userId] : [])];
-		const user = userId === 'link_1' ? { user_id: userId, ext: { remote: { server: SELF } } } : { user_id: userId, name: userId };
+		const user = ownerUser(userId);
 		if (userId === 'link_1') room.joined = joined;
 		const record = { log_id: this.id(), room_id: roomId, members: [{ user, joined }] };
 		this.append('memberships', record, { method: 'room_update', params: { memberships: [record], ...(userId === 'link_1' && !joined ? { left: [{ room_id: roomId }] } : {}) } });
@@ -196,7 +197,7 @@ export class FakeOwner {
 					...room, latest_log_id: String(Math.max(...this.log.filter((entry) => entry.record.room_id === room.room_id).map((entry) => Number(entry.record.log_id)))), history_log_id: '1',
 					...(members ? { members: there.map((user_id) => ({ user_id })) } : {}),
 				})),
-				...(members ? { users: [...new Set(listed.flatMap((room) => room.members))].map((user_id) => ({ user_id, name: user_id })) } : {}),
+				...(members ? { users: [...new Set(listed.flatMap((room) => room.members))].map(ownerUser) } : {}),
 			};
 		}
 		if (method === 'history') {
@@ -217,8 +218,20 @@ export class FakeOwner {
 			this.post(params.room_id, messageId, params.body.text, { user_id: `${user}@demo.test`, name: user, ext: { remote: { server: SELF, user_id: user } } });
 			return { message_id: messageId };
 		}
+		// A remote user's join or leave, logged as the owner logs it, unless it changes nothing.
+		if ((method === 'room_join' || method === 'room_leave') && typeof params.ext?.remote?.user_id === 'string' && this.rooms.has(params.room_id)) {
+			const userId = `${params.ext.remote.user_id}@demo.test`;
+			if (this.rooms.get(params.room_id)!.members.includes(userId) !== (method === 'room_join')) this.member(params.room_id, userId, method === 'room_join');
+		}
 		return {};
 	}
+}
+
+/** A user object of the stand-in owner's: its link, a remote user of the mirror's (`<id>@demo.test`, as it calls them), or its own. */
+function ownerUser(userId: string): Frame {
+	if (userId === 'link_1') return { user_id: userId, ext: { remote: { server: SELF } } };
+	if (userId.endsWith('@demo.test')) return { user_id: userId, name: userId.slice(0, -'@demo.test'.length), ext: { remote: { server: SELF, user_id: userId.slice(0, -'@demo.test'.length) } } };
+	return { user_id: userId, name: userId };
 }
 
 /** The invite of the stand-in owner's room. */

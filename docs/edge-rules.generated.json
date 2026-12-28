@@ -72,7 +72,7 @@
     "rules": [
       {
         "ref": "apron_browser_redirect",
-        "description": "Apron: send a browser opening the server as a page to the web client, with the server prefilled",
+        "description": "Apron: send a browser opening the server as a page to CLIENT_URL, with the server prefilled, as the Worker does",
         "expression": "(http.host eq \"server.apron.chat\" or ends_with(http.host, \".previews.apron.chat\")) and http.request.method eq \"GET\" and http.request.uri.path eq \"/\" and not any(lower(http.request.headers[\"upgrade\"][*])[*] eq \"websocket\") and not any(http.request.uri.args[\"apron_connection_status\"][*] eq \"1\")",
         "action": "redirect",
         "enabled": true,

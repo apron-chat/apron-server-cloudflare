@@ -173,6 +173,19 @@ export class AdmissionModule {
   }
 
   /**
+   * Charges a new remote user that a link makes by acting as it (extension
+   * `ext:remote`) to the link's bound on new remote users
+   * (`remoteNewUsersPerMinute`, `post` `link-users:<link>`), so one link
+   * cannot fill its server's remote users at once. Nothing with the bound 0.
+   * A refusal is `retry_after`, as the link's message bound's is.
+   */
+  chargeLinkUser(sql: Sql, link: string, now: number): void {
+    const perMinute = this.core.config.remoteNewUsersPerMinute;
+    if (!(perMinute > 0)) return;
+    this.chargeEvent(sql, "post", `link-users:${link}`, now, { perMinute }, "Link remote user limit reached");
+  }
+
+  /**
    * Charges one event to a principal's `scope` limiter at `rate`, and, with
    * `perDay`, to its count for the UTC day (kept in `posts_day`; the scope
    * separates it from posts), or neither when either is full. A refusal
