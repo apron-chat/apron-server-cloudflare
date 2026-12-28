@@ -1242,7 +1242,14 @@ export interface Remote {
   freeUserId(candidate: (n: number) => string, now?: number): string;
   /** Checks an act-as new message's body, or a reactions set, as its commit would; whether the set is empty (SqliteStore.remoteCheckWrite). */
   checkWrite(method: "message" | "reactions", params: Record<string, unknown>): { empty: boolean };
-
+  /** Up to `limit` remote users of `owner` (remoteOwner) in `roomId`. */
+  ownerMembers(owner: string, roomId: string, limit: number, now?: number): string[];
+  /** Removes one batch of `owner`'s remote users, leaving their rooms (SqliteStore.retireRemoteUsers). */
+  retireUsers(owner: string, now?: number): { broadcasts: Broadcast[]; rooms: string[]; removed: string[]; more: boolean };
+  /** The servers whose remote users are being removed. */
+  retiring(now?: number): string[];
+  /** Adds a server to those whose remote users are being removed, or with `done`, takes it out. */
+  noteRetiring(server: string, done: boolean, now?: number): void;
   /** The remote user of `server`'s exact ID `remoteId`, or undefined. */
   user(server: string, remoteId: string, now?: number): RemoteUserRecord | undefined;
   /** The remote user whose `user_id` here is `userId`, or undefined. */

@@ -14232,6 +14232,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 				if (membership) this.broadcastRecord(membership, userId);
 			},
 			changeMemberNow: (change) => this.changeMemberNow(change),
+			remoteUsersLeft: (leaves, rooms) => {
+				// A remote user has no connection, nor webhook, to tell: its leaves go to the rooms' other members.
+				for (const leave of leaves) this.broadcastRecord(leave);
+				for (const roomId of rooms) {
+					this.noteRoom(roomId, true);
+					this.removeIfEmpty(roomId);
+				}
+			},
 			reply: (socket, request, result) => this.reply(socket as WebSocketConnection, request, result),
 			notice: (socket, roomId, text) => this.sendNotice(socket as WebSocketConnection, roomId, text),
 			userChanged: (userId) => {

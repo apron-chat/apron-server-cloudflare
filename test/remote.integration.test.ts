@@ -831,3 +831,83 @@ it('holds a link to REMOTE_NEW_USERS new remote users a minute and its server to
 		expect((await post(b)).result.message_id).toBeDefined();
 	} finally { await remoteConfig(previous); admin.close(); link.close(); }
 });
+
+it('/remote revoke removes the server\'s remote users from every room, keeps their posts, and a new link makes them again', async () => {
+	const server = 'ws://127.0.0.1:8103/ws';
+	const { peer: admin } = await freshAdmin();
+	const roomId = (await request(admin, unique('room'), 'room_set', { title: unique('Shared') })).result.room_id as string;
+	const thread = (await request(admin, unique('thread'), 'room_set', { parent_room_id: roomId, title: 'Side' })).result.room_id as string;
+	const invite = async () => (await command(admin, unique('invite'), `/remote invite ${server}`, roomId)).notice!.params.body.text.match(/&token=(apron_invite_[A-Za-z0-9_-]{43})/)![1];
+	let link = (await signIn(await invite())).peer;
+	const previous = await remoteConfig({ remoteUsersPerServer: 2 });
+	const [carol, dave] = [unique('carol'), unique('dave')];
+	const carolId = `${carol}@127.0.0.1:8103`;
+	const daveId = `${dave}@127.0.0.1:8103`;
+	const members = async (room: string) => {
+		const listed = (await request(admin, unique('members'), 'room_list', { room_id: room, members: true })).result;
+		const record = [...(listed.joined ?? []), ...(listed.not_joined ?? [])][0];
+		return (record?.members ?? []).map((member: { user_id: string }) => member.user_id) as string[];
+	};
+	try {
+		const posted = await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'carol was here' }, ext: { remote: { user_id: carol } } });
+		expect(posted.result.message_id).toBeDefined();
+		for (const room of [roomId, thread]) expect((await request(link, unique('join'), 'room_join', { room_id: room, ext: { remote: { user_id: dave } } })).result).toEqual({});
+		expect(await members(roomId)).toEqual(expect.arrayContaining([carolId, daveId]));
+
+		// A link that only disconnects keeps its remote users.
+		link.close();
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(await remoteUser(server, carol)).toEqual({ userId: carolId, account: true });
+
+		const revoked = await command(admin, unique('revoke'), `/remote revoke ${server}`, roomId);
+		expect(revoked.notice!.params.body.text).toMatch(/Its account and its remote users' posts stay; its remote users leave their rooms and are removed\.$/);
+		await vi.waitFor(async () => expect(await remoteUser(server, dave)).toEqual({ account: false }), { timeout: 5_000 });
+		expect(await remoteUser(server, carol)).toEqual({ account: false });
+		for (const room of [roomId, thread]) expect(await members(room)).not.toEqual(expect.arrayContaining([carolId]));
+		expect(await members(thread)).not.toContain(daveId);
+		// Their leaves are logged, and their posts keep their author.
+		const history = (await request(admin, unique('history'), 'history', { room_id: roomId, limit: 20 })).result;
+		expect(history.messages.find((message: { message_id: string }) => message.message_id === posted.result.message_id).from).toMatchObject({ user_id: carolId, ext: { remote: { server, user_id: carol } } });
+		const leaves = (history.memberships as Array<{ members: Array<{ user: { user_id: string }; joined: boolean }> }>).flatMap((record) => record.members).filter((member) => !member.joined);
+		expect(leaves.map((member) => member.user.user_id)).toEqual(expect.arrayContaining([carolId, daveId]));
+
+		// A new link of the server makes them again, with the same user_ids, as many as the cap allows anew.
+		link = (await signIn(await invite())).peer;
+		expect((await request(link, unique('again'), 'message', { room_id: roomId, body: { text: 'back' }, ext: { remote: { user_id: carol } } })).result.message_id).toBeDefined();
+		expect((await request(link, unique('again'), 'room_join', { room_id: roomId, ext: { remote: { user_id: dave } } })).result).toEqual({});
+		expect(await remoteUser(server, carol)).toEqual({ userId: carolId, account: true });
+		expect(await remoteUser(server, dave)).toEqual({ userId: daveId, account: true });
+		expect(await members(roomId)).toEqual(expect.arrayContaining([carolId, daveId]));
+	} finally { await remoteConfig(previous); admin.close(); link.close(); }
+});
+
+/** Makes `count` remote users of `server` (host and port `authority`) straight into the store, each joined to `rooms`. */
+async function manyRemoteUsers(server: string, authority: string, count: number, rooms: string[]): Promise<string[]> {
+	return runInDurableObject(stub(), (instance) => {
+		const store = (instance as unknown as { store: ReturnType<typeof openStore> }).store;
+		const ids: string[] = [];
+		for (let n = 0; n < count; n += 1) {
+			const made = store.remote!.ensureUser({ server, remoteId: `m${n}`, name: `M ${n}`, now: Date.now(), ipKey: 'ip-many', candidate: (k) => `m${n}${k > 1 ? `-${k}` : ''}@${authority}` });
+			for (const roomId of rooms) store.rooms.changeMembership({ userId: made.user.userId, ipKey: 'ip-many', roomId, join: true, now: Date.now(), system: true });
+			ids.push(made.user.userId);
+		}
+		return ids;
+	});
+}
+
+it('takes every one of a link\'s remote users out of a room it leaves, page by page, and removes them all once it is in none', async () => {
+	const server = 'ws://127.0.0.1:8104/ws';
+	const { admin, link, linkId, roomId } = await linked(server);
+	try {
+		const ids = await manyRemoteUsers(server, '127.0.0.1:8104', 130, [roomId, 'general']);
+		const count = () => runInDurableObject(stub(), (instance) => {
+			const store = (instance as unknown as { store: ReturnType<typeof openStore> }).store;
+			return { inRoom: store.remote!.ownerMembers(server, roomId, 1_000).length, inGeneral: store.remote!.ownerMembers(server, 'general', 1_000).length, users: ids.filter((id) => store.accounts.get(id)).length };
+		});
+		expect(await count()).toEqual({ inRoom: 130, inGeneral: 130, users: 130 });
+		// The link's leave of its one room: they leave it, in pages, and, the link in no room now, go from every other room too.
+		expect((await request(link, unique('leave'), 'room_leave', { room_id: roomId })).result).toEqual({});
+		await vi.waitFor(async () => expect(await count()).toEqual({ inRoom: 0, inGeneral: 0, users: 0 }), { timeout: 10_000 });
+		expect(await runInDurableObject(stub(), (instance) => (instance as unknown as { store: ReturnType<typeof openStore> }).store.accounts.get(linkId)?.rooms)).toEqual([]);
+	} finally { admin.close(); link.close(); }
+});

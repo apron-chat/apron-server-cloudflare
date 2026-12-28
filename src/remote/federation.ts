@@ -73,6 +73,8 @@ export interface FederationHost {
 	roomCreated(userId: string, room: RoomRecord, membership?: Broadcast): void;
 	/** A join or leave with every delivery (index.ts changeMember); false when nothing changed. Within a mutation the caller runs. */
 	changeMemberNow(change: MemberChange): boolean;
+	/** Remote users removed (Store retireUsers): their leaves go to the rooms' members, and rooms left empty go. Within a mutation the caller runs. */
+	remoteUsersLeft(leaves: readonly Broadcast[], rooms: readonly string[]): void;
 	reply(socket: unknown, request: RequestFrame, result: Record<string, unknown>): void;
 	notice(socket: unknown, roomId: string, text: string): void;
 	/** A user's profile changed: those who share a room with them get `user` `new`. */
@@ -109,8 +111,14 @@ const ERROR_NAMES: Record<number, ProtocolError["name"]> = {
 const FORWARD_TIMEOUT_MS = 10_000;
 /** How long an accepted new message or thread waits for its copy or mirror thread here before `retry_after`. */
 const COPY_WAIT_MS = 30_000;
-/** The members of a room a link's leave looks through for its remote users. */
+/** The members of a mirror room whose joins go to the owner again after the link came back to its room. */
 const REMOTE_MEMBERS_LIMIT = 1_000;
+/** The remote users of a link that a page of its leave of a room takes out of it. */
+const REMOTE_MEMBERS_PAGE = 100;
+/** The batches of a server's remote users removed (retire) before the rest wait for the next alarm. */
+const RETIRE_BATCHES = 20;
+/** How soon the alarm goes on removing a server's remote users. */
+const RETIRE_PAUSE_MS = 1_000;
 /** Joins, leaves and names the queue of one owner keeps while it cannot be reached (the oldest go first). */
 const MAX_QUEUED = 200;
 /** Writes sent to one owner whose records this mirror waits for (SentRequest; the oldest go first). */
@@ -225,6 +233,8 @@ export class Federation {
 		// One link a host and port: their remote users would get the same user_ids.
 		const clash = Object.entries(links).find(([id, link]) => id !== linkId && addressAuthority(link.server) === addressAuthority(server));
 		if (clash) throw usage(`Link \`${clash[0]}\` is already bound to ${clash[1].server}, on the same host and port`);
+		// Shared again: the server's remote users that a new link makes stay.
+		this.keepServer(server);
 		if (linkId === undefined) {
 			await this.host.runMutation(async () => {
 				const created = this.remote.createLink({ server, name: `Link bot for ${addressAuthority(server)}`.slice(0, 64), roomId, now: this.now(), ipKey: client.ipKey });
@@ -294,6 +304,8 @@ export class Federation {
 		const isPrivate = owned.private === true;
 		const start = Math.max(latest, Number(owned.latest_log_id) || 0);
 		let room: RoomRecord | undefined;
+		// Mirrored again: the owner's users that the new mirror room copies stay.
+		this.keepServer(invite.server);
 		await this.host.runMutation(async () => {
 			const result = this.store.messages.mutate({
 				userId: client.userId!, tier: "registered", ipKey: client.ipKey, method: "room_set", now: this.now(),
@@ -363,9 +375,10 @@ export class Federation {
 
 	/**
 	 * `/remote revoke <address>`: the link bound to that address loses its
-	 * tokens and webhook, and its connections close (its account and remote
-	 * users stay); and an owner at that address that this server mirrors
-	 * loses its token here, until a new `/remote connect`.
+	 * tokens and webhook, and its connections close (its account stays); an
+	 * owner at that address that this server mirrors loses its token here,
+	 * until a new `/remote connect`; and the remote users of that server
+	 * leave every room and go (retire), their posts staying.
 	 */
 	async revoke(socket: unknown, request: RequestFrame, roomId: string, address: string): Promise<void> {
 		const server = normalizeServerAddress(address);
@@ -377,15 +390,91 @@ export class Federation {
 			await this.host.forgetLinkTokens(linkId);
 			this.host.forgetWebhooks(linkId);
 			this.host.closeConnectionsOf(linkId, "This link was revoked");
-			done.push(`Revoked the link \`${linkId}\` for ${server}: its tokens no longer sign in. Its account, its remote users and their posts stay.`);
+			done.push(`Revoked the link \`${linkId}\` for ${server}: its tokens no longer sign in. Its account and its remote users' posts stay; its remote users leave their rooms and are removed.`);
 		}
 		if (mirrored) {
 			this.updateServer(server, (entry) => { entry.token = ""; });
 			this.sessions.get(server)?.connection?.close();
-			done.push(`This server no longer signs in to ${server}; its mirror rooms keep their copies until a new \`/remote connect\`.`);
+			done.push(`This server no longer signs in to ${server}; its mirror rooms keep their copies until a new \`/remote connect\`, and its users there leave them and are removed.`);
 		}
 		this.host.notice(socket, roomId, done.join("\n\n"));
 		this.host.reply(socket, request, {});
+		void this.retire(server);
+	}
+
+	// ─────────────────────────── retiring a server's remote users ───────────────────────────
+
+	/**
+	 * Removes the remote users of `server` (remoteOwner) once neither its
+	 * link nor this server's mirror of it goes on: the link is in no room,
+	 * and no mirror room of it is still mirrored with a token. A link merely
+	 * disconnected, or a mirror that cannot reach its owner now, goes on.
+	 */
+	private retireIfDone(server: string): void {
+		const state = this.remote.mirror(this.now());
+		if (state.servers[server]?.token && state.rooms.some((room) => room.server === server && !room.unshared)) return;
+		const linkId = Object.entries(this.remote.links(this.now())).find(([, link]) => link.server === server)?.[0];
+		if (linkId !== undefined && (this.store.accounts.get(linkId)?.rooms.length ?? 0) > 0) return;
+		void this.retire(server);
+	}
+
+	/**
+	 * Removes every remote user of `server` (Store retireUsers): each leaves
+	 * its rooms (logged leaves by the server, delivered to their members), and
+	 * its rows go; its posts stay. Noted first (`_meta` `remote_retiring`), and
+	 * done RETIRE_BATCHES batches at a time, each a mutation of its own, the
+	 * rest on the next alarm, so an eviction part way, or many remote users,
+	 * finish later. A new `/remote invite` or `/remote connect` of the server
+	 * stops it (keepServer), so the users that a new link makes stay.
+	 */
+	async retire(server: string): Promise<void> {
+		try {
+			this.remote.noteRetiring(server, false, this.now());
+		} catch (error) {
+			console.warn(JSON.stringify({ event: "remote_retire_failed", server, error: message(error) }));
+			return;
+		}
+		await this.drainRetiring();
+	}
+
+	/** Stops removing `server`'s remote users (retire): it is linked or mirrored again. */
+	private keepServer(server: string): void {
+		if (this.remote.retiring(this.now()).includes(server)) this.remote.noteRetiring(server, true, this.now());
+	}
+
+	private draining: Promise<void> | undefined;
+
+	/** Goes on removing the remote users of the servers noted (retire), RETIRE_BATCHES batches in all, then on the alarm. */
+	private drainRetiring(): Promise<void> {
+		this.draining ??= (async () => {
+			let batches = 0;
+			try {
+				for (const server of this.remote.retiring(this.now())) {
+					let more = true;
+					while (more && batches < RETIRE_BATCHES && this.remote.retiring(this.now()).includes(server)) {
+						batches += 1;
+						await this.host.runMutation(async () => {
+							if (!this.remote.retiring(this.now()).includes(server)) return;
+							const result = this.remote.retireUsers(server, this.now());
+							this.host.remoteUsersLeft(result.broadcasts, result.rooms);
+							more = result.more;
+						});
+					}
+					if (!more) {
+						this.remote.noteRetiring(server, true, this.now());
+						console.log(JSON.stringify({ event: "remote_users_retired", server }));
+					}
+					if (batches >= RETIRE_BATCHES) break;
+				}
+				if (this.remote.retiring(this.now()).length) await this.host.wakeAt(this.now() + RETIRE_PAUSE_MS);
+			} catch (error) {
+				console.warn(JSON.stringify({ event: "remote_retire_failed", error: message(error) }));
+				await this.host.wakeAt(this.now() + MIRROR_CHECK_MS).catch(() => undefined);
+			} finally {
+				this.draining = undefined;
+			}
+		})();
+		return this.draining;
 	}
 
 	/** `/remote list`: the links and the rooms each shares, and the mirror rooms. */
@@ -556,19 +645,22 @@ export class Federation {
 						if (gone() && this.store.rooms.get(thread, this.now())) this.host.changeMemberNow({ userId: linkId, roomId: thread, join: false, ipKey: FEDERATION_IP_KEY, system: true });
 					});
 				}
-				const suffix = `@${addressAuthority(server)}`;
+				// Page by page, each read finding those still in the room, however many members it has.
 				for (const target of [roomId, ...threads]) {
-					for (const user of this.store.rooms.members([target], REMOTE_MEMBERS_LIMIT, this.now()).get(target) ?? []) {
-						if (!isRemoteForm(user.user_id)) continue;
-						const remote = remoteOf(user);
-						const owner = typeof remote?.via === "string" ? remote.via : remote?.server;
-						if (owner !== undefined ? !sameAddress(owner, server) : !user.user_id.endsWith(suffix)) continue;
-						await this.host.runMutation(async () => {
-							if (gone() && this.store.rooms.get(target, this.now())) this.host.changeMemberNow({ userId: user.user_id, roomId: target, join: false, ipKey: FEDERATION_IP_KEY, system: true });
-						});
+					while (gone()) {
+						const users = this.store.remote!.ownerMembers(server, target, REMOTE_MEMBERS_PAGE, this.now());
+						let left = false;
+						for (const userId of users) {
+							await this.host.runMutation(async () => {
+								if (gone() && this.store.rooms.get(target, this.now())) left = this.host.changeMemberNow({ userId, roomId: target, join: false, ipKey: FEDERATION_IP_KEY, system: true }) || left;
+							});
+						}
+						if (!left) break;
 					}
 				}
 				for (const target of [roomId, ...threads]) await this.syncLinks(target);
+				// In no room any more: its remote users go, unless this server still mirrors that server's rooms.
+				if (gone() && !(this.store.accounts.get(linkId)?.rooms.length)) this.retireIfDone(server);
 			})().catch((error) => {
 				console.warn(JSON.stringify({ event: "remote_link_change_failed", link: linkId, room_id: roomId, error: message(error) }));
 			});
@@ -680,6 +772,8 @@ export class Federation {
 		this.remote.setMirror(state, this.now());
 		this.touch(server);
 		console.log(JSON.stringify({ event: roomId === mirror.room_id ? "remote_mirror_stopped" : "remote_mirror_thread_stopped", server, owner_room: ownerRoom, room_id: roomId }));
+		// Its last mirror room stopped: the owner's users go, unless its link here is still in a room.
+		if (roomId === mirror.room_id) this.retireIfDone(server);
 		if (why && here(roomId)) {
 			const what = roomId === mirror.room_id ? "room" : "thread";
 			this.stoppedNotice(roomId, why === "owner"
@@ -2089,6 +2183,8 @@ export class Federation {
 
 	/** Alarm hook: while anything is mirrored, each owner is read now and then, in case a webhook call was lost. */
 	async onAlarm(now: number): Promise<void> {
+		// Remote users of servers whose link and mirror ended, still to remove (retire).
+		if (this.remote.retiring(now).length) await this.drainRetiring();
 		const servers = this.owners();
 		if (!servers.length) return;
 		for (const server of servers) this.visit(server);

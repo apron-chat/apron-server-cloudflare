@@ -807,6 +807,47 @@ it('a mirror carries an owner\'s live text and uploads only once they have ended
 	}, {}, 0, 0, EMBEDS_ON);
 });
 
+it('a mirror removes an owner\'s users once its last mirror room of that owner stops, keeps their copies, and copies them anew', async () => {
+	await mirrorOf('mirror-retire', async (mirror, store, state) => {
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		await mirror.copyMessage(OWNER, { message_id: '900', log_id: '1001', room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, body: { text: 'hello' } } as unknown as MessageSnapshot);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'carol', name: 'Carol' }, true);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'dave', name: 'Dave' }, true);
+		const members = () => (store.rooms.members(['general'], 100).get('general') ?? []).map((member) => member.user_id);
+		expect(members()).toEqual(expect.arrayContaining(['carol@a.example', 'dave@a.example']));
+		const copy = store.remote!.copyOf(OWNER, '900')!.messageId;
+		// The owner cannot be reached: the mirror room stops all the same, and with it the owner's users here.
+		await mirror.unshare({}, boss, { id: 'unshare', method: 'command', params: {} } as never, 'general');
+		await eventually('the owner\'s users to go', () => !store.remote!.user(OWNER, 'carol') && !store.remote!.user(OWNER, 'dave'));
+		expect(members()).not.toEqual(expect.arrayContaining(['carol@a.example']));
+		expect(members()).not.toContain('dave@a.example');
+		expect(store.accounts.get('carol@a.example')).toBeNull();
+		await eventually('the removal to finish', () => store.remote!.retiring().length === 0);
+		// Its copy keeps its author.
+		expect(snapshotOf(state, copy)!.from).toMatchObject({ user_id: 'carol@a.example', name: 'Carol' });
+		// Mirrored again, the owner's users come back with the same user_ids.
+		mirrorOps(store);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'carol', name: 'Carol' }, true);
+		expect(store.remote!.user(OWNER, 'carol')?.userId).toBe('carol@a.example');
+		expect(members()).toContain('carol@a.example');
+	});
+});
+
+it('a mirror keeps an owner\'s users while another of its mirror rooms of that owner goes on', async () => {
+	await mirrorOf('mirror-retire-kept', async (mirror, store, state) => {
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		const other = store.messages.mutate({ userId: 'boss', ipKey: 'ip', method: 'room_set', now: Date.now(), params: { title: 'Other' }, identity: { user_id: 'boss', tier: 'registered' } }).room!.room_id;
+		const mirrored = store.remote!.mirror();
+		mirrored.rooms.push({ room_id: other, server: OWNER, owner_room: 'ops2', start: 0, threads: {} });
+		store.remote!.setMirror(mirrored);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'carol', name: 'Carol' }, true);
+		await mirror.unshare({}, boss, { id: 'unshare', method: 'command', params: {} } as never, 'general');
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(store.remote!.user(OWNER, 'carol')?.userId).toBe('carol@a.example');
+		expect(store.remote!.retiring()).toEqual([]);
+	});
+});
+
 it('a mirror leaves out an owner\'s users past REMOTE_USERS, removing none', async () => {
 	const warn = vi.spyOn(console, 'warn');
 	await mirrorOf('mirror-user-cap', async (mirror, store) => {

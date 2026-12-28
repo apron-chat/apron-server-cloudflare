@@ -28,6 +28,9 @@ import { addressAuthority, isRemoteForm } from "../remote/address";
 const MAX_REMOTE_ID_CANDIDATES = 16;
 /** The remote users (ext:remote) a room's list of its own users passes over at most (SqliteStore.localMemberIds), so the read stays bounded. */
 const MAX_LOCAL_MEMBER_SKIP = 256;
+/** The remote users one batch of retireRemoteUsers removes at most, and the memberships of theirs it leaves. */
+const REMOTE_RETIRE_USERS = 50;
+const REMOTE_RETIRE_MEMBERSHIPS = 200;
 import type {
   AccountingGuard, Broadcast, ChangesSince, LobbyRefusal, DormantMember, MovedIdentity, PendingUpload, RoomMember, StoreCleanupResult, DurableSqlStorageLike, DurableStateLike, Identity, LiveEntry,
   MessageSnapshot, MutationMethod, OlderReference, OlderReferenceQuery, OverrunNotice, RoomNotesCheck, RoomRecord, SqlCursorLike, SqlStorageLike, StoreClock, StoreMutationInput,
@@ -5094,6 +5097,90 @@ export class SqliteStore {
     if (method === "reactions") return { empty: must(this.content.emojis(params.emojis)).length === 0 };
     if (isEmptyBody(must(this.content.body(params.body)))) throw new StoreError("invalid_params", EMPTY_MESSAGE);
     return { empty: false };
+  }
+
+  /**
+   * Up to `limit` remote users of `owner` (remoteOwner) who are members of
+   * `roomId`: by the room's memberships and the remote users' `user_id`
+   * index, so a room's other members are read but nothing else is (at most
+   * every identity row, identityRowBound).
+   */
+  remoteOwnerMembers(owner: string, roomId: string, limit: number, now = this.clock.now()): string[] {
+    this.ensureReady();
+    return this.reserved("remoteOwnerMembers", { reads: 16 + 3 * (this.identityRowBound() + limit) }, false, now, () => this.remote.ownerMembers(this.sqlHandle, owner, roomId, limit));
+  }
+
+  /**
+   * Removes one batch of `owner`'s remote users (remoteOwner; ext:remote),
+   * once its link and its mirror both ended (Federation.retire): at most
+   * REMOTE_RETIRE_USERS of them, and at most REMOTE_RETIRE_MEMBERSHIPS of their
+   * memberships, each a logged leave by the server (not a removal: they may
+   * come back with a new link), as a leave is recorded. Those left in no
+   * room go entirely: their identity and `remote_users` rows, dedup, read,
+   * push, status, mute and limiter rows, and their removals
+   * (`remote_left`), and their owner's count. Their records stay, each with
+   * its author (`record_json`), and so do their reactions and the threads
+   * they made; their `user_id`s are free again, so a later link of the same
+   * server makes each anew from its exact ID, as the first did. Returns the
+   * leaves to deliver, the rooms left, the users removed, and whether any
+   * remain.
+   */
+  retireRemoteUsers(owner: string, now = this.clock.now()): { broadcasts: Broadcast[]; rooms: string[]; removed: string[]; more: boolean } {
+    this.ensureReady();
+    this.ensureRemoteCounts(now);
+    const users = REMOTE_RETIRE_USERS;
+    const members = REMOTE_RETIRE_MEMBERSHIPS;
+    // Measured: each user's rows and deletes a dozen reads and writes; each
+    // leave its membership, cursor and logged record; each room its head.
+    const cost = { reads: 128 + 24 * users + 12 * members, writes: 128 + 24 * users + 12 * members };
+    return this.reserved("retireRemoteUsers", cost, true, now, () => this.transaction(() => {
+      const effective = this.effectiveNow(now);
+      const ids = this.remote.usersOf(this.sqlHandle, owner, users);
+      if (!ids.length) return { broadcasts: [], rooms: [], removed: [], more: false };
+      const list = JSON.stringify(ids);
+      const batch = this.rawRows<{ user_id: string; name: string; ext_json: string }>("SELECT user_id, name, ext_json FROM identities WHERE user_id IN (SELECT value FROM json_each(?))", list);
+      const rows = this.rawRows<{ room_id: string; user_id: string }>(
+        "SELECT room_id, user_id FROM memberships INDEXED BY memberships_user_idx WHERE user_id IN (SELECT value FROM json_each(?)) LIMIT ?", list, members + 1,
+      );
+      const leaving = rows.slice(0, members);
+      const broadcasts: Broadcast[] = [];
+      if (leaving.length) {
+        const state = this.logState();
+        const startLogId = state.last_log_id;
+        const context: CommitContext = { state, commitMs: Math.max(effective, state.last_commit_ms), touched: new Map() };
+        const byId = new Map(batch.map((user) => [user.user_id, user]));
+        for (const row of leaving) {
+          const user = byId.get(row.user_id) ?? { user_id: row.user_id, name: "", ext_json: "" };
+          this.rawExec("DELETE FROM memberships WHERE room_id = ? AND user_id = ?", row.room_id, row.user_id);
+          this.rawExec("DELETE FROM read_cursors WHERE user_id = ? AND room_id = ?", row.user_id, row.room_id);
+          broadcasts.push(this.logMembership(context, row.room_id, recordedUser(row.user_id, user.name, this.serverRemote(row.user_id, user.ext_json)), false));
+        }
+        this.finishCommit(context, startLogId);
+      }
+      // Those with a membership still left wait for the next batch.
+      const staying = new Set(rows.length > members ? this.rawRows<{ user_id: string }>(
+        "SELECT DISTINCT user_id FROM memberships INDEXED BY memberships_user_idx WHERE user_id IN (SELECT value FROM json_each(?))", list,
+      ).map((row) => row.user_id) : []);
+      const removed = ids.filter((id) => !staying.has(id));
+      if (removed.length) {
+        const gone = JSON.stringify(removed);
+        for (const table of ["read_cursors", "push_subscriptions", "push_wakes", "webhooks", "user_status", "room_mutes", "accepted_requests", ...REMOTE_USER_TABLES, "identities"]) {
+          this.rawExec(`DELETE FROM ${table} WHERE user_id IN (SELECT value FROM json_each(?))`, gone);
+        }
+        this.webhooks.invalidate();
+        const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (SELECT value FROM json_each(?))`;
+        const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(removed.map((id) => `user:${id}`))];
+        const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
+        if (limiters) {
+          this.rawExec(`DELETE FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys);
+          this.adjustCount("principal_limit_count", -limiters);
+        }
+        for (const id of removed) this.limiters.dropPrincipal(`user:${id}`);
+        this.remoteUserCounts();
+        this.remote.addCount(this.sqlHandle, owner, -removed.length);
+      }
+      return { broadcasts, rooms: [...new Set(leaving.map((row) => row.room_id))], removed, more: ids.length >= users || staying.size > 0 };
+    }), false);
   }
 
   /** A user's current reaction set on a retained message (extension `ext:remote`, a mirror's check of an owner's set): one indexed read. */

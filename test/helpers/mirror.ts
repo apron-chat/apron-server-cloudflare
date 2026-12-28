@@ -50,6 +50,7 @@ export async function withMirror<T>(
 					if (result.membership) mirror.onRecord({ method: 'membership', params: result.membership.params as Record<string, unknown> });
 					return result.changed;
 				},
+				remoteUsersLeft: () => undefined,
 				reply: (_socket, _request, result) => { replies.push(result); }, notice: (_socket, _room, text) => { notices.push(text); }, userChanged: () => undefined,
 				mintLinkToken: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
 				wakeAt: async () => undefined, pushFor: () => undefined, reactionsFor: () => undefined, mayDial: () => true, olderOriginal: async () => undefined,

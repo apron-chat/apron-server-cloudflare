@@ -39,6 +39,9 @@
  *   in `identity_count`. Absent until first read, when it is counted from
  *   `remote_users` (SqliteStore.remoteUserCounts), and the remote users
  *   that earlier versions counted as accounts leave `identity_count`.
+ * - `_meta` `remote_retiring`: the servers whose remote users are being
+ *   removed (Federation.retire), page by page, so an eviction part way is
+ *   finished on the next alarm.
  */
 
 import { StoreError } from "../store-error";
@@ -54,6 +57,8 @@ export const META_REMOTE_LINKS = "remote_links";
 const META_REMOTE_MIRROR = "remote_mirror";
 /** `_meta` key of the remote users each owner has here (remoteOwner). */
 const META_REMOTE_USER_COUNTS = "remote_user_counts";
+/** `_meta` key of the servers whose remote users are being removed. */
+const META_REMOTE_RETIRING = "remote_retiring";
 
 export const REMOTE_DDL = `
   CREATE TABLE IF NOT EXISTS remote_users (
@@ -66,6 +71,7 @@ export const REMOTE_DDL = `
   ) WITHOUT ROWID;
   CREATE UNIQUE INDEX IF NOT EXISTS remote_users_user_idx ON remote_users (user_id);
   CREATE INDEX IF NOT EXISTS remote_users_peer_idx ON remote_users (peer_id) WHERE peer_id != '';
+  CREATE INDEX IF NOT EXISTS remote_users_via_idx ON remote_users (via) WHERE via != '';
   CREATE TABLE IF NOT EXISTS remote_copies (
     message_id TEXT PRIMARY KEY,
     server TEXT NOT NULL,
@@ -219,11 +225,15 @@ function userRecord(row: RawRemoteUserRow): RemoteUserRecord {
 
 /**
  * The server whose link writes a remote user, which it belongs to: `via`,
- * the link that relays it, or else its own server. Its caps go by it.
+ * the link that relays it, or else its own server. Its caps, and its
+ * removal when that server's link and mirror both end, go by it.
  */
 export function remoteOwner(user: { server: string; via?: string }): string {
   return user.via ?? user.server;
 }
+
+/** The SQL condition on `remote_users` (two `?`, both the owner) of an owner's remote users, by the primary key or the index of `via`. */
+export const REMOTE_OWNER_WHERE = "((server = ? AND via = '') OR (via = ? AND via != ''))";
 
 /** The tables of ext:remote with a `user_id` column, which /purge and the dormant prune clear of the users they remove. */
 export const REMOTE_USER_TABLES = ["remote_users", "remote_left"] as const;
@@ -410,6 +420,12 @@ export class RemoteModule {
     return Object.values(counts).reduce((sum, n) => sum + n, 0);
   }
 
+  /** Up to `limit` remote users of `owner` (remoteOwner), by the primary key and the index of `via`: their `user_id`s. */
+  usersOf(sql: Sql, owner: string, limit: number): string[] {
+    this.ensureTables(sql);
+    return sql.rows<{ user_id: string }>(`SELECT user_id FROM remote_users WHERE ${REMOTE_OWNER_WHERE} LIMIT ?`, owner, owner, limit).map((row) => row.user_id);
+  }
+
   /** The remote users of each owner, counted from `remote_users` (readCounts' first count): a read of every row. */
   countByOwner(sql: Sql): Record<string, number> {
     this.ensureTables(sql);
@@ -425,6 +441,36 @@ export class RemoteModule {
     this.ensureTables(sql);
     return sql.rows<{ server: string; via: string }>("SELECT server, via FROM remote_users WHERE user_id IN (SELECT value FROM json_each(?))", JSON.stringify(userIds))
       .map((row) => row.via || row.server);
+  }
+
+  /**
+   * Up to `limit` remote users of `owner` (remoteOwner) who are members of
+   * `roomId`: a read of the room's memberships, each remote one's
+   * `remote_users` row by its `user_id` index.
+   */
+  ownerMembers(sql: Sql, owner: string, roomId: string, limit: number): string[] {
+    this.ensureTables(sql);
+    return sql.rows<{ user_id: string }>(
+      `SELECT m.user_id FROM memberships m JOIN remote_users r ON r.user_id = m.user_id
+       WHERE m.room_id = ? AND instr(m.user_id, '@') > 0 AND ((r.server = ? AND r.via = '') OR r.via = ?) LIMIT ?`,
+      roomId, owner, owner, limit,
+    ).map((row) => row.user_id);
+  }
+
+  // ---- servers whose remote users are being removed ----
+
+  /** The servers whose remote users are being removed (Federation.retire): one `_meta` read. */
+  retiring(now = this.core.clock.now()): string[] {
+    this.core.ensureReady();
+    return this.core.reserved("remoteRetiring", { reads: 4 }, false, now, (sql) => sql.metaJson(META_REMOTE_RETIRING, (stored) => Array.isArray(stored) ? stored.filter((server): server is string => typeof server === "string") : [], [] as string[]));
+  }
+
+  /** Adds a server to those whose remote users are being removed, or with `done`, takes it out: one `_meta` write when that changes them. */
+  noteRetiring(server: string, done: boolean, now = this.core.clock.now()): void {
+    const current = this.retiring(now);
+    const next = done ? current.filter((other) => other !== server) : current.includes(server) ? current : [...current, server];
+    if (next.length === current.length) return;
+    this.core.reserved("remoteNoteRetiring", { reads: 4, writes: 4 }, false, now, (sql) => sql.writeMeta(META_REMOTE_RETIRING, next.length ? JSON.stringify(next) : null));
   }
 
   // ---- removed remote users ----
