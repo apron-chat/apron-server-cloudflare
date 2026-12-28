@@ -1236,8 +1236,13 @@ export interface Remote {
   createLink(input: { server: string; name: string; roomId: string; now: number; ipKey: string }): { userId: string; broadcasts: Broadcast[] };
   /** The remote user of `server`'s exact ID `remoteId`, made on first use (SqliteStore.ensureRemoteUser). */
   ensureUser(input: {
-    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidate: (n: number) => string;
+    server: string; remoteId: string; via?: string; peerId?: string; name: string; now: number; ipKey: string; candidate: (n: number) => string; link?: string;
   }): { user: RemoteUserRecord; name: string; created: boolean; changed: boolean };
+  /** The `user_id` a new remote user of `candidate` would take now, making nothing (SqliteStore.remoteFreeUserId). */
+  freeUserId(candidate: (n: number) => string, now?: number): string;
+  /** Checks an act-as new message's body, or a reactions set, as its commit would; whether the set is empty (SqliteStore.remoteCheckWrite). */
+  checkWrite(method: "message" | "reactions", params: Record<string, unknown>): { empty: boolean };
+
   /** The remote user of `server`'s exact ID `remoteId`, or undefined. */
   user(server: string, remoteId: string, now?: number): RemoteUserRecord | undefined;
   /** The remote user whose `user_id` here is `userId`, or undefined. */

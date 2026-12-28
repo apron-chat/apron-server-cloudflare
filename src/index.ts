@@ -1698,6 +1698,8 @@ export function asStoreConfig(config: RuntimeConfig): Partial<StoreConfig> {
 		// ext:remote: on with REMOTE_SELF (src/remote/).
 		remote: config.remoteSelf !== undefined,
 		remoteMirrorMessagesPerMinute: config.remoteMirrorMessages,
+		remoteUsersPerServer: config.remoteUsers,
+		remoteNewUsersPerMinute: config.remoteNewUsers,
 		liveText: config.liveText ? { ...config.liveText.policy, publicOrigin: config.liveText.publicOrigin, enabled: config.liveTextEnabled } : null,
 		// A member listing is reused until anything it read is written, and
 		// never longer than a status change may wait.
@@ -13956,9 +13958,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 			return true;
 		}
 		if (!authorityFitsRemote(origin)) throw { name: "invalid_params", message: `Host of ${origin} cannot end a user_id` } satisfies ProtocolError;
+		const candidate = (n: number) => remoteUserIdCandidate(target.userId, origin, n);
+		// No remote user is made for a request that would change nothing, or that is refused before it would run.
+		if (!store.user(origin, target.userId) && this.actAsNobody(socket, attachment, request, remote, candidate)) return true;
 		const ensured = this.store.remote!.ensureUser({
 			server: origin, remoteId: target.userId, ...(via ? { via } : {}), name: fitName(target.userId, this.config.limits), now: nowMs(), ipKey: attachment.ipKey,
-			candidate: (n) => remoteUserIdCandidate(target.userId, origin, n),
+			candidate, link,
 		});
 		const userId = ensured.user.userId;
 		if (ensured.changed) this.announceUser(null, this.userOf(userId, "complete")?.user ?? null, this.store.accounts.get(userId)?.rooms ?? []);
@@ -13975,6 +13980,62 @@ export class ApronDemoServer extends DurableObject<Env> {
 			this.reply(socket, request, {});
 		} else await this.remoteMe(socket, attachment, request, actor);
 		return true;
+	}
+
+	/**
+	 * A link's act-as request for a remote user that does not exist yet
+	 * (ext:remote): checks what it can before one is made, so that a request
+	 * which would change nothing, or would be refused, makes none. A `me`
+	 * that changes nothing is answered with the `user_id` the user would
+	 * take (true: answered); so is a reactions set that is empty, in a room
+	 * the link is in. A save or a delete of a message is no new user's to
+	 * make: refused, as an author's check refuses it. A new message, a
+	 * reactions set, a `room_join` or a `room_set` is checked as far as no
+	 * user is needed (the room, the body, the set). False: go on and make it.
+	 */
+	private actAsNobody(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, remote: Record<string, unknown>, candidate: (n: number) => string): boolean {
+		const store = this.store.remote!;
+		const params = request.params;
+		switch (request.method) {
+			case "me": {
+				const change = this.remoteProfileChange(params);
+				// A new remote user is named as its exact ID until a `me` names it otherwise.
+				const name = fitName(String(remote.user_id), this.config.limits);
+				if ((change.name !== undefined && change.name !== name) || change.ext) return false;
+				this.reply(socket, request, { you: { user_id: store.freeUserId(candidate), name, roles: [], ext: { remote } } });
+				return true;
+			}
+			case "message": {
+				const messageId = optionalString(params, "message_id");
+				if (messageId !== undefined) {
+					const message = store.message(messageId);
+					if (!message || !this.sees(connectionAttachment(socket) ?? attachment, message.roomId)) throw this.store.messages.unknownMessage(messageId);
+					throw { name: "denied", message: params.deleted === true ? "Only the original author may delete this message" : "Only the original author may edit this message" } satisfies ProtocolError;
+				}
+				if (params.body === undefined) throw { name: "invalid_params", message: "New message needs a body" } satisfies ProtocolError;
+				objectParam(params, "body");
+				this.assertLinkIn(socket, attachment, optionalString(params, "room_id") ?? ROOM_ID);
+				store.checkWrite("message", params);
+				return false;
+			}
+			case "reactions": {
+				const messageId = requiredString(params, "message_id");
+				const message = store.message(messageId);
+				if (!message || !this.sees(connectionAttachment(socket) ?? attachment, message.roomId)) throw this.store.messages.unknownMessage(messageId);
+				this.assertLinkIn(socket, attachment, message.roomId);
+				if (!store.checkWrite("reactions", params).empty) return false;
+				this.reply(socket, request, {});
+				return true;
+			}
+			case "room_join":
+				this.assertLinkIn(socket, attachment, requiredString(params, "room_id"));
+				return false;
+			case "room_set":
+				this.remoteRoomSetChecks(socket, attachment, params, String(remote.server));
+				return false;
+			default:
+				return false;
+		}
 	}
 
 	/**
@@ -14020,15 +14081,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const parentId = roomId === undefined ? optionalString(params, "parent_room_id") : this.store.rooms.get(roomId, nowMs())?.parent_room_id;
 		// A resend's result is the store's alone (§1.2): none of the checks or the join before it.
 		if (!actor.replay) {
-			if (roomId !== undefined && !this.roomExists(roomId)) throw unknownRoom();
-			if (parentId === undefined) throw { name: "denied", message: "Remote users of a link may only create and save threads" } satisfies ProtocolError;
-			this.assertLinkIn(socket, attachment, parentId);
-			if (roomId !== undefined) this.assertLinkIn(socket, attachment, roomId);
-			if (roomId === undefined) {
-				const authority = addressAuthority(String(actor.remote.server));
-				if (this.store.remote!.threadsMadeBy(authority) >= MAX_REMOTE_THREADS) throw { name: "denied", message: `Remote users of ${authority} make at most ${MAX_REMOTE_THREADS} threads here at once` } satisfies ProtocolError;
-				await this.remoteJoins(socket, attachment, actor, parentId);
-			}
+			this.remoteRoomSetChecks(socket, attachment, params, String(actor.remote.server));
+			if (roomId === undefined && parentId !== undefined) await this.remoteJoins(socket, attachment, actor, parentId);
 		}
 		await this.runMutation(async () => {
 			const threadRemote = roomId === undefined && parentId !== undefined && !actor.replay ? this.remote!.threadRemote(parentId) : undefined;
@@ -14050,6 +14104,38 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
+	 * What a link's act-as `room_set` must pass before it runs (ext:remote):
+	 * a thread of a room the link is in, or a new one there, within the
+	 * threads that remote users of the server may hold (MAX_REMOTE_THREADS).
+	 */
+	private remoteRoomSetChecks(socket: WebSocketConnection, attachment: ConnectionAttachment, params: Record<string, unknown>, server: string): void {
+		const roomId = optionalString(params, "room_id");
+		const parentId = roomId === undefined ? optionalString(params, "parent_room_id") : this.store.rooms.get(roomId, nowMs())?.parent_room_id;
+		if (roomId !== undefined && !this.roomExists(roomId)) throw unknownRoom();
+		if (parentId === undefined) throw { name: "denied", message: "Remote users of a link may only create and save threads" } satisfies ProtocolError;
+		this.assertLinkIn(socket, attachment, parentId);
+		if (roomId !== undefined) this.assertLinkIn(socket, attachment, roomId);
+		if (roomId === undefined) {
+			const authority = addressAuthority(server);
+			if (this.store.remote!.threadsMadeBy(authority) >= MAX_REMOTE_THREADS) throw { name: "denied", message: `Remote users of ${authority} make at most ${MAX_REMOTE_THREADS} threads here at once` } satisfies ProtocolError;
+		}
+	}
+
+	/** A link's act-as `me`'s `name` and `ext` (but `remote`, the server's), checked; `avatar` and `status` are ignored. */
+	private remoteProfileChange(params: Record<string, unknown>): { name?: string; ext?: Record<string, unknown> } {
+		const name = optionalString(params, "name");
+		optionalString(params, "avatar");
+		optionalString(params, "status");
+		const ext = withoutRemoteExt(clientUserExt(objectParam(params, "ext", false)));
+		if (name !== undefined) {
+			const { maxNameCodePoints, maxNameBytes } = this.config.limits;
+			if (utf8Bytes(name) > maxNameBytes) throw { name: "too_large", message: "name is too large" } satisfies ProtocolError;
+			if ([...name].length > maxNameCodePoints) throw { name: "too_large", message: "name is too long" } satisfies ProtocolError;
+		}
+		return { ...(name !== undefined ? { name } : {}), ...(ext && Object.keys(ext).length ? { ext } : {}) };
+	}
+
+	/**
 	 * A link's act-as `me` (ext:remote): sets the remote user's `name` and
 	 * `ext` (but `remote`, the server's), charged at its link's limits;
 	 * `avatar` and `status` are ignored. The result's `you` is the remote
@@ -14058,15 +14144,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 */
 	private async remoteMe(socket: WebSocketConnection, attachment: ConnectionAttachment, request: RequestFrame, actor: ActAs): Promise<void> {
 		const userId = actor.identity.user_id;
-		const name = optionalString(request.params, "name");
-		optionalString(request.params, "avatar");
-		optionalString(request.params, "status");
-		const ext = withoutRemoteExt(clientUserExt(objectParam(request.params, "ext", false)));
-		if (name !== undefined) {
-			const { maxNameCodePoints, maxNameBytes } = this.config.limits;
-			if (utf8Bytes(name) > maxNameBytes) throw { name: "too_large", message: "name is too large" } satisfies ProtocolError;
-			if ([...name].length > maxNameCodePoints) throw { name: "too_large", message: "name is too long" } satisfies ProtocolError;
-		}
+		const { name, ext } = this.remoteProfileChange(request.params);
 		const you = () => this.userOf(userId, "complete")?.user ?? { user_id: userId, roles: [] };
 		const before = this.store.accounts.get(userId);
 		if ((name === undefined || name === before?.name) && !(ext && Object.keys(ext).length)) {

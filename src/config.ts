@@ -178,6 +178,14 @@ export interface RuntimeConfig {
 	 */
 	remoteMirrorMessages: number;
 	/**
+	 * How many remote users each server this server links to, or whose rooms
+	 * it mirrors, may have here (`REMOTE_USERS`, default 10000); all servers'
+	 * together are at most the accounts cap, a pool apart from the accounts.
+	 */
+	remoteUsers: number;
+	/** How many new remote users each link may make here a minute (`REMOTE_NEW_USERS`, default 60; 0 for no such bound). */
+	remoteNewUsers: number;
+	/**
 	 * Uploads (protocol §4.8.3, cap `embed:upload`), on when the plan has an
 	 * upload policy and the deployment sets `MEDIA_ORIGIN`, `PUBLIC_ORIGIN`,
 	 * the `UPLOAD_SIGNING_KEY` secret, and the `MEDIA` R2 binding.
@@ -452,6 +460,8 @@ type EnvLike = {
 	REMOTE_SELF?: string;
 	REMOTE_LINGER_MS?: string;
 	REMOTE_MIRROR_MESSAGES?: string;
+	REMOTE_USERS?: string;
+	REMOTE_NEW_USERS?: string;
 	MEDIA_ORIGIN?: string;
 	MEDIA_NOSNIFF?: string;
 	PUBLIC_ORIGIN?: string;
@@ -894,6 +904,10 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 	if (!Number.isSafeInteger(remoteLingerMs) || remoteLingerMs < 0 || remoteLingerMs > 600_000) throw new ConfigError("REMOTE_LINGER_MS must be 0 to 600000");
 	const remoteMirrorMessages = env.REMOTE_MIRROR_MESSAGES === undefined || env.REMOTE_MIRROR_MESSAGES === "" ? 600 : Number(env.REMOTE_MIRROR_MESSAGES);
 	if (!Number.isSafeInteger(remoteMirrorMessages) || remoteMirrorMessages < 0 || remoteMirrorMessages > 1_000_000) throw new ConfigError("REMOTE_MIRROR_MESSAGES must be 0 to 1000000");
+	const remoteUsers = env.REMOTE_USERS === undefined || env.REMOTE_USERS === "" ? 10_000 : Number(env.REMOTE_USERS);
+	if (!Number.isSafeInteger(remoteUsers) || remoteUsers < 0 || remoteUsers > 1_000_000) throw new ConfigError("REMOTE_USERS must be 0 to 1000000");
+	const remoteNewUsers = env.REMOTE_NEW_USERS === undefined || env.REMOTE_NEW_USERS === "" ? 60 : Number(env.REMOTE_NEW_USERS);
+	if (!Number.isSafeInteger(remoteNewUsers) || remoteNewUsers < 0 || remoteNewUsers > 1_000_000) throw new ConfigError("REMOTE_NEW_USERS must be 0 to 1000000");
 	const uploads = loadUploads(env);
 	const liveText = loadLiveText(env, limits);
 	const liveTextEnabled = parseSwitch(env.LIVE_TEXT, "LIVE_TEXT", DEFAULT_FEATURES.liveText);
@@ -950,6 +964,8 @@ function buildConfig(env: EnvLike, overrides: Partial<Limits>): RuntimeConfig {
 		...(remoteSelf !== undefined ? { remoteSelf } : {}),
 		remoteLingerMs,
 		remoteMirrorMessages,
+		remoteUsers,
+		remoteNewUsers,
 		...(uploads ? { uploads } : {}),
 		...(liveText ? { liveText } : {}),
 		liveTextEnabled,

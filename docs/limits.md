@@ -424,7 +424,9 @@ The thread and private-room caps count the rooms started in the last 30 days: th
       locally.
 - [ ] A mirror's connection as its link (extension `ext:remote`) may send up
       to 600 frames a minute, within the server's frames a minute and its
-      posting limits (60 posts a minute server-wide on Free).
+      posting limits (60 posts a minute server-wide on Free), and make up
+      to 60 new remote users a minute, 10,000 in all by default
+      (`REMOTE_NEW_USERS`, `REMOTE_USERS`; remote users are no accounts).
 - [ ] Send read cursors (`activity` `read_message_id`) only when signed in
       to an account, the server advertises `activity`, and
       `ext.settings.read_cursors` isn't `false`: a guest's are dropped

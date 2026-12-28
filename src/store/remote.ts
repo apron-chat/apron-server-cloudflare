@@ -33,6 +33,12 @@
  * - `_meta` `remote_links`: the link accounts, by `user_id`, each with the
  *   server it is bound to; at most MAX_LINKS.
  * - `_meta` `remote_mirror`: what this server mirrors (MirrorState).
+ * - `_meta` `remote_user_counts`: how many remote users each server's link
+ *   (or the owner that relays them) has here, by owner (remoteOwner), for
+ *   the caps on them. Remote users are no accounts: they count here, never
+ *   in `identity_count`. Absent until first read, when it is counted from
+ *   `remote_users` (SqliteStore.remoteUserCounts), and the remote users
+ *   that earlier versions counted as accounts leave `identity_count`.
  */
 
 import { StoreError } from "../store-error";
@@ -46,6 +52,8 @@ export const MAX_LINKS = 32;
 export const META_REMOTE_LINKS = "remote_links";
 /** `_meta` key of what this server mirrors. */
 const META_REMOTE_MIRROR = "remote_mirror";
+/** `_meta` key of the remote users each owner has here (remoteOwner). */
+const META_REMOTE_USER_COUNTS = "remote_user_counts";
 
 export const REMOTE_DDL = `
   CREATE TABLE IF NOT EXISTS remote_users (
@@ -209,6 +217,14 @@ function userRecord(row: RawRemoteUserRow): RemoteUserRecord {
   };
 }
 
+/**
+ * The server whose link writes a remote user, which it belongs to: `via`,
+ * the link that relays it, or else its own server. Its caps go by it.
+ */
+export function remoteOwner(user: { server: string; via?: string }): string {
+  return user.via ?? user.server;
+}
+
 /** The tables of ext:remote with a `user_id` column, which /purge and the dormant prune clear of the users they remove. */
 export const REMOTE_USER_TABLES = ["remote_users", "remote_left"] as const;
 
@@ -220,16 +236,19 @@ export class RemoteModule {
   private linksCache: Record<string, RemoteLinkRecord> | undefined;
   /** `_meta` `remote_mirror`, once read. */
   private mirrorCache: MirrorState | undefined;
+  /** `_meta` `remote_user_counts`, once read. */
+  private countsCache: Record<string, number> | undefined;
 
   constructor(private readonly core: StoreCore) {
     // Tables made in a transaction that rolls back are made again; so are the records read in one.
     let ready = false;
     let links: Record<string, RemoteLinkRecord> | undefined;
     let mirror: MirrorState | undefined;
+    let counts: Record<string, number> | undefined;
     core.journal({
-      begin: () => { ready = this.tablesReady; links = this.linksCache; mirror = this.mirrorCache; },
+      begin: () => { ready = this.tablesReady; links = this.linksCache; mirror = this.mirrorCache; counts = this.countsCache; },
       commit: () => {},
-      rollback: () => { this.tablesReady = ready; this.linksCache = links; this.mirrorCache = mirror; },
+      rollback: () => { this.tablesReady = ready; this.linksCache = links; this.mirrorCache = mirror; this.countsCache = counts; },
     });
   }
 
@@ -344,6 +363,68 @@ export class RemoteModule {
   notePeer(user: RemoteUserRecord, peerId: string, now = this.core.clock.now()): void {
     if (user.peerId === peerId) return;
     this.core.reserved("remoteUserPeer", { reads: 4, writes: 4 }, false, now, (sql) => this.updateUser(sql, { ...user, peerId }));
+  }
+
+  // ---- how many remote users each owner has ----
+
+  /** Whether `_meta` `remote_user_counts` is in memory already (readCounts). */
+  countsKnown(): boolean {
+    return this.countsCache !== undefined;
+  }
+
+  /**
+   * The remote users of each owner (remoteOwner), within the caller's
+   * transaction: from memory once read; absent, `count` counts them, and
+   * that is stored.
+   */
+  readCounts(sql: Sql, count: () => Record<string, number>): Readonly<Record<string, number>> {
+    if (this.countsCache) return this.countsCache;
+    this.ensureTables(sql);
+    let stored = sql.metaJson<Record<string, number> | undefined>(META_REMOTE_USER_COUNTS, (value) => {
+      if (!isPlainObject(value)) return undefined;
+      const counts: Record<string, number> = {};
+      for (const [owner, n] of Object.entries(value)) if (typeof n === "number" && Number.isSafeInteger(n) && n > 0) counts[owner] = n;
+      return counts;
+    }, undefined);
+    if (!stored) {
+      stored = count();
+      sql.writeMeta(META_REMOTE_USER_COUNTS, JSON.stringify(stored));
+    }
+    this.countsCache = stored;
+    return stored;
+  }
+
+  /** Adds `delta` to an owner's count, within the caller's transaction, once readCounts has read it. */
+  addCount(sql: Sql, owner: string, delta: number): void {
+    if (!this.countsCache || delta === 0) return;
+    const counts = { ...this.countsCache };
+    const next = (counts[owner] ?? 0) + delta;
+    if (next > 0) counts[owner] = next;
+    else delete counts[owner];
+    sql.writeMeta(META_REMOTE_USER_COUNTS, JSON.stringify(counts));
+    this.countsCache = counts;
+  }
+
+  /** The remote users of all owners together, from the counts read (readCounts). */
+  static total(counts: Readonly<Record<string, number>>): number {
+    return Object.values(counts).reduce((sum, n) => sum + n, 0);
+  }
+
+  /** The remote users of each owner, counted from `remote_users` (readCounts' first count): a read of every row. */
+  countByOwner(sql: Sql): Record<string, number> {
+    this.ensureTables(sql);
+    const counts: Record<string, number> = {};
+    for (const row of sql.rows<{ owner: string; count: number }>("SELECT CASE WHEN via != '' THEN via ELSE server END AS owner, COUNT(*) AS count FROM remote_users GROUP BY owner")) {
+      counts[row.owner] = Number(row.count);
+    }
+    return counts;
+  }
+
+  /** The owners (remoteOwner) of the remote users among `userIds`, one each: by the `user_id` index. */
+  ownersOf(sql: Sql, userIds: readonly string[]): string[] {
+    this.ensureTables(sql);
+    return sql.rows<{ server: string; via: string }>("SELECT server, via FROM remote_users WHERE user_id IN (SELECT value FROM json_each(?))", JSON.stringify(userIds))
+      .map((row) => row.via || row.server);
   }
 
   // ---- removed remote users ----

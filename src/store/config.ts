@@ -145,6 +145,16 @@ export interface StoreConfig {
    */
   remoteMirrorMessagesPerMinute: number;
   /**
+   * The remote users each owner (a server this server links to, or one whose
+   * rooms it mirrors and that relays them) may have here (`REMOTE_USERS`,
+   * ext:remote); all owners' together are at most `registeredAccounts`, a
+   * pool apart from the accounts. Past it no new one is made: a link's
+   * act-as is `denied`, and a mirror leaves the user out.
+   */
+  remoteUsersPerServer: number;
+  /** The new remote users each link may make a minute by acting as them (`REMOTE_NEW_USERS`, ext:remote); 0 for no such bound. */
+  remoteNewUsersPerMinute: number;
+  /**
    * Live text (protocol §4.8.3, `embed:terminal` and `embed:append`), or
    * null without it: the plan's policy, the origin live `url`s are served
    * from, and whether it is on while no admin toggled it.
@@ -236,6 +246,8 @@ const DEFAULT_CONFIG: StoreConfig = {
   webhooks: false,
   remote: false,
   remoteMirrorMessagesPerMinute: 600,
+  remoteUsersPerServer: 10_000,
+  remoteNewUsersPerMinute: 60,
   // These bounds include the reservation row and worst-case indexed control
   // updates for one accepted operation; calibrated workloads may lower them
   // only after observing cursor counts.

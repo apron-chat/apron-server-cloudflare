@@ -297,6 +297,8 @@ export function sqliteRemote(sqlite: SqliteStore): Remote {
     links: (now) => remote.links(now),
     createLink: (input) => sqlite.createRemoteLink(input),
     ensureUser: (input) => sqlite.ensureRemoteUser(input),
+    freeUserId: (candidate, now) => sqlite.remoteFreeUserId(candidate, now),
+    checkWrite: (method, params) => sqlite.remoteCheckWrite(method, params),
     user: (server, remoteId, now) => remote.user(server, remoteId, now),
     userById: (userId, now) => remote.userById(userId, now),
     userByPeer: (server, peerId, now) => remote.userByPeer(server, peerId, now),

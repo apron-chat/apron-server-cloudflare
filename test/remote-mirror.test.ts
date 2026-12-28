@@ -16,12 +16,13 @@ type Internals = {
 	apply(server: string, frame: Record<string, unknown>): Promise<void>;
 	copyMessage(server: string, snapshot: MessageSnapshot): Promise<void>;
 	copyReactions(server: string, record: Record<string, unknown>): Promise<void>;
+	copyMember(server: string, roomId: string, user: Record<string, unknown>, joined: boolean): Promise<void>;
 	flushQueue(server: string): Promise<void>;
 	mapOut(server: string, request: Record<string, unknown>, ownerRoom: string, client: { userId: string; tier: string; ipKey: string }): Promise<Record<string, any>>;
 	catchUp(server: string, connection: LinkConnection): Promise<void>;
 	noteSent(server: string, sent: { id: string; user_id: string; method: 'message' | 'reactions'; owner_room?: string; message_id?: string; at: number }): void;
 	sessions: Map<string, unknown>;
-} & Pick<Federation, 'forward' | 'onProfile' | 'ensure' | 'wake' | 'syncLinks'>;
+} & Pick<Federation, 'forward' | 'onProfile' | 'ensure' | 'wake' | 'syncLinks' | 'unshare'>;
 
 /** A mirror over a fresh store (withMirror), mirroring OWNER's room `ops` into `general`. */
 function mirrorOf<T>(
@@ -804,4 +805,34 @@ it('a mirror carries an owner\'s live text and uploads only once they have ended
 		expect(state.storage.sql.exec("SELECT value FROM _meta WHERE key = 'live_texts'").toArray().map((row) => JSON.parse(String(row.value)))).not.toContainEqual(expect.arrayContaining([expect.anything()]));
 		expect(state.storage.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM uploads').one().n).toBe(0);
 	}, {}, 0, 0, EMBEDS_ON);
+});
+
+it('a mirror leaves out an owner\'s users past REMOTE_USERS, removing none', async () => {
+	const warn = vi.spyOn(console, 'warn');
+	await mirrorOf('mirror-user-cap', async (mirror, store) => {
+		for (const name of ['carol', 'dave', 'erin']) await mirror.copyMember(OWNER, 'general', { user_id: name, name }, true);
+		const members = (store.rooms.members(['general'], 100).get('general') ?? []).map((member) => member.user_id);
+		expect(members).toEqual(expect.arrayContaining(['carol@a.example', 'dave@a.example']));
+		expect(members).not.toContain('erin@a.example');
+		expect(store.remote!.user(OWNER, 'erin')).toBeUndefined();
+		expect(warn.mock.calls.map((call) => String(call[0])).some((line) => line.includes('remote_user_skipped') && line.includes('at their limit of 2'))).toBe(true);
+	}, {}, 0, 0, { remoteUsersPerServer: 2 });
+});
+
+it('takes the remote users that earlier versions counted as accounts out of the accounts, once', async () => {
+	await mirrorOf('mirror-user-count', async (mirror, store, state, restart) => {
+		await mirror.copyMember(OWNER, 'general', { user_id: 'carol', name: 'Carol' }, true);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'dave', name: 'Dave' }, true);
+		const meta = (key: string) => state.storage.sql.exec<{ value: string }>('SELECT value FROM _meta WHERE key = ?', key).toArray()[0]?.value;
+		const accounts = Number(meta('identity_count'));
+		expect(JSON.parse(meta('remote_user_counts')!)).toEqual({ [OWNER]: 2 });
+		// As an object from before the count kept them: no count, and both among the accounts.
+		state.storage.sql.exec("DELETE FROM _meta WHERE key = 'remote_user_counts'");
+		state.storage.sql.exec("UPDATE _meta SET value = ? WHERE key = 'identity_count'", String(accounts + 2));
+		const again = restart();
+		await again.mirror.copyMember(OWNER, 'general', { user_id: 'erin', name: 'Erin' }, true);
+		expect(Number(meta('identity_count'))).toBe(accounts);
+		expect(JSON.parse(meta('remote_user_counts')!)).toEqual({ [OWNER]: 3 });
+		expect(again.store.remote!.user(OWNER, 'erin')?.userId).toBe('erin@a.example');
+	});
 });
