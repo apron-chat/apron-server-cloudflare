@@ -194,14 +194,14 @@ it('acts as a user the link relays from another server, with via the link, and r
 		expect(refused.error.code).toBe(DENIED);
 		// This server's own users are never relayed back to it.
 		expect((await request(link, unique('self'), 'message', { room_id: roomId, body: { text: 'x' }, ext: { remote: { user_id: 'bob', server: 'wss://demo.test/ws' } } })).error.code).toBe(DENIED);
-		// The exact ID is kept, and a user_id told apart: IRC's foo[bar and foo_bar.
+		// The exact ID is kept, and a user_id told apart: IRC's foo[bar (hashed, as `[` is no user_id's) and foo_bar (as it is).
 		const bracket = await request(link, unique('bracket'), 'message', { room_id: roomId, body: { text: 'x' }, ext: { remote: { user_id: 'foo[bar' } } });
 		const plain = await request(link, unique('plain'), 'message', { room_id: roomId, body: { text: 'x' }, ext: { remote: { user_id: 'foo_bar' } } });
 		const members = (await request(admin, unique('members'), 'room_list', { room_id: roomId, members: true })).result.users as Array<{ user_id: string; ext?: { remote?: { user_id?: string } } }>;
 		expect(bracket.result.message_id).toBeDefined();
 		expect(plain.result.message_id).toBeDefined();
-		expect(members.find((user) => user.ext?.remote?.user_id === 'foo[bar')?.user_id).toBe('foo_bar@127.0.0.1:8075');
-		expect(members.find((user) => user.ext?.remote?.user_id === 'foo_bar')?.user_id).toBe('foo_bar-2@127.0.0.1:8075');
+		expect(members.find((user) => user.ext?.remote?.user_id === 'foo[bar')?.user_id).toBe('foo_bar+000f38de8b69@127.0.0.1:8075');
+		expect(members.find((user) => user.ext?.remote?.user_id === 'foo_bar')?.user_id).toBe('foo_bar@127.0.0.1:8075');
 	} finally { admin.close(); link.close(); other.admin.close(); }
 });
 
@@ -909,5 +909,32 @@ it('takes every one of a link\'s remote users out of a room it leaves, page by p
 		expect((await request(link, unique('leave'), 'room_leave', { room_id: roomId })).result).toEqual({});
 		await vi.waitFor(async () => expect(await count()).toEqual({ inRoom: 0, inGeneral: 0, users: 0 }), { timeout: 10_000 });
 		expect(await runInDurableObject(stub(), (instance) => (instance as unknown as { store: ReturnType<typeof openStore> }).store.accounts.get(linkId)?.rooms)).toEqual([]);
+	} finally { admin.close(); link.close(); }
+});
+
+it('gives a remote user the same user_id when its server\'s link is revoked and a new one makes it again, in whatever order', async () => {
+	const server = 'ws://127.0.0.1:8105/ws';
+	const { peer: admin } = await freshAdmin();
+	const roomId = (await request(admin, unique('room'), 'room_set', { title: unique('Shared') })).result.room_id as string;
+	const invite = async () => (await command(admin, unique('invite'), `/remote invite ${server}`, roomId)).notice!.params.body.text.match(/&token=(apron_invite_[A-Za-z0-9_-]{43})/)![1];
+	let link = (await signIn(await invite())).peer;
+	const post = async (remoteId: string) => {
+		const posted = await exchange(link, unique('post'), 'message', { room_id: roomId, body: { text: `by ${remoteId}` }, ext: { remote: { user_id: remoteId } } });
+		return posted.skipped.find((frame) => frame.method === 'message' && frame.params.message_id === posted.frame.result.message_id)!.params.from.user_id as string;
+	};
+	try {
+		// `a b` cannot be a user_id as it is: it takes the hashed form; `a_b` can, and takes itself.
+		const first = { spaced: await post('a b'), plain: await post('a_b') };
+		expect(first).toEqual({ spaced: 'a_b+c8687a08aa5d@127.0.0.1:8105', plain: 'a_b@127.0.0.1:8105' });
+		// An exact ID that ends as a hashed one does is hashed too, so it never takes another's.
+		expect(await post('a_b+c8687a08aa5d')).toBe('a_b+c8687a08aa5d+e5bf49bbbcbd@127.0.0.1:8105');
+		await command(admin, unique('revoke'), `/remote revoke ${server}`, roomId);
+		await vi.waitFor(async () => expect(await remoteUser(server, 'a_b')).toEqual({ account: false }), { timeout: 5_000 });
+		expect(await remoteUser(server, 'a b')).toEqual({ account: false });
+		// A new link, its users in the other order: each takes its own user_id again.
+		link.close();
+		link = (await signIn(await invite())).peer;
+		expect(await post('a_b')).toBe(first.plain);
+		expect(await post('a b')).toBe(first.spaced);
 	} finally { admin.close(); link.close(); }
 });

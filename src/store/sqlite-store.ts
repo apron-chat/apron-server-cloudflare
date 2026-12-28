@@ -5009,8 +5009,10 @@ export class SqliteStore {
   /**
    * The remote user of `server`'s user `remoteId` (its exact ID; extension
    * `ext:remote`), made on first use: a registered user with no role,
-   * passkey or token, `<local part>@<host[:port]>` (the first of it, `-2`,
-   * `-3`… that is free), whose `ext.remote` is `{server, user_id, via?}`.
+   * passkey or token, with the first of `candidate`'s `user_id`s that is
+   * free (remoteUserIdCandidate: a function of its server and exact ID, so
+   * one made again takes the one it had), whose `ext.remote` is
+   * `{server, user_id, via?}`.
    * Its making is no registration, joins no room and makes no account: it
    * counts toward its owner's remote users (remoteOwner: at most
    * `remoteUsersPerServer`, and all owners' together at most

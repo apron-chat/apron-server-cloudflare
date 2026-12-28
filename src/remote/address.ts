@@ -5,6 +5,10 @@
  * (owner.ts) and the mirror's (mirror.ts).
  */
 
+// @ts-expect-error Workers' nodejs_compat runtime supplies this module; the
+// worker type package intentionally omits Node's full module declarations.
+import { createHash } from "node:crypto";
+
 /** The longest address kept, in characters. */
 const MAX_ADDRESS_CHARS = 256;
 /** The longest exact remote user ID (`ext.remote.user_id`), in UTF-8 bytes. */
@@ -124,20 +128,39 @@ export function authorityFitsId(authority: string): boolean {
 	return /^[a-z0-9_.+:-]*[a-z0-9]$/.test(authority);
 }
 
+/** The hex digits of an exact remote ID's SHA-256 that its `user_id` ends with when it needs them (remoteUserIdCandidate): 48 bits. */
+const REMOTE_ID_HASH_DIGITS = 12;
+/** A local part that ends as a hashed one does (`+` and REMOTE_ID_HASH_DIGITS hex digits), which a plain one may not, so the two never meet. */
+const HASHED_LOCAL = new RegExp(`\\+[0-9a-f]{${REMOTE_ID_HASH_DIGITS}}$`);
+
 /**
  * The `user_id` candidate `n` (from 1) of a remote user whose exact ID is
- * `exact` on the server at `address`: `<local part>@<host[:port]>`, then
- * `<local part>-2@…`, and so on, cut to MAX_REMOTE_ID_BYTES before the
- * suffix.
+ * `exact` on the server at `address`, a function of the two alone, so that
+ * a remote user made again (after its server's link ended and a new one
+ * began) takes the `user_id` it had, whatever order its server's users
+ * come back in:
+ *
+ * - 1: `<exact>@<host[:port]>` when the exact ID is a local part as it is
+ *   (Appendix A.3: `bob@chat.example`) and does not end as a hashed one
+ *   does; otherwise the hashed form, `<local part>+<hash>@<host[:port]>`,
+ *   the local part (remoteLocalPart, cut to fit) and the first 12 hex
+ *   digits of the exact ID's SHA-256 (`a b` and `a_b+…` are
+ *   `a_b+2c0b9e8f4d31@chat.example` and so on, each its own).
+ * - 2: the hashed form, for a plain one whose `user_id` is taken (by a
+ *   remote user made before this scheme, which kept its `user_id`).
+ * - 3 and on: the hashed form with `-<n>`, only where even that is taken.
+ *
+ * Plain and hashed forms never meet, and two hashed ones only for two
+ * exact IDs whose hashes agree in 48 bits.
  */
 export function remoteUserIdCandidate(exact: string, address: string, n: number): string {
-	let local = remoteLocalPart(exact);
-	if (n > 1) {
-		const suffix = `-${n}`;
-		while (encoder.encode(local).length > MAX_REMOTE_ID_BYTES - suffix.length) local = local.slice(0, -1);
-		local += suffix;
-	}
-	return `${local}@${addressAuthority(address)}`;
+	const plain = remoteLocalPart(exact);
+	if (n === 1 && plain === exact && !HASHED_LOCAL.test(exact)) return `${exact}@${addressAuthority(address)}`;
+	const hash = `+${createHash("sha256").update(exact, "utf8").digest("hex").slice(0, REMOTE_ID_HASH_DIGITS)}`;
+	const extra = n > 2 ? `-${n}` : "";
+	// The local part is ASCII (remoteLocalPart), a byte a character.
+	const local = plain.slice(0, MAX_REMOTE_ID_BYTES - hash.length - extra.length);
+	return `${local}${hash}${extra}@${addressAuthority(address)}`;
 }
 
 /** Whether a `user_id` has the form of a remote user's (an `@`, which no local `user_id` here has). */
