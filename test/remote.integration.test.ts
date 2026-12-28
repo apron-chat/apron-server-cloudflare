@@ -978,6 +978,18 @@ it('takes a remote user\'s name from ext.remote.name of each request: a new one 
 		const cut = await nameNow();
 		expect(cut.length).toBeGreaterThan(0);
 		expect(long.startsWith(cut) && cut.length < long.length).toBe(true);
+		// Cleaned as any name is: no bidi controls, zero-width characters or runs of spaces; and once stored, the same raw name renames no more.
+		const messy = '  Bob\u202e  the\u200b  Builder ';
+		await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'messy' }, ...as(messy) });
+		expect(await nameNow()).toBe('Bob the Builder');
+		const quiet = await exchange(link, unique('post'), 'message', { room_id: roomId, body: { text: 'messy again' }, ...as(messy) });
+		expect(quiet.skipped.filter((frame) => frame.method === 'user' && frame.params.new?.user_id === bobId)).toEqual([]);
+		const fresh = unique('fresh');
+		await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'new' }, ext: { remote: { user_id: fresh, name: messy } } });
+		expect(await runInDurableObject(stub(), (instance) => (instance as any).store.accounts.get(`${fresh}@127.0.0.1:8131`)?.name)).toBe('Bob the Builder');
+		// Nothing left once cleaned is no name.
+		await request(link, unique('post'), 'message', { room_id: roomId, body: { text: 'blank' }, ...as('\u200b \u202e') });
+		expect(await nameNow()).toBe('Bob the Builder');
 		// A `me`'s own name wins, and keeps its own rules: an over-long one is refused.
 		expect((await request(link, unique('me'), 'me', { name: 'Bobby', ...as('Ignored') })).result.you.name).toBe('Bobby');
 		expect((await request(link, unique('me'), 'me', { name: long, ...as('Ignored') })).error.code).toBe(-32003);

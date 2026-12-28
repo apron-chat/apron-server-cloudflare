@@ -13926,8 +13926,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (problem) throw { name: "invalid_params", message: problem } satisfies ProtocolError;
 		const params = withoutRemoteName(original.params);
 		const request: RequestFrame = params === original.params ? original : { ...original, params };
-		// The name the user is renamed to first: not a `me`'s that names the user itself.
-		const renameTo = target.name === undefined || (method === "me" && params.name !== undefined) ? undefined : fitName(target.name, this.config.limits) || undefined;
+		// The name the user is renamed to first, cleaned as a stored name is: not a `me`'s that names the user itself.
+		const renameTo = target.name === undefined || (method === "me" && params.name !== undefined) ? undefined : cleanName(fitName(cleanName(target.name), this.config.limits)) || undefined;
 		this.assertMayWrite(attachment);
 		let origin = server;
 		let via: string | undefined;
