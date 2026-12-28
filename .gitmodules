@@ -1,0 +1,4 @@
+[submodule "test/apron"]
+	path = test/apron
+	url = https://github.com/shazow/apron.git
+	shallow = true

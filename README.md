@@ -74,7 +74,9 @@ npx wrangler dev --port 8080
 Then run the web client from
 [apron-chat/apron-web](https://github.com/apron-chat/apron-web) with
 `npm run dev` (see its README); its dev server proxies `/ws` to port 8080.
-Open <http://localhost:5173>. Check your work with:
+Open <http://localhost:5173>. Check your work with the following, once
+`git submodule update --init` has fetched `test/apron` (the protocol's shared
+test vectors, from [shazow/apron](https://github.com/shazow/apron)):
 
 ```sh
 npm run typecheck
