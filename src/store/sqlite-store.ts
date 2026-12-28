@@ -5227,10 +5227,10 @@ export class SqliteStore {
       const removed = ids.filter((id) => !staying.has(id));
       if (removed.length) {
         const gone = JSON.stringify(removed);
-        for (const table of ["read_cursors", "push_subscriptions", "push_wakes", "webhooks", "user_status", "room_mutes", "accepted_requests", ...REMOTE_USER_TABLES, "identities"]) {
+        // A remote user has no connection of its own, so no push, webhook, status or mute rows to delete.
+        for (const table of ["read_cursors", "accepted_requests", ...REMOTE_USER_TABLES, "identities"]) {
           this.rawExec(`DELETE FROM ${table} WHERE user_id IN (SELECT value FROM json_each(?))`, gone);
         }
-        this.webhooks.invalidate();
         const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (SELECT value FROM json_each(?))`;
         const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(removed.map((id) => `user:${id}`))];
         const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
