@@ -94,6 +94,7 @@ import { hasAppend, messageContent, sharesText, withEditedBy } from "../content/
 import { liveResultEmbed, terminalOg, uploadResultEmbed, uploadTitle } from "../content/embeds";
 import type { LiveKind } from "../live-text";
 import { emojiIdentity, isEmojiKey } from "../content/emoji";
+import { ipPrincipal, userPrincipal, type PrincipalKey } from "../principals";
 
 export class SqliteStore {
   readonly config: StoreConfig;
@@ -198,11 +199,11 @@ export class SqliteStore {
    */
   onAccounting?: (change: "overrun" | "uncertain" | "recovered", message?: string) => void;
   /**
-   * The principals the operation running now acts for (`user:<id>`,
-   * `ip:<key>`), from the runtime; none for the server's own work (alarms,
+   * The principals the operation running now acts for (userPrincipal,
+   * ipPrincipal), from the runtime; none for the server's own work (alarms,
    * sweeps). Overruns are logged with them.
    */
-  actor?: () => readonly string[] | undefined;
+  actor?: () => readonly PrincipalKey[] | undefined;
   /** What overruns have set off, read on wake (META_ACCOUNTING_GUARD). */
   private guard: AccountingGuard = emptyGuard();
   /** The guard as stored, written only when it changes and never rolled back (persistSettled). */
@@ -2986,18 +2987,18 @@ export class SqliteStore {
     this.moveBotOwners(from, to, identity.tier === "bot", merging && target.tier === "bot");
     // Limiter rows move in SQL: their cached copies are written out and dropped first, both users'.
     for (const scope of scopes) {
-      this.limiters.writeOut(scope, `user:${from}`, now);
-      this.limiters.writeOut(scope, `user:${to}`, now);
-      this.rawExec("UPDATE OR IGNORE principal_limits SET principal_key = ? WHERE scope = ? AND principal_key = ?", `user:${to}`, scope, `user:${from}`);
+      this.limiters.writeOut(scope, userPrincipal(from), now);
+      this.limiters.writeOut(scope, userPrincipal(to), now);
+      this.rawExec("UPDATE OR IGNORE principal_limits SET principal_key = ? WHERE scope = ? AND principal_key = ?", userPrincipal(to), scope, userPrincipal(from));
     }
     const scopeMarks = scopes.map(() => "?").join(", ");
-    const leftover = count(`SELECT COUNT(*) AS count FROM principal_limits WHERE scope IN (${scopeMarks}) AND principal_key = ?`, ...scopes, `user:${from}`);
+    const leftover = count(`SELECT COUNT(*) AS count FROM principal_limits WHERE scope IN (${scopeMarks}) AND principal_key = ?`, ...scopes, userPrincipal(from));
     if (leftover) {
-      this.rawExec(`DELETE FROM principal_limits WHERE scope IN (${scopeMarks}) AND principal_key = ?`, ...scopes, `user:${from}`);
+      this.rawExec(`DELETE FROM principal_limits WHERE scope IN (${scopeMarks}) AND principal_key = ?`, ...scopes, userPrincipal(from));
       this.adjustCount("principal_limit_count", -leftover);
     }
-    this.limiters.dropPrincipal(`user:${from}`);
-    this.limiters.dropPrincipal(`user:${to}`);
+    this.limiters.dropPrincipal(userPrincipal(from));
+    this.limiters.dropPrincipal(userPrincipal(to));
     const kept = merging ? target : { ...identity, user_id: to };
     this.live.moveOwner(this.sqlHandle, from, to, kept.name, this.effectiveNow(now));
     this.writeMeta(META_RENAMED_PREFIX + from, to);
@@ -3145,13 +3146,13 @@ export class SqliteStore {
       const orphanedBots = this.orphanBots(JSON.stringify(ids));
       // Their limiter rows, by primary key, and the count the cap reads lowered by as many.
       const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (${marks})`;
-      const limiterKeys = [...USER_LIMIT_SCOPES, ...ids.map((id) => `user:${id}`)];
+      const limiterKeys = [...USER_LIMIT_SCOPES, ...ids.map((id) => userPrincipal(id))];
       const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
       if (limiters) {
         this.rawExec(`DELETE FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys);
         this.adjustCount("principal_limit_count", -limiters);
       }
-      for (const id of ids) this.limiters.dropPrincipal(`user:${id}`);
+      for (const id of ids) this.limiters.dropPrincipal(userPrincipal(id));
       // Removed for good, and announced as such: those with an identity, and
       // ids a purge or the dormant prune retired before (what that prune kept is gone now).
       const removed = ids.filter((id) => retired.includes(id) || this.metaValue(META_PURGED_PREFIX + id) !== "");
@@ -3338,13 +3339,13 @@ export class SqliteStore {
         // Another bot of theirs (a mod's) keeps running, an orphan.
         this.orphanBots(list);
         const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (SELECT value FROM json_each(?))`;
-        const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(ids.map((id) => `user:${id}`))];
+        const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(ids.map((id) => userPrincipal(id)))];
         const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
         if (limiters) {
           this.rawExec(`DELETE FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys);
           this.adjustCount("principal_limit_count", -limiters);
         }
-        for (const id of ids) this.limiters.dropPrincipal(`user:${id}`);
+        for (const id of ids) this.limiters.dropPrincipal(userPrincipal(id));
         for (const id of ids) this.writeMeta(META_PURGED_PREFIX + id, String(this.logState().last_log_id));
         this.adjustCount("identity_count", -ids.length);
         const day = dayFor(now);
@@ -3937,7 +3938,7 @@ export class SqliteStore {
     return rows[0] ?? null;
   }
 
-  private limitRow(scope: string, principalKey: string, now: number): RawLimitRow {
+  private limitRow(scope: string, principalKey: PrincipalKey, now: number): RawLimitRow {
     const hit = this.limiters.get(scope, principalKey);
     if (hit) return hit;
     const rows = this.rawRows<RawLimitRow>(
@@ -5232,13 +5233,13 @@ export class SqliteStore {
           this.rawExec(`DELETE FROM ${table} WHERE user_id IN (SELECT value FROM json_each(?))`, gone);
         }
         const limiterWhere = `scope IN (${USER_LIMIT_SCOPES.map(() => "?").join(", ")}) AND principal_key IN (SELECT value FROM json_each(?))`;
-        const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(removed.map((id) => `user:${id}`))];
+        const limiterKeys = [...USER_LIMIT_SCOPES, JSON.stringify(removed.map((id) => userPrincipal(id)))];
         const limiters = integerColumn(this.rawRows<{ count: number }>(`SELECT COUNT(*) AS count FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys)[0]?.count);
         if (limiters) {
           this.rawExec(`DELETE FROM principal_limits WHERE ${limiterWhere}`, ...limiterKeys);
           this.adjustCount("principal_limit_count", -limiters);
         }
-        for (const id of removed) this.limiters.dropPrincipal(`user:${id}`);
+        for (const id of removed) this.limiters.dropPrincipal(userPrincipal(id));
         this.remoteUserCounts();
         this.remote.addCount(this.sqlHandle, owner, -removed.length);
       }
@@ -6046,11 +6047,11 @@ export class SqliteStore {
         }
         this.assertNotDegraded("Loading older history", operationNow);
         this.transaction(() => {
-          this.admission.chargeEvent(this.sqlHandle, "history", `user:${query.userId}`, effective,
+          this.admission.chargeEvent(this.sqlHandle, "history", userPrincipal(query.userId), effective,
             { perMinute: this.config.historyRequestsPerUserMinute, burst: this.config.historyBurstPerUser },
             "History request limit reached",
             { limit: this.config.historyRequestsPerUserDay, message: "Daily history limit reached" }, "read");
-          this.admission.chargeEvent(this.sqlHandle, "history", `ip:${query.ipKey}`, effective,
+          this.admission.chargeEvent(this.sqlHandle, "history", ipPrincipal(query.ipKey), effective,
             { perMinute: this.config.historyRequestsPerIpMinute, burst: this.config.historyBurstPerIp },
             "History request limit reached",
             { limit: this.config.historyRequestsPerIpDay, message: "Daily history limit reached for this network" }, "read");
@@ -7065,7 +7066,7 @@ export class SqliteStore {
       for (const row of requests) this.rawExec("DELETE FROM accepted_requests WHERE user_id = ? AND request_id = ?", row.user_id, row.request_id);
       remaining -= requests.length;
       const limiterCutoff = this.limiterCutoff(effective);
-      const limiters = remaining > 0 ? this.rawRows<{ scope: string; principal_key: string }>(
+      const limiters = remaining > 0 ? this.rawRows<{ scope: string; principal_key: PrincipalKey }>(
         "SELECT scope, principal_key FROM principal_limits WHERE updated_ms < ? ORDER BY updated_ms LIMIT ?", limiterCutoff, remaining,
       ) : [];
       // A cached copy of a row idle in SQL may hold changes it has not

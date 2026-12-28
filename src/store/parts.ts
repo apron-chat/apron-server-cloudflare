@@ -21,6 +21,7 @@ import type { ExportPort, HistoryHead, RestorePort } from "../history/tier";
 import type { LiveKind } from "../live-text";
 import type { StatusChoice } from "../presence";
 import type { CleanName } from "../content/user";
+import type { PrincipalKey } from "../principals";
 import type { StoreConfig } from "./config";
 import type { LobbyRooms } from "../lobby-rooms";
 import type {
@@ -778,11 +779,11 @@ export interface Ops {
    */
   onAccounting?: (change: "overrun" | "uncertain" | "recovered", message?: string) => void;
   /**
-   * The principals the operation running now acts for (`user:<id>`,
-   * `ip:<key>`), from the runtime; none for the server's own work (alarms,
+   * The principals the operation running now acts for (userPrincipal,
+   * ipPrincipal), from the runtime; none for the server's own work (alarms,
    * sweeps). Overruns are logged with them.
    */
-  actor?: () => readonly string[] | undefined;
+  actor?: () => readonly PrincipalKey[] | undefined;
   /**
    * `uncertain`: a storage failure has not cleared yet, so work is refused.
    * `unsafe` is always false: nothing latches the server any more.

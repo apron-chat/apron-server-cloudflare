@@ -6,6 +6,7 @@ import { type OverrunNotice, type Store, type StoreConfig, StoreError, openStore
 import { SqliteStore } from '../src/store/sqlite-store';
 import { sqliteOf } from "../src/store/open";
 import { cleanName } from '../src/content/user';
+import { ipPrincipal, userPrincipal } from '../src/principals';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -56,7 +57,7 @@ it('observes an ordinary overrun: the operation finishes, its excess is charged,
 		const store = leakyStore(state, clock);
 		const notices: OverrunNotice[] = [];
 		store.onOverrun = (notice) => notices.push(notice);
-		store.actor = () => ['ip:observed-ip', 'user:observed'];
+		store.actor = () => [ipPrincipal('observed-ip'), userPrincipal('observed')];
 		const error = vi.spyOn(console, 'error');
 		seedThreads(state, clock.now);
 		const before = foregroundReads(state);

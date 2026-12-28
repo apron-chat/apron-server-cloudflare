@@ -202,6 +202,7 @@ import { pageHeaders, renderErrorPage, renderSignInPage, type NewAccountView, ty
 import { Deadline } from "./deadline";
 import { AccountAdmin, type AccountAdminHost, type AdminRequest } from "./admin/accounts";
 import { AUTH_RESET_KEY_PREFIX, BOT_KEY_PREFIX, BOT_TOKEN_KEY_PREFIX, BOT_TOKEN_PREFIX, CREDENTIAL_KEY_PATTERN, DEVICES_KEY_PREFIX, DEVICE_ID_PATTERN, DEVICE_TOKEN_KEY_PREFIX, DEVICE_TOKEN_PREFIX, INVITE_KEY_PREFIX, INVITE_TOKEN_KEY_PREFIX, INVITE_TOKEN_PREFIX, MAX_DEVICE_TOKENS, type TokenMoveReport, TokenStore, inviteSignsIn, storedDevices, type StoredAuthReset, type StoredBot, type StoredBotToken, type StoredDeviceToken, type StoredDevices, type StoredInvitePointer, type StoredInviteToken, bytesToBase64Url, sha256Hex } from "./tokens";
+import { ipPrincipal, principalUserId, userPrincipal, type PrincipalKey } from "./principals";
 
 const OBJECT_NAME = "public-demo-v1";
 /** Characters of finished terminals' outputs the object keeps in memory (Store.finishLiveText, withOutputs): about 8 MB. */
@@ -2092,15 +2093,15 @@ function evictionNotice(open: number, limit: number, evicted: EvictedConnection[
  * runs outside it and has none. Read when asked, so a frame that signs in
  * is held to the user it signed in as.
  */
-const ACTOR = new AsyncLocalStorage<() => readonly string[]>();
+const ACTOR = new AsyncLocalStorage<() => readonly PrincipalKey[]>();
 
 /** The principals a connection's events act for: its address, and its user once it has one. */
-function connectionActor(socket: WebSocketConnection, fallback: ConnectionAttachment): () => readonly string[] {
+function connectionActor(socket: WebSocketConnection, fallback: ConnectionAttachment): () => readonly PrincipalKey[] {
 	return () => attachmentPrincipals(connectionAttachment(socket) ?? fallback);
 }
 
-function attachmentPrincipals(attachment: Pick<ConnectionAttachment, "ipKey" | "userId">): string[] {
-	return [`ip:${attachment.ipKey}`, ...(attachment.userId ? [`user:${attachment.userId}`] : [])];
+function attachmentPrincipals(attachment: Pick<ConnectionAttachment, "ipKey" | "userId">): PrincipalKey[] {
+	return [ipPrincipal(attachment.ipKey), ...(attachment.userId ? [userPrincipal(attachment.userId)] : [])];
 }
 
 /**
@@ -3905,7 +3906,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			// The day's first, and an essential operation's at most once an hour (it never pauses).
 			const essential = notice.essential && !notice.maintenance && this.claimTrip("server", `overrun:${notice.operation}`, nowMs());
 			if (notice.firstToday || essential) {
-				const users = notice.principals.filter((principal) => principal.startsWith("user:")).map((principal) => principal.slice(5));
+				const users = notice.principals.map(principalUserId).filter((userId) => userId !== undefined);
 				this.announce({ kind: "overrun", operation: notice.operation, message: notice.message, users, ...(notice.essential ? { essential: true } : {}) });
 			}
 			this.evaluateTier(nowMs());
@@ -4000,7 +4001,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (this.accountUsage.stops(nowMs())) return responseError(503, "Server account capacity reached", 300_000);
 		const origin = request.headers.get("Origin");
 		if (!isAllowedOrigin(this.config, origin)) return responseError(403, "Origin not allowed");
-		const refused = ACTOR.run(() => [`ip:${ipKey}`], () => this.admit(ipKey, status));
+		const refused = ACTOR.run(() => [ipPrincipal(ipKey)], () => this.admit(ipKey, status));
 		if (refused) return refused;
 		const pair = new WebSocketPair();
 		const server = pair[1] as WebSocketConnection;
@@ -12723,7 +12724,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private async liveFetch(request: Request, path: string): Promise<Response> {
 		const ipKey = trustedIpKey(request);
 		if (!this.config.liveText || !ipKey) return liveAnswer(404, "Not found");
-		return ACTOR.run(() => [`ip:${ipKey}`], () => this.liveRequest(request, path));
+		return ACTOR.run(() => [ipPrincipal(ipKey)], () => this.liveRequest(request, path));
 	}
 
 	private async liveRequest(request: Request, path: string): Promise<Response> {
@@ -15859,7 +15860,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private asUploadOwner<T>(uploads: Uploads, key: string, fn: () => T): T {
 		let owner: string | undefined;
 		try { owner = uploads.owner(key, nowMs()); } catch { /* fn meets the same refusal */ }
-		return ACTOR.run(() => (owner && !owner.startsWith("~") ? [`user:${owner}`] : []), fn);
+		return ACTOR.run(() => (owner && !owner.startsWith("~") ? [userPrincipal(owner)] : []), fn);
 	}
 
 	/**

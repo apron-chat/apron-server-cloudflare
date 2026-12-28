@@ -26,6 +26,8 @@
  * (`loaded`), and the cache writes through its host.
  */
 
+import { GLOBAL_PRINCIPAL, type PrincipalKey } from "./principals";
+
 const MINUTE_MS = 60 * 1000;
 const DAY_MS = 86_400_000;
 
@@ -44,7 +46,7 @@ export const LIMITER_UNWRITTEN_EVENTS = 4;
 
 export interface RawLimitRow {
   scope: string;
-  principal_key: string;
+  principal_key: PrincipalKey;
   /** The scope's rate limiter (limiter.ts): events outstanding as of `level_ms`, 0 when never charged. */
   level: number;
   level_ms: number;
@@ -74,7 +76,7 @@ interface Entry {
   changedMs: number;
 }
 
-function idOf(scope: string, principalKey: string): string {
+function idOf(scope: string, principalKey: PrincipalKey): string {
   return `${scope}\n${principalKey}`;
 }
 
@@ -87,8 +89,8 @@ export class LimiterCache {
   constructor(private readonly host: LimiterCacheHost, private readonly capacity = LIMITER_CACHE_ROWS) {}
 
   /** Whether `scope`'s row for `principalKey` is one the cache holds: a principal's in CACHED_LIMIT_SCOPES. */
-  covers(scope: string, principalKey: string): boolean {
-    return CACHED_LIMIT_SCOPES.has(scope) && principalKey !== "global";
+  covers(scope: string, principalKey: PrincipalKey): boolean {
+    return CACHED_LIMIT_SCOPES.has(scope) && principalKey !== GLOBAL_PRINCIPAL;
   }
 
   get size(): number {
@@ -96,7 +98,7 @@ export class LimiterCache {
   }
 
   /** A copy of the cached row, which becomes the most recently used; undefined when it is not cached. */
-  get(scope: string, principalKey: string): RawLimitRow | undefined {
+  get(scope: string, principalKey: PrincipalKey): RawLimitRow | undefined {
     const id = idOf(scope, principalKey);
     const hit = this.entries.get(id);
     if (!hit) return undefined;
@@ -106,7 +108,7 @@ export class LimiterCache {
   }
 
   /** A copy of the cached row as it stands, without counting a use. */
-  peek(scope: string, principalKey: string): RawLimitRow | undefined {
+  peek(scope: string, principalKey: PrincipalKey): RawLimitRow | undefined {
     const hit = this.entries.get(idOf(scope, principalKey));
     return hit ? { ...hit.row } : undefined;
   }
@@ -144,7 +146,7 @@ export class LimiterCache {
    * Writes what a cached row holds and has not written, and uncaches it: the
    * store is about to change it in SQL. True when it wrote.
    */
-  writeOut(scope: string, principalKey: string, now: number): boolean {
+  writeOut(scope: string, principalKey: PrincipalKey, now: number): boolean {
     const id = idOf(scope, principalKey);
     const entry = this.entries.get(id);
     if (!entry) return false;
@@ -159,7 +161,7 @@ export class LimiterCache {
    * writes it (making it recent again) and returns true, for the store to
    * keep it; otherwise uncaches it unwritten.
    */
-  keepIfChanged(scope: string, principalKey: string, cutoff: number, now: number): boolean {
+  keepIfChanged(scope: string, principalKey: PrincipalKey, cutoff: number, now: number): boolean {
     const entry = this.entries.get(idOf(scope, principalKey));
     if (entry?.dirty && entry.changedMs >= cutoff) return this.writeOut(scope, principalKey, now);
     this.drop(scope, principalKey);
@@ -167,12 +169,12 @@ export class LimiterCache {
   }
 
   /** Uncaches a row unwritten: the store deleted it. */
-  drop(scope: string, principalKey: string): void {
+  drop(scope: string, principalKey: PrincipalKey): void {
     this.remove(idOf(scope, principalKey));
   }
 
   /** Uncaches a principal's row in every scope unwritten: the store deleted them. */
-  dropPrincipal(principalKey: string): void {
+  dropPrincipal(principalKey: PrincipalKey): void {
     for (const scope of CACHED_LIMIT_SCOPES) this.remove(idOf(scope, principalKey));
   }
 

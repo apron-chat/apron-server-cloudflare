@@ -7,6 +7,7 @@ import { DEFAULT_LIMITS, UPLOAD_POLICY } from "../src/budget";
 import { BY_AGE, errorCode, expectRetryAfter, messagesOf, RETENTION_MS, withStore as withNamedStore, type TestClock } from "./helpers/store";
 import { sqliteOf } from "../src/store/open";
 import { cleanName } from "../src/content/user";
+import { userPrincipal } from "../src/principals";
 
 // Semantics tests use roomy posting windows; quota tests below use tiny ones.
 const ROOMY: Partial<StoreConfig> = {
@@ -439,7 +440,7 @@ it("charges a move one more post per MOVE_REACTION_SETS_PER_POST reaction sets i
 			userId: "alice", name: cleanName("Alice"), userHandle: "handle-alice", now: clock.value, ipKey: "ip-alice",
 			credential: { credentialId: "cred-alice", userId: "alice", publicKey: "AAAA", counter: 0 },
 		});
-		const posted = () => sqliteOf(store).admission.limiterDay("post", "user:alice", clock.value).posts_day;
+		const posted = () => sqliteOf(store).admission.limiterDay("post", userPrincipal("alice"), clock.value).posts_day;
 		const reactedBy = (messageId: string, count: number) => {
 			for (let n = 0; n < count; n += 1) store.messages.mutate(op(clock, `guest_${messageId}_${n}`, `react-${messageId}-${n}`, "reactions", { message_id: messageId, emojis: ["👍"] }));
 		};

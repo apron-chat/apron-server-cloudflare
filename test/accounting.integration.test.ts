@@ -7,6 +7,7 @@ import { expectRetryAfter, messagesOf } from './helpers/store';
 import { sqliteOf } from "../src/store/open";
 import type { SqliteStore } from '../src/store/sqlite-store';
 import { cleanName } from '../src/content/user';
+import { guestsPrincipal } from '../src/principals';
 
 // A day's retention with hourly cleanup, for tests that watch records expire.
 const ONE_DAY_RETENTION = { retentionMs: 86_400_000, cleanupIntervalMs: 3_600_000 };
@@ -790,7 +791,7 @@ describe('measured storage accounting', () => {
 				accepted.push(...messagesOf(page));
 			}
 			// As the store holds it: a principal's row is written at most once a minute.
-			const limiter = sqliteOf(store).admission.limiterDay('post', 'anonymous:audit-ip', clock.now());
+			const limiter = sqliteOf(store).admission.limiterDay('post', guestsPrincipal('audit-ip'), clock.now());
 			expect(new Set(accepted.map((entry) => entry.log_id)).size).toBe(18);
 			expect(limiter.posts_day).toBe(13);
 			expect(limiter.day).toBe(new Date(clock.now()).toISOString().slice(0, 10));

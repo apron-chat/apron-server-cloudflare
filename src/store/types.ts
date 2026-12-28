@@ -6,6 +6,7 @@ import type { MembershipRecord, ReactionsRecord } from "./rows";
 import type { StatusChoice } from "../presence";
 import type { RoomMute } from "../domain";
 import type { CleanName } from "../content/user";
+import type { PrincipalKey } from "../principals";
 
 export type Tier = "anonymous" | "registered";
 
@@ -365,7 +366,7 @@ export interface AccountingGuard {
 export interface OverrunNotice {
   operation: string;
   message: string;
-  principals: readonly string[];
+  principals: readonly PrincipalKey[];
   maintenance: boolean;
   /** The day's first overrun. */
   firstToday: boolean;
