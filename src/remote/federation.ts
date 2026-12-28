@@ -292,9 +292,7 @@ export class Federation {
 	private async readInvite(invite: { server: string; room: string; token: string }): Promise<{ owned: Record<string, unknown>; latest: number }> {
 		let connection: LinkConnection | undefined;
 		try {
-			connection = await LinkConnection.open(invite.server, invite.token);
-			const bound = remoteOf(connection.you)?.server;
-			if (!sameAddress(bound, this.host.self)) throw new Error(`the link there is bound to ${typeof bound === "string" ? bound : "no server"}, not ${this.host.self}`);
+			connection = await LinkConnection.open(invite.server, invite.token, { self: this.host.self });
 			// How far the owner's log goes, before the room is listed: the room's own latest record says nothing of its threads'.
 			const latest = Number((await connection.call("history", { limit: 1 }, `mirror-connect-log:${this.now()}`)).result?.latest_log_id) || 0;
 			const listed = await connection.call("room_list", { room_id: invite.room }, `mirror-connect:${this.now()}`);
@@ -1007,6 +1005,7 @@ export class Federation {
 		const token = this.remote.mirror(this.now()).servers[server]?.token;
 		if (!token) throw new Error("this server no longer signs in to that owner");
 		const connection = await LinkConnection.open(server, token, {
+			self: this.host.self,
 			hold: true,
 			onFrame: (frame) => this.onFrame(session, frame),
 			onClose: (closed) => {
@@ -1020,8 +1019,6 @@ export class Federation {
 			},
 		});
 		try {
-			const bound = remoteOf(connection.you)?.server;
-			if (!sameAddress(bound, this.host.self)) throw new Error(`the link is bound to ${typeof bound === "string" ? bound : "no server"}`);
 			// `/remote revoke` closes the session's connection, which this was not while it signed in.
 			if (!this.remote.mirror(this.now()).servers[server]?.token) throw new Error("this server no longer signs in to that owner");
 			session.connection = connection;

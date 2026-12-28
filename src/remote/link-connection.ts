@@ -4,6 +4,8 @@
  * (mirror.ts) reads the owner's rooms and sends its users' writes on it.
  */
 
+import { remoteOf, sameAddress } from "./address";
+
 /** A frame a request was answered with: a result, or an error (§1.1). */
 export interface ReplyFrame {
 	result?: Record<string, unknown>;
@@ -72,7 +74,7 @@ export class LinkConnection {
 	 * caller's `holding`. `onClose` hears of the close of the connection it
 	 * returned.
 	 */
-	static async open(server: string, token: string, options: { onFrame?: (frame: Record<string, unknown>) => void | Promise<void>; onClose?: (connection: LinkConnection) => void; hold?: boolean; timeoutMs?: number } = {}): Promise<LinkConnection> {
+	static async open(server: string, token: string, options: { self?: string; onFrame?: (frame: Record<string, unknown>) => void | Promise<void>; onClose?: (connection: LinkConnection) => void; hold?: boolean; timeoutMs?: number } = {}): Promise<LinkConnection> {
 		const timeoutMs = options.timeoutMs ?? 10_000;
 		const connection = new LinkConnection(server, options.onFrame ?? (() => undefined), options.onClose ?? (() => undefined));
 		if (options.hold) connection.held = [];
@@ -124,7 +126,8 @@ export class LinkConnection {
 			connection.close();
 			throw new Error("no server frame");
 		}
-		const auth = await connection.call("auth", { scheme: "token", token }, "auth", timeoutMs);
+		// The sign-in states this server's address, which the owner binds the link to or checks it against.
+		const auth = await connection.call("auth", { scheme: "token", token, ...(options.self ? { ext: { remote: { server: options.self } } } : {}) }, "auth", timeoutMs);
 		if (auth.error) {
 			connection.close();
 			// `denied` (§1.1): the token no longer signs in.
@@ -134,6 +137,12 @@ export class LinkConnection {
 			throw new Error(text);
 		}
 		connection.you = (auth.result?.you as Record<string, unknown> | undefined) ?? {};
+		// A link bound to another address is one this server can't use: refused, as a refused token is.
+		const bound = remoteOf(connection.you)?.server;
+		if (options.self && !sameAddress(bound, options.self)) {
+			connection.close();
+			throw new SignInRefused(`sign-in refused: the link there is bound to ${typeof bound === "string" ? bound : "no server"}, not ${options.self}`, -32001, token);
+		}
 		connection.given = true;
 		return connection;
 	}

@@ -115,6 +115,8 @@ export class FakeOwner {
 	online = true;
 	/** Whether its list of all rooms leaves out their members, as too long with them (§4.2.1). */
 	brief = false;
+	/** The address the link signs in bound to (`you.ext.remote.server`). */
+	bound = SELF;
 	before: (frame: Frame) => Promise<unknown> | 'close' | undefined = () => undefined;
 	/** The mirror's users' names, as this owner has them: from `ext.remote.name` of their requests, or a `me`'s `name`. */
 	readonly names = new Map<string, string>();
@@ -187,7 +189,7 @@ export class FakeOwner {
 	private result(socket: WebSocket, { method, params, id }: Frame): Frame {
 		if (method === 'auth') {
 			this.open.add(socket);
-			return { you: { user_id: 'link_1', ext: { remote: { server: SELF } } } };
+			return { you: { user_id: 'link_1', ext: { remote: { server: this.bound } } } };
 		}
 		if (method === 'push_register') return { endpoint_id: `wh_${id}` };
 		const remoteId = params?.ext?.remote?.user_id;

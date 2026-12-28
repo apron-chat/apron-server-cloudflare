@@ -3,7 +3,7 @@ import type { Store } from '../src/store';
 import { StoreError } from '../src/store';
 import { wakeKey } from '../src/remote/address';
 import { importWebhookSigningKey, signWebhook } from '../src/webhook';
-import { addUser, eventually, FakeOwner, inviteTo, mirrorOps, OWNER, snapshotOf, withMirror, type Frame, type Mirror, type Started } from './helpers/mirror';
+import { addUser, eventually, FakeOwner, inviteTo, mirrorOps, OWNER, SELF, snapshotOf, withMirror, type Frame, type Mirror, type Started } from './helpers/mirror';
 
 // What a mirror (src/remote/federation.ts) has under way at once, and what
 // stops it halfway: /remote's commands, the owner's records on its
@@ -1369,4 +1369,16 @@ it('a retire asks for the alarm before it starts, so one cut short goes on', asy
 		running.open();
 		await Promise.all([blocked, retiring]);
 	}, { wakeAt: async (at: number) => { wakes.push(at); } });
+});
+
+it('a mirror states its address as it signs in, and takes a link bound to another as a refusal', async () => {
+	await withMirror('bound-elsewhere', async ({ mirror, store }) => {
+		const owner = new FakeOwner();
+		mirrorOps(store, owner.head);
+		owner.bound = 'wss://other.example/ws';
+		await expect(mirror.ensure(OWNER)).rejects.toThrow(/sign-in refused: the link there is bound to wss:\/\/other.example\/ws/);
+		expect(owner.sent('auth')[0].ext).toEqual({ remote: { server: SELF } });
+		await eventually('the refusal', () => server(store).refused !== undefined);
+		expect(server(store).token).toBe('');
+	});
 });
