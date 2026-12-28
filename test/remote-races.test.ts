@@ -627,9 +627,12 @@ it('each request of a user carries their name as it is now, and a rename goes at
 		held.open();
 		await eventually('the latest there', () => owner.names.get('bob') === 'Rob' && !server(store).memberships);
 		expect(owner.sent('me').every((params) => params.name === undefined)).toBe(true);
-		// And his next write carries it too.
+		// And his next write carries it too, to an owner that forgot him as well: nothing is kept of what was sent.
+		owner.names.clear();
 		await say('p2');
 		expect(owner.sent('message').at(-1)!.ext.remote).toEqual({ user_id: 'bob', name: 'Rob' });
+		expect(owner.names.get('bob')).toBe('Rob');
+		expect([...(await state.storage.list({ prefix: 'remote-own:' })).values()].every((own: any) => own.name === undefined && own.sent === undefined)).toBe(true);
 	});
 });
 
@@ -1238,39 +1241,6 @@ it('an owner that refuses the sign-in for good ends the mirror there: its users 
 		await eventually('her copy', () => copy(store, 'm2'));
 		expect(store.remote!.user(OWNER, 'carol')?.userId).toBe('carol@a.example');
 		expect(rooms(store).map((room) => room.room_id)).toEqual(['general']);
-	});
-});
-
-it('the names of a mirror\'s users reach an owner that forgot them with their next join or write, with nothing kept of what was sent', async () => {
-	await withMirror('names-again', async (started, state) => {
-		const owner = new FakeOwner();
-		const { mirror, store } = started;
-		const boss = addUser(state, 'boss', 'Boss', ['admin']);
-		mirrorOps(store, owner.head);
-		const bob = addUser(state, 'bob', 'Bob');
-		await mirror.ensure(OWNER);
-		const { membership } = store.rooms.changeMembership({ userId: 'bob', roomId: 'general', join: true, ipKey: 'ip', system: true });
-		mirror.onRecord({ method: 'membership', params: membership!.params as Record<string, unknown> });
-		await eventually('his join', () => owner.sent('room_join').length === 1);
-		expect(owner.names.get('bob')).toBe('Bob');
-		// The owner forgets him, name and all (as one that keeps remote users in memory alone does on a restart).
-		owner.close();
-		await sleep(5);
-		owner.names.clear();
-		owner.rooms.get('ops')!.members = owner.rooms.get('ops')!.members.filter((id) => id !== 'bob@demo.test');
-		const later = store.remote!.mirror();
-		later.servers[OWNER].members_checked = 0;
-		store.remote!.setMirror(later);
-		await mirror.ensure(OWNER);
-		await eventually('his join again', () => owner.sent('room_join').length === 2);
-		expect(owner.names.get('bob')).toBe('Bob');
-		// Again, after a new invite: his next write names him.
-		owner.names.clear();
-		await connect(started, boss);
-		expect(await write(mirror, bob, 'message', { room_id: 'general', body: { text: 'still here' } })).toBe('sent');
-		expect(owner.names.get('bob')).toBe('Bob');
-		expect(owner.sent('me')).toEqual([]);
-		expect([...(await state.storage.list({ prefix: 'remote-own:' })).values()].every((own: any) => own.name === undefined && own.sent === undefined)).toBe(true);
 	});
 });
 
