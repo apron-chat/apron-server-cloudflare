@@ -2099,18 +2099,25 @@ export class Federation {
 	 * remote user, and answered when the owner's record has been copied
 	 * here. False for a request about any other room, and for what stays
 	 * here: a save of the mirror room itself, and an admin's or moderator's
-	 * delete of another's copy (a hide).
+	 * delete of another's copy (a hide). Shared editing (ext:editors) does
+	 * not cross the link: a write with `ext.editors`, and any other save of
+	 * another's copy, are refused here.
 	 */
 	async forward(socket: unknown, client: FederationClient, request: RequestFrame, mayDeleteAny: (userId: string) => boolean): Promise<boolean> {
 		const roomId = this.requestRoom(request);
 		const mirror = roomId === undefined ? undefined : this.mirrorOf(roomId);
 		if (!mirror) return false;
 		if (request.method === "room_set" && !mirror.thread && typeof request.params.room_id === "string") return false;
-		if (request.method === "message" && request.params.deleted === true && typeof request.params.message_id === "string" && client.userId) {
+		if (request.method === "message" && typeof request.params.message_id === "string" && client.userId) {
 			const author = this.store.messages.author(request.params.message_id, this.now());
-			if (author && author !== client.userId && mayDeleteAny(client.userId)) {
-				this.remote.hide(request.params.message_id, this.now());
-				return false;
+			if (author && author !== client.userId) {
+				const deleted = request.params.deleted === true;
+				if (deleted && mayDeleteAny(client.userId)) {
+					this.remote.hide(request.params.message_id, this.now());
+					return false;
+				}
+				// Shared editing (ext:editors) does not cross the link, so another's copy is not this user's to save.
+				throw { name: "denied", message: deleted ? "Only the original author may delete this message" : "Only the original author may edit this message" } satisfies ProtocolError;
 			}
 		}
 		const server = mirror.room.server;
@@ -2121,6 +2128,8 @@ export class Federation {
 		if (request.method === "message" && Array.isArray(body?.embeds) && body.embeds.length) {
 			throw { name: "invalid_params", message: `${addressAuthority(server)}, which hosts this room, takes no attachments from this server: post a link instead` } satisfies ProtocolError;
 		}
+		const ext = request.params.ext as Record<string, unknown> | undefined;
+		if (request.method === "message" && typeof ext === "object" && ext !== null && "editors" in ext) throw { name: "invalid_params", message: "Shared editing does not reach other servers yet" } satisfies ProtocolError;
 		if (request.method === "reactions" && this.remote.message(String(request.params.message_id), this.now())?.deleted) throw { name: "denied", message: "You cannot react to a deleted message" } satisfies ProtocolError;
 		const session = this.session(server);
 		session.inflight += 1;

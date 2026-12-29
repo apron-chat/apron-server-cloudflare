@@ -266,6 +266,32 @@ it('a mirror stops only the mirror thread of an owner thread that the link left'
 	});
 });
 
+// Shared editing (ext:editors) does not cross the link.
+it('a mirror refuses ext.editors in a mirror room, and a save of another\'s copy, before the owner is dialed', async () => {
+	await mirrorOf('mirror-editors', async (mirror, store, state) => {
+		addUser(state, 'bob', 'Bob');
+		mirror.noteSent(OWNER, { id: 'bob-1', user_id: 'bob', method: 'message', owner_room: 'ops', at: Date.now() });
+		await mirror.apply(OWNER, { method: 'message', params: { message_id: '900', log_id: '900', room_id: 'ops', from: BOB_THERE, body: { text: 'mine' } } });
+		await mirror.apply(OWNER, { method: 'message', params: { message_id: '901', log_id: '901', room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, body: { text: 'Carol\'s' } } });
+		const mine = store.remote!.copyOf(OWNER, '900')!.messageId;
+		const carols = store.remote!.copyOf(OWNER, '901')!.messageId;
+		const write = (params: Record<string, unknown>) => mirror.forward({}, { userId: 'bob', tier: 'registered', ipKey: 'ip' }, { id: 'w', method: 'message', params }, () => false);
+		const ext = { editors: { 'body.text': 'mentioned' } };
+		const fetched = vi.spyOn(globalThis, 'fetch');
+		try {
+			for (const params of [{ room_id: 'general', body: { text: 'shared' }, ext }, { room_id: 'general', message_id: mine, body: { text: 'shared' }, ext }]) {
+				await expect(write(params)).rejects.toMatchObject({ name: 'invalid_params', message: 'Shared editing does not reach other servers yet' });
+			}
+			await expect(write({ room_id: 'general', message_id: carols, body: { text: 'Bob\'s' } })).rejects.toMatchObject({ name: 'denied' });
+			expect(fetched).not.toHaveBeenCalled();
+		} finally {
+			vi.restoreAllMocks();
+		}
+		// A local room's ext.editors is the server's.
+		expect(await write({ room_id: 'elsewhere', body: { text: 'shared' }, ext })).toBe(false);
+	});
+});
+
 it('a mirror tells the members of a room or thread whose owner stopped sharing it, in a logged ~room notice', async () => {
 	const broadcasts: Array<Record<string, any>> = [];
 	await mirrorOf('mirror-stopped-notice', async (mirror, store, state) => {
