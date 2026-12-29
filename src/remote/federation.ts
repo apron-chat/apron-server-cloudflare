@@ -1969,9 +1969,14 @@ export class Federation {
 		return kept !== undefined && !this.remote.originalOf(kept, this.now()) ? kept : undefined;
 	}
 
+	/** Who a copy's record (a message's `from`, a reaction set's) says wrote it: the user here, with their name, which a recorded user object carries (§3.3.1). */
+	private recordedIdentity(userId: string): { user_id: string; name?: CleanName; tier: "registered" } {
+		const name = this.store.accounts.get(userId)?.name;
+		return { user_id: userId, ...(name ? { name } : {}), tier: "registered" };
+	}
+
 	/** Writes a copy, or its delete, within the caller's mutation; `moved`: a delete for a move out of the mirrored rooms, which is not seen. */
 	private write(author: { userId: string; remote?: Remote }, params: Record<string, unknown>, server: string, original: MessageSnapshot, moved = false): void {
-		const name = this.store.accounts.get(author.userId)?.name;
 		// The copy's origin: the owner's room and message, its time, and the author's ID when it is a user of the owner.
 		const own = author.remote && sameAddress(author.remote.server, server) && author.remote.via === undefined;
 		const remote = {
@@ -1980,7 +1985,7 @@ export class Federation {
 		};
 		const input: StoreMutationInput = {
 			userId: author.userId, tier: "registered", ipKey: FEDERATION_IP_KEY, method: "message", now: this.now(), system: true, params,
-			identity: { user_id: author.userId, ...(name ? { name } : {}), tier: "registered" },
+			identity: this.recordedIdentity(author.userId),
 			remote: { message: remote, copy: { server, message_id: original.message_id, ...(moved ? {} : { seen: seenId(original.log_id) }) }, ...(author.remote ? { user: author.remote as Record<string, unknown> } : {}) },
 		};
 		const result = this.store.messages.mutate(input);
@@ -2023,7 +2028,7 @@ export class Federation {
 					const result = this.store.messages.mutate({
 						userId: user.userId, tier: "registered", ipKey: FEDERATION_IP_KEY, method: "reactions", now: this.now(), system: true,
 						params: { message_id: copy.messageId, emojis },
-						identity: { user_id: user.userId, tier: "registered" },
+						identity: this.recordedIdentity(user.userId),
 						remote: { copy: { server, message_id: original }, ...(user.remote ? { user: user.remote as Record<string, unknown> } : {}) },
 					});
 					for (const broadcast of result.broadcasts) this.host.broadcastRecord(broadcast);

@@ -66,6 +66,12 @@ function standIn(
 	return { requests, close: () => owner.close() };
 }
 
+/** The reactions records logged of a message, oldest first. */
+function reactionRecords(state: DurableObjectState, messageId: string): Array<{ reactions: Array<Record<string, unknown>> }> {
+	return state.storage.sql.exec<{ record_json: string }>("SELECT record_json FROM records WHERE kind = 'reactions' ORDER BY log_id").toArray()
+		.map((row) => JSON.parse(row.record_json)).filter((record) => record.message_id === messageId);
+}
+
 it('a mirror copies the owner\'s messages with their origin, takes a restore, and keeps a copy its admin hid', async () => {
 	await mirrorOf('mirror-restore', async (mirror, store, state) => {
 		addUser(state, 'boss', 'Boss', ['admin']);
@@ -107,6 +113,8 @@ it('a mirror copies the owner\'s messages with their origin, takes a restore, an
 		});
 		const sets = state.storage.sql.exec<{ emojis_json: string }>("SELECT emojis_json FROM reaction_state WHERE message_id = ? AND user_id = 'dave@a.example'", copy).toArray();
 		expect(sets.map((row) => JSON.parse(row.emojis_json))).toEqual([['👍']]);
+		// Its record names Dave, as a recorded user object does (§3.3.1).
+		expect(reactionRecords(state, copy).at(-1)!.reactions).toEqual([{ from: { user_id: 'dave@a.example', name: 'Dave', ext: { remote: { server: OWNER, user_id: 'dave' } } }, emojis: ['👍'] }]);
 	});
 });
 
@@ -507,6 +515,7 @@ it('a mirror writes as its own users only what it sent, and an owner\'s delete o
 			expect(text(copy)).toBe('edited by Bob');
 			await mirror.forward({}, bob, { id: 'react', method: 'reactions', params: { message_id: copy, emojis: ['👍'] } }, () => true);
 			expect(bobsSet(copy)).toEqual([['👍']]);
+			expect(reactionRecords(state, copy).at(-1)!.reactions).toEqual([{ from: { user_id: 'bob', name: 'Bob' }, emojis: ['👍'] }]);
 			// The same set again in a later record is no change, and nothing to log.
 			await mirror.apply(OWNER, { method: 'reactions', params: { message_id: 'sent-1', room_id: 'ops', log_id: String(++logId), reactions: [{ from: BOB_THERE, emojis: ['👍'] }] } });
 			expect(leftOut()).toHaveLength(4);
