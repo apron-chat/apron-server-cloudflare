@@ -1143,9 +1143,14 @@ const LOBBY_MODERATOR_ROLES = ROOM_CREATOR_ROLES;
 const ADMIN_USER_NAME = cleanName("Admin");
 /** `Retry-After` on a 503 that names no delay of its own: a minute. */
 const UNAVAILABLE_RETRY_MS = 60_000;
-/** Whether a user id is a guest's (`guest_<n>`); no registered user_id may start so. */
+/**
+ * Whether a user id is a guest's (`guest_<n>`); no registered user_id may
+ * start so. A remote user's (ext:remote) is in the remote form, whatever its
+ * server named it: `guest_<n>@<host>` is another server's guest, a stored
+ * account here.
+ */
 function isGuestId(userId: string): boolean {
-	return userId.startsWith("guest_");
+	return userId.startsWith("guest_") && !isRemoteForm(userId);
 }
 /** The IP key an operator alert is charged to (notifyAdmins): no connection sends it. */
 const ALERT_IP_KEY = "alert";

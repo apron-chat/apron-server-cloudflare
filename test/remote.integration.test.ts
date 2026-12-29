@@ -700,6 +700,34 @@ it('keeps a mirror thread whose last member here leaves: its owner\'s thread goe
 	});
 });
 
+it('tells the members of a mirror room of a remote user\'s new name, one whose user_id has a guest\'s form included', async () => {
+	const { peer: admin } = await freshAdmin();
+	const roomId = (await request(admin, unique('room'), 'room_set', { title: unique('Mirror') })).result.room_id as string;
+	const owner = 'ws://127.0.0.1:8095/ws';
+	// A guest of the owner is guest_<n> there, and guest_<n>@<owner's host> here: a remote user, not a guest of this server.
+	const remoteId = `guest_${Math.floor(Math.random() * 1e6)}`;
+	const userId = `${remoteId}@127.0.0.1:8095`;
+	await runInDurableObject(stub(), async (instance) => {
+		type Change = { userId: string; roomId: string; join: boolean; ipKey: string; system?: boolean };
+		type Mirror = { apply(server: string, frame: Record<string, unknown>): Promise<void> };
+		const server = instance as unknown as { store: ReturnType<typeof openStore>; changeMemberNow(change: Change): boolean; remote: Mirror };
+		const store = server.store;
+		const before = store.remote!.mirror();
+		store.remote!.setMirror({ rooms: [...before.rooms, { room_id: roomId, server: owner, owner_room: '6998', start: 0, threads: {} }], servers: before.servers });
+		try {
+			const user = store.remote!.ensureUser({ server: owner, remoteId, name: cleanName('Guest'), now: Date.now(), ipKey: 'ip', candidates: [userId] });
+			expect(server.changeMemberNow({ userId: user.user.userId, roomId, join: true, ipKey: 'ip', system: true })).toBe(true);
+			// The owner's `user` notification renames them here.
+			await server.remote.apply(owner, { method: 'user', params: { new: { user_id: remoteId, name: 'Carol' } } });
+			expect(store.accounts.get(userId)?.name).toBe('Carol');
+		} finally { store.remote!.setMirror({ rooms: store.remote!.mirror().rooms.filter((room) => room.room_id !== roomId), servers: store.remote!.mirror().servers }); }
+	});
+	// The admin, a member of the mirror room, is told, as of a local user's rename.
+	const told = await until(admin, (frame) => frame.method === 'user' && frame.params.new?.user_id === userId);
+	expect(told.frame.params).toEqual({ new: { user_id: userId, name: 'Carol', roles: [], ext: { remote: { server: owner, user_id: remoteId } } } });
+	admin.close();
+});
+
 /** Sets the running object's bound on each link's new messages a minute (REMOTE_MIRROR_MESSAGES), returning the one it replaces. */
 async function mirrorMessages(value: number): Promise<number> {
 	return runInDurableObject(stub(), (instance) => {
