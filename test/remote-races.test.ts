@@ -554,6 +554,25 @@ it('an owner\'s refusal of a write stops a mirror room only when it is surely ab
 	});
 });
 
+it('a mirror room whose owner refused this server\'s sign-in denies its users\' writes, and dials the owner no more', async () => {
+	await withMirror('sign-in-refused', async ({ mirror, store, mutation }, state) => {
+		const owner = new FakeOwner();
+		const bob = addUser(state, 'bob', 'Bob');
+		mirrorOps(store, owner.head);
+		owner.refuses.set('auth', { code: -32001, message: 'Token is not valid' });
+		await expect(mirror.ensure(OWNER)).rejects.toThrow();
+		await mutation(async () => undefined);
+		expect(server(store)).toMatchObject({ token: '', refused: expect.any(Number) });
+		owner.requests.length = 0;
+		// Not `retry_after`, which a client would send again and again: the room no longer mirrors the owner.
+		const refusal = (method: string, params: Frame) => mirror.forward({}, bob, { id: crypto.randomUUID(), method, params } as never, () => false).then(() => undefined, (error: unknown) => error);
+		const denied = { name: 'denied', message: 'This room no longer mirrors a.example, and takes no more writes' };
+		expect(await refusal('message', { room_id: 'general', body: { text: 'anyone?' } })).toEqual(denied);
+		expect(await refusal('room_set', { parent_room_id: 'general', title: 'Plans' })).toEqual(denied);
+		expect(owner.requests).toEqual([]);
+	});
+});
+
 it('/remote revoke ends a connection that is being made, and undoes nothing else', async () => {
 	await withMirror('revoke-dialing', async (started, state) => {
 		const owner = new FakeOwner();

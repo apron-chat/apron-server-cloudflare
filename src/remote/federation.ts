@@ -796,12 +796,20 @@ export class Federation {
 
 	// ─────────────────────────── mirror: state ───────────────────────────
 
-	/** The mirror room (or a thread of one) that `roomId` is, with the owner's room or thread it shows. */
+	/**
+	 * The mirror room (or a thread of one) that `roomId` is, with the owner's
+	 * room or thread it shows. `stopped`: it mirrors no more, and takes no
+	 * writes: the owner stopped sharing it (or the thread), or this server
+	 * signs in to the owner no more, refused there or revoked here, until a
+	 * new `/remote connect`.
+	 */
 	mirrorOf(roomId: string): { room: MirrorRoom; ownerRoom: string; thread: boolean; stopped: boolean } | undefined {
-		for (const room of this.remote.mirror(this.now()).rooms) {
-			if (room.room_id === roomId) return { room, ownerRoom: room.owner_room, thread: false, stopped: !!room.unshared };
+		const state = this.remote.mirror(this.now());
+		for (const room of state.rooms) {
+			const ended = !!room.unshared || !state.servers[room.server]?.token;
+			if (room.room_id === roomId) return { room, ownerRoom: room.owner_room, thread: false, stopped: ended };
 			const thread = Object.entries(room.threads).find(([, local]) => local === roomId);
-			if (thread) return { room, ownerRoom: thread[0], thread: true, stopped: !!room.unshared || !!room.stopped?.includes(thread[0]) };
+			if (thread) return { room, ownerRoom: thread[0], thread: true, stopped: ended || !!room.stopped?.includes(thread[0]) };
 		}
 		return undefined;
 	}
