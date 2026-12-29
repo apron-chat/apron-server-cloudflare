@@ -347,22 +347,25 @@ it('a thread past this server\'s limit on rooms is not asked for on every connec
 		await mirror.ensure(OWNER);
 		for (const id of ['t1', 't2', 't3']) owner.room(id, { parent_room_id: 'ops', title: id, members: ['carol'] });
 		await eventually('two threads', () => Object.keys(rooms(store)[0].threads).length === 2);
-		const reconnect = async () => {
+		await eventually('t3 left out', () => rooms(store)[0].left_out?.t3);
+		/** Reconnects, and expects the mirror's requests on the new connection: waited for, then still those a moment later. */
+		const reconnect = async (expected: string) => {
 			// Cleared first: the mirror's own redial after the close may dial before ensure does.
 			owner.requests.length = 0;
 			owner.close();
 			await sleep(5);
 			await mirror.ensure(OWNER);
+			const methods = () => owner.requests.map((frame) => frame.method).join();
+			await eventually(expected, () => methods() === expected, 2_000).catch(() => undefined);
 			await sleep(100);
-			return owner.requests.map((frame) => frame.method).join();
+			expect(methods()).toBe(expected);
 		};
-		await reconnect();
-		expect(await reconnect()).toBe('auth,room_list,history');
+		await reconnect('auth,room_list,history');
 		const later = store.remote!.mirror();
 		later.rooms[0].left_out!.t3 = Date.now();
 		store.remote!.setMirror(later);
-		expect(await reconnect()).toBe('auth,room_list,history,room_list');
-		expect(await reconnect()).toBe('auth,room_list,history');
+		await reconnect('auth,room_list,history,room_list');
+		await reconnect('auth,room_list,history');
 	}, {}, { maxThreads: 2, maxThreadsPerUser: 2 });
 });
 
