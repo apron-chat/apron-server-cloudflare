@@ -121,6 +121,8 @@ export class FakeOwner {
 	before: (frame: Frame) => Promise<unknown> | 'close' | undefined = () => undefined;
 	/** The mirror's users' names, as this owner has them: from `ext.remote.name` of their requests. */
 	readonly names = new Map<string, string>();
+	/** Its own users' names, as its records last gave them: its lists of members give them so too. */
+	readonly profiles = new Map<string, string>();
 	private last = 1_000;
 
 	constructor() {
@@ -152,14 +154,21 @@ export class FakeOwner {
 
 	/** Logs a message snapshot, Carol's unless `fields` says whose. */
 	say(roomId: string, fields: Frame): void {
-		const record = { log_id: this.id(), room_id: roomId, from: { user_id: 'carol', name: 'Carol' }, ...fields };
+		const record: Frame = { log_id: this.id(), room_id: roomId, from: { user_id: 'carol', name: 'Carol' }, ...fields };
+		if (!record.from.ext && typeof record.from.name === 'string') this.profiles.set(record.from.user_id, record.from.name);
 		this.append('messages', record, { method: 'message', params: record });
+	}
+
+	/** Renames its own user, as a `me` there does: no record, a `user` notification to each open connection. */
+	rename(userId: string, name: string): void {
+		this.profiles.set(userId, name);
+		for (const socket of this.open) socket.send(JSON.stringify({ method: 'user', params: { new: { user_id: userId, name } } }));
 	}
 
 	member(roomId: string, userId: string, joined: boolean): void {
 		const room = this.rooms.get(roomId)!;
 		room.members = [...room.members.filter((id) => id !== userId), ...(joined ? [userId] : [])];
-		const user = ownerUser(userId);
+		const user = this.user(userId);
 		if (userId === 'link_1') room.joined = joined;
 		const record = { log_id: this.id(), room_id: roomId, members: [{ user, joined }] };
 		this.append('memberships', record, { method: 'room_update', params: { memberships: [record], ...(userId === 'link_1' && !joined ? { left: [{ room_id: roomId }] } : {}) } });
@@ -171,6 +180,12 @@ export class FakeOwner {
 	}
 
 	private id(): string { return String(this.last += 1); }
+
+	/** A user object of its own, with its name now. */
+	private user(userId: string): Frame {
+		const user = ownerUser(userId);
+		return this.profiles.has(userId) ? { ...user, name: this.profiles.get(userId) } : user;
+	}
 
 	private append(kind: 'rooms' | 'messages' | 'memberships', record: Frame, live: Frame): void {
 		this.log.push({ kind, record: structuredClone(record) });
@@ -204,7 +219,7 @@ export class FakeOwner {
 					...room, latest_log_id: String(Math.max(...this.log.filter((entry) => entry.record.room_id === room.room_id).map((entry) => Number(entry.record.log_id)))), history_log_id: '1',
 					...(members ? { members: there.map((user_id) => ({ user_id })) } : {}),
 				})),
-				...(members ? { users: [...new Set(listed.flatMap((room) => room.members))].map(ownerUser) } : {}),
+				...(members ? { users: [...new Set(listed.flatMap((room) => room.members))].map((userId) => this.user(userId)) } : {}),
 			};
 		}
 		if (method === 'history') {

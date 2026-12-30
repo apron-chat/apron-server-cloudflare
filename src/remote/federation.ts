@@ -1032,8 +1032,10 @@ export class Federation {
 			await connection.holding(async () => {
 				const registering = session.registering = this.registerWebhook(server, connection);
 				session.stay = !await registering.finally(() => { session.registering = undefined; });
-				await this.checkRooms(server, connection);
+				const users = await this.checkRooms(server, connection);
 				await this.catchUp(server, connection);
+				// Renames made while no connection was open, which no record carries, from the list: after the catch-up, whose records name users as they were then.
+				for (const user of users) await this.profileFrom(server, user);
 			});
 		} catch (error) {
 			// Not read to its end: a mirror that took live records now would go past what it did not read.
@@ -1180,14 +1182,15 @@ export class Federation {
 	 * by the owner's list of those it is in, as `history` without `room_id`
 	 * cannot show the link's own leave; nor that it was let into a thread from
 	 * before this mirror's place, which is filled in then (refill). The list says nothing of a mirror room made after it was asked
-	 * for. Without a list, the next connection looks.
+	 * for. Without a list, the next connection looks. Listed with members, it returns the owner's users as they are now
+	 * (none where the owner left them out), whose names a mirror that was not connected did not hear of.
 	 */
-	private async checkRooms(server: string, connection: LinkConnection): Promise<void> {
+	private async checkRooms(server: string, connection: LinkConnection): Promise<Array<Record<string, unknown>>> {
 		const before = this.remote.mirror(this.now()).rooms.filter((room) => room.server === server && !room.unshared);
-		const listed = await connection.call("room_list", { filter: "joined" }, await requestId(`mirror-joined:${this.now()}`), 30_000);
+		const listed = await connection.call("room_list", { filter: "joined", members: true }, await requestId(`mirror-joined:${this.now()}`), 30_000);
 		if (!Array.isArray(listed.result?.joined)) {
 			console.warn(JSON.stringify({ event: "remote_rooms_not_listed", server, error: listed.error?.message ?? listed.error?.code }));
-			return;
+			return [];
 		}
 		const joined = new Map((listed.result.joined as Array<Record<string, unknown>>).map((room) => [room.room_id, room]));
 		for (const room of before) {
@@ -1202,6 +1205,7 @@ export class Federation {
 				.map((thread) => String(thread.room_id)).filter((id) => !((now.left_out?.[id] ?? 0) > this.now()) && !now.filling?.threads?.includes(id));
 			if (missed.length) this.refill(room.room_id, missed, this.cursor(server));
 		}
+		return (Array.isArray(listed.result.users) ? listed.result.users : []).filter(isObject);
 	}
 
 	// ─────────────────────────── mirror: a new room ───────────────────────────

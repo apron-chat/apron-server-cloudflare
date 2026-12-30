@@ -40,6 +40,10 @@ const waited = (store: Store) => {
 	for (const { memberships } of Object.values(state.servers)) for (const item of memberships ?? []) delete item.after;
 	store.remote!.setMirror(state);
 };
+/** Whether a request is a connection's list of the link's rooms (checkRooms), which has their members too. */
+const roomCheck = (frame: Frame) => frame.method === 'room_list' && String(frame.id).startsWith('mirror-joined:');
+/** Whether a request is a list of rooms with their members other than that: one that fills a room in, or compares its members. */
+const membersList = (frame: Frame) => frame.method === 'room_list' && !!frame.params.members && !roomCheck(frame);
 const membersOf = (store: Store, roomId: string) => (store.rooms.members([roomId], 50).get(roomId) ?? []).map((member) => member.user_id).sort();
 /** Runs `/remote connect` for the room as `client`. */
 const connect = (started: Started, client: ReturnType<typeof addUser>, roomId = 'ops') =>
@@ -167,7 +171,7 @@ it('a mirror room being filled in keeps its place when the owner refuses for now
 		// Much is logged as the room is listed. The owner gives one page of it, then has had enough of this mirror's reading.
 		owner.pageSize = 2;
 		owner.before = (frame) => {
-			if (frame.method === 'room_list' && frame.params.members) for (const id of ['d1', 'd2', 'gone', 'edited']) owner.post(id === 'd2' ? 't1' : 'dev', id, id);
+			if (membersList(frame)) for (const id of ['d1', 'd2', 'gone', 'edited']) owner.post(id === 'd2' ? 't1' : 'dev', id, id);
 			if (frame.method === 'history' && frame.params.after !== undefined) owner.refuses.set('history', LATER);
 			return undefined;
 		};
@@ -228,14 +232,14 @@ it('a room whose filling in outlives its connection misses nothing that the next
 		};
 
 		// The threads are made while the next connection waits for its list of rooms.
-		const listing = stalled((frame) => frame.method === 'room_list' && !!frame.params.members);
+		const listing = stalled(membersList);
 		void connect(started, boss, 'dev').catch(() => undefined);
 		await listing.asked;
 		await sleep(20);
 		owner.close();
 		await sleep(5);
 		owner.before = (frame) => {
-			if (frame.method !== 'room_list' || frame.params.members) return undefined;
+			if (!roomCheck(frame)) return undefined;
 			owner.before = () => undefined;
 			listing.release();
 			return sleep(20);
@@ -247,7 +251,7 @@ it('a room whose filling in outlives its connection misses nothing that the next
 		// A page is written while the next connection reads what came after it.
 		const paging = await new Promise<ReturnType<typeof stalled>>((resolve) => {
 			owner.before = (frame) => {
-				if (frame.method !== 'room_list' || !frame.params.members) return undefined;
+				if (!membersList(frame)) return undefined;
 				owner.post('lab', 'lab-1', 'lab 1');
 				resolve(stalled((next) => next.method === 'history'));
 				return undefined;
@@ -278,7 +282,7 @@ it('a room with a thread, whose members the owner never lists, goes on without t
 		owner.refuses.get = (method) => (method === 'room_list' && owner.requests.at(-1)!.params.members ? { code: -32603, message: 'internal error' } : refused(method));
 		await connect(started, boss);
 		owner.post('ops', 'm1', 'hello');
-		const asked = () => owner.sent('room_list').filter((params) => params.members).length;
+		const asked = () => owner.requests.filter(membersList).length;
 		for (let dials = 0; dials < 12 && !filled(store); dials += 1) {
 			owner.close();
 			await sleep(5);
@@ -314,7 +318,7 @@ it('threads that come back after retention, or were joined while the mirror was 
 		owner.post('ops', 'm1', 'in the room');
 		const get = owner.refuses.get.bind(owner.refuses);
 		let refused = true;
-		owner.refuses.get = (method) => (refused && method === 'room_list' && owner.requests.at(-1)!.params.members ? LATER : get(method));
+		owner.refuses.get = (method) => (refused && membersList(owner.requests.at(-1)!) ? LATER : get(method));
 		await mirror.ensure(OWNER);
 		await eventually('the refusal', () => rooms(store)[0].filling?.tries);
 		owner.post('t3', 't3-1', 'back in t3');
@@ -1373,5 +1377,28 @@ it('a mirror states its address as it signs in, and takes a link bound to anothe
 		expect(owner.sent('auth')[0].ext).toEqual({ remote: { server: SELF } });
 		await eventually('the refusal', () => server(store).refused !== undefined);
 		expect(server(store).token).toBe('');
+	});
+});
+
+it('a mirror takes the names its owner\'s users took while it was not connected, from the list of rooms of its next connection', async () => {
+	await withMirror('rename-asleep', async ({ mirror, store }) => {
+		const owner = new FakeOwner();
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		owner.post('ops', 'm1', 'hello');
+		await eventually('the copy', () => copy(store, 'm1'));
+		expect(store.accounts.get('carol@a.example')?.name).toBe('Carol');
+		// The connection closes, as the mirror sleeps. Meanwhile Carol posts, then renames, which no record carries.
+		owner.online = false;
+		owner.close();
+		await eventually('the close', () => !(mirror as unknown as { sessions: Map<string, { connection?: unknown }> }).sessions.get(OWNER)?.connection);
+		owner.post('ops', 'm2', 'before the rename');
+		owner.rename('carol', 'Caroline');
+		owner.online = true;
+		// The next connection reads m2, which names her as she was, and then her name now.
+		await mirror.ensure(OWNER);
+		await eventually('m2', () => copy(store, 'm2'));
+		expect(store.accounts.get('carol@a.example')?.name).toBe('Caroline');
+		expect(owner.sent('room_list')).toHaveLength(2);
 	});
 });
