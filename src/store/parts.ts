@@ -1236,9 +1236,10 @@ export interface Remote {
   links(now?: number): Readonly<Record<string, RemoteLinkRecord>>;
   /** `/remote invite`: a new link account bound to `server`, in `roomId` (SqliteStore.createRemoteLink). */
   createLink(input: { server: string; name: CleanName; roomId: string; now: number; ipKey: string }): { userId: string; broadcasts: Broadcast[] };
-  /** The remote user of `server`'s exact ID `remoteId`, made on first use (SqliteStore.ensureRemoteUser). */
+  /** The remote user of `server`'s exact ID `remoteId`, made on first use (SqliteStore.ensureRemoteUser); `known`: as just read (user), null for none. */
   ensureUser(input: {
     server: string; remoteId: string; via?: string; peerId?: string; name: CleanName; now: number; ipKey: string; candidates: readonly string[]; link?: string;
+    known?: RemoteUserRecord | null;
   }): { user: RemoteUserRecord; name: CleanName; created: boolean; changed: boolean };
   /** The `user_id` a new remote user of `candidate` would take now, making nothing (SqliteStore.remoteFreeUserId). */
   freeUserId(candidates: readonly string[], now?: number): string;
@@ -1246,6 +1247,8 @@ export interface Remote {
   checkWrite(method: "message" | "reactions", params: Record<string, unknown>): { empty: boolean };
   /** Up to `limit` remote users of `owner` (remoteOwner) in `roomId`. */
   ownerMembers(owner: string, roomId: string, limit: number, now?: number): string[];
+  /** How many remote users `owner` (remoteOwner) has here. */
+  userCount(owner: string, now?: number): number;
   /** Removes one batch of `owner`'s remote users, leaving their rooms (SqliteStore.retireRemoteUsers). */
   retireUsers(owner: string, now?: number): { broadcasts: Broadcast[]; rooms: string[]; removed: string[]; more: boolean };
   /** The leaves of links still to finish, oldest first. */

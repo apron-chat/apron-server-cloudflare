@@ -542,16 +542,18 @@ export class Federation {
 	 * path, which each batch checks in its own mutation (drainRetiring).
 	 */
 	async retire(server: string, revoked = false): Promise<void> {
+		let users: number;
 		try {
 			this.remote.noteRetiring(server, false, this.now(), revoked);
 			// The owner's members in its mirror rooms here go: a later connection takes them from the owner again.
 			this.membersStale(server);
+			users = this.remote.userCount(server, this.now());
 		} catch (error) {
 			console.warn(JSON.stringify({ event: "remote_retire_failed", server, error: message(error) }));
 			return;
 		}
-		// The alarm goes on with it if this instance stops part way (an eviction); not awaited, as the alarm's own work may be what retires.
-		void this.host.wakeAt(this.now() + RETIRE_PAUSE_MS).catch(() => undefined);
+		// The alarm goes on with it if this instance stops part way (an eviction), when there are any to remove; not awaited, as the alarm's own work may be what retires.
+		if (users > 0) void this.host.wakeAt(this.now() + RETIRE_PAUSE_MS).catch(() => undefined);
 		await this.drainRetiring();
 	}
 

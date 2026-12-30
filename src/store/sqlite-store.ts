@@ -5044,15 +5044,18 @@ export class SqliteStore {
    * `server`; a remote user belongs to the link that made it: another
    * link's is `denied`, but the direct link to `server` takes over one that
    * another relayed (it loses `via`). `peerId` notes its ID on the server
-   * it was copied from (a mirror's).
+   * it was copied from (a mirror's). `known` is the remote user as the
+   * caller read it just before (remoteUser; null for none), with nothing
+   * awaited since, so it is not read again.
    */
   ensureRemoteUser(input: {
     server: string; remoteId: string; via?: string; peerId?: string; name: CleanName; now: number; ipKey: string; candidates: readonly string[]; link?: string;
+    known?: RemoteUserRecord | null;
   }): { user: RemoteUserRecord; name: CleanName; created: boolean; changed: boolean } {
     this.ensureReady();
     this.ensureRemoteCounts(input.now);
     const found = this.reserved("ensureRemoteUser", { reads: 32 + 12 * input.candidates.length }, false, input.now, () => {
-      const user = this.remote.userIn(this.sqlHandle, input.server, input.remoteId);
+      const user = input.known !== undefined ? input.known : this.remote.userIn(this.sqlHandle, input.server, input.remoteId);
       return user ? { user, row: this.identityRow(user.userId) } : { userId: this.freeRemoteId(input.candidates) };
     });
     if ("user" in found && found.user) {
@@ -5167,11 +5170,21 @@ export class SqliteStore {
    * Up to `limit` remote users of `owner` (remoteOwner) who are members of
    * `roomId`: by the room's memberships and the remote users' `user_id`
    * index, so a room's other members are read but nothing else is (at most
-   * every identity row, identityRowBound).
+   * its `member_count`, read first, and never more than every identity
+   * row, identityRowBound).
    */
   remoteOwnerMembers(owner: string, roomId: string, limit: number, now = this.clock.now()): string[] {
     this.ensureReady();
-    return this.reserved("remoteOwnerMembers", { reads: 16 + 3 * (this.identityRowBound() + limit) }, false, now, () => this.remote.ownerMembers(this.sqlHandle, owner, roomId, limit));
+    const members = Math.min(this.roomMemberCount(roomId, now) ?? 0, this.identityRowBound());
+    if (!members) return [];
+    return this.reserved("remoteOwnerMembers", { reads: 16 + 3 * (members + limit) }, false, now, () => this.remote.ownerMembers(this.sqlHandle, owner, roomId, limit));
+  }
+
+  /** How many remote users `owner` (remoteOwner; ext:remote) has here, as its cap counts them: from memory once read. */
+  remoteUserCount(owner: string, now = this.clock.now()): number {
+    this.ensureReady();
+    this.ensureRemoteCounts(now);
+    return this.remoteUserCounts()[owner] ?? 0;
   }
 
   /**

@@ -13973,10 +13973,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 		if (!authorityFitsRemote(origin)) throw { name: "invalid_params", message: `Host of ${origin} cannot end a user_id` } satisfies ProtocolError;
 		const candidates = remoteUserIdCandidates(target.userId, origin);
 		// No remote user is made for a request that would change nothing, or that is refused before it would run.
-		if (!store.user(origin, target.userId) && this.actAsNobody(socket, attachment, request, remote, candidates, renameTo)) return true;
+		const known = store.user(origin, target.userId) ?? null;
+		if (!known && this.actAsNobody(socket, attachment, request, remote, candidates, renameTo)) return true;
 		const ensured = this.store.remote!.ensureUser({
 			server: origin, remoteId: target.userId, ...(via ? { via } : {}), name: renameTo ?? storedName(target.userId, this.config.limits), now: nowMs(), ipKey: attachment.ipKey,
-			candidates, link,
+			candidates, link, known,
 		});
 		const userId = ensured.user.userId;
 		if (ensured.changed) this.announceUser(null, this.userOf(userId, "complete")?.user ?? null, this.store.accounts.get(userId)?.rooms ?? []);

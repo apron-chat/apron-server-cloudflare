@@ -1355,16 +1355,20 @@ it('a user who leaves while the owner\'s members are compared is not joined ther
 	});
 });
 
-it('a retire asks for the alarm before it starts, so one cut short goes on', async () => {
+it('a retire asks for the alarm before it starts, so one cut short goes on, and one with no remote users to remove asks for none', async () => {
 	const wakes: number[] = [];
-	await withMirror('retire-alarm', async ({ mirror, mutation }) => {
+	await withMirror('retire-alarm', async ({ mirror, store, mutation }) => {
+		await mirror.retire(OWNER);
+		expect(store.remote!.retiring()).toEqual([]);
+		expect(wakes).toEqual([]);
+		store.remote!.ensureUser({ server: OWNER, remoteId: 'carol', name: cleanName('Carol'), now: Date.now(), ipKey: 'ip', candidates: ['carol@a.example'] });
 		const running = gate();
 		const blocked = mutation(() => running.opened);
 		const retiring = mirror.retire(OWNER);
-		await sleep(20);
-		expect(wakes.some((at) => at <= Date.now() + 1_000)).toBe(true);
+		await eventually('the alarm', () => wakes.some((at) => at <= Date.now() + 1_000));
 		running.open();
 		await Promise.all([blocked, retiring]);
+		expect(store.remote!.user(OWNER, 'carol')).toBeUndefined();
 	}, { wakeAt: async (at: number) => { wakes.push(at); } });
 });
 
