@@ -96,7 +96,6 @@ export const REMOTE_DDL = `
   ) WITHOUT ROWID;
 `;
 
-/** Finds whether `remote_copies` has its columns `seen` and `reactions_seen`, reading no row; and what adds them. */
 /**
  * The remote users' indexes of the relayed ones and of their `user_id`s
  * lowercased: made with the tables while there are no remote users, else
@@ -112,6 +111,7 @@ const REMOTE_INDEXES_PROBES = [
   "SELECT 1 FROM remote_users INDEXED BY remote_users_folded_idx WHERE lower(user_id) = '' LIMIT 0",
   "SELECT 1 FROM remote_users INDEXED BY remote_users_via_idx WHERE via = '-' AND via != '' LIMIT 0",
 ];
+/** Finds whether `remote_copies` has its columns `seen` and `reactions_seen`, reading no row; and what adds them. */
 const REMOTE_SEEN_PROBE = "SELECT reactions_seen FROM remote_copies LIMIT 0";
 const REMOTE_SEEN_DDL = [
   "ALTER TABLE remote_copies ADD COLUMN seen INTEGER NOT NULL DEFAULT 0",

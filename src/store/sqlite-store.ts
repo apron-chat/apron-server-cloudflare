@@ -508,7 +508,6 @@ export class SqliteStore {
     }
   }
 
-  /** Whether the local members' index is made, looked for once a wake (sqlite_master's rows: a few dozen). */
   /**
    * Adds the remote users' indexes (RemoteModule.makeIndexes) to an object
    * with remote users made before them: run by cleanup, once a wake, never
@@ -529,6 +528,7 @@ export class SqliteStore {
     }
   }
 
+  /** Whether the local members' index is made, looked for once a wake (sqlite_master's rows: a few dozen). */
   private localMembersIndex(now: number): boolean {
     if (this.localMembersIndexReady === undefined) {
       this.localMembersIndexReady = this.reserved("localMembersIndexProbe", { reads: 256 }, false, now, () =>
@@ -3685,6 +3685,24 @@ export class SqliteStore {
   }
 
   /**
+   * Rooms.localMemberIds: one range of the room's memberships. Where
+   * `ext:remote` is on, of the local members' partial index
+   * (MEMBERSHIPS_LOCAL_INDEX), so the remote ones cost nothing however many
+   * they are; until cleanup has made it, the room's first `limit` members,
+   * less the remote users among them.
+   */
+  localMemberIds(roomId: string, limit: number, now = this.clock.now()): string[] {
+    this.ensureReady();
+    const indexed = !this.config.remote || this.localMembersIndex(now);
+    return this.reserved("localMemberIds", { reads: 8 + 2 * limit }, false, now, () => this.rawRows<{ user_id: string }>(
+      indexed
+        ? `SELECT user_id FROM memberships WHERE room_id = ? AND ${LOCAL_MEMBER_CONDITION} ORDER BY user_id LIMIT ?`
+        : "SELECT user_id FROM memberships WHERE room_id = ? ORDER BY user_id LIMIT ?",
+      roomId, limit,
+    ).map((row) => row.user_id).filter((userId) => !isRemoteForm(userId)));
+  }
+
+  /**
    * The registered members of each room (§4.2.1), as `user_id` with the
    * current `name` (`""` when removed), live `avatar`, and `roles`, in
    * `user_id` order: at most `limit` per room, read from the room's
@@ -3709,24 +3727,6 @@ export class SqliteStore {
    * `now` on every call, so a reused row is never more out of date than a
    * fresh read.
    */
-  /**
-   * Rooms.localMemberIds: one range of the room's memberships. Where
-   * `ext:remote` is on, of the local members' partial index
-   * (MEMBERSHIPS_LOCAL_INDEX), so the remote ones cost nothing however many
-   * they are; until cleanup has made it, the room's first `limit` members,
-   * less the remote users among them.
-   */
-  localMemberIds(roomId: string, limit: number, now = this.clock.now()): string[] {
-    this.ensureReady();
-    const indexed = !this.config.remote || this.localMembersIndex(now);
-    return this.reserved("localMemberIds", { reads: 8 + 2 * limit }, false, now, () => this.rawRows<{ user_id: string }>(
-      indexed
-        ? `SELECT user_id FROM memberships WHERE room_id = ? AND ${LOCAL_MEMBER_CONDITION} ORDER BY user_id LIMIT ?`
-        : "SELECT user_id FROM memberships WHERE room_id = ? ORDER BY user_id LIMIT ?",
-      roomId, limit,
-    ).map((row) => row.user_id).filter((userId) => !isRemoteForm(userId)));
-  }
-
   roomMembers(
     roomIds: readonly string[], limit: number, now = this.clock.now(),
     /** Filled, for each room whose listing left members out, with its count of registered members. */
