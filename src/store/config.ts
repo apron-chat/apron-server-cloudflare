@@ -246,7 +246,7 @@ const DEFAULT_CONFIG: StoreConfig = {
   webhooks: false,
   remote: false,
   remoteMirrorMessagesPerMinute: 600,
-  remoteUsersPerServer: 10_000,
+  remoteUsersPerServer: 1_000,
   remoteNewUsersPerMinute: 60,
   // These bounds include the reservation row and worst-case indexed control
   // updates for one accepted operation; calibrated workloads may lower them

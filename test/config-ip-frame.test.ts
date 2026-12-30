@@ -185,9 +185,9 @@ describe('configuration policy boundaries', () => {
 		for (const bad of ['-1', '1.5', 'lots', '1000001']) expect(() => config({ REMOTE_MIRROR_MESSAGES: bad })).toThrow('REMOTE_MIRROR_MESSAGES must be 0 to 1000000');
 	});
 
-	it('holds each server to 10000 remote users and each link to 60 new ones a minute, unless REMOTE_USERS and REMOTE_NEW_USERS say otherwise', () => {
-		expect(config()).toMatchObject({ remoteUsers: 10_000, remoteNewUsers: 60 });
-		expect(config({ REMOTE_USERS: '', REMOTE_NEW_USERS: '' })).toMatchObject({ remoteUsers: 10_000, remoteNewUsers: 60 });
+	it('holds each server to 1000 remote users and each link to 60 new ones a minute, unless REMOTE_USERS and REMOTE_NEW_USERS say otherwise', () => {
+		expect(config()).toMatchObject({ remoteUsers: 1_000, remoteNewUsers: 60 });
+		expect(config({ REMOTE_USERS: '', REMOTE_NEW_USERS: '' })).toMatchObject({ remoteUsers: 1_000, remoteNewUsers: 60 });
 		expect(config({ REMOTE_USERS: '50', REMOTE_NEW_USERS: '0' })).toMatchObject({ remoteUsers: 50, remoteNewUsers: 0 });
 		for (const bad of ['-1', '1.5', 'lots', '1000001']) {
 			expect(() => config({ REMOTE_USERS: bad })).toThrow('REMOTE_USERS must be 0 to 1000000');
