@@ -1402,3 +1402,32 @@ it('a mirror takes the names its owner\'s users took while it was not connected,
 		expect(owner.sent('room_list')).toHaveLength(2);
 	});
 });
+
+it('a retire under way stops once the link is back in a room, however it came back, before it removes a remote user', async () => {
+	const wakes: number[] = [];
+	await withMirror('retire-rejoin', async ({ mirror, store }, state) => {
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		const there = 'wss://m.example/ws';
+		await mirror.invite({}, boss, { id: 'invite', method: 'command', params: {} } as never, 'general', there);
+		const link = Object.keys(store.remote!.links())[0];
+		const membership = (userId: string, join: boolean) => {
+			const changed = store.rooms.changeMembership({ userId, roomId: 'general', join, ipKey: 'ip', system: true });
+			if (changed.membership) mirror.onRecord({ method: 'membership', params: changed.membership.params as Record<string, unknown> });
+		};
+		// The link leaves its one room, and the first batch of the retire that follows is refused, as past the day's maintenance budget.
+		const retireUsers = vi.spyOn(store.remote!, 'retireUsers').mockImplementationOnce(() => { throw new StoreError('retry_after', 'Maintenance budget'); });
+		membership(link, false);
+		await eventually('the refusal, and the alarm asked for after it', () => retireUsers.mock.calls.length === 1 && wakes.some((at) => at > Date.now() + 30_000));
+		expect(store.remote!.retiring()).toEqual([{ server: there }]);
+		// It joins the room again by itself (no /remote invite), and a remote user acts there, as an act-as makes and joins one.
+		membership(link, true);
+		const zed = store.remote!.ensureUser({ server: there, remoteId: 'zed', name: cleanName('Zed'), now: Date.now(), ipKey: 'ip', candidates: ['zed@m.example'] }).user.userId;
+		membership(zed, true);
+		// The alarm's batch finds the link in a room: nothing is removed, and the retire is over.
+		await mirror.onAlarm(Date.now());
+		expect(store.remote!.retiring()).toEqual([]);
+		expect(retireUsers).toHaveBeenCalledTimes(1);
+		expect(store.remote!.user(there, 'zed')).toBeDefined();
+		expect(membersOf(store, 'general')).toEqual([link, zed].sort());
+	}, { wakeAt: async (at: number) => { wakes.push(at); } });
+});

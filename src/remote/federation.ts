@@ -452,7 +452,7 @@ export class Federation {
 		}
 		this.host.notice(socket, roomId, done.join("\n\n"));
 		this.host.reply(socket, request, {});
-		void this.retire(server);
+		void this.retire(server, true);
 	}
 
 	/**
@@ -518,11 +518,15 @@ export class Federation {
 	 * disconnected, or a mirror that cannot reach its owner now, goes on.
 	 */
 	private retireIfDone(server: string): void {
+		if (this.ended(server)) void this.retire(server);
+	}
+
+	/** Whether neither `server`'s link nor this server's mirror of it goes on (retireIfDone): synchronous, so a mutation decides it with what it does. */
+	private ended(server: string): boolean {
 		const state = this.remote.mirror(this.now());
-		if (state.servers[server]?.token && state.rooms.some((room) => room.server === server && !room.unshared)) return;
+		if (state.servers[server]?.token && state.rooms.some((room) => room.server === server && !room.unshared)) return false;
 		const linkId = Object.entries(this.remote.links(this.now())).find(([, link]) => link.server === server)?.[0];
-		if (linkId !== undefined && (this.store.accounts.get(linkId)?.rooms.length ?? 0) > 0) return;
-		void this.retire(server);
+		return linkId === undefined || (this.store.accounts.get(linkId)?.rooms.length ?? 0) === 0;
 	}
 
 	/**
@@ -532,11 +536,14 @@ export class Federation {
 	 * done RETIRE_BATCHES batches at a time, each a mutation of its own, the
 	 * rest on the next alarm, so an eviction part way, or many remote users,
 	 * finish later. A new `/remote invite` or `/remote connect` of the server
-	 * stops it (keepServer), so the users that a new link makes stay.
+	 * stops it (keepServer), so the users that a new link makes stay; so,
+	 * unless `revoked` (`/remote revoke`, whose link stays in its rooms),
+	 * does its link being back in a room, or its mirror going on, by any
+	 * path, which each batch checks in its own mutation (drainRetiring).
 	 */
-	async retire(server: string): Promise<void> {
+	async retire(server: string, revoked = false): Promise<void> {
 		try {
-			this.remote.noteRetiring(server, false, this.now());
+			this.remote.noteRetiring(server, false, this.now(), revoked);
 			// The owner's members in its mirror rooms here go: a later connection takes them from the owner again.
 			this.membersStale(server);
 		} catch (error) {
@@ -566,7 +573,11 @@ export class Federation {
 
 	/** Stops removing `server`'s remote users (retire): it is linked or mirrored again. */
 	private keepServer(server: string): void {
-		if (this.remote.retiring(this.now()).includes(server)) this.remote.noteRetiring(server, true, this.now());
+		this.remote.noteRetiring(server, true, this.now());
+	}
+
+	private isRetiring(server: string): boolean {
+		return this.remote.retiring(this.now()).some((entry) => entry.server === server);
 	}
 
 	private draining: Promise<void> | undefined;
@@ -576,20 +587,24 @@ export class Federation {
 		this.draining ??= (async () => {
 			let batches = 0;
 			try {
-				for (const server of this.remote.retiring(this.now())) {
-					let more = true;
-					while (more && batches < RETIRE_BATCHES && this.remote.retiring(this.now()).includes(server)) {
+				for (const { server } of this.remote.retiring(this.now())) {
+					while (batches < RETIRE_BATCHES && this.isRetiring(server)) {
 						batches += 1;
 						await this.host.runMutation(async () => {
-							if (!this.remote.retiring(this.now()).includes(server)) return;
+							const entry = this.remote.retiring(this.now()).find((other) => other.server === server);
+							if (!entry) return;
+							// Linked or mirrored again since it was noted, by whatever path: decided in the step that would remove them.
+							if (!entry.revoked && !this.ended(server)) {
+								this.remote.noteRetiring(server, true, this.now());
+								console.log(JSON.stringify({ event: "remote_retire_stopped", server }));
+								return;
+							}
 							const result = this.remote.retireUsers(server, this.now());
 							this.host.remoteUsersLeft(result.broadcasts, result.rooms);
-							more = result.more;
+							if (result.more) return;
+							this.remote.noteRetiring(server, true, this.now());
+							console.log(JSON.stringify({ event: "remote_users_retired", server }));
 						});
-					}
-					if (!more) {
-						this.remote.noteRetiring(server, true, this.now());
-						console.log(JSON.stringify({ event: "remote_users_retired", server }));
 					}
 					if (batches >= RETIRE_BATCHES) break;
 				}

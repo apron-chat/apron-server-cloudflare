@@ -302,7 +302,7 @@ export function sqliteRemote(sqlite: SqliteStore): Remote {
     ownerMembers: (owner, roomId, limit, now) => sqlite.remoteOwnerMembers(owner, roomId, limit, now),
     retireUsers: (owner, now) => sqlite.retireRemoteUsers(owner, now),
     retiring: (now) => remote.retiring(now),
-    noteRetiring: (server, done, now) => remote.noteRetiring(server, done, now),
+    noteRetiring: (server, done, now, revoked) => remote.noteRetiring(server, done, now, revoked),
     user: (server, remoteId, now) => remote.user(server, remoteId, now),
     userById: (userId, now) => remote.userById(userId, now),
     userByPeer: (server, peerId, now) => remote.userByPeer(server, peerId, now),

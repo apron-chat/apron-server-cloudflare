@@ -41,7 +41,7 @@
  *   that earlier versions counted as accounts leave `identity_count`.
  * - `_meta` `remote_retiring`: the servers whose remote users are being
  *   removed (Federation.retire), page by page, so an eviction part way is
- *   finished on the next alarm.
+ *   finished on the next alarm, each with whether a revoke asked.
  */
 
 import { StoreError } from "../store-error";
@@ -112,6 +112,16 @@ const REMOTE_SEEN_DDL = [
   "ALTER TABLE remote_copies ADD COLUMN seen INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE remote_copies ADD COLUMN reactions_seen INTEGER NOT NULL DEFAULT 0",
 ];
+
+/**
+ * A server whose remote users are being removed (`_meta` `remote_retiring`).
+ * `revoked`: `/remote revoke` asked, which only a new link or mirror of it
+ * stops; else its link and mirror ended, and a link back in a room stops it too.
+ */
+export interface RetiringServer {
+  server: string;
+  revoked?: true;
+}
 
 /** A link account's binding (`_meta` `remote_links`). */
 export interface RemoteLinkRecord {
@@ -524,16 +534,25 @@ export class RemoteModule {
   // ---- servers whose remote users are being removed ----
 
   /** The servers whose remote users are being removed (Federation.retire): one `_meta` read. */
-  retiring(now = this.core.clock.now()): string[] {
+  retiring(now = this.core.clock.now()): RetiringServer[] {
     this.core.ensureReady();
-    return this.core.reserved("remoteRetiring", { reads: 4 }, false, now, (sql) => sql.metaJson(META_REMOTE_RETIRING, (stored) => Array.isArray(stored) ? stored.filter((server): server is string => typeof server === "string") : [], [] as string[]));
+    return this.core.reserved("remoteRetiring", { reads: 4 }, false, now, (sql) => sql.metaJson(META_REMOTE_RETIRING, (stored) => Array.isArray(stored)
+      ? stored.filter((entry): entry is RetiringServer => isPlainObject(entry) && typeof entry.server === "string" && (entry.revoked === undefined || entry.revoked === true))
+      : [], [] as RetiringServer[]));
   }
 
-  /** Adds a server to those whose remote users are being removed, or with `done`, takes it out: one `_meta` write when that changes them. */
-  noteRetiring(server: string, done: boolean, now = this.core.clock.now()): void {
+  /**
+   * Adds a server to those whose remote users are being removed, `revoked`
+   * if a revoke asks (kept once noted), or with `done`, takes it out: one
+   * `_meta` write when that changes them.
+   */
+  noteRetiring(server: string, done: boolean, now = this.core.clock.now(), revoked = false): void {
     const current = this.retiring(now);
-    const next = done ? current.filter((other) => other !== server) : current.includes(server) ? current : [...current, server];
-    if (next.length === current.length) return;
+    const entry: RetiringServer = { server, ...(revoked ? { revoked: true } : {}) };
+    const next = done ? current.filter((other) => other.server !== server)
+      : current.some((other) => other.server === server) ? current.map((other) => (other.server === server && revoked ? entry : other))
+      : [...current, entry];
+    if (JSON.stringify(next) === JSON.stringify(current)) return;
     this.core.reserved("remoteNoteRetiring", { reads: 4, writes: 4 }, false, now, (sql) => sql.writeMeta(META_REMOTE_RETIRING, next.length ? JSON.stringify(next) : null));
   }
 

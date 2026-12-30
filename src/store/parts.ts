@@ -13,7 +13,7 @@ import type { EmailPolicy } from "../budget";
 import type { BudgetSnapshot, CostEstimate } from "../budget-ledger";
 import type { StoredCredential, StoredIdentity } from "../domain";
 import type { PushFilters, WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
-import type { MirrorState, RemoteLinkRecord, RemoteUserRecord } from "./remote";
+import type { MirrorState, RemoteLinkRecord, RemoteUserRecord, RetiringServer } from "./remote";
 import type { ChunkIndex } from "../history/cold/chunks";
 import type { QueuedRewrite } from "../history/records";
 import type { ChainStatePort } from "../history/state";
@@ -1249,9 +1249,9 @@ export interface Remote {
   /** Removes one batch of `owner`'s remote users, leaving their rooms (SqliteStore.retireRemoteUsers). */
   retireUsers(owner: string, now?: number): { broadcasts: Broadcast[]; rooms: string[]; removed: string[]; more: boolean };
   /** The servers whose remote users are being removed. */
-  retiring(now?: number): string[];
-  /** Adds a server to those whose remote users are being removed, or with `done`, takes it out. */
-  noteRetiring(server: string, done: boolean, now?: number): void;
+  retiring(now?: number): RetiringServer[];
+  /** Adds a server to those whose remote users are being removed, `revoked` if a revoke asks, or with `done`, takes it out. */
+  noteRetiring(server: string, done: boolean, now?: number, revoked?: boolean): void;
   /** The remote user of `server`'s exact ID `remoteId`, or undefined. */
   user(server: string, remoteId: string, now?: number): RemoteUserRecord | undefined;
   /** The remote user whose `user_id` here is `userId`, or undefined. */
