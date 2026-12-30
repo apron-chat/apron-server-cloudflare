@@ -190,6 +190,8 @@ interface Session {
 	stay?: boolean;
 	/** The webhook's registration under way: its calls can come before the `endpoint_id` that verifies them. */
 	registering?: Promise<unknown>;
+	/** A revoke's leaves of the owner's rooms under way (leaveOwner), which a new `/remote connect` waits for. */
+	leaving?: Promise<void>;
 	/** The next try to connect or to go on (again), how many were made since a connection lasted, and when this one was made. */
 	retry?: ReturnType<typeof setTimeout>;
 	tries: number;
@@ -283,6 +285,8 @@ export class Federation {
 		if (this.connects.has(claim)) throw usage("This server is connecting to that room already");
 		this.connects.add(claim);
 		try {
+			// After a revoke's leaves there, which would otherwise take the link out of the rooms a new invite there joined it to again.
+			await this.sessions.get(invite.server)?.leaving;
 			const read = await this.readInvite(invite);
 			// Mirrored again: the owner's users that the mirror room copies stay.
 			this.keepServer(invite.server);
@@ -439,15 +443,16 @@ export class Federation {
 			done.push(`Revoked the link \`${linkId}\` for ${server}: its tokens no longer sign in. Its account and its remote users' posts stay; its remote users leave their rooms and are removed.`);
 		}
 		if (mirrored) {
-			const session = this.sessions.get(server);
-			const connection = session?.connection;
+			const session = this.session(server);
+			const connection = session.connection;
 			// Its frames apply no more (onFrame), nor does its close.
-			if (session) session.connection = undefined;
+			session.connection = undefined;
 			this.updateServer(server, (entry) => {
 				entry.token = "";
 				delete entry.members_checked;
 			});
-			void this.leaveOwner(server, connection);
+			const leaving = session.leaving = this.leaveOwner(server, connection);
+			void leaving.finally(() => { if (session.leaving === leaving) session.leaving = undefined; });
 			done.push(`This server no longer signs in to ${server}; its mirror rooms keep their copies until a new \`/remote connect\`, and its users there leave them and are removed.`);
 		}
 		this.host.notice(socket, roomId, done.join("\n\n"));

@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest';
 import type { Store } from '../src/store';
 import { StoreError } from '../src/store';
 import { wakeKey } from '../src/remote/address';
+import { LinkConnection } from '../src/remote/link-connection';
 import { importWebhookSigningKey, signWebhook } from '../src/webhook';
 import { addUser, eventually, FakeOwner, inviteTo, mirrorOps, OWNER, SELF, snapshotOf, withMirror, type Frame, type Mirror, type Started } from './helpers/mirror';
 import { cleanName } from '../src/content/user';
@@ -1467,5 +1468,34 @@ it('a link\'s leave whose clean-up is cut short is finished at the alarm: its re
 			if (failNext) { failNext = false; throw new StoreError('retry_after', 'Busy'); }
 			return run();
 		},
+	});
+});
+
+it('/remote connect right after a revoke waits for the revoke\'s leaves there, so none takes the link out of a room the new invite joined it to', async () => {
+	await withMirror('revoke-relink', async (started, state) => {
+		const owner = new FakeOwner();
+		const { mirror, store } = started;
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		mirrorOps(store, owner.head);
+		await mirror.ensure(OWNER);
+		// The owner is slow to answer the revoke's leave; it takes the link out of the room when it does.
+		const slow = gate();
+		owner.before = (frame) => {
+			if (frame.method !== 'room_leave' || frame.params.ext !== undefined) return undefined;
+			return slow.opened.then(() => owner.member('ops', 'link_1', false));
+		};
+		await mirror.revoke({}, { id: 'revoke', method: 'command', params: {} } as never, 'general', OWNER);
+		await eventually('the leave', () => owner.sent('room_leave').length === 1);
+		// An admin there invites this server again, which joins the link to the room, and an admin here connects with it at once.
+		owner.member('ops', 'link_1', true);
+		const signIns = owner.sent('auth').length;
+		const connecting = connect(started, boss).then(() => 'resumed', (error: { message: string }) => error.message);
+		// Another connection's sign-in, begun after it, goes and comes back: the connect would have signed in to read the invite by then.
+		(await LinkConnection.open(OWNER, 't')).close();
+		expect(owner.sent('auth')).toHaveLength(signIns + 1);
+		// It reads the invite once the leave is answered, and finds the link out of the room: it does not resume on a room the owner left it out of.
+		slow.open();
+		expect(await connecting).toContain('the link is not in that room');
+		expect(server(store).token).toBe('');
 	});
 });
