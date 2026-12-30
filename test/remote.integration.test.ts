@@ -728,6 +728,20 @@ it('tells the members of a mirror room of a remote user\'s new name, one whose u
 	admin.close();
 });
 
+it('/role tells a remote user\'s roles, one whose user_id has a guest\'s form included', async () => {
+	const server = 'ws://127.0.0.1:8072/ws';
+	const { admin, link, roomId } = await linked(server);
+	// A guest of the mirror is guest_<n> there, and guest_<n>@<its host> here: a stored remote user, not a guest of this server.
+	const remoteId = `guest_${Math.floor(Math.random() * 1e6)}`;
+	const userId = `${remoteId}@127.0.0.1:8072`;
+	try {
+		expect((await request(link, unique('join'), 'room_join', { room_id: roomId, ext: { remote: { user_id: remoteId, name: 'Gus' } } })).result).toEqual({});
+		const shown = await command(admin, unique('role'), `/role ${userId}`, roomId);
+		expect(shown.frame.result).toEqual({});
+		expect(shown.notice!.params.body.text).toBe(`**Gus** (\`${userId}\`) has no roles.`);
+	} finally { admin.close(); link.close(); }
+});
+
 /** Sets the running object's bound on each link's new messages a minute (REMOTE_MIRROR_MESSAGES), returning the one it replaces. */
 async function mirrorMessages(value: number): Promise<number> {
 	return runInDurableObject(stub(), (instance) => {

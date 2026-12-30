@@ -73,7 +73,7 @@ import {
   PRIVATE_ROOM_PREFIX, ROLE_PATTERN, ROOM_CREATOR_ROLES, ROOM_ID, type StoredCredential, type StoredIdentity, UNCLAIMED_ROLE,
   COMPUTED_ROLES, LOBBY_ROOMS_DENIED, LOBBY_TITLE, MAX_LOBBY_ROOMS, MAX_TOP_LEVEL_ROOMS, WAITING_TIER,
 } from "../domain";
-import { ADMIN_USER_ID, restorableUserId } from "../user-ids";
+import { ADMIN_USER_ID, isGuestId, restorableUserId } from "../user-ids";
 import {
   ACTIVITY_GRANULARITY_MS, BOT_PREFIX, DEFAULT_ROOM_TITLE, DEFAULT_THREAD_TITLE, DORMANT_MARK_BATCH, DORMANT_MEMBERSHIPS_ESTIMATE, DORMANT_RUN_SHARE, DORMANT_SCHEMA_ROWS_ESTIMATE, PRUNE_COUNT_ALLOWANCE, EMPTY_ROOM_SCAN, IDLE_PRUNE_BATCH, IDLE_PRUNE_RUNS_PER_DAY,
   LIMITER_IDLE_MS, LISTED_PRIVATE_ROOMS, LIVE_KINDS, LIVE_WRITES, MAX_CARRIED_PASSKEYS, MAX_MEMBERSHIP_ROWS, MAX_PURGE_ROOMS,
@@ -2166,7 +2166,7 @@ export class SqliteStore {
    */
   noteGuestAccount(guestId: string, userId: string, now = this.clock.now()): void {
     this.ensureReady();
-    if (!guestId.startsWith("guest_") || !userId || userId.startsWith("guest_")) throw new StoreError("invalid_params", "Guest account change needs a guest and an account");
+    if (!isGuestId(guestId) || !userId || userId.startsWith("guest_")) throw new StoreError("invalid_params", "Guest account change needs a guest and an account");
     this.reserved("noteGuestAccount", { reads: 8, writes: 12 }, false, now, () => this.transaction(() => {
       this.writeMeta(META_GUEST_ACCOUNT_PREFIX + guestId, userId);
       const position = this.logState().last_log_id;
@@ -6690,7 +6690,7 @@ export class SqliteStore {
         const tier: Tier = this.identityRow(input.userId) ? "registered" : "anonymous";
         // A connection that read its account before a /rename, /merge-accounts or /purge took it
         // away commits nothing under the retired ID: it could not be rewritten again.
-        if (tier === "anonymous" && !input.userId.startsWith("guest_") && this.retiredUserId(input.userId)) {
+        if (tier === "anonymous" && !isGuestId(input.userId) && this.retiredUserId(input.userId)) {
           throw new StoreError("denied", "Account was renamed, merged or removed by an admin");
         }
         const link = input.remote?.link !== undefined ? { link: input.remote.link } : {};

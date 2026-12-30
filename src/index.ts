@@ -33,7 +33,7 @@ import { emojiIdentity, isEmojiKey, MAX_EMOJI_BYTES, MAX_EMOJI_NAME_CHARS, quali
 import { liveInputLimit, liveResultEmbed, uploadResultEmbed } from "./content/embeds";
 import { MAX_USER_EXT_BYTES, NO_NAME, cleanName, clientUserExt, fitName, mergeExt, sameName, userExtFits, withoutRemoteExt, type CleanName } from "./content/user";
 import { EMPTY_MESSAGE, limitData, unknownParentRoom, unknownRoom } from "./store-error";
-import { ADMIN_USER_ID, BOT_ID_PREFIX, externalUserId, isBotId } from "./user-ids";
+import { ADMIN_USER_ID, BOT_ID_PREFIX, externalUserId, isBotId, isGuestId } from "./user-ids";
 import { looksLikeUploadToken, signUploadToken, verifyUploadToken } from "./upload-token";
 import { AUTH_SECRET_BYTES, base64UrlDecode, base64UrlEncode, sendWebPush, validP256PublicKey, type VapidKeys } from "./webpush";
 import {
@@ -1143,15 +1143,6 @@ const LOBBY_MODERATOR_ROLES = ROOM_CREATOR_ROLES;
 const ADMIN_USER_NAME = cleanName("Admin");
 /** `Retry-After` on a 503 that names no delay of its own: a minute. */
 const UNAVAILABLE_RETRY_MS = 60_000;
-/**
- * Whether a user id is a guest's (`guest_<n>`); no registered user_id may
- * start so. A remote user's (ext:remote) is in the remote form, whatever its
- * server named it: `guest_<n>@<host>` is another server's guest, a stored
- * account here.
- */
-function isGuestId(userId: string): boolean {
-	return userId.startsWith("guest_") && !isRemoteForm(userId);
-}
 /** The IP key an operator alert is charged to (notifyAdmins): no connection sends it. */
 const ALERT_IP_KEY = "alert";
 /** Admins one alert mentions and pushes to: as many as one message may wake, which bounds the claim's reservation. */
@@ -10772,7 +10763,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const held = new Map<string, number>();
 		const consider = (userId: unknown, reason: number) => {
 			// Nor a remote user (ext:remote, an `@` in its `user_id`): it has no push registration here, and would take a local user's place.
-			if (typeof userId !== "string" || userId === sender || userId.startsWith("guest_") || isRemoteForm(userId)) return;
+			if (typeof userId !== "string" || userId === sender || isGuestId(userId) || isRemoteForm(userId)) return;
 			for (const map of [reasons, held]) {
 				const known = map.get(userId);
 				if (known !== undefined) return void map.set(userId, known | reason);
@@ -13715,7 +13706,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 	private role(cap: AdminCapability, socket: WebSocketConnection, request: RequestFrame, roomId: string, userId: UserIdArg, role?: string): void {
 		assertAdmin(cap);
 		if (role === undefined) {
-			const identity = userId.startsWith("guest_") ? null : this.store.accounts.get(userId);
+			const identity = isGuestId(userId) ? null : this.store.accounts.get(userId);
 			if (!identity) throw { name: "invalid_params", message: `${userId} is not a registered user`.slice(0, 200) } satisfies ProtocolError;
 			const who = `**${identity.name || userId}** (\`${userId}\`)`;
 			const roles = this.storedRoles(identity);
@@ -15081,7 +15072,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const registered = counts.get(roomId);
 			if (registered === undefined) totals?.set(roomId, users.size);
 			else if (totals) {
-				const guests = (connected.get(roomId) ?? []).filter((member) => member.user_id.startsWith("guest_")).length;
+				const guests = (connected.get(roomId) ?? []).filter((member) => isGuestId(member.user_id)).length;
 				totals.set(roomId, Math.max(users.size, registered + guests));
 			}
 		}

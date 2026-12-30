@@ -6,6 +6,7 @@
  */
 
 import { type UserIdRules, defaultUserIdRules } from "@apron/archive";
+import { isRemoteForm } from "./remote/address";
 
 /**
  * The registered user `APRON_ADMIN_TOKEN` signs in as, always an admin. It
@@ -19,6 +20,16 @@ export const ADMIN_USER_ID = "admin";
  * `guest_` or `bot_`, so the prefix names bots alone.
  */
 export const BOT_ID_PREFIX = "bot_";
+
+/**
+ * Whether a user id is a guest's (`guest_<n>`); no registered user_id may
+ * start so. A remote user's (ext:remote) is in the remote form, whatever its
+ * server named it: `guest_<n>@<host>` is another server's guest, a stored
+ * account here.
+ */
+export function isGuestId(userId: string): boolean {
+	return userId.startsWith("guest_") && !isRemoteForm(userId);
+}
 
 /** Whether a `user_id` is an owner's bot's (`bot_<owner>`); a user may also be a bot by role (`isBot`). */
 export function isBotId(userId: string | undefined): boolean {
