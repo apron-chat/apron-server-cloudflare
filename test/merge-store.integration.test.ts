@@ -5,6 +5,7 @@ import type { Store, StoreMutationInput } from '../src/store';
 import type { StoreConfig } from '../src/store/config';
 import { openStore, sqliteOf } from '../src/store/open';
 import { errorCode, type TestClock, withStore } from './helpers/store';
+import { cleanName } from '../src/content/user';
 
 const ROOMY: Partial<StoreConfig> = {
 	guestPostsPerMinute: 1_000,
@@ -16,7 +17,7 @@ const ROOMY: Partial<StoreConfig> = {
 
 function register(store: Store, clock: TestClock, userId: string): void {
 	store.accounts.register({
-		userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+		userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 		credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 	});
 }
@@ -130,7 +131,7 @@ it('refuses a merge of different kinds of account, past a cap, into itself, or i
 	await withStore('merge-refused', ROOMY, (store, clock, state) => {
 		register(store, clock, 'cy_1');
 		register(store, clock, 'dee_1');
-		store.accounts.registerBot({ ownerId: 'dee_1', botId: 'bot_dee_1', name: 'Dee bot', now: clock.value, ipKey: 'ip-dee_1' });
+		store.accounts.registerBot({ ownerId: 'dee_1', botId: 'bot_dee_1', name: cleanName('Dee bot'), now: clock.value, ipKey: 'ip-dee_1' });
 		const move = (from: string, to: string) => () => store.accounts.move({ moves: [{ from, to, into: 'existing' }], now: clock.value });
 		expect(errorCode(move('cy_1', 'bot_dee_1'))).toBe('denied');
 		expect(errorCode(move('bot_dee_1', 'cy_1'))).toBe('denied');
@@ -168,7 +169,7 @@ it('refuses to move a link or a remote user, with ext:remote off', async () => {
 it('renames an owner\'s bot with its owner, and merges it into the other owner\'s bot', async () => {
 	await withStore('merge-bots', ROOMY, (store, clock) => {
 		for (const id of ['eve_1', 'fay_1', 'gus_1']) register(store, clock, id);
-		for (const id of ['eve_1', 'fay_1']) store.accounts.registerBot({ ownerId: id, botId: `bot_${id}`, name: `Bot of ${id}`, now: clock.value, ipKey: `ip-${id}` });
+		for (const id of ['eve_1', 'fay_1']) store.accounts.registerBot({ ownerId: id, botId: `bot_${id}`, name: cleanName(`Bot of ${id}`), now: clock.value, ipKey: `ip-${id}` });
 		// A bot moves only to its new owner's bot ID.
 		expect(errorCode(() => store.accounts.move({ moves: [{ from: 'bot_eve_1', to: 'eve_bot_2', into: 'new' }], now: clock.value }))).toBe('denied');
 		const renamed = store.accounts.move({ moves: [{ from: 'bot_eve_1', to: 'bot_eve_2', into: 'new' }, { from: 'eve_1', to: 'eve_2', into: 'new' }], now: clock.value });

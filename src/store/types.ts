@@ -5,6 +5,8 @@ import type { ChatRecord, HistoryQuery } from "../history/records";
 import type { MembershipRecord, ReactionsRecord } from "./rows";
 import type { StatusChoice } from "../presence";
 import type { RoomMute } from "../domain";
+import type { CleanName } from "../content/user";
+import type { PrincipalKey } from "../principals";
 
 export type Tier = "anonymous" | "registered";
 
@@ -160,7 +162,7 @@ export interface UploadWrite {
 
 export interface Identity {
   user_id: string;
-  name?: string;
+  name?: CleanName;
   tier?: Tier;
   /** A recorded remote user's or link's `ext.remote` (extension `ext:remote`), which the server sets. */
   ext?: Record<string, unknown>;
@@ -205,14 +207,14 @@ export interface RoomRecord {
  * unfinished avatars), which the caller deletes.
  */
 export interface MovedIdentity {
-  name: string;
+  name: CleanName;
   avatar?: string;
   ext?: Record<string, unknown>;
   rooms: string[];
   roles: string[];
   merged: boolean;
   gained: string[];
-  fromName: string;
+  fromName: CleanName;
   fromRoles: string[];
   deletedUploads: string[];
 }
@@ -364,7 +366,7 @@ export interface AccountingGuard {
 export interface OverrunNotice {
   operation: string;
   message: string;
-  principals: readonly string[];
+  principals: readonly PrincipalKey[];
   maintenance: boolean;
   /** The day's first overrun. */
   firstToday: boolean;
@@ -520,7 +522,7 @@ export interface StoreCleanupResult {
  */
 export interface RoomMember {
   user_id: string;
-  name: string;
+  name: CleanName;
   avatar?: string;
   roles: string[];
   ext?: Record<string, unknown>;
@@ -536,7 +538,7 @@ export interface RoomMember {
  */
 export interface DormantMember {
   user_id: string;
-  name: string;
+  name: CleanName;
   dormant_ms: number;
   active_ms: number;
   credential_ids: string[];

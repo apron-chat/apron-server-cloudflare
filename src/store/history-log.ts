@@ -19,6 +19,7 @@ import { type MembershipRecord, type RawRecordRow, type RawRoomRow, type Reactio
 import type { MessageSnapshot, PendingHistory, RoomRecord, StoreHistoryQuery, StoreHistoryResult } from "./types";
 import type { Sql, StoreCore } from "./core";
 import type { AdmissionModule } from "./admission";
+import { ipPrincipal, userPrincipal } from "../principals";
 
 /** History over the store's core: history pages (the Messages part's), the head and state the history chain runs over, and the History part's bookkeeping. */
 export class HistoryModule {
@@ -492,13 +493,13 @@ export class HistoryModule {
         if (degraded && !backward) this.core.assertNotDegraded("Loading older history", operationNow);
         const page = sql.transaction(() => {
           if (charged && !query.guest) {
-            this.admission.chargeEvent(sql, "history", `user:${query.userId}`, now,
+            this.admission.chargeEvent(sql, "history", userPrincipal(query.userId!), now,
               { perMinute: this.core.config.historyRequestsPerUserMinute, burst: this.core.config.historyBurstPerUser },
               "History request limit reached",
               { limit: this.core.config.historyRequestsPerUserDay, message: "Daily history limit reached" }, "read");
           }
           if (charged) {
-            this.admission.chargeEvent(sql, "history", `ip:${query.ipKey}`, now,
+            this.admission.chargeEvent(sql, "history", ipPrincipal(query.ipKey!), now,
               { perMinute: this.core.config.historyRequestsPerIpMinute, burst: this.core.config.historyBurstPerIp },
               "History request limit reached",
               { limit: this.core.config.historyRequestsPerIpDay, message: "Daily history limit reached for this network" }, "read");

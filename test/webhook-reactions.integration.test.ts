@@ -4,6 +4,7 @@ import { connect as open, exchange, request, type Peer } from './helpers/socket'
 import { importWebhookSigningKey, verificationResponse } from '../src/webhook';
 import type { Store } from '../src/store';
 import { testBrowser } from './helpers/webpush';
+import { cleanName } from '../src/content/user';
 
 // The push trigger `reactions` (protocol §4.9.2) for push kind `webhook`
 // (§4.9.4), and its filters (extension `ext:push_filters`), against the real
@@ -23,7 +24,7 @@ type Hit = { url: string; headers: Headers; body: string; json: any };
 async function register(userId: string): Promise<void> {
 	await runInDurableObject(stub(), (instance) => {
 		(instance as unknown as Runtime).store.accounts.register({
-			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 	});
@@ -61,7 +62,7 @@ async function roleBot(): Promise<{ peer: Peer; botId: string }> {
 	const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token)))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 	await runInDurableObject(stub(), async (instance, state) => {
 		const runtime = instance as unknown as Runtime;
-		runtime.store.accounts.createInvited({ userId: botId, name: `${botId} bot`, now: Date.now(), ipKey: `ip-${botId}` });
+		runtime.store.accounts.createInvited({ userId: botId, name: cleanName(`${botId} bot`), now: Date.now(), ipKey: `ip-${botId}` });
 		runtime.store.accounts.setRole({ userId: botId, role: 'bot' });
 		await state.storage.put(`invite-token:${digest}`, { v: 1, userId: botId });
 		await state.storage.put(`invite:${botId}`, { v: 1, tokenKey: `invite-token:${digest}` });
@@ -733,7 +734,7 @@ describe('schema', () => {
 		await runInDurableObject(object, (instance, state) => {
 			const { store } = instance as unknown as Runtime;
 			store.accounts.register({
-				userId: 'bot_filters', name: 'Filters', userHandle: 'handle-bot_filters', now, ipKey: 'ip-bot_filters',
+				userId: 'bot_filters', name: cleanName('Filters'), userHandle: 'handle-bot_filters', now, ipKey: 'ip-bot_filters',
 				credential: { credentialId: 'cred-bot_filters', userId: 'bot_filters', publicKey: 'AAAA', counter: 0 },
 			});
 			store.webhooks!.register({ userId: 'bot_filters', url: 'https://bot.example/old', server: 'wss://demo.test/ws', triggers: 1, mode: 'full', endpointId: 'wh_old', now });

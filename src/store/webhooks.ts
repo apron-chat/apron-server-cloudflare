@@ -16,6 +16,7 @@ import type { MessageSnapshot } from "./types";
 import type { Sql, StoreCore } from "./core";
 import { MAX_PUSH_URL_BYTES } from "../domain";
 import { WEBHOOK_FILTERS_COLUMN_DDL, WEBHOOK_FILTERS_COLUMN_PROBE, WEBHOOKS_DDL } from "./schema";
+import { GLOBAL_PRINCIPAL, userPrincipal } from "../principals";
 
 /**
  * The trigger `records` (protocol §4.9.2) in a registration's bitmask:
@@ -398,12 +399,12 @@ export class WebhooksModule {
     return this.core.reserved("chargeWebhookCall", { reads: 16, writes: 16 }, false, now, (sql) => sql.transaction(() => {
       const effective = this.core.effectiveNow(now);
       const day = dayFor(effective);
-      const server = sql.limitRow(WEBHOOK_CALL_SCOPE, "global", effective);
-      const bot = sql.limitRow(WEBHOOK_CALL_SCOPE, `user:${userId}`, effective);
+      const server = sql.limitRow(WEBHOOK_CALL_SCOPE, GLOBAL_PRINCIPAL, effective);
+      const bot = sql.limitRow(WEBHOOK_CALL_SCOPE, userPrincipal(userId), effective);
       const sent = dayCount(server, "posts_day", day);
       const received = dayCount(bot, "posts_day", day);
-      if (sent >= WEBHOOK_LIMITS.callsPerDay) this.spentOn.set("global", day);
-      if (received >= WEBHOOK_LIMITS.callsPerUserDay) this.spentOn.set(`user:${userId}`, day);
+      if (sent >= WEBHOOK_LIMITS.callsPerDay) this.spentOn.set(GLOBAL_PRINCIPAL, day);
+      if (received >= WEBHOOK_LIMITS.callsPerUserDay) this.spentOn.set(userPrincipal(userId), day);
       if (sent >= WEBHOOK_LIMITS.callsPerDay || received >= WEBHOOK_LIMITS.callsPerUserDay) return false;
       sql.updateLimitRow(server, { day, posts_day: sent + 1 }, effective);
       sql.updateLimitRow(bot, { day, posts_day: received + 1 }, effective);
@@ -420,7 +421,7 @@ export class WebhooksModule {
   spent(userId: string, now = this.core.clock.now()): boolean {
     if (!this.spentOn.size) return false;
     const day = dayFor(this.core.effectiveNow(now));
-    return this.spentOn.get("global") === day || this.spentOn.get(`user:${userId}`) === day;
+    return this.spentOn.get(GLOBAL_PRINCIPAL) === day || this.spentOn.get(userPrincipal(userId)) === day;
   }
 
   /**
@@ -466,7 +467,7 @@ export class WebhooksModule {
     this.core.ensureReady();
     return this.core.reserved("webhookCallsToday", { reads: 8 }, false, now, (sql) => {
       const row = sql.rows<{ day: string; posts_day: number }>(
-        "SELECT day, posts_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1", WEBHOOK_CALL_SCOPE, "global",
+        "SELECT day, posts_day FROM principal_limits WHERE scope = ? AND principal_key = ? LIMIT 1", WEBHOOK_CALL_SCOPE, GLOBAL_PRINCIPAL,
       )[0];
       return dayCount(row, "posts_day", dayFor(this.core.effectiveNow(now)));
     });

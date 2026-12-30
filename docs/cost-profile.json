@@ -1,12 +1,12 @@
 {
-	"version": "1d25130-dirty",
-	"commit": "1d25130e8909fbbf8cce9a87b433ac8f0b8bf373",
+	"version": "025a6ed",
+	"commit": "025a6eda9d407ae7729446bddcfd29db3d6c318a",
 	"heldAlarms": 0,
 	"steps": [
 		{
 			"step": "object.wake (construct, schema ready)",
-			"reads": 62,
-			"writes": 82,
+			"reads": 64,
+			"writes": 83,
 			"reservedReads": 512,
 			"reservedWrites": 512
 		},
@@ -34,14 +34,14 @@
 		{
 			"step": "passkey.register (guest becomes an account)",
 			"reads": 52,
-			"writes": 31,
+			"writes": 32,
 			"reservedReads": 1982,
 			"reservedWrites": 208
 		},
 		{
 			"step": "passkey.register (new connection)",
 			"reads": 69,
-			"writes": 47,
+			"writes": 48,
 			"reservedReads": 2130,
 			"reservedWrites": 272
 		},
@@ -126,7 +126,7 @@
 		{
 			"step": "room_set (create thread)",
 			"reads": 19,
-			"writes": 20,
+			"writes": 21,
 			"reservedReads": 4472,
 			"reservedWrites": 120
 		},
@@ -140,7 +140,7 @@
 		{
 			"step": "room_join (thread)",
 			"reads": 27,
-			"writes": 15,
+			"writes": 16,
 			"reservedReads": 3256,
 			"reservedWrites": 88
 		},
@@ -154,7 +154,7 @@
 		{
 			"step": "room_join (thread, again)",
 			"reads": 25,
-			"writes": 11,
+			"writes": 12,
 			"reservedReads": 3256,
 			"reservedWrites": 88
 		},
@@ -267,22 +267,22 @@
 		{
 			"step": "room_set (create private room)",
 			"reads": 19,
-			"writes": 24,
+			"writes": 25,
 			"reservedReads": 5340,
 			"reservedWrites": 120
 		},
 		{
 			"step": "room_join (add a member to the private room)",
 			"reads": 32,
-			"writes": 12,
+			"writes": 13,
 			"reservedReads": 4700,
 			"reservedWrites": 96
 		},
 		{
 			"step": "message.post (in private room)",
-			"reads": 17,
+			"reads": 15,
 			"writes": 12,
-			"reservedReads": 556,
+			"reservedReads": 552,
 			"reservedWrites": 216
 		},
 		{
@@ -301,10 +301,10 @@
 		},
 		{
 			"step": "alarm (full: maintenance due)",
-			"reads": 64,
-			"writes": 27,
-			"reservedReads": 321854,
-			"reservedWrites": 6594
+			"reads": 65,
+			"writes": 28,
+			"reservedReads": 421866,
+			"reservedWrites": 6602
 		},
 		{
 			"step": "alarm (again: nothing due)",
@@ -344,7 +344,7 @@
 		{
 			"step": "lobby: passkey.register (a guest becomes a waiting account: its join, the guest's leave, the rename)",
 			"reads": 56,
-			"writes": 37,
+			"writes": 38,
 			"reservedReads": 2022,
 			"reservedWrites": 252
 		},

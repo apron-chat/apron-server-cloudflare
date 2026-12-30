@@ -21,6 +21,7 @@ import type { FederationHost } from "../../src/remote/federation";
 import { connect, greeting, request } from "../helpers/socket";
 import { expectRetryAfter } from "../helpers/store";
 import { sqliteOf } from "../../src/store/open";
+import { cleanName } from "../../src/content/user";
 
 const MIB = 1024 * 1024;
 const DAY_MS = 86_400_000;
@@ -62,7 +63,7 @@ function harness(runtime: Runtime, state: DurableObjectState, name: string, d1Re
 		async post(count: number, roomId = "general"): Promise<number[]> {
 			const ids: number[] = [];
 			for (let index = 0; index < count; index += 1, posted += 1) {
-				const result = runtime.store.messages.mutate({ userId: "p", ipKey: "ip", requestId: `${name}-${posted}`, method: "message", now: Date.now(), params: { room_id: roomId, body: { format: "plain", text: `m ${posted}` } }, identity: { user_id: "p", name: "p" } });
+				const result = runtime.store.messages.mutate({ userId: "p", ipKey: "ip", requestId: `${name}-${posted}`, method: "message", now: Date.now(), params: { room_id: roomId, body: { format: "plain", text: `m ${posted}` } }, identity: { user_id: "p", name: cleanName("p") } });
 				ids.push(Number(result.message!.log_id));
 				await sleep(2);
 			}
@@ -110,7 +111,7 @@ function harness(runtime: Runtime, state: DurableObjectState, name: string, d1Re
 			const size = runtime.store.ops.databaseSize()!;
 			Object.assign(runtime.store.ops.config, { storageLowWaterBytes: 1, storageHighWaterBytes: 2, storageHardTargetBytes: size + 64 * MIB });
 			let error: unknown;
-			try { runtime.store.messages.mutate({ userId: "p", ipKey: "ip", requestId: `${name}-refused`, method: "message", now: Date.now(), params: { room_id: "general", body: { format: "plain", text: "refused" } }, identity: { user_id: "p", name: "p" } }); } catch (caught) { error = caught; }
+			try { runtime.store.messages.mutate({ userId: "p", ipKey: "ip", requestId: `${name}-refused`, method: "message", now: Date.now(), params: { room_id: "general", body: { format: "plain", text: "refused" } }, identity: { user_id: "p", name: cleanName("p") } }); } catch (caught) { error = caught; }
 			expectRetryAfter(error);
 			expect(runtime.store.lifecycle.takeAlarmChange()).toBe(true);
 			return size;
@@ -165,7 +166,7 @@ it("moves records past SQLite into D1, serves them in history, applies /purge th
 				const result = runtime.store.messages.mutate({
 					userId, ipKey: "archive-ip", requestId: `archive-${index}`, method: "message", now: Date.now(),
 					params: { room_id: "general", body: { format: "plain", text: `message ${index}` } },
-					identity: { user_id: userId, name: userId },
+					identity: { user_id: userId, name: cleanName(userId) },
 				});
 				logs.push(String(result.message!.log_id));
 				// Each its own commit time: the count ends at one.
@@ -237,7 +238,7 @@ it("moves records past SQLite into D1, serves them in history, applies /purge th
 it("loses nothing when SQLite copies straight into the cold tier, and pages every room's messages back down the chain", async () => {
 	await inObject("head-to-cold", 0, async (object) => {
 		const { runtime } = object;
-		const thread = String(runtime.store.messages.mutate({ userId: "p", ipKey: "ip", requestId: "thread", method: "room_set", now: Date.now(), params: { parent_room_id: "general", title: "Long ago" }, identity: { user_id: "p", name: "p" } }).result.room_id);
+		const thread = String(runtime.store.messages.mutate({ userId: "p", ipKey: "ip", requestId: "thread", method: "room_set", now: Date.now(), params: { parent_room_id: "general", title: "Long ago" }, identity: { user_id: "p", name: cleanName("p") } }).result.room_id);
 		const posted: Record<string, number[]> = { general: [], [thread]: [] };
 		for (let index = 0; index < 75; index += 1) {
 			posted.general.push(...await object.post(1));
@@ -270,12 +271,12 @@ it("lets a post reply to a message that left SQLite for D1, as history serves it
 			(runtime as unknown as Older).olderReference({ userId, ipKey: `ip-${userId}`, tier }, { method: "message", id: crypto.randomUUID(), params });
 		const post = (userId: string, params: Record<string, unknown>, olderReference?: OlderReference) => runtime.store.messages.mutate({
 			userId, ipKey: "ip", requestId: crypto.randomUUID(), method: "message", now: Date.now(),
-			params: { room_id: "general", body: { format: "plain", text: "re" }, ...params }, identity: { user_id: userId, name: userId },
+			params: { room_id: "general", body: { format: "plain", text: "re" }, ...params }, identity: { user_id: userId, name: cleanName(userId) },
 			...(olderReference ? { olderReference } : {}),
 		});
 		const needs = (userId: string, messageId: string, extra: Record<string, unknown> = {}) =>
 			runtime.store.messages.needsOlderReference({ messageId, userId, ipKey: `ip-${userId}`, guest: false, ...extra });
-		runtime.store.accounts.createInvited({ userId: "mia", name: "mia", now: Date.now(), ipKey: "ip" });
+		runtime.store.accounts.createInvited({ userId: "mia", name: cleanName("mia"), now: Date.now(), ipKey: "ip" });
 		const secret = String(runtime.store.messages.mutate({
 			userId: "mia", ipKey: "ip", requestId: crypto.randomUUID(), method: "room_set", now: Date.now(), identity: { user_id: "mia" }, params: { private: true },
 		}).result.room_id);
@@ -309,7 +310,7 @@ it("lets a post reply to a message that left SQLite for D1, as history serves it
 		const retried = crypto.randomUUID();
 		runtime.store.messages.mutate({
 			userId: "p", ipKey: "ip", requestId: retried, method: "message", now: Date.now(), params: { room_id: "general", body: { format: "plain", text: "re" }, ...reply },
-			identity: { user_id: "p", name: "p" }, olderReference: found,
+			identity: { user_id: "p", name: cleanName("p") }, olderReference: found,
 		});
 		expect(needs("p", String(first), { requestId: retried })).toBe(false);
 
@@ -344,15 +345,15 @@ it("with a lobby, finds no message below the hot floor outside it for a waiting 
 			(runtime as unknown as Older).olderReference({ userId, ipKey: `ip-${userId}`, tier: "registered" }, { method: "message", id: crypto.randomUUID(), params });
 		const post = (userId: string, params: Record<string, unknown>, olderReference?: OlderReference) => runtime.store.messages.mutate({
 			userId, ipKey: "ip", requestId: crypto.randomUUID(), method: "message", now: Date.now(),
-			params: { body: { format: "plain", text: "re" }, ...params }, identity: { user_id: userId, name: userId },
+			params: { body: { format: "plain", text: "re" }, ...params }, identity: { user_id: userId, name: cleanName(userId) },
 			...(olderReference ? { olderReference } : {}),
 		});
 		// The poster is a member: with a lobby, a user with no account is a guest, who sees only the lobby.
-		runtime.store.accounts.createInvited({ userId: "p", name: "p", now: Date.now(), ipKey: "ip" });
+		runtime.store.accounts.createInvited({ userId: "p", name: cleanName("p"), now: Date.now(), ipKey: "ip" });
 		runtime.store.lifecycle.setAccess({ lobby: new LobbyRooms("lobby"), waitingRefused: false });
 		runtime.store.rooms.ensureLobby("lobby");
 		runtime.store.accounts.register({
-			userId: "waiter", name: "Waiter", userHandle: "h-waiter", now: Date.now(), ipKey: "ip-waiter",
+			userId: "waiter", name: cleanName("Waiter"), userHandle: "h-waiter", now: Date.now(), ipKey: "ip-waiter",
 			credential: { credentialId: "c-waiter", userId: "waiter", publicKey: "AAAA", counter: 0 }, waiting: true, rooms: ["lobby"],
 		});
 		const [inGeneral] = await object.post(3);
@@ -475,10 +476,10 @@ it("refuses a reply to a message whose thread was removed, though its creation w
 		const older = (userId: string, params: Record<string, unknown>) =>
 			(runtime as unknown as Older).olderReference({ userId, ipKey: `ip-${userId}`, tier: "registered" }, { method: "message", id: crypto.randomUUID(), params });
 		const mutate = (userId: string, method: string, params: Record<string, unknown>, olderReference?: OlderReference) => runtime.store.messages.mutate({
-			userId, ipKey: "ip", requestId: crypto.randomUUID(), method: method as never, now: Date.now(), params, identity: { user_id: userId, name: userId },
+			userId, ipKey: "ip", requestId: crypto.randomUUID(), method: method as never, now: Date.now(), params, identity: { user_id: userId, name: cleanName(userId) },
 			...(olderReference ? { olderReference } : {}),
 		});
-		runtime.store.accounts.createInvited({ userId: "mia", name: "mia", now: Date.now(), ipKey: "ip" });
+		runtime.store.accounts.createInvited({ userId: "mia", name: cleanName("mia"), now: Date.now(), ipKey: "ip" });
 		const thread = String(mutate("mia", "room_set", { parent_room_id: "general", title: "T" }).result.room_id);
 		const message = mutate("mia", "message", { room_id: "general", body: { format: "plain", text: "orig" } }).message!;
 		await sleep(2);
@@ -513,7 +514,7 @@ it("finds a message below the hot floor for a link's remote user's reply, and a 
 		const internals = runtime as unknown as Older;
 		const copy = runtime.store.messages.mutate({
 			userId: "carol@owner.example", ipKey: "ip", method: "message", now: Date.now(), system: true,
-			params: { room_id: "general", body: { format: "plain", text: "copied" } }, identity: { user_id: "carol@owner.example", name: "Carol" },
+			params: { room_id: "general", body: { format: "plain", text: "copied" } }, identity: { user_id: "carol@owner.example", name: cleanName("Carol") },
 			remote: { message: { server: owner, room_id: "ops", message_id: "900" }, copy: { server: owner, message_id: "900" } },
 		}).message!;
 		const [plain] = await object.post(1);

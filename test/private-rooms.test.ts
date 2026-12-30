@@ -4,6 +4,7 @@ import { PRIVATE_ROOM_PREFIX, WAKE_SCOPES } from "../src/domain";
 import { type Store, type StoreConfig, type StoreMutationInput } from "../src/store";
 import { BY_AGE, errorCode, RETENTION_MS, withStore as withNamedStore, type TestClock } from "./helpers/store";
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from "../src/content/user";
 
 // Private rooms (§4.2.4): `private_<log id>` rooms that only their members
 // see, counted apart from the threads.
@@ -22,13 +23,13 @@ const withStore = <T>(name: string, fn: Parameters<typeof withNamedStore<T>>[2],
 
 let requests = 0;
 function op(clock: TestClock, userId: string, method: string, params: Record<string, unknown>): StoreMutationInput {
-	return { userId, ipKey: `ip-${userId}`, requestId: `r${++requests}`, method, now: clock.value, params, identity: { user_id: userId, name: userId } };
+	return { userId, ipKey: `ip-${userId}`, requestId: `r${++requests}`, method, now: clock.value, params, identity: { user_id: userId, name: cleanName(userId) } };
 }
 
 function register(store: Store, clock: TestClock, ...userIds: string[]): void {
 	for (const userId of userIds) {
 		store.accounts.register({
-			userId, name: userId, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+			userId, name: cleanName(userId), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 			credential: { credentialId: `credential-${userId}`, userId, publicKey: "AAAA", counter: 0 },
 		});
 	}

@@ -2,10 +2,11 @@ import { expect, it, vi } from 'vitest';
 import { type MessageSnapshot, openStore, type Store, type StoreConfig } from '../src/store';
 import type { Federation, FederationHost } from '../src/remote/federation';
 import { LinkConnection } from '../src/remote/link-connection';
-import { wakeKey } from '../src/remote/address';
+import { remoteUserIdCandidates, wakeKey } from '../src/remote/address';
 import { importWebhookSigningKey, signWebhook, checkVerificationResponse } from '../src/webhook';
 import { LIVE_TEXT_POLICY, UPLOAD_POLICY } from '../src/budget';
 import { addUser, eventually, mirrorOps, OWNER, SELF, snapshotOf, type Started, withMirror } from './helpers/mirror';
+import { cleanName } from '../src/content/user';
 
 // The mirror's side of extension `ext:remote` (src/remote/federation.ts),
 // against a stand-in owner: the copies, users, threads and memberships it
@@ -16,12 +17,13 @@ type Internals = {
 	apply(server: string, frame: Record<string, unknown>): Promise<void>;
 	copyMessage(server: string, snapshot: MessageSnapshot): Promise<void>;
 	copyReactions(server: string, record: Record<string, unknown>): Promise<void>;
+	copyMember(server: string, roomId: string, user: Record<string, unknown>, joined: boolean): Promise<void>;
 	flushQueue(server: string): Promise<void>;
 	mapOut(server: string, request: Record<string, unknown>, ownerRoom: string, client: { userId: string; tier: string; ipKey: string }): Promise<Record<string, any>>;
 	catchUp(server: string, connection: LinkConnection): Promise<void>;
 	noteSent(server: string, sent: { id: string; user_id: string; method: 'message' | 'reactions'; owner_room?: string; message_id?: string; at: number }): void;
 	sessions: Map<string, unknown>;
-} & Pick<Federation, 'forward' | 'onProfile' | 'ensure' | 'wake' | 'syncLinks'>;
+} & Pick<Federation, 'forward' | 'onProfile' | 'ensure' | 'wake' | 'syncLinks' | 'unshare'>;
 
 /** A mirror over a fresh store (withMirror), mirroring OWNER's room `ops` into `general`. */
 function mirrorOf<T>(
@@ -62,6 +64,12 @@ function standIn(
 		return new Response(null, { status: 101, webSocket: pair[0] });
 	});
 	return { requests, close: () => owner.close() };
+}
+
+/** The reactions records logged of a message, oldest first. */
+function reactionRecords(state: DurableObjectState, messageId: string): Array<{ reactions: Array<Record<string, unknown>> }> {
+	return state.storage.sql.exec<{ record_json: string }>("SELECT record_json FROM records WHERE kind = 'reactions' ORDER BY log_id").toArray()
+		.map((row) => JSON.parse(row.record_json)).filter((record) => record.message_id === messageId);
 }
 
 it('a mirror copies the owner\'s messages with their origin, takes a restore, and keeps a copy its admin hid', async () => {
@@ -105,6 +113,8 @@ it('a mirror copies the owner\'s messages with their origin, takes a restore, an
 		});
 		const sets = state.storage.sql.exec<{ emojis_json: string }>("SELECT emojis_json FROM reaction_state WHERE message_id = ? AND user_id = 'dave@a.example'", copy).toArray();
 		expect(sets.map((row) => JSON.parse(row.emojis_json))).toEqual([['👍']]);
+		// Its record names Dave, as a recorded user object does (§3.3.1).
+		expect(reactionRecords(state, copy).at(-1)!.reactions).toEqual([{ from: { user_id: 'dave@a.example', name: 'Dave', ext: { remote: { server: OWNER, user_id: 'dave' } } }, emojis: ['👍'] }]);
 	});
 });
 
@@ -140,7 +150,7 @@ it('a mirror maps an owner\'s users by their remote, and by form only without on
 		// A `user` notification renames a remote user here.
 		await mirror.apply(OWNER, { method: 'user', params: { new: { user_id: 'zed@c.example', name: 'Zed Z', ext: { remote: { server: 'wss://c.example/ws', user_id: 'zed' } } } } });
 		expect(store.accounts.get('zed@c.example')?.name).toBe('Zed Z');
-		// A name this server keeps cleaned or cut is no new name with each record, and one it must cut twice loses no message.
+		// A name this server keeps cleaned or cut (to its name limits, 64 code points here) is no new name with each record, and one it must cut twice loses no message.
 		for (const [name, kept] of [['Dave  D', 'Dave D'], ['D'.repeat(70), 'D'.repeat(64)], ['ﬁ'.repeat(40), 'fi'.repeat(32)]]) {
 			await message(`n1-${kept}`, { user_id: 'dave', name });
 			announced.length = 0;
@@ -152,7 +162,7 @@ it('a mirror maps an owner\'s users by their remote, and by form only without on
 		await message('m7', { user_id: '~server', name: 'Server' });
 		expect(author('m6')).toBeUndefined();
 		expect(author('m7')).toBeUndefined();
-	}, { userChanged: (userId) => { announced.push(userId); } });
+	}, { userChanged: (userId) => { announced.push(userId); } }, 0, 0, { maxNameCodePoints: 64 });
 });
 
 it('a mirror writes no user the owner says it relays from this server: its own users are no one\'s to relay', async () => {
@@ -256,6 +266,32 @@ it('a mirror stops only the mirror thread of an owner thread that the link left'
 	});
 });
 
+// Shared editing (ext:editors) does not cross the link.
+it('a mirror refuses ext.editors in a mirror room, and a save of another\'s copy, before the owner is dialed', async () => {
+	await mirrorOf('mirror-editors', async (mirror, store, state) => {
+		addUser(state, 'bob', 'Bob');
+		mirror.noteSent(OWNER, { id: 'bob-1', user_id: 'bob', method: 'message', owner_room: 'ops', at: Date.now() });
+		await mirror.apply(OWNER, { method: 'message', params: { message_id: '900', log_id: '900', room_id: 'ops', from: BOB_THERE, body: { text: 'mine' } } });
+		await mirror.apply(OWNER, { method: 'message', params: { message_id: '901', log_id: '901', room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, body: { text: 'Carol\'s' } } });
+		const mine = store.remote!.copyOf(OWNER, '900')!.messageId;
+		const carols = store.remote!.copyOf(OWNER, '901')!.messageId;
+		const write = (params: Record<string, unknown>) => mirror.forward({}, { userId: 'bob', tier: 'registered', ipKey: 'ip' }, { id: 'w', method: 'message', params }, () => false);
+		const ext = { editors: { 'body.text': 'mentioned' } };
+		const fetched = vi.spyOn(globalThis, 'fetch');
+		try {
+			for (const params of [{ room_id: 'general', body: { text: 'shared' }, ext }, { room_id: 'general', message_id: mine, body: { text: 'shared' }, ext }]) {
+				await expect(write(params)).rejects.toMatchObject({ name: 'invalid_params', message: 'Shared editing does not reach other servers yet' });
+			}
+			await expect(write({ room_id: 'general', message_id: carols, body: { text: 'Bob\'s' } })).rejects.toMatchObject({ name: 'denied' });
+			expect(fetched).not.toHaveBeenCalled();
+		} finally {
+			vi.restoreAllMocks();
+		}
+		// A local room's ext.editors is the server's.
+		expect(await write({ room_id: 'elsewhere', body: { text: 'shared' }, ext })).toBe(false);
+	});
+});
+
 it('a mirror tells the members of a room or thread whose owner stopped sharing it, in a logged ~room notice', async () => {
 	const broadcasts: Array<Record<string, any>> = [];
 	await mirrorOf('mirror-stopped-notice', async (mirror, store, state) => {
@@ -289,6 +325,8 @@ it('a mirror tells the members of a room or thread whose owner stopped sharing i
 it('a mirror sends a rename made while disconnected on its next connection', async () => {
 	await mirrorOf('mirror-rename', async (mirror, store, state) => {
 		addUser(state, 'bob', 'Bob');
+		store.rooms.changeMembership({ userId: 'bob', roomId: 'general', join: true, ipKey: 'ip', system: true });
+		// What an earlier version kept of the names it sent: nothing reads it now.
 		await state.storage.put(`remote-own:${OWNER}|bob`, { id: 'bob@demo.test', name: 'Bobby', sent: true });
 		// Queued by an earlier version, which kept names apart, or by this one.
 		const old = JSON.parse(JSON.stringify(store.remote!.mirror()));
@@ -302,9 +340,9 @@ it('a mirror sends a rename made while disconnected on its next connection', asy
 			const connection = await LinkConnection.open(OWNER, 't');
 			mirror.sessions.set(OWNER, { server: OWNER, connection, inflight: 0 });
 			await mirror.flushQueue(OWNER);
-			expect(owner.requests.filter((frame) => frame.method === 'me').map((frame) => frame.params)).toEqual([{ name: 'Bob', ext: { remote: { user_id: 'bob' } } }]);
+			expect(owner.requests.filter((frame) => frame.method === 'me').map((frame) => frame.params)).toEqual([{ ext: { remote: { user_id: 'bob', name: 'Bob' } } }]);
 			expect(store.remote!.mirror().servers[OWNER].memberships).toBeUndefined();
-			expect(await state.storage.get(`remote-own:${OWNER}|bob`)).toEqual({ id: 'bob@demo.test', name: 'Bob', sent: true });
+			expect(await state.storage.get(`remote-own:${OWNER}|bob`)).toEqual({ id: 'bob@demo.test', name: 'Bobby', sent: true });
 			connection.close();
 		} finally { vi.restoreAllMocks(); }
 	});
@@ -344,6 +382,19 @@ it('a mirror whose owner closes during the sign-in fails the dial with the owner
 			await expect(mirror.ensure(OWNER)).rejects.toThrow(/^sign-in failed: connection (closed|failed)/);
 		} finally { vi.restoreAllMocks(); }
 	});
+});
+
+it('a link\'s connection outlives its dial\'s timeout', async () => {
+	standIn(() => ({}));
+	try {
+		const connection = await LinkConnection.open(OWNER, 't', { timeoutMs: 50 });
+		// The fetch's signal stays bound to the WebSocket it upgraded to: aborted, it would close it.
+		const signal = vi.mocked(globalThis.fetch).mock.calls[0][1]?.signal;
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(signal?.aborted).toBe(false);
+		expect(connection.open).toBe(true);
+		connection.close();
+	} finally { vi.restoreAllMocks(); }
 });
 
 it('a mirror\'s webhook answers the owner\'s verification, checks each call\'s signature, and answers 410 for a URL it no longer serves', async () => {
@@ -490,6 +541,7 @@ it('a mirror writes as its own users only what it sent, and an owner\'s delete o
 			expect(text(copy)).toBe('edited by Bob');
 			await mirror.forward({}, bob, { id: 'react', method: 'reactions', params: { message_id: copy, emojis: ['👍'] } }, () => true);
 			expect(bobsSet(copy)).toEqual([['👍']]);
+			expect(reactionRecords(state, copy).at(-1)!.reactions).toEqual([{ from: { user_id: 'bob', name: 'Bob' }, emojis: ['👍'] }]);
 			// The same set again in a later record is no change, and nothing to log.
 			await mirror.apply(OWNER, { method: 'reactions', params: { message_id: 'sent-1', room_id: 'ops', log_id: String(++logId), reactions: [{ from: BOB_THERE, emojis: ['👍'] }] } });
 			expect(leftOut()).toHaveLength(4);
@@ -628,11 +680,11 @@ it('a mirror room\'s links leave out the link to the owner that hosts it: it has
 	await mirrorOf('mirror-links', async (mirror, store) => {
 		const links = () => (store.rooms.get('general')?.ext?.remote as Record<string, unknown> | undefined)?.links;
 		// This server's link for the owner (for rooms it shares there) is in the mirror room of the owner's room.
-		store.remote!.createLink({ server: OWNER, name: 'Link bot for a.example', roomId: 'general', now: Date.now(), ipKey: 'ip' });
+		store.remote!.createLink({ server: OWNER, name: cleanName('Link bot for a.example'), roomId: 'general', now: Date.now(), ipKey: 'ip' });
 		await mirror.syncLinks('general');
 		expect(links()).toBeUndefined();
 		// Another server's link shares it on.
-		store.remote!.createLink({ server: 'wss://c.example/ws', name: 'Link bot for c.example', roomId: 'general', now: Date.now(), ipKey: 'ip' });
+		store.remote!.createLink({ server: 'wss://c.example/ws', name: cleanName('Link bot for c.example'), roomId: 'general', now: Date.now(), ipKey: 'ip' });
 		await mirror.syncLinks('general');
 		expect(links()).toEqual(['wss://c.example/ws']);
 	});
@@ -804,4 +856,123 @@ it('a mirror carries an owner\'s live text and uploads only once they have ended
 		expect(state.storage.sql.exec("SELECT value FROM _meta WHERE key = 'live_texts'").toArray().map((row) => JSON.parse(String(row.value)))).not.toContainEqual(expect.arrayContaining([expect.anything()]));
 		expect(state.storage.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM uploads').one().n).toBe(0);
 	}, {}, 0, 0, EMBEDS_ON);
+});
+
+it('a mirror removes an owner\'s users once its last mirror room of that owner stops, keeps their copies, and copies them anew', async () => {
+	await mirrorOf('mirror-retire', async (mirror, store, state) => {
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		await mirror.copyMessage(OWNER, { message_id: '900', log_id: '1001', room_id: 'ops', from: { user_id: 'carol', name: 'Carol' }, body: { text: 'hello' } } as unknown as MessageSnapshot);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'carol', name: 'Carol' }, true);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'dave', name: 'Dave' }, true);
+		const members = () => (store.rooms.members(['general'], 100).get('general') ?? []).map((member) => member.user_id);
+		expect(members()).toEqual(expect.arrayContaining(['carol@a.example', 'dave@a.example']));
+		const copy = store.remote!.copyOf(OWNER, '900')!.messageId;
+		// The owner cannot be reached: the mirror room stops all the same, and with it the owner's users here.
+		await mirror.unshare({}, boss, { id: 'unshare', method: 'command', params: {} } as never, 'general');
+		await eventually('the owner\'s users to go', () => !store.remote!.user(OWNER, 'carol') && !store.remote!.user(OWNER, 'dave'));
+		expect(members()).not.toEqual(expect.arrayContaining(['carol@a.example']));
+		expect(members()).not.toContain('dave@a.example');
+		expect(store.accounts.get('carol@a.example')).toBeNull();
+		await eventually('the removal to finish', () => store.remote!.retiring().length === 0);
+		// Its copy keeps its author.
+		expect(snapshotOf(state, copy)!.from).toMatchObject({ user_id: 'carol@a.example', name: 'Carol' });
+		// Mirrored again, the owner's users come back with the same user_ids.
+		mirrorOps(store);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'carol', name: 'Carol' }, true);
+		expect(store.remote!.user(OWNER, 'carol')?.userId).toBe('carol@a.example');
+		expect(members()).toContain('carol@a.example');
+	});
+});
+
+it('a mirror keeps an owner\'s users while another of its mirror rooms of that owner goes on', async () => {
+	await mirrorOf('mirror-retire-kept', async (mirror, store, state) => {
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		const other = store.messages.mutate({ userId: 'boss', ipKey: 'ip', method: 'room_set', now: Date.now(), params: { title: 'Other' }, identity: { user_id: 'boss', tier: 'registered' } }).room!.room_id;
+		const mirrored = store.remote!.mirror();
+		mirrored.rooms.push({ room_id: other, server: OWNER, owner_room: 'ops2', start: 0, threads: {} });
+		store.remote!.setMirror(mirrored);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'carol', name: 'Carol' }, true);
+		await mirror.unshare({}, boss, { id: 'unshare', method: 'command', params: {} } as never, 'general');
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(store.remote!.user(OWNER, 'carol')?.userId).toBe('carol@a.example');
+		expect(store.remote!.retiring()).toEqual([]);
+	});
+});
+
+it('derives a remote user\'s user_id from its server and exact ID alone, readable where the ID is one as it is, as Go\'s aprond does', () => {
+	const at = (exact: string, n = 1) => remoteUserIdCandidates(exact, 'wss://chat.example:8443/ws')[n - 1];
+	expect(at('bob')).toBe('bob@chat.example:8443');
+	expect(at('T0123:U0456')).toBe('T0123:U0456@chat.example:8443');
+	expect(at('a b')).toBe('a_b-zbuhuc@chat.example:8443');
+	expect(at('foo[bar')).toBe('foo_bar-aahtrx@chat.example:8443');
+	expect(at('élodie')).toBe('_lodie-g25mey@chat.example:8443');
+	expect(at('[bot]')).toBe('_bot_-szuwqd@chat.example:8443');
+	// A plain one whose own is taken (another ignoring case, or one from before) takes the hashed form; nothing past it.
+	expect(at('a_b', 2)).toBe('a_b-msh2tm@chat.example:8443');
+	expect(at('a_b', 3)).toBeUndefined();
+	expect(at('a b', 2)).toBeUndefined();
+	// Cut to 256 bytes before the @, the hash kept.
+	const long = at('a '.repeat(128))!;
+	expect(long.split('@')[0]).toHaveLength(256);
+	expect(long.split('@')[0]).toMatch(/^(a_)+a?-[a-z2-7]{6}$/);
+});
+
+it('gives the second of two remote users the same ignoring case the hashed form', async () => {
+	await mirrorOf('mirror-folded-ids', async (mirror, store) => {
+		await mirror.copyMember(OWNER, 'general', { user_id: 'Alice', name: 'Alice' }, true);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'alice', name: 'alice' }, true);
+		expect(store.remote!.user(OWNER, 'Alice')?.userId).toBe('Alice@a.example');
+		expect(store.remote!.user(OWNER, 'alice')?.userId).toBe('alice-fpmans@a.example');
+	});
+});
+
+it('keeps the user_ids of remote users made before the derived ones, and gives the next the hashed form where its own is taken', async () => {
+	await mirrorOf('mirror-legacy-ids', async (mirror, store) => {
+		// Made by the scheme before, in order: `a b` took a_b@a.example.
+		store.remote!.ensureUser({ server: OWNER, remoteId: 'a b', name: cleanName('a b'), now: Date.now(), ipKey: 'ip', candidates: ['a_b@a.example'] });
+		await mirror.copyMember(OWNER, 'general', { user_id: 'a b', name: 'a b' }, true);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'a_b', name: 'a_b' }, true);
+		expect(store.remote!.user(OWNER, 'a b')?.userId).toBe('a_b@a.example');
+		expect(store.remote!.user(OWNER, 'a_b')?.userId).toBe('a_b-msh2tm@a.example');
+	});
+});
+
+it('a mirror leaves out an owner\'s users past REMOTE_USERS, removing none', async () => {
+	const warn = vi.spyOn(console, 'warn');
+	await mirrorOf('mirror-user-cap', async (mirror, store) => {
+		for (const name of ['carol', 'dave', 'erin']) await mirror.copyMember(OWNER, 'general', { user_id: name, name }, true);
+		const members = (store.rooms.members(['general'], 100).get('general') ?? []).map((member) => member.user_id);
+		expect(members).toEqual(expect.arrayContaining(['carol@a.example', 'dave@a.example']));
+		expect(members).not.toContain('erin@a.example');
+		expect(store.remote!.user(OWNER, 'erin')).toBeUndefined();
+		expect(warn.mock.calls.map((call) => String(call[0])).some((line) => line.includes('remote_user_skipped') && line.includes('at their limit of 2'))).toBe(true);
+	}, {}, 0, 0, { remoteUsersPerServer: 2 });
+});
+
+it('a mirror cuts an owner\'s user\'s name to this server\'s name limits, and follows its renames within them', async () => {
+	await mirrorOf('mirror-name-limits', async (mirror, store) => {
+		await mirror.copyMember(OWNER, 'general', { user_id: 'carol', name: 'Caroline Longname' }, true);
+		expect(store.accounts.get('carol@a.example')?.name).toBe('Caroline');
+		await mirror.apply(OWNER, { method: 'user', params: { new: { user_id: 'carol', name: 'Carol Shortname' } } });
+		expect(store.accounts.get('carol@a.example')?.name).toBe('Carol Sh');
+		expect(store.rooms.member('general', 'carol@a.example')).not.toBeNull();
+	}, {}, 0, 0, { maxNameCodePoints: 8 });
+});
+
+it('takes the remote users that earlier versions counted as accounts out of the accounts, once', async () => {
+	await mirrorOf('mirror-user-count', async (mirror, store, state, restart) => {
+		await mirror.copyMember(OWNER, 'general', { user_id: 'carol', name: 'Carol' }, true);
+		await mirror.copyMember(OWNER, 'general', { user_id: 'dave', name: 'Dave' }, true);
+		const meta = (key: string) => state.storage.sql.exec<{ value: string }>('SELECT value FROM _meta WHERE key = ?', key).toArray()[0]?.value;
+		const accounts = Number(meta('identity_count'));
+		expect(JSON.parse(meta('remote_user_counts')!)).toEqual({ [OWNER]: 2 });
+		// As an object from before the count kept them: no count, and both among the accounts.
+		state.storage.sql.exec("DELETE FROM _meta WHERE key = 'remote_user_counts'");
+		state.storage.sql.exec("UPDATE _meta SET value = ? WHERE key = 'identity_count'", String(accounts + 2));
+		const again = restart();
+		await again.mirror.copyMember(OWNER, 'general', { user_id: 'erin', name: 'Erin' }, true);
+		expect(Number(meta('identity_count'))).toBe(accounts);
+		expect(JSON.parse(meta('remote_user_counts')!)).toEqual({ [OWNER]: 3 });
+		expect(again.store.remote!.user(OWNER, 'erin')?.userId).toBe('erin@a.example');
+	});
 });

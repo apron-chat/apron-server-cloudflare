@@ -355,8 +355,13 @@ the alarm every five minutes) and closes after `REMOTE_LINGER_MS`; an owner
 offers that webhook only with `WEBHOOK_SIGNING_KEY` set. Threads of a shared
 public room are mirrored too; a private room here has no threads.
 `/remote unshare` stops a room (on the mirror, it keeps its copies and takes no
-more writes), `/remote revoke <address>` stops a server, and `/remote list`
-shows what is shared. The owner's attachments and other embeds reach the
+more writes), `/remote revoke <address>` stops a server and removes its users
+here from their rooms (their posts stay; a new link makes them again), and
+`/remote list` shows what is shared. On a mirror, `/remote connect` with a new
+invite of a room it mirrors already (after a revoke on either side, say) goes on
+in that room from where it stopped. Remote users are not accounts: they never
+count toward the server's accounts, each server may have `REMOTE_USERS` of
+them, and a link makes at most `REMOTE_NEW_USERS` new ones a minute. The owner's attachments and other embeds reach the
 mirror as embeds, opening on the owner (an image there shows here when a
 client loads it from the owner, else a file card); live text reaches it once
 it ends. Attachments are not sent to an owner: post a link.

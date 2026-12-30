@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 import { type Store } from '../src/store';
 import { REMOTE_DDL } from '../src/store/remote';
 import { connect, exchange, request } from './helpers/socket';
+import { cleanName } from '../src/content/user';
 
 // A whole object made with extension `ext:remote` off: REMOTE_SELF unset
 // when it starts, as on a deploy that never set it (vitest.config.ts sets it
@@ -26,7 +27,7 @@ it('starts without ext:remote while REMOTE_SELF is unset', async () => {
 			const runtime = instance as unknown as Runtime;
 			expect(runtime.config.remoteSelf).toBeUndefined();
 			runtime.store.accounts.register({
-				userId, name: 'Plain', userHandle: 'handle-plain', now: Date.now(), ipKey: 'ip-plain',
+				userId, name: cleanName('Plain'), userHandle: 'handle-plain', now: Date.now(), ipKey: 'ip-plain',
 				credential: { credentialId: 'cred-plain', userId, publicKey: 'AAAA', counter: 0 },
 			});
 			return runtime.issueSession(userId, 'http://localhost:5173', Date.now());

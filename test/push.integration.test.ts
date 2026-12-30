@@ -11,6 +11,7 @@ import { connect as open, exchange, request, status, until, type Frame, type Pee
 import { pushSubscriptionsOf, withStore, type StoredPushSubscription, type TestClock } from './helpers/store';
 import { decryptPush, testBrowser, type TestBrowser } from './helpers/webpush';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 let nextIp = 1;
 const stub = () => env.DEMO.getByName('public-demo-v1');
@@ -28,7 +29,7 @@ type Runtime = {
 async function register(userId: string): Promise<void> {
 	await runInDurableObject(stub(), (instance) => {
 		(instance as unknown as Runtime).store.accounts.register({
-			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 	});
@@ -675,7 +676,7 @@ describe('push over the socket', () => {
 			const { store } = instance as unknown as Runtime;
 			for (const userId of mentioned) {
 				store.accounts.register({
-					userId, name: userId, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+					userId, name: cleanName(userId), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 					credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 				});
 				const browser = await testBrowser();
@@ -775,6 +776,75 @@ describe('triggers', () => {
 			await post(sender, 'dm-mention', { room_id: roomId, body: { text: 'look', mentions: [userOf(urls.mentioned), userOf(urls.outsider)] } });
 			await vi.waitFor(() => expect(pushes.map((push) => push.url).sort()).toEqual([urls.mentioned, urls.privateOnly].sort()), { timeout: 5_000 });
 		} finally { sender.close(); }
+	});
+
+	it('leaves remote users out of a private room\'s candidates, so they never take its own members\' places', async () => {
+		const pushes = capturePushes();
+		const local = await gone('zlocal', ['private']);
+		const senderId = unique('sender');
+		const sender = await signedIn(senderId);
+		try {
+			const roomId = (await request(sender, 'dm-remote', 'room_set', { private: true })).result.room_id as string;
+			expect((await request(sender, 'add-local', 'room_join', { room_id: roomId, user_id: userOf(local) })).result).toEqual({});
+			// Many more remote users than the candidates, each sorting before the local member (extension `ext:remote`).
+			const remote = await runInDurableObject(stub(), (instance) => {
+				const store = (instance as unknown as Runtime).store;
+				const ids: string[] = [];
+				for (let n = 0; n < 300; n += 1) {
+					const made = store.remote!.ensureUser({ server: 'wss://push-peer.example/ws', remoteId: `a${n}`, name: cleanName(`a${n}`), now: Date.now(), ipKey: 'ip-peer', candidates: [`a${n}@push-peer.example`] });
+					store.rooms.changeMembership({ userId: made.user.userId, ipKey: 'ip-peer', roomId, join: true, now: Date.now(), system: true });
+					ids.push(made.user.userId);
+				}
+				return ids;
+			});
+			expect(remote.every((id) => id < userOf(local))).toBe(true);
+			// The candidates are read from the local members' partial index, past every remote one.
+			const plan = await runInDurableObject(stub(), (_instance, state) => state.storage.sql.exec<{ detail: string }>(
+				"EXPLAIN QUERY PLAN SELECT user_id FROM memberships WHERE room_id = ? AND instr(user_id, '@') = 0 ORDER BY user_id LIMIT ?", roomId, 32,
+			).toArray().map((row) => row.detail));
+			expect(plan).toEqual(['SEARCH memberships USING COVERING INDEX memberships_local_idx (room_id=?)']);
+			expect(await runInDurableObject(stub(), (instance) => (instance as unknown as Runtime).store.rooms.localMemberIds(roomId, 32))).toEqual([senderId, userOf(local)].sort());
+			await post(sender, 'dm-remote-post', { room_id: roomId, body: { text: 'for the room' } });
+			await vi.waitFor(() => expect(pushes.map((push) => push.url)).toEqual([local]), { timeout: 5_000 });
+		} finally { sender.close(); }
+	});
+
+	it('reads a room\'s local members the slow way in an object made before their index, until its first cleanup makes it', async () => {
+		await withStore('local-members-index', { remote: true }, (store, clock, state) => {
+			const sql = state.storage.sql;
+			const indexed = () => sql.exec("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'memberships_local_idx'").toArray().length > 0;
+			expect(indexed()).toBe(true);
+			sql.exec('DROP INDEX memberships_local_idx');
+			const again = sqliteOf(store);
+			(again as unknown as { localMembersIndexReady?: boolean }).localMembersIndexReady = undefined;
+			sql.exec("INSERT INTO memberships (room_id, user_id) VALUES ('general', 'a@peer.example'), ('general', 'zed')");
+			// Until then the room's first members, less the remote ones.
+			expect(store.rooms.localMemberIds('general', 32, clock.value)).toEqual(['zed']);
+			expect(store.rooms.localMemberIds('general', 1, clock.value)).toEqual([]);
+			store.lifecycle.runCleanup(clock.value);
+			expect(indexed()).toBe(true);
+			expect(store.rooms.localMemberIds('general', 1, clock.value)).toEqual(['zed']);
+		});
+	});
+
+	it('makes the remote users\' indexes with their tables when there are none, else on the first cleanup, charged to maintenance', async () => {
+		await withStore('remote-users-indexes', { remote: true }, (store, clock, state) => {
+			const sql = state.storage.sql;
+			const indexes = () => sql.exec("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('remote_users_via_idx', 'remote_users_folded_idx') ORDER BY name").toArray().map((row) => row.name);
+			store.remote!.ensureUser({ server: 'wss://idx-peer.example/ws', remoteId: 'a', name: cleanName('a'), now: clock.value, ipKey: 'ip', candidates: ['a@idx-peer.example'] });
+			expect(indexes()).toEqual(['remote_users_folded_idx', 'remote_users_via_idx']);
+			// An object from before them, with remote users: the next instance leaves them to cleanup.
+			sql.exec('DROP INDEX remote_users_via_idx');
+			sql.exec('DROP INDEX remote_users_folded_idx');
+			const again = sqliteOf(store) as unknown as { remote: { indexesReady: boolean; tablesReady: boolean } };
+			again.remote.indexesReady = false;
+			again.remote.tablesReady = false;
+			expect(store.remote!.user('wss://idx-peer.example/ws', 'a')?.userId).toBe('a@idx-peer.example');
+			expect(indexes()).toEqual([]);
+			store.lifecycle.runCleanup(clock.value);
+			expect(indexes()).toEqual(['remote_users_folded_idx', 'remote_users_via_idx']);
+			expect(again.remote.indexesReady).toBe(true);
+		});
 	});
 
 	it('wakes a moderator who kept joined for every message in a room they joined, at normal urgency, and nobody else for it', async () => {
@@ -1726,7 +1796,7 @@ describe('security review fixes', () => {
 		await withStore('push-hosts-claim', { push: { ...POLICY, wakesPerMessage: 1 } }, (store, clock, state) => {
 			for (const userId of ['old', 'new']) {
 				store.accounts.register({
-					userId, name: userId, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+					userId, name: cleanName(userId), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 					credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 				});
 			}
@@ -2094,7 +2164,7 @@ describe('push subscriptions in the store', () => {
 	};
 	function registerUser(store: Store, clock: TestClock, userId: string): void {
 		store.accounts.register({
-			userId, name: userId, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+			userId, name: cleanName(userId), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 	}

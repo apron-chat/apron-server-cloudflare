@@ -11,6 +11,7 @@ import type { RuntimeConfig } from "./config";
 import type { Identity, StoredCredential } from "./domain";
 import { legacyRpIdAllowed } from "./legacy-passkeys";
 import { clientDataFramed, PAGE_CHALLENGE_TTL_MS, PAGE_PREPARED_FRESH_MS, pageOriginServes } from "./oauth";
+import { cleanName, type CleanName } from "./content/user";
 
 type WebAuthnAction = "register" | "login";
 
@@ -25,7 +26,7 @@ export interface ChallengeRecord {
 	identityUserId?: string | null;
 	userId?: string;
 	userHandle?: string;
-	userName?: string;
+	userName?: CleanName;
 	/** A registration that adds a passkey to the signed-in identity (§4.10), which is `userId`. */
 	adds?: boolean;
 	/**
@@ -42,7 +43,7 @@ export interface CredentialRepository {
 	getIdentity?(userId: string): Identity | null | Promise<Identity | null>;
 	registerCredential(input: {
 		userId: string;
-		name: string;
+		name: CleanName;
 		userHandle: string;
 		credential: StoredCredential;
 		ipKey: string;
@@ -133,7 +134,7 @@ function randomDigits(count: number): string {
 }
 
 /** The name of a new account that asks for none: not "Guest", which names guests. */
-export const MEMBER_NAME = "Member";
+export const MEMBER_NAME = cleanName("Member");
 
 /**
  * A new registered `user_id`: `<slug>_<4 random digits>` for a requested name
@@ -267,7 +268,7 @@ export class WebAuthnService {
 		 * in (§4.10), under its WebAuthn user handle when it has one, so an
 		 * authenticator replaces rather than duplicates its passkey for it.
 		 */
-		registration: { name?: string; userIdTaken?: (userId: string) => boolean; adds?: { userHandle?: string } } = {},
+		registration: { name?: CleanName; userIdTaken?: (userId: string) => boolean; adds?: { userHandle?: string } } = {},
 		/**
 		 * `page`: a ceremony on the passkey page, on the server's own origin.
 		 * `legacy`: a sign-in there with a passkey for AUTH_PASSKEY_LEGACY_RP_ID (src/legacy-passkeys.ts).
@@ -285,7 +286,7 @@ export class WebAuthnService {
 		// "Member", as an invite's sign-up is (not "Guest", which names
 		// guests), and its `user_id` comes from its name (a guest's gives `u_…`).
 		const candidateName = action !== "register" ? undefined
-			: adds ? (identity!.name || identity!.user_id)
+			: adds ? (identity!.name || cleanName(identity!.user_id))
 			: (registration.name ?? identity?.name ?? MEMBER_NAME);
 		const candidateUserId = action !== "register" ? undefined
 			: adds ? identity!.user_id : candidateUserIdFor(candidateName, registration.userIdTaken ?? (() => false));

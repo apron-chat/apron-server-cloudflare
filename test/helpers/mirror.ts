@@ -2,6 +2,7 @@ import { env, runInDurableObject } from 'cloudflare:test';
 import { vi } from 'vitest';
 import { openStore, type MessageSnapshot, type Store, type StoreConfig } from '../../src/store';
 import { Federation, type FederationClient, type FederationHost } from '../../src/remote/federation';
+import { cleanName } from '../../src/content/user';
 
 // A mirror (extension `ext:remote`, src/remote/federation.ts) over a store of
 // its own, and stand-in owners for it to mirror.
@@ -50,6 +51,7 @@ export async function withMirror<T>(
 					if (result.membership) mirror.onRecord({ method: 'membership', params: result.membership.params as Record<string, unknown> });
 					return result.changed;
 				},
+				remoteUsersLeft: () => undefined,
 				reply: (_socket, _request, result) => { replies.push(result); }, notice: (_socket, _room, text) => { notices.push(text); }, userChanged: () => undefined,
 				mintLinkToken: async () => 't', forgetLinkTokens: async () => undefined, forgetWebhooks: () => undefined, closeConnectionsOf: () => undefined,
 				wakeAt: async () => undefined, pushFor: () => undefined, reactionsFor: () => undefined, mayDial: () => true, olderOriginal: async () => undefined,
@@ -74,7 +76,7 @@ export async function withMirror<T>(
 export function addUser(state: DurableObjectState, userId: string, name: string, roles: string[] = []): FederationClient {
 	const now = Date.now();
 	state.storage.sql.exec("INSERT INTO identities (user_id, user_handle, name, tier, created_ms, updated_ms, roles_json) VALUES (?, '', ?, 'registered', ?, ?, ?)", userId, name, now, now, JSON.stringify(roles));
-	return { userId, name, roles, tier: 'registered', ipKey: `ip-${userId}` };
+	return { userId, name: cleanName(name), roles, tier: 'registered', ipKey: `ip-${userId}` };
 }
 
 /** A message's latest snapshot, as stored. */
@@ -114,7 +116,13 @@ export class FakeOwner {
 	online = true;
 	/** Whether its list of all rooms leaves out their members, as too long with them (§4.2.1). */
 	brief = false;
+	/** The address the link signs in bound to (`you.ext.remote.server`). */
+	bound = SELF;
 	before: (frame: Frame) => Promise<unknown> | 'close' | undefined = () => undefined;
+	/** The mirror's users' names, as this owner has them: from `ext.remote.name` of their requests. */
+	readonly names = new Map<string, string>();
+	/** Its own users' names, as its records last gave them: its lists of members give them so too. */
+	readonly profiles = new Map<string, string>();
 	private last = 1_000;
 
 	constructor() {
@@ -146,14 +154,21 @@ export class FakeOwner {
 
 	/** Logs a message snapshot, Carol's unless `fields` says whose. */
 	say(roomId: string, fields: Frame): void {
-		const record = { log_id: this.id(), room_id: roomId, from: { user_id: 'carol', name: 'Carol' }, ...fields };
+		const record: Frame = { log_id: this.id(), room_id: roomId, from: { user_id: 'carol', name: 'Carol' }, ...fields };
+		if (!record.from.ext && typeof record.from.name === 'string') this.profiles.set(record.from.user_id, record.from.name);
 		this.append('messages', record, { method: 'message', params: record });
+	}
+
+	/** Renames its own user, as a `me` there does: no record, a `user` notification to each open connection. */
+	rename(userId: string, name: string): void {
+		this.profiles.set(userId, name);
+		for (const socket of this.open) socket.send(JSON.stringify({ method: 'user', params: { new: { user_id: userId, name } } }));
 	}
 
 	member(roomId: string, userId: string, joined: boolean): void {
 		const room = this.rooms.get(roomId)!;
 		room.members = [...room.members.filter((id) => id !== userId), ...(joined ? [userId] : [])];
-		const user = userId === 'link_1' ? { user_id: userId, ext: { remote: { server: SELF } } } : { user_id: userId, name: userId };
+		const user = this.user(userId);
 		if (userId === 'link_1') room.joined = joined;
 		const record = { log_id: this.id(), room_id: roomId, members: [{ user, joined }] };
 		this.append('memberships', record, { method: 'room_update', params: { memberships: [record], ...(userId === 'link_1' && !joined ? { left: [{ room_id: roomId }] } : {}) } });
@@ -165,6 +180,12 @@ export class FakeOwner {
 	}
 
 	private id(): string { return String(this.last += 1); }
+
+	/** A user object of its own, with its name now. */
+	private user(userId: string): Frame {
+		const user = ownerUser(userId);
+		return this.profiles.has(userId) ? { ...user, name: this.profiles.get(userId) } : user;
+	}
 
 	private append(kind: 'rooms' | 'messages' | 'memberships', record: Frame, live: Frame): void {
 		this.log.push({ kind, record: structuredClone(record) });
@@ -184,10 +205,12 @@ export class FakeOwner {
 	private result(socket: WebSocket, { method, params, id }: Frame): Frame {
 		if (method === 'auth') {
 			this.open.add(socket);
-			return { you: { user_id: 'link_1', ext: { remote: { server: SELF } } } };
+			return { you: { user_id: 'link_1', ext: { remote: { server: this.bound } } } };
 		}
 		if (method === 'push_register') return { endpoint_id: `wh_${id}` };
-		if (method === 'me') return { you: { user_id: `${params.ext.remote.user_id}@demo.test`, name: params.name } };
+		const remote = params?.ext?.remote;
+		if (typeof remote?.user_id === 'string' && typeof remote.name === 'string' && remote.name) this.names.set(remote.user_id, remote.name);
+		if (method === 'me') return { you: { user_id: `${params.ext.remote.user_id}@demo.test` } };
 		if (method === 'room_list') {
 			const members = params.members && !(this.brief && !params.room_id);
 			const listed = [...this.rooms.values()].filter((room) => room.joined && (params.room_id ? room.room_id === params.room_id : !params.parent_room_id || room.parent_room_id === params.parent_room_id));
@@ -196,7 +219,7 @@ export class FakeOwner {
 					...room, latest_log_id: String(Math.max(...this.log.filter((entry) => entry.record.room_id === room.room_id).map((entry) => Number(entry.record.log_id)))), history_log_id: '1',
 					...(members ? { members: there.map((user_id) => ({ user_id })) } : {}),
 				})),
-				...(members ? { users: [...new Set(listed.flatMap((room) => room.members))].map((user_id) => ({ user_id, name: user_id })) } : {}),
+				...(members ? { users: [...new Set(listed.flatMap((room) => room.members))].map((userId) => this.user(userId)) } : {}),
 			};
 		}
 		if (method === 'history') {
@@ -214,11 +237,23 @@ export class FakeOwner {
 		if (method === 'message') {
 			const messageId = params.message_id ?? `sent-${id}`;
 			const user = params.ext.remote.user_id;
-			this.post(params.room_id, messageId, params.body.text, { user_id: `${user}@demo.test`, name: user, ext: { remote: { server: SELF, user_id: user } } });
+			this.post(params.room_id, messageId, params.body.text, { user_id: `${user}@demo.test`, name: this.names.get(user) ?? user, ext: { remote: { server: SELF, user_id: user } } });
 			return { message_id: messageId };
+		}
+		// A remote user's join or leave, logged as the owner logs it, unless it changes nothing.
+		if ((method === 'room_join' || method === 'room_leave') && typeof params.ext?.remote?.user_id === 'string' && this.rooms.has(params.room_id)) {
+			const userId = `${params.ext.remote.user_id}@demo.test`;
+			if (this.rooms.get(params.room_id)!.members.includes(userId) !== (method === 'room_join')) this.member(params.room_id, userId, method === 'room_join');
 		}
 		return {};
 	}
+}
+
+/** A user object of the stand-in owner's: its link, a remote user of the mirror's (`<id>@demo.test`, as it calls them), or its own. */
+function ownerUser(userId: string): Frame {
+	if (userId === 'link_1') return { user_id: userId, ext: { remote: { server: SELF } } };
+	if (userId.endsWith('@demo.test')) return { user_id: userId, name: userId.slice(0, -'@demo.test'.length), ext: { remote: { server: SELF, user_id: userId.slice(0, -'@demo.test'.length) } } };
+	return { user_id: userId, name: userId };
 }
 
 /** The invite of the stand-in owner's room. */

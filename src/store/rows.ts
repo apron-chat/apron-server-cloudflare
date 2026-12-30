@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { isStatusChoice, type StatusChoice } from "../presence";
 import { StoreError } from "../store-error";
 import { MAX_RESTORED_AVATAR_BYTES, MAX_SAFE_ID } from "./limits";
-import { clientUserExt } from "../content/user";
+import { clientUserExt, type CleanName } from "../content/user";
 import { validateRecord, type ValidRecord } from "@apron/archive";
 import type { ChatRecord } from "../history/records";
 import { boundedText, type Verdict } from "../content/verdict";
@@ -164,7 +164,7 @@ export interface CarriedPasskey extends RawCredentialRow {
 export interface RawIdentityRow {
   user_id: string;
   user_handle: string;
-  name: string;
+  name: CleanName;
   tier: string;
   created_ms: number;
   updated_ms: number;
@@ -250,7 +250,7 @@ export function emojiObjectKey(json: string): string {
 export interface RawMemberRow {
   user_id: string;
   tier?: string | null;
-  name: string | null;
+  name: CleanName | null;
   avatar_url: string | null;
   avatar_expires_ms: number | null;
   roles_json: string | null;
@@ -504,6 +504,8 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+export function ensureText<T extends string>(value: T, field: string, maxBytes: number): T;
+export function ensureText(value: unknown, field: string, maxBytes: number): string;
 export function ensureText(value: unknown, field: string, maxBytes: number): string {
   return must(boundedText(value, field, maxBytes));
 }

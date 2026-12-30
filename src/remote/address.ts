@@ -5,6 +5,10 @@
  * (owner.ts) and the mirror's (mirror.ts).
  */
 
+// @ts-expect-error Workers' nodejs_compat runtime supplies this module; the
+// worker type package intentionally omits Node's full module declarations.
+import { createHash } from "node:crypto";
+
 /** The longest address kept, in characters. */
 const MAX_ADDRESS_CHARS = 256;
 /** The longest exact remote user ID (`ext.remote.user_id`), in UTF-8 bytes. */
@@ -124,20 +128,52 @@ export function authorityFitsId(authority: string): boolean {
 	return /^[a-z0-9_.+:-]*[a-z0-9]$/.test(authority);
 }
 
+/** The base32 characters of an exact remote ID's SHA-256 that its `user_id` ends with when it needs them (remoteUserIdCandidates): 30 bits. */
+const REMOTE_HASH_CHARS = 6;
+/** RFC 4648's base32 alphabet, lowercased. */
+const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
+
 /**
- * The `user_id` candidate `n` (from 1) of a remote user whose exact ID is
- * `exact` on the server at `address`: `<local part>@<host[:port]>`, then
- * `<local part>-2@…`, and so on, cut to MAX_REMOTE_ID_BYTES before the
- * suffix.
+ * The hash that tells apart the `user_id`s of remote users whose exact IDs
+ * a `user_id` does not hold as they are: the first REMOTE_HASH_CHARS
+ * characters of the lowercase base32 (RFC 4648, without padding) of the
+ * SHA-256 of the exact ID's UTF-8 bytes, as Go's `aprond` derives it
+ * (`remoteHash`): `foo[bar` is `aahtrx`.
  */
-export function remoteUserIdCandidate(exact: string, address: string, n: number): string {
-	let local = remoteLocalPart(exact);
-	if (n > 1) {
-		const suffix = `-${n}`;
-		while (encoder.encode(local).length > MAX_REMOTE_ID_BYTES - suffix.length) local = local.slice(0, -1);
-		local += suffix;
-	}
-	return `${local}@${addressAuthority(address)}`;
+function remoteHash(exact: string): string {
+	// Six characters are the top 30 bits of the digest's first 4 bytes.
+	const top = createHash("sha256").update(exact, "utf8").digest().readUInt32BE(0);
+	let out = "";
+	for (let n = 0; n < REMOTE_HASH_CHARS; n += 1) out += BASE32[(top >>> (27 - 5 * n)) & 31];
+	return out;
+}
+
+/**
+ * The `user_id`s a remote user whose exact ID is `exact` on the server at
+ * `address` may take, in order, the same whenever it is made, so that
+ * one made again (after its server's link ended and a new one began, or an
+ * owner that keeps remote users in memory alone lost it) takes the one it
+ * had, as Go's `aprond` derives it:
+ *
+ * - `<exact>@<host[:port]>` when the exact ID is a local part as it is
+ *   (Appendix A.3: letters, digits, `_ . + : -`, starting with a letter,
+ *   a digit or `_`): `bob@chat.example`;
+ * - otherwise, and second for one whose own is taken,
+ *   `<local part>-<hash>@<host[:port]>`, the local part (remoteLocalPart)
+ *   cut so that it and the hash fit MAX_REMOTE_ID_BYTES, and the hash
+ *   remoteHash's: `foo[bar` is `foo_bar-aahtrx@chat.example`.
+ *
+ * A remote user none of which is free is refused. A plain one is taken only by another exact ID equal to it
+ * ignoring case (as only a bridge's network makes: `Alice` and `alice`;
+ * the one made second takes the hashed form), or by a remote user made
+ * before this scheme, which keeps its own.
+ */
+export function remoteUserIdCandidates(exact: string, address: string): string[] {
+	const local = remoteLocalPart(exact);
+	const suffix = `-${remoteHash(exact)}`;
+	// The local part is ASCII (remoteLocalPart), a byte a character.
+	const hashed = `${local.slice(0, MAX_REMOTE_ID_BYTES - suffix.length)}${suffix}@${addressAuthority(address)}`;
+	return local === exact ? [`${exact}@${addressAuthority(address)}`, hashed] : [hashed];
 }
 
 /** Whether a `user_id` has the form of a remote user's (an `@`, which no local `user_id` here has). */
@@ -177,11 +213,25 @@ export function isLinkUser(user: unknown): boolean {
  * without `ext.remote.user_id`; a `user_id` present but not a string is
  * the empty string, which remoteIdError refuses.
  */
-export function actAsTarget(params: Record<string, unknown>): { userId: string; server?: string } | undefined {
+export function actAsTarget(params: Record<string, unknown>): { userId: string; server?: string; name?: string } | undefined {
 	const remote = remoteOf(params) as Record<string, unknown> | undefined;
 	if (!remote || !Object.hasOwn(remote, "user_id")) return undefined;
 	const userId = typeof remote.user_id === "string" ? remote.user_id : "";
-	return typeof remote.server === "string" ? { userId, server: remote.server } : { userId };
+	// A name that is no string, or empty, is none: it never fails the request.
+	const name = typeof remote.name === "string" && remote.name ? remote.name : undefined;
+	return { userId, ...(typeof remote.server === "string" ? { server: remote.server } : {}), ...(name !== undefined ? { name } : {}) };
+}
+
+/**
+ * A link's request params without `ext.remote.name` (the remote user's
+ * name, which the act-as applies first): what the request itself is, for
+ * its checks and its resends' sameness, however the name changed between.
+ */
+export function withoutRemoteName(params: Record<string, unknown>): Record<string, unknown> {
+	const remote = remoteOf(params) as Record<string, unknown> | undefined;
+	if (!remote || !Object.hasOwn(remote, "name")) return params;
+	const { name: _name, ...rest } = remote;
+	return { ...params, ext: { ...(params.ext as Record<string, unknown>), remote: rest } };
 }
 
 /**

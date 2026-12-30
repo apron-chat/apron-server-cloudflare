@@ -15,6 +15,7 @@ import { chainStateStore } from "../../src/history/state";
 import { openStore, type Store, StoreError } from "../../src/store";
 import { sqliteOf } from "../../src/store/open";
 import { MemoryHistoryTier } from "./support/memory-tiers";
+import { cleanName } from "../../src/content/user";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -48,7 +49,7 @@ async function warmChain(state: DurableObjectState, start: number) {
 	});
 	for (let index = 0; index < 20; index += 1) {
 		clock.now += 10;
-		store.messages.mutate({ userId: "p", ipKey: "ip", requestId: `r${index}`, method: "message", now: clock.now, params: { room_id: "general", body: { format: "plain", text: `m ${index}` } }, identity: { user_id: "p", name: "p" } });
+		store.messages.mutate({ userId: "p", ipKey: "ip", requestId: `r${index}`, method: "message", now: clock.now, params: { room_id: "general", body: { format: "plain", text: `m ${index}` } }, identity: { user_id: "p", name: cleanName("p") } });
 	}
 	for (let round = 0; round < 15; round += 1) {
 		await chain.cycle({ steps: 50 });

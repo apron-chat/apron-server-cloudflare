@@ -8,6 +8,7 @@ import { connect as open, exchange, request, status as statusRequest, statusOnly
 import { softPasskey } from './helpers/webauthn';
 import { sqliteIn, withStore } from './helpers/store';
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from '../src/content/user';
 
 let nextIp = 1;
 const stub = () => env.DEMO.getByName('public-demo-v1');
@@ -50,7 +51,7 @@ async function unpingedTimeout(seconds: number): Promise<void> {
 async function register(userId: string): Promise<void> {
 	await runInDurableObject(stub(), (instance) => {
 		(instance as unknown as Runtime).store.accounts.register({
-			userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
+			userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: Date.now(), ipKey: `ip-${userId}`,
 			credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
 		});
 	});
@@ -797,7 +798,7 @@ describe('user status timing', () => {
 		const userId = 'rn';
 		await withStore('presence-rename', { push: { ...PUSH_POLICY! } }, (store, clock) => {
 			store.accounts.register({
-				userId, name: 'Rn', userHandle: 'handle-rn', now: clock.value, ipKey: 'ip-rn',
+				userId, name: cleanName('Rn'), userHandle: 'handle-rn', now: clock.value, ipKey: 'ip-rn',
 				credential: { credentialId: 'cred-rn', userId, publicKey: 'AAAA', counter: 0 },
 			});
 			const now = clock.value;

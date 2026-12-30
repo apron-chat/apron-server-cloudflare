@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 import { type Store, defaultStoreConfig, openStore } from '../src/store';
 import { PUSH_POLICY } from '../src/budget';
 import { expectRetryAfter } from './helpers/store';
+import { cleanName } from '../src/content/user';
 
 const MIB = 1024 * 1024;
 const SNAPSHOT_BYTES = 8 * 1024;
@@ -165,7 +166,7 @@ it('keeps the storage-pressure latch set by a refusal inside a transaction, whic
 		store.lifecycle.initialize();
 		store.accounts.register({
 			userId: 'latch-user',
-			name: 'Latch user',
+			name: cleanName('Latch user'),
 			userHandle: 'latch-handle',
 			credential: { credentialId: 'latch-credential', userId: 'latch-user', publicKey: 'latch-key', counter: 0 },
 			now,

@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest";
 import { type Lifecycle, openStore, type Store, type StoreConfig, type StoreMutationInput, type StoreMutationResult } from "../src/store";
 import { BY_AGE, errorCode, messagesOf, RETENTION_MS, withStore as withNamedStore, type TestClock } from "./helpers/store";
 import { sqliteOf } from "../src/store/open";
+import { cleanName } from "../src/content/user";
 
 const withStore = <T>(name: string, config: Partial<StoreConfig>, fn: Parameters<typeof withNamedStore<T>>[2]) =>
 	withNamedStore(`history-${name}`, { ...BY_AGE, ...config }, fn);
@@ -20,7 +21,7 @@ function op(
 		method,
 		now: clock.value,
 		params,
-		identity: { user_id: userId, name: "History Tester" },
+		identity: { user_id: userId, name: cleanName("History Tester") },
 	};
 }
 
@@ -247,7 +248,7 @@ it("counts a guest's page reaching below the hot floor as deep as it may go: wha
 it("holds an unclaimed placeholder to the registered posting limits, not the trusted ones", async () => {
 	await withStore("unclaimed-limits", { ...ROOMY, registeredPostsPerMinute: 2, trustedPostsPerMinute: 100, registeredPostsPerDay: 100, trustedPostsPerDay: 100 }, (store, clock) => {
 		sqliteOf(store).restoreUsers([{ user_id: "zed", name: "Zed" }], clock.value);
-		store.accounts.createInvited({ userId: "pal", name: "Pal", now: clock.value, ipKey: "ip" });
+		store.accounts.createInvited({ userId: "pal", name: cleanName("Pal"), now: clock.value, ipKey: "ip" });
 		store.accounts.setRole({ userId: "pal", role: "friend", on: true, now: clock.value });
 		const post = (userId: string, index: number) => () => store.messages.mutate(op(clock, `${userId}-${index}`, "message", { room_id: "general", body: { format: "plain", text: `${userId} ${index}` } }, userId));
 		for (let index = 0; index < 2; index += 1) post("zed", index)();
@@ -556,13 +557,13 @@ it("lists only rooms whose history_log_id moved, charged to maintenance", async 
 
 function register(store: Store, clock: TestClock, userId: string, rooms?: string[]) {
 	return store.accounts.register({
-		userId, name: `Name of ${userId}`, userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
+		userId, name: cleanName(`Name of ${userId}`), userHandle: `handle-${userId}`, now: clock.value, ipKey: `ip-${userId}`,
 		credential: { credentialId: `cred-${userId}`, userId, publicKey: "AAAA", counter: 0 }, ...(rooms ? { rooms } : {}),
 	});
 }
 
 function registered(clock: TestClock, requestId: string, method: string, params: Record<string, unknown>, userId: string): StoreMutationInput {
-	return { ...op(clock, requestId, method, params, userId), tier: "registered", identity: { user_id: userId, name: `Name of ${userId}` } };
+	return { ...op(clock, requestId, method, params, userId), tier: "registered", identity: { user_id: userId, name: cleanName(`Name of ${userId}`) } };
 }
 
 it("logs registered memberships in the room's log and returns them in history's membership array", async () => {

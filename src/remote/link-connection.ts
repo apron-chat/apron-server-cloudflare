@@ -4,6 +4,8 @@
  * (mirror.ts) reads the owner's rooms and sends its users' writes on it.
  */
 
+import { remoteOf, sameAddress } from "./address";
+
 /** A frame a request was answered with: a result, or an error (§1.1). */
 export interface ReplyFrame {
 	result?: Record<string, unknown>;
@@ -20,6 +22,39 @@ export function remoteReason(error: ReplyFrame["error"]): string | undefined {
 const MAX_IN_FLIGHT = 4;
 /** …and at most one frame sent this often (10 a second). */
 const SEND_INTERVAL_MS = 100;
+
+/** An owner's answer to the sign-in with `token` that refuses it for good (LinkConnection.open): not one for now, nor no answer. */
+export class SignInRefused extends Error {
+	constructor(message: string, readonly code: number, readonly token: string) {
+		super(message);
+	}
+}
+
+/**
+ * What a mirror makes of the owner's answer to its sign-in, which stated
+ * `self` in `ext.remote.server` (the recipe's sign_in vectors): signed in,
+ * with the link's `you`, when the link there is bound to `self` (compared
+ * once normalized); a refusal, for good, when it is bound to another
+ * address or to none, or for any error but these two; and a retry, later,
+ * for `retry_after` (not now) or `internal_error` (the owner's trouble, as
+ * no answer is).
+ */
+export function signInOutcome(reply: ReplyFrame, self: string | undefined):
+	{ outcome: "signed_in"; you: Record<string, unknown> } | { outcome: "refusal"; message: string; code: number } | { outcome: "retry"; message: string } {
+	if (reply.error) {
+		// `denied` (§1.1): the token no longer signs in.
+		const message = `sign-in ${reply.error.code === -32001 ? "refused" : "failed"}: ${reply.error.message ?? ""}`;
+		if (reply.error.code === -32002 || reply.error.code === -32603) return { outcome: "retry", message };
+		return { outcome: "refusal", message, code: reply.error.code };
+	}
+	const you = (reply.result?.you as Record<string, unknown> | undefined) ?? {};
+	// A link bound to another address is one this server can't use: refused, as a refused token is.
+	const bound = remoteOf(you)?.server;
+	if (self && !sameAddress(bound, self)) {
+		return { outcome: "refusal", message: `sign-in refused: the link there is bound to ${typeof bound === "string" ? bound : "no server"}, not ${self}`, code: -32001 };
+	}
+	return { outcome: "signed_in", you };
+}
 
 /**
  * One outbound connection to a remote server, signed in as its link for
@@ -65,15 +100,22 @@ export class LinkConnection {
 	 * caller's `holding`. `onClose` hears of the close of the connection it
 	 * returned.
 	 */
-	static async open(server: string, token: string, options: { onFrame?: (frame: Record<string, unknown>) => void | Promise<void>; onClose?: (connection: LinkConnection) => void; hold?: boolean; timeoutMs?: number } = {}): Promise<LinkConnection> {
+	static async open(server: string, token: string, options: { self?: string; onFrame?: (frame: Record<string, unknown>) => void | Promise<void>; onClose?: (connection: LinkConnection) => void; hold?: boolean; timeoutMs?: number } = {}): Promise<LinkConnection> {
 		const timeoutMs = options.timeoutMs ?? 10_000;
 		const connection = new LinkConnection(server, options.onFrame ?? (() => undefined), options.onClose ?? (() => undefined));
 		if (options.hold) connection.held = [];
 		let response: Response;
+		// A timer cleared once the upgrade is in, not AbortSignal.timeout: the
+		// fetch's signal stays bound to the WebSocket it upgrades to, which that
+		// one's timer would close timeoutMs after the dial, however busy.
+		const deadline = new AbortController();
+		const dialing = setTimeout(() => deadline.abort(new DOMException("The operation timed out", "TimeoutError")), timeoutMs);
 		try {
-			response = await fetch(server.replace(/^ws/i, "http"), { headers: { Upgrade: "websocket" }, signal: AbortSignal.timeout(timeoutMs) });
+			response = await fetch(server.replace(/^ws/i, "http"), { headers: { Upgrade: "websocket" }, signal: deadline.signal });
 		} catch (error) {
 			throw new Error(`connect failed: ${error instanceof Error ? error.message : String(error)}`);
+		} finally {
+			clearTimeout(dialing);
 		}
 		const socket = response.webSocket;
 		if (!socket) {
@@ -110,13 +152,15 @@ export class LinkConnection {
 			connection.close();
 			throw new Error("no server frame");
 		}
-		const auth = await connection.call("auth", { scheme: "token", token }, "auth", timeoutMs);
-		if (auth.error) {
+		// The sign-in states this server's address, which the owner binds the link to or checks it against.
+		const auth = await connection.call("auth", { scheme: "token", token, ...(options.self ? { ext: { remote: { server: options.self } } } : {}) }, "auth", timeoutMs);
+		const signIn = signInOutcome(auth, options.self);
+		if (signIn.outcome !== "signed_in") {
 			connection.close();
-			// `denied` (§1.1): the token no longer signs in.
-			throw new Error(`sign-in ${auth.error.code === -32001 ? "refused" : "failed"}: ${auth.error.message ?? ""}`);
+			if (signIn.outcome === "refusal") throw new SignInRefused(signIn.message, signIn.code, token);
+			throw new Error(signIn.message);
 		}
-		connection.you = (auth.result?.you as Record<string, unknown> | undefined) ?? {};
+		connection.you = signIn.you;
 		connection.given = true;
 		return connection;
 	}
