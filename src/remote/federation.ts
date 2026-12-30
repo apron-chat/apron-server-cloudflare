@@ -1651,7 +1651,7 @@ export class Federation {
 		try {
 			ensured = this.remote.ensureUser({
 				server: place.server, remoteId: place.remoteId, ...(place.via ? { via: place.via } : {}), peerId: place.peerId,
-				name: remoteName(place.name) || remoteName(place.remoteId), now: this.now(), ipKey: FEDERATION_IP_KEY,
+				name: this.remoteName(place.name) || this.remoteName(place.remoteId), now: this.now(), ipKey: FEDERATION_IP_KEY,
 				candidates: remoteUserIdCandidates(place.remoteId, place.server),
 			});
 		} catch (error) {
@@ -1661,7 +1661,7 @@ export class Federation {
 		}
 		const user = ensured.user;
 		if (!ensured.created && user.peerId !== place.peerId && (user.via ?? user.server) === (place.via ?? place.server)) this.remote.notePeer(user, place.peerId, this.now());
-		const name = remoteName(place.name);
+		const name = this.remoteName(place.name);
 		if (name && !sameName(ensured.name, name)) await this.rename(user.userId, name);
 		else if (ensured.changed) this.host.userChanged(user.userId);
 		return { userId: user.userId, remote: { server: user.server, user_id: user.remoteId, ...(user.via ? { via: user.via } : {}) } };
@@ -1683,13 +1683,21 @@ export class Federation {
 
 	/** A `user` notification of the owner: a remote user here that it names takes its new name. */
 	private async profileFrom(server: string, user: Record<string, unknown> | undefined): Promise<void> {
-		const name = typeof user?.name === "string" ? remoteName(user.name) : "";
+		const name = typeof user?.name === "string" ? this.remoteName(user.name) : "";
 		if (!user || !name) return;
 		const place = this.placeOf(server, user);
 		if (!place || "own" in place) return;
 		const known = this.remote.user(place.server, place.remoteId, this.now());
 		if (!known) return;
 		if (!sameName(this.store.accounts.get(known.userId)?.name, name)) await this.rename(known.userId, name);
+	}
+
+	/**
+	 * An owner's name for a user as a remote user keeps it: cleaned as this server's own are (which can make it longer),
+	 * and cut to this server's name limits, which the store holds it to. So a name from a record compares equal to the one it gave.
+	 */
+	private remoteName(name: string): CleanName {
+		return fitName(cleanName(name), this.store.ops.config);
 	}
 
 	private ownKey(server: string, userId: string): string {
@@ -2569,14 +2577,6 @@ function seenId(logId: unknown): number | undefined {
 
 function message(error: unknown): string {
 	return error instanceof Error ? error.message : isProtocolError(error) ? String((error as Record<string, unknown>).message) : String(error);
-}
-
-/**
- * An owner's name for a user as a remote user keeps it: cleaned as this server's own are (which can make it longer),
- * and at most 64 code points. So a name from a record compares equal to the one it gave.
- */
-function remoteName(name: string): CleanName {
-	return fitName(cleanName(name), { maxNameCodePoints: 64 });
 }
 
 /**

@@ -150,7 +150,7 @@ it('a mirror maps an owner\'s users by their remote, and by form only without on
 		// A `user` notification renames a remote user here.
 		await mirror.apply(OWNER, { method: 'user', params: { new: { user_id: 'zed@c.example', name: 'Zed Z', ext: { remote: { server: 'wss://c.example/ws', user_id: 'zed' } } } } });
 		expect(store.accounts.get('zed@c.example')?.name).toBe('Zed Z');
-		// A name this server keeps cleaned or cut is no new name with each record, and one it must cut twice loses no message.
+		// A name this server keeps cleaned or cut (to its name limits, 64 code points here) is no new name with each record, and one it must cut twice loses no message.
 		for (const [name, kept] of [['Dave  D', 'Dave D'], ['D'.repeat(70), 'D'.repeat(64)], ['ﬁ'.repeat(40), 'fi'.repeat(32)]]) {
 			await message(`n1-${kept}`, { user_id: 'dave', name });
 			announced.length = 0;
@@ -162,7 +162,7 @@ it('a mirror maps an owner\'s users by their remote, and by form only without on
 		await message('m7', { user_id: '~server', name: 'Server' });
 		expect(author('m6')).toBeUndefined();
 		expect(author('m7')).toBeUndefined();
-	}, { userChanged: (userId) => { announced.push(userId); } });
+	}, { userChanged: (userId) => { announced.push(userId); } }, 0, 0, { maxNameCodePoints: 64 });
 });
 
 it('a mirror writes no user the owner says it relays from this server: its own users are no one\'s to relay', async () => {
@@ -947,6 +947,16 @@ it('a mirror leaves out an owner\'s users past REMOTE_USERS, removing none', asy
 		expect(store.remote!.user(OWNER, 'erin')).toBeUndefined();
 		expect(warn.mock.calls.map((call) => String(call[0])).some((line) => line.includes('remote_user_skipped') && line.includes('at their limit of 2'))).toBe(true);
 	}, {}, 0, 0, { remoteUsersPerServer: 2 });
+});
+
+it('a mirror cuts an owner\'s user\'s name to this server\'s name limits, and follows its renames within them', async () => {
+	await mirrorOf('mirror-name-limits', async (mirror, store) => {
+		await mirror.copyMember(OWNER, 'general', { user_id: 'carol', name: 'Caroline Longname' }, true);
+		expect(store.accounts.get('carol@a.example')?.name).toBe('Caroline');
+		await mirror.apply(OWNER, { method: 'user', params: { new: { user_id: 'carol', name: 'Carol Shortname' } } });
+		expect(store.accounts.get('carol@a.example')?.name).toBe('Carol Sh');
+		expect(store.rooms.member('general', 'carol@a.example')).not.toBeNull();
+	}, {}, 0, 0, { maxNameCodePoints: 8 });
 });
 
 it('takes the remote users that earlier versions counted as accounts out of the accounts, once', async () => {
