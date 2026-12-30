@@ -626,3 +626,36 @@ it("refuses an import past the server's caps on rooms in its dry run, before any
 		expect(fits.roomsAdded).toHaveLength(6 - before);
 	});
 });
+
+/** apron-server-go's `aprond export` (fixtures/README.md). */
+const APROND_ARCHIVE = Object.values(import.meta.glob("./fixtures/aprond.jsonl", { query: "?raw", import: "default", eager: true }) as Record<string, string>)[0];
+
+it("imports an archive that apron-server-go's aprond export wrote, through the Store, with the history and members it had", async () => {
+	const archive = await collectArchive(jsonlReader(linesOf(APROND_ARCHIVE)));
+	expect(archive.rooms).toHaveLength(3);
+	await withStore("restore-aprond", CONFIG, async (store, clock) => {
+		const overruns = watched(store);
+		clock.value = Math.max(...archive.records.map((record) => record.log_id)) + DAY_MS;
+		const chain = archiveChain(undefined, { store: store.history, limits: LIMITS, clock: clock.clock });
+		const report = await importArchive(chain, store.history.restore(), jsonlReader(linesOf(APROND_ARCHIVE)), { clock: clock.clock });
+		// Every room and record, the move in both its rooms: general fills
+		// this fresh server's.
+		const moved = archive.records.filter((record) => JSON.parse(record.record_json).prev_room_id === "general");
+		expect(moved).toHaveLength(1);
+		expect(report.roomsAdded.sort()).toEqual(archive.rooms.map((room) => room.listing.room_id).sort());
+		expect(report).toMatchObject({ records: archive.records.length + moved.length, rejected: 0, references: 0, duplicates: 0, expired: 0 });
+		// aprond's guest IDs cannot stand here: placeholders of their own.
+		expect(Object.keys(report.users).sort()).toEqual(["guest_1", "guest_2"]);
+		expect(report.placeholders).toBe(2);
+		for (const room of archive.rooms) {
+			const roomId = room.listing.room_id;
+			const want = archive.records.filter((record) => record.room_id === roomId || JSON.parse(record.record_json).prev_room_id === roomId);
+			const page = sqliteOf(store).historyLog.history({ roomId, after: 0n, limit: 100, now: clock.value });
+			const served = [...(page.rooms ?? []), ...(page.messages ?? []), ...(page.reactions ?? []), ...(page.memberships ?? [])].map((record) => String(record.log_id));
+			expect(served.sort()).toEqual(want.map((record) => String(record.log_id)).sort());
+			// The member aprond listed, as the placeholder it became.
+			expect((store.rooms.members([roomId], 10, clock.value).get(roomId) ?? []).length).toBe(1);
+		}
+		expect(overruns).toEqual([]);
+	});
+});
