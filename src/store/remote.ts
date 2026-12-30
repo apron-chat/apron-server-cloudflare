@@ -39,6 +39,9 @@
  *   in `identity_count`. Absent until first read, when it is counted from
  *   `remote_users` (SqliteStore.remoteUserCounts), and the remote users
  *   that earlier versions counted as accounts leave `identity_count`.
+ * - `_meta` `remote_leaving`: the rooms links left whose remote users are
+ *   still to leave them (Federation.linkLeft), so a leave cut short part way
+ *   is finished on the next alarm.
  * - `_meta` `remote_retiring`: the servers whose remote users are being
  *   removed (Federation.retire), page by page, so an eviction part way is
  *   finished on the next alarm, each with whether a revoke asked.
@@ -59,6 +62,8 @@ const META_REMOTE_MIRROR = "remote_mirror";
 const META_REMOTE_USER_COUNTS = "remote_user_counts";
 /** `_meta` key of the servers whose remote users are being removed. */
 const META_REMOTE_RETIRING = "remote_retiring";
+/** `_meta` key of the leaves of links still to finish. */
+const META_REMOTE_LEAVING = "remote_leaving";
 
 export const REMOTE_DDL = `
   CREATE TABLE IF NOT EXISTS remote_users (
@@ -121,6 +126,13 @@ const REMOTE_SEEN_DDL = [
 export interface RetiringServer {
   server: string;
   revoked?: true;
+}
+
+/** A link's leave of a room still to finish (`_meta` `remote_leaving`): the membership record's `log_id` tells a later leave of the same room. */
+export interface LinkLeave {
+  link: string;
+  room: string;
+  log_id: string;
 }
 
 /** A link account's binding (`_meta` `remote_links`). */
@@ -529,6 +541,31 @@ export class RemoteModule {
        WHERE m.room_id = ? AND instr(m.user_id, '@') > 0 AND ${REMOTE_OWNER_WHERE} LIMIT ?`,
       roomId, owner, owner, limit,
     ).map((row) => row.user_id);
+  }
+
+  // ---- leaves of links still to finish ----
+
+  /** The leaves of links still to finish (Federation.linkLeft), oldest first: one `_meta` read. */
+  leaving(now = this.core.clock.now()): LinkLeave[] {
+    this.core.ensureReady();
+    return this.core.reserved("remoteLeaving", { reads: 4 }, false, now, (sql) => sql.metaJson(META_REMOTE_LEAVING, (stored) => Array.isArray(stored)
+      ? stored.filter((entry): entry is LinkLeave => isPlainObject(entry) && typeof entry.link === "string" && typeof entry.room === "string" && typeof entry.log_id === "string")
+      : [], [] as LinkLeave[]));
+  }
+
+  /**
+   * Notes a link's leave still to finish, in place of an earlier one of the
+   * same room, or with `done`, takes it out, unless a later leave of the
+   * room replaced it: one `_meta` write when that changes them.
+   */
+  noteLeaving(leave: LinkLeave, done: boolean, now = this.core.clock.now()): void {
+    const current = this.leaving(now);
+    const same = (other: LinkLeave) => other.link === leave.link && other.room === leave.room;
+    const noted = (other: LinkLeave) => same(other) && other.log_id === leave.log_id;
+    const next = done ? current.filter((other) => !noted(other))
+      : current.some(noted) ? current : [...current.filter((other) => !same(other)), { link: leave.link, room: leave.room, log_id: leave.log_id }];
+    if (JSON.stringify(next) === JSON.stringify(current)) return;
+    this.core.reserved("remoteNoteLeaving", { reads: 4, writes: 4 }, false, now, (sql) => sql.writeMeta(META_REMOTE_LEAVING, next.length ? JSON.stringify(next) : null));
   }
 
   // ---- servers whose remote users are being removed ----

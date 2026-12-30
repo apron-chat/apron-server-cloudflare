@@ -1431,3 +1431,37 @@ it('a retire under way stops once the link is back in a room, however it came ba
 		expect(membersOf(store, 'general')).toEqual([link, zed].sort());
 	}, { wakeAt: async (at: number) => { wakes.push(at); } });
 });
+
+it('a link\'s leave whose clean-up is cut short is finished at the alarm: its remote users leave, and go once it is in no room', async () => {
+	const wakes: number[] = [];
+	let failNext = false;
+	await withMirror('leave-interrupted', async (started, state) => {
+		const { mirror, store } = started;
+		const boss = addUser(state, 'boss', 'Boss', ['admin']);
+		const there = 'wss://m.example/ws';
+		await mirror.invite({}, boss, { id: 'invite', method: 'command', params: {} } as never, 'general', there);
+		const link = Object.keys(store.remote!.links())[0];
+		const zed = store.remote!.ensureUser({ server: there, remoteId: 'zed', name: cleanName('Zed'), now: Date.now(), ipKey: 'ip', candidates: ['zed@m.example'] }).user.userId;
+		store.rooms.changeMembership({ userId: zed, roomId: 'general', join: true, ipKey: 'ip', system: true });
+		// The link leaves its only room, and the first step of the clean-up fails, as a refusal for now or an eviction would end it.
+		failNext = true;
+		const left = store.rooms.changeMembership({ userId: link, roomId: 'general', join: false, ipKey: 'ip', system: true });
+		mirror.onRecord({ method: 'membership', params: left.membership!.params as Record<string, unknown> });
+		await eventually('the failure, and the alarm asked for after it', () => !failNext && wakes.some((at) => at > Date.now() + 30_000));
+		expect(store.remote!.leaving()).toHaveLength(1);
+		expect(membersOf(store, 'general')).toEqual([zed]);
+		// A later start's alarm finishes it.
+		const { mirror: later, store: again } = started.restart();
+		await later.onAlarm(Date.now());
+		expect(again.remote!.leaving()).toEqual([]);
+		expect(again.remote!.retiring()).toEqual([]);
+		expect(again.remote!.user(there, 'zed')).toBeUndefined();
+		expect(membersOf(again, 'general')).toEqual([]);
+	}, {
+		wakeAt: async (at: number) => { wakes.push(at); },
+		runMutation: async (run) => {
+			if (failNext) { failNext = false; throw new StoreError('retry_after', 'Busy'); }
+			return run();
+		},
+	});
+});

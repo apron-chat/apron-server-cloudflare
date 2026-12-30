@@ -301,6 +301,8 @@ export function sqliteRemote(sqlite: SqliteStore): Remote {
     checkWrite: (method, params) => sqlite.remoteCheckWrite(method, params),
     ownerMembers: (owner, roomId, limit, now) => sqlite.remoteOwnerMembers(owner, roomId, limit, now),
     retireUsers: (owner, now) => sqlite.retireRemoteUsers(owner, now),
+    leaving: (now) => remote.leaving(now),
+    noteLeaving: (leave, done, now) => remote.noteLeaving(leave, done, now),
     retiring: (now) => remote.retiring(now),
     noteRetiring: (server, done, now, revoked) => remote.noteRetiring(server, done, now, revoked),
     user: (server, remoteId, now) => remote.user(server, remoteId, now),

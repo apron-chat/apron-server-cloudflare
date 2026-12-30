@@ -753,7 +753,8 @@ export class Federation {
 	 * the room (its threads and links); leaving a room, by itself or by a
 	 * removal, takes its remote users out of the room and its threads (not
 	 * as removals: they may come back with the link), and the link out of
-	 * the threads of a room it left, and drops the room's link.
+	 * the threads of a room it left, and drops the room's link (linkLeft,
+	 * noted first, so that it is finished however often it is cut short).
 	 */
 	private ownerMembership(record: Record<string, unknown>): void {
 		const roomId = record.room_id;
@@ -770,43 +771,85 @@ export class Federation {
 				if (joined) rooms.add(roomId);
 				else rooms.delete(roomId);
 			}
+			if (!joined) {
+				// Noted in the step that logged the leave, before any of it is done: one cut short (a refusal, an eviction) goes on at the alarm.
+				this.remote.noteLeaving({ link: linkId, room: roomId, log_id: String(record.log_id ?? "") }, false, this.now());
+				void this.drainLeaving();
+				continue;
+			}
 			// After the mutation that logged it (this hook runs inside it).
 			void (async () => {
 				const room = this.store.rooms.get(roomId, this.now());
-				if (joined) {
-					if (room && room.parent_room_id === undefined) await this.share(linkId, roomId, { ipKey: FEDERATION_IP_KEY });
-					else await this.syncLinks(roomId);
-					return;
-				}
-				// Invited back meanwhile, it and its remote users stay.
-				const gone = () => !this.isMember(roomId, linkId);
-				const threads = room && room.parent_room_id === undefined ? this.remote.threadsOf(roomId, this.now()) : [];
-				for (const thread of threads) {
-					if (!this.isMember(thread, linkId)) continue;
-					await this.host.runMutation(async () => {
-						if (gone() && this.store.rooms.get(thread, this.now())) this.host.changeMemberNow({ userId: linkId, roomId: thread, join: false, ipKey: FEDERATION_IP_KEY, system: true });
-					});
-				}
-				// Page by page, each read finding those still in the room, however many members it has.
-				for (const target of [roomId, ...threads]) {
-					while (gone()) {
-						const users = this.store.remote!.ownerMembers(server, target, REMOTE_MEMBERS_PAGE, this.now());
-						let left = false;
-						for (const userId of users) {
-							await this.host.runMutation(async () => {
-								if (gone() && this.store.rooms.get(target, this.now())) left = this.host.changeMemberNow({ userId, roomId: target, join: false, ipKey: FEDERATION_IP_KEY, system: true }) || left;
-							});
-						}
-						if (!left) break;
-					}
-				}
-				for (const target of [roomId, ...threads]) await this.syncLinks(target);
-				// In no room any more: its remote users go, unless this server still mirrors that server's rooms.
-				if (gone()) this.retireIfDone(server);
+				if (room && room.parent_room_id === undefined) await this.share(linkId, roomId, { ipKey: FEDERATION_IP_KEY });
+				else await this.syncLinks(roomId);
 			})().catch((error) => {
 				console.warn(JSON.stringify({ event: "remote_link_change_failed", link: linkId, room_id: roomId, error: message(error) }));
 			});
 		}
+	}
+
+	private leaving: Promise<void> | undefined;
+
+	/**
+	 * Goes on with the leaves of links noted (ownerMembership), one at a time
+	 * (linkLeft), each taken off the list once done; one that fails waits for
+	 * the alarm, with those after it.
+	 */
+	private drainLeaving(): Promise<void> {
+		this.leaving ??= (async () => {
+			try {
+				for (let leave = this.remote.leaving(this.now())[0]; leave; leave = this.remote.leaving(this.now())[0]) {
+					await this.linkLeft(leave.link, leave.room);
+					// Unless the link left again meanwhile, which is noted anew and done again.
+					this.remote.noteLeaving(leave, true, this.now());
+				}
+			} catch (error) {
+				console.warn(JSON.stringify({ event: "remote_link_change_failed", error: message(error) }));
+				await this.host.wakeAt(this.now() + MIRROR_CHECK_MS).catch(() => undefined);
+			} finally {
+				this.leaving = undefined;
+			}
+		})();
+		return this.leaving;
+	}
+
+	/**
+	 * A link's leave of `roomId`: it leaves the room's threads, its server's
+	 * remote users leave the room and its threads, the room's links drop the
+	 * server, and a link left in no room has its remote users retired
+	 * (retireIfDone). Each step a mutation that finds what is still to do,
+	 * so it may be done again from the start; nothing, once the link is
+	 * back in the room.
+	 */
+	private async linkLeft(linkId: string, roomId: string): Promise<void> {
+		const server = this.linkServer(linkId);
+		if (server === undefined) return;
+		const room = this.store.rooms.get(roomId, this.now());
+		// Invited back meanwhile, it and its remote users stay.
+		const gone = () => !this.isMember(roomId, linkId);
+		const threads = room && room.parent_room_id === undefined ? this.remote.threadsOf(roomId, this.now()) : [];
+		for (const thread of threads) {
+			if (!this.isMember(thread, linkId)) continue;
+			await this.host.runMutation(async () => {
+				if (gone() && this.store.rooms.get(thread, this.now())) this.host.changeMemberNow({ userId: linkId, roomId: thread, join: false, ipKey: FEDERATION_IP_KEY, system: true });
+			});
+		}
+		// Page by page, each read finding those still in the room, however many members it has.
+		for (const target of [roomId, ...threads]) {
+			while (gone()) {
+				const users = this.store.remote!.ownerMembers(server, target, REMOTE_MEMBERS_PAGE, this.now());
+				let left = false;
+				for (const userId of users) {
+					await this.host.runMutation(async () => {
+						if (gone() && this.store.rooms.get(target, this.now())) left = this.host.changeMemberNow({ userId, roomId: target, join: false, ipKey: FEDERATION_IP_KEY, system: true }) || left;
+					});
+				}
+				if (!left) break;
+			}
+		}
+		for (const target of [roomId, ...threads]) await this.syncLinks(target);
+		// In no room any more: its remote users go, unless this server still mirrors that server's rooms.
+		if (gone()) this.retireIfDone(server);
 	}
 
 	// ─────────────────────────── mirror: state ───────────────────────────
@@ -2416,6 +2459,8 @@ export class Federation {
 
 	/** Alarm hook: while anything is mirrored, each owner is read now and then, in case a webhook call was lost. */
 	async onAlarm(now: number): Promise<void> {
+		// Links' leaves still to finish (drainLeaving), which may retire their remote users.
+		if (this.remote.leaving(now).length) await this.drainLeaving();
 		// Remote users of servers whose link and mirror ended, still to remove (retire).
 		if (this.remote.retiring(now).length) await this.drainRetiring();
 		const servers = this.owners();

@@ -13,7 +13,7 @@ import type { EmailPolicy } from "../budget";
 import type { BudgetSnapshot, CostEstimate } from "../budget-ledger";
 import type { StoredCredential, StoredIdentity } from "../domain";
 import type { PushFilters, WebhookMode, WebhookRecord, WebhookState } from "./webhooks";
-import type { MirrorState, RemoteLinkRecord, RemoteUserRecord, RetiringServer } from "./remote";
+import type { LinkLeave, MirrorState, RemoteLinkRecord, RemoteUserRecord, RetiringServer } from "./remote";
 import type { ChunkIndex } from "../history/cold/chunks";
 import type { QueuedRewrite } from "../history/records";
 import type { ChainStatePort } from "../history/state";
@@ -1248,6 +1248,10 @@ export interface Remote {
   ownerMembers(owner: string, roomId: string, limit: number, now?: number): string[];
   /** Removes one batch of `owner`'s remote users, leaving their rooms (SqliteStore.retireRemoteUsers). */
   retireUsers(owner: string, now?: number): { broadcasts: Broadcast[]; rooms: string[]; removed: string[]; more: boolean };
+  /** The leaves of links still to finish, oldest first. */
+  leaving(now?: number): LinkLeave[];
+  /** Notes a link's leave still to finish, in place of an earlier one of the room, or with `done`, takes it out unless a later one replaced it. */
+  noteLeaving(leave: LinkLeave, done: boolean, now?: number): void;
   /** The servers whose remote users are being removed. */
   retiring(now?: number): RetiringServer[];
   /** Adds a server to those whose remote users are being removed, `revoked` if a revoke asks, or with `done`, takes it out. */
