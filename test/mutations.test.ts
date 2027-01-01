@@ -520,6 +520,34 @@ it("moves a message into both rooms' logs and re-logs its reactions in the desti
 	});
 });
 
+it("re-logs a moved message's reaction sets in the order their users began them, over a second move too", async () => {
+	await withStore("move-order", (store, clock) => {
+		const original = post(store, clock, "alice", "original", { body: { text: "misplaced" } });
+		const messageId = String(original.result.message_id);
+		// Bob begins first; his later change keeps his place, though Alice changed hers before it.
+		store.messages.mutate(op(clock, "bob", "react-b", "reactions", { message_id: messageId, emojis: ["🎉"] }));
+		store.messages.mutate(op(clock, "alice", "react-a", "reactions", { message_id: messageId, emojis: ["👍"] }));
+		store.messages.mutate(op(clock, "bob", "react-b-more", "reactions", { message_id: messageId, emojis: ["🎉", "👀"] }));
+		const threadId = thread(store, clock, "thread");
+		const want = [
+			{ from: { user_id: "bob", name: "Bob" }, emojis: ["🎉", "👀"] },
+			{ from: { user_id: "alice", name: "Alice" }, emojis: ["👍"] },
+		];
+		for (const [index, roomId] of [threadId, "general"].entries()) {
+			const moved = post(store, clock, "alice", `move-${index}`, { message_id: messageId, room_id: roomId, body: { text: "moved" } });
+			expect(moved.broadcasts[1].params.reactions).toEqual(want);
+		}
+		// A set cleared and begun again counts from then.
+		store.messages.mutate(op(clock, "bob", "react-b-clear", "reactions", { message_id: messageId, emojis: [] }));
+		store.messages.mutate(op(clock, "bob", "react-b-again", "reactions", { message_id: messageId, emojis: ["🚀"] }));
+		const again = post(store, clock, "alice", "move-again", { message_id: messageId, room_id: threadId, body: { text: "moved" } });
+		expect(again.broadcasts[1].params.reactions).toEqual([
+			{ from: { user_id: "alice", name: "Alice" }, emojis: ["👍"] },
+			{ from: { user_id: "bob", name: "Bob" }, emojis: ["🚀"] },
+		]);
+	});
+});
+
 it("sets, clears, collapses, and deduplicates reactions", async () => {
 	await withStore("reactions", (store, clock) => {
 		const target = post(store, clock, "alice", "target", { body: { text: "react to me" } });

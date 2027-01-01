@@ -60,7 +60,7 @@ import { SettledMeta } from "../settled-meta";
 import { contentPolicy, type ContentPolicy } from "../content/policy";
 import {
   BOT_OWNERS_DDL, DORMANT_COLUMNS_PROBE, DORMANT_DDL, LOCAL_MEMBER_CONDITION, MEMBER_TABLES, MEMBERSHIPS_AWAKE_INDEX, MEMBERSHIPS_LOCAL_DDL, MEMBERSHIPS_LOCAL_INDEX, privateRange, PUBLIC_ROOMS, ROOM_COLUMNS, ROOM_FIELDS_BYTES, ROOM_FIELDS_TOTAL_DDL, ROOM_INDEX_DDL, roomKind, SCHEMA_10_COPIED_COLUMNS,
-  SCHEMA_10_DROPPED_INDEXES, SCHEMA_9_INDEXES, SCHEMA_DDL, SCHEMA_VERSION, SEEN_COLUMN_PROBE, UPGRADABLE_SCHEMA_VERSION,
+  REACTION_FIRST_PROBE, SCHEMA_10_DROPPED_INDEXES, SCHEMA_9_INDEXES, SCHEMA_DDL, SCHEMA_VERSION, SEEN_COLUMN_PROBE, UPGRADABLE_SCHEMA_VERSION,
 } from "./schema";
 import {
   BOOTSTRAP_ROW_RESERVATION, DEGRADE_SHARE, listedThreads, MAX_MEMBERSHIPS_PER_USER, MAX_PRIVATE_MEMBERSHIPS_PER_USER,
@@ -374,6 +374,9 @@ export class SqliteStore {
     // `bot_owners` made inside a transaction that rolls back is gone again: so is the flag.
     let botOwnersReady = false;
     this.journals.push({ begin: () => { botOwnersReady = this.botOwnersReady; }, commit: () => {}, rollback: () => { this.botOwnersReady = botOwnersReady; } });
+    // So is `first_log_id` added inside one.
+    let reactionFirstReady = false;
+    this.journals.push({ begin: () => { reactionFirstReady = this.reactionFirstReady; }, commit: () => {}, rollback: () => { this.reactionFirstReady = reactionFirstReady; } });
   }
 
   /** Initializes schema once. Calling this on every hibernation wake is safe. */
@@ -431,6 +434,8 @@ export class SqliteStore {
     }
     const now = this.transaction(() => {
       this.rawScript(SCHEMA_DDL);
+      // A new object has every column: no probe (ensureReactionFirst).
+      this.reactionFirstReady = true;
       const now = this.effectiveNow(this.clock.now());
       this.bootstrapSchema(now);
       // Charge the one-time schema/bootstrap work to the maintenance reserve.
@@ -2582,6 +2587,7 @@ export class SqliteStore {
         );
       }
       // Reaction sets: the latest of each user on each message, unless the state row is newer.
+      if (reactionSets.length) this.ensureReactionFirst();
       for (const set of reactionSets) {
         if (collided.has(set.messageId)) continue;
         const existing = this.rawRows<{ log_id: number }>(
@@ -2591,10 +2597,11 @@ export class SqliteStore {
         if (set.emojis.length) {
           if (storedLogId !== undefined && storedLogId > set.log_id) continue;
           this.rawExec(
-            `INSERT INTO reaction_state (message_id, user_id, log_id, from_json, emojis_json) VALUES (?, ?, ?, ?, ?)
+            // A new set began no later than its latest record, which is all the replay keeps; a kept one keeps its beginning.
+            `INSERT INTO reaction_state (message_id, user_id, log_id, from_json, emojis_json, first_log_id) VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (message_id, user_id) DO UPDATE SET
                log_id = excluded.log_id, from_json = excluded.from_json, emojis_json = excluded.emojis_json`,
-            set.messageId, set.userId, set.log_id, JSON.stringify(set.from), JSON.stringify(set.emojis),
+            set.messageId, set.userId, set.log_id, JSON.stringify(set.from), JSON.stringify(set.emojis), set.log_id,
           );
         } else if (storedLogId !== undefined && storedLogId < set.log_id) {
           this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", set.messageId, set.userId);
@@ -4820,6 +4827,32 @@ export class SqliteStore {
     });
   }
 
+  /** Whether this instance has made sure `reaction_state` has `first_log_id` (ensureReactionFirst). */
+  private reactionFirstReady = false;
+
+  /**
+   * Adds the reaction sets' `first_log_id` where an older object lacks it
+   * (schema.ts, after the schema 11 notes), inside the caller's transaction
+   * and reservation: its sets get 0, as older than any set begun after.
+   * Probed once an instance of an object made before this instance, with
+   * a statement that reads no row (it fails to compile without the column;
+   * charged as one read); adding a column rewrites no row. Kept
+   * as made only once the transaction commits (the journal the
+   * constructor adds), as `bot_owners` is.
+   */
+  private ensureReactionFirst(): void {
+    if (this.reactionFirstReady) return;
+    try {
+      this.rawRows(REACTION_FIRST_PROBE);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/no such column/i.test(message)) throw error;
+      this.rawExec("ALTER TABLE reaction_state ADD COLUMN first_log_id INTEGER NOT NULL DEFAULT 0");
+      console.warn(JSON.stringify({ event: "storage_column_added", table: "reaction_state", column: "first_log_id" }));
+    }
+    this.reactionFirstReady = true;
+  }
+
   /** Whether this instance has made sure `bot_owners` exists (ensureBotOwners). */
   private botOwnersReady = false;
 
@@ -5830,10 +5863,13 @@ export class SqliteStore {
     }
     if (moved) {
       // Reactions follow a moved message: one record in the destination with
-      // every retained non-empty set. The per-message cap bounds this read.
+      // every retained non-empty set, in the order their users began them,
+      // so a client reading only the destination sees the emoji in about the
+      // order they first appeared (§4.7). The per-message cap bounds this read.
+      this.ensureReactionFirst();
       const rows = this.rawRows<RawReactionRow>(
-        `SELECT message_id, user_id, log_id, from_json, emojis_json FROM reaction_state
-         WHERE message_id = ? AND log_id >= ? ORDER BY log_id, user_id LIMIT ?`,
+        `SELECT message_id, user_id, log_id, from_json, emojis_json, first_log_id FROM reaction_state
+         WHERE message_id = ? AND log_id >= ? ORDER BY first_log_id, log_id, user_id LIMIT ?`,
         messageId, floor, this.config.reactionUsersPerMessage,
       );
       if (rows.length) {
@@ -5846,7 +5882,7 @@ export class SqliteStore {
           reactions: rows.map((row) => ({ from: parseJson<Identity>(row.from_json), emojis: parseJson<string[]>(row.emojis_json) })),
         };
         this.appendRecord(context, [roomId], "reactions", reactionLogId, JSON.stringify(record));
-        // The sets' latest record is now the moved copy; retention follows it.
+        // The sets' latest record is now the moved copy; retention follows it. Their beginnings stay.
         this.rawExec("UPDATE reaction_state SET log_id = ? WHERE message_id = ? AND log_id >= ?", reactionLogId, messageId, floor);
         broadcasts.push({ method: "reactions", params: clone(record) as unknown as Record<string, unknown>, rooms: [roomId] });
         relogged.push(...rows.map((row) => row.user_id));
@@ -6203,8 +6239,9 @@ export class SqliteStore {
     const snapshot = parseJson<MessageSnapshot>(message.snapshot_json);
     // Clients hide a tombstone's reactions; the demo stores no new ones.
     if (snapshot.deleted === true && emojis.length) throw new StoreError("denied", "You cannot react to a deleted message");
+    this.ensureReactionFirst();
     const existing = this.rawRows<RawReactionRow>(
-      "SELECT message_id, user_id, log_id, from_json, emojis_json FROM reaction_state WHERE message_id = ? AND user_id = ? LIMIT 1",
+      "SELECT message_id, user_id, log_id, from_json, emojis_json, first_log_id FROM reaction_state WHERE message_id = ? AND user_id = ? LIMIT 1",
       message.message_id, input.userId,
     )[0];
     const currentSet = existing && existing.log_id >= floor ? parseJson<string[]>(existing.emojis_json, []) : [];
@@ -6244,11 +6281,13 @@ export class SqliteStore {
     };
     this.appendRecord(context, [message.room_id], "reactions", logId, JSON.stringify(record));
     if (emojis.length) {
+      // A set that was empty (or expired) begins at this record; a change to one keeps its beginning (the move's order).
+      const first = currentSet.length ? integerColumn(existing!.first_log_id) : logId;
       this.rawExec(
-        `INSERT INTO reaction_state (message_id, user_id, log_id, from_json, emojis_json) VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO reaction_state (message_id, user_id, log_id, from_json, emojis_json, first_log_id) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (message_id, user_id) DO UPDATE SET
-           log_id = excluded.log_id, from_json = excluded.from_json, emojis_json = excluded.emojis_json`,
-        message.message_id, input.userId, logId, JSON.stringify(from), JSON.stringify(emojis),
+           log_id = excluded.log_id, from_json = excluded.from_json, emojis_json = excluded.emojis_json, first_log_id = excluded.first_log_id`,
+        message.message_id, input.userId, logId, JSON.stringify(from), JSON.stringify(emojis), first,
       );
     } else if (existing) {
       this.rawExec("DELETE FROM reaction_state WHERE message_id = ? AND user_id = ?", message.message_id, input.userId);

@@ -1232,7 +1232,7 @@ describe('measured storage accounting', () => {
 				reactionExpiry: explain(sql, 'EXPLAIN QUERY PLAN DELETE FROM reaction_state WHERE message_id = ? AND user_id = ? AND log_id = ?', '1', 'plan-user', 1),
 				pushWake: explain(sql, `EXPLAIN QUERY PLAN SELECT url, p256dh, auth, push_id, wake FROM push_subscriptions
 					WHERE user_id = ? AND wake != 0 AND updated_ms >= ? ORDER BY updated_ms DESC LIMIT ?`, 'plan-user', 0, 5),
-				moveReactions: explain(sql, 'EXPLAIN QUERY PLAN SELECT message_id, user_id, log_id, from_json, emojis_json FROM reaction_state WHERE message_id = ? AND log_id >= ? ORDER BY log_id, user_id LIMIT ?', '1', 1, 32),
+				moveReactions: explain(sql, 'EXPLAIN QUERY PLAN SELECT message_id, user_id, log_id, from_json, emojis_json, first_log_id FROM reaction_state WHERE message_id = ? AND log_id >= ? ORDER BY first_log_id, log_id, user_id LIMIT ?', '1', 1, 32),
 				roomListing: explain(sql, `EXPLAIN QUERY PLAN
 					SELECT room_id, fields_json FROM rooms ORDER BY created_log_id ASC LIMIT ?`, 101),
 				dedupExpiry: explain(sql, 'EXPLAIN QUERY PLAN SELECT user_id, request_id FROM accepted_requests WHERE expires_ms <= ? ORDER BY expires_ms ASC LIMIT ?', clock.now(), 100),

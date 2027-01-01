@@ -215,10 +215,20 @@ export function toSchema9(sql: SqlStorage): void {
 }
 
 /**
+ * Turns a fresh store's tables back into those of code before reaction sets
+ * kept their beginning: without `first_log_id`, in the same schema version.
+ */
+export function withoutReactionFirst(sql: SqlStorage): void {
+	sql.exec("ALTER TABLE reaction_state DROP COLUMN first_log_id");
+}
+
+/**
  * Turns a fresh store's tables back into schema 10's: the indexes schema 11
- * dropped, and the uploads' `content_type`, empty.
+ * dropped, the uploads' `content_type`, empty, and no `first_log_id`
+ * (withoutReactionFirst).
  */
 export function toSchema10(sql: SqlStorage): void {
+	withoutReactionFirst(sql);
 	sql.exec("CREATE INDEX message_state_latest_idx ON message_state (latest_log_id)");
 	sql.exec("CREATE INDEX reaction_state_log_idx ON reaction_state (log_id)");
 	sql.exec("CREATE INDEX push_subscriptions_user_idx ON push_subscriptions (user_id, updated_ms)");

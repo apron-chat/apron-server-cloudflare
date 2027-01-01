@@ -4,7 +4,7 @@ import { BOOTSTRAP_ROW_RESERVATION } from '../src/budget';
 import { MAX_CARRIED_PASSKEYS } from '../src/store/limits';
 import { SCHEMA_VERSION, UPGRADABLE_SCHEMA_VERSION } from '../src/store/schema';
 import { type Store, defaultStoreConfig, openStore } from '../src/store';
-import { toSchema10, toSchema9 } from './helpers/schema9';
+import { toSchema10, toSchema9, withoutReactionFirst } from './helpers/schema9';
 import { messagesOf, pushSubscriptionsOf } from './helpers/store';
 import { sqliteOf } from "../src/store/open";
 import { cleanName } from '../src/content/user';
@@ -391,6 +391,48 @@ it('upgrades a schema 10 store to 11 in place: the unread indexes and column go,
 		// A few rows, charged like the upgrades before it.
 		expect(writesReserved(sql) - before.writes).toBeGreaterThan(0);
 		expect(writesReserved(sql) - before.writes).toBeLessThan(64);
+	});
+});
+
+it('adds first_log_id to a store from code before it on first use, without a new schema version: its sets 0, as older than any begun after', async () => {
+	const stub = env.DEMO.getByName(`reaction-first-${crypto.randomUUID()}`);
+	const now = Date.now();
+	const mutate = (store: Store, userId: string, requestId: string, method: string, params: Record<string, unknown>) => store.messages.mutate({
+		userId, ipKey: `ip-${userId}`, requestId, method, now, identity: { user_id: userId }, params,
+	});
+	const before = await runInDurableObject(stub, async (instance, state) => {
+		const { store } = instance as unknown as Runtime;
+		const sql = state.storage.sql;
+		for (const userId of ['kept_user', 'zed_user']) {
+			store.accounts.register({
+				userId, name: cleanName(userId), userHandle: `handle-${userId}`, now, ipKey: `ip-${userId}`,
+				credential: { credentialId: `cred-${userId}`, userId, publicKey: 'AAAA', counter: 0 },
+			});
+		}
+		const posted = mutate(store, 'kept_user', 'kept', 'message', { room_id: 'general', body: { text: 'kept' } });
+		mutate(store, 'zed_user', 'react', 'reactions', { message_id: posted.result.message_id, emojis: ['👍'] });
+		withoutReactionFirst(sql);
+		return { messageId: String(posted.result.message_id) };
+	});
+
+	await evictDurableObject(stub);
+	await runInDurableObject(stub, async (instance, state) => {
+		const { store } = instance as unknown as Runtime;
+		const sql = state.storage.sql;
+		expect(store.lifecycle.requiresReset()).toBe(false);
+		const columns = () => sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('reaction_state')").toArray().map((row) => row.name);
+		// A wake adds nothing: the first use does.
+		expect(columns()).not.toContain('first_log_id');
+		mutate(store, 'kept_user', 'react-after', 'reactions', { message_id: before.messageId, emojis: ['🎉'] });
+		expect(columns()).toContain('first_log_id');
+		expect(sql.exec<{ value: string }>("SELECT value FROM _meta WHERE key = 'schema_version'").one().value).toBe(String(SCHEMA_VERSION));
+		expect(sql.exec<{ user_id: string; first_log_id: number }>('SELECT user_id, first_log_id FROM reaction_state ORDER BY user_id').toArray().map((row) => [row.user_id, row.first_log_id > 0]))
+			.toEqual([['kept_user', true], ['zed_user', false]]);
+		// A set kept from before goes ahead of one begun after it, whatever their user_ids.
+		mutate(store, 'kept_user', 'thread', 'room_set', { parent_room_id: 'general', description: 'moved' });
+		const threadId = sql.exec<{ room_id: string }>('SELECT room_id FROM rooms WHERE parent_room_id IS NOT NULL').one().room_id;
+		const moved = mutate(store, 'kept_user', 'move', 'message', { message_id: before.messageId, room_id: threadId, body: { text: 'kept' } });
+		expect((moved.broadcasts[1].params.reactions as Array<{ from: { user_id: string } }>).map((set) => set.from.user_id)).toEqual(['zed_user', 'kept_user']);
 	});
 });
 

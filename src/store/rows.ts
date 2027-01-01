@@ -117,6 +117,8 @@ export interface RawReactionRow {
   log_id: number;
   from_json: string;
   emojis_json: string;
+  /** The log ID of the record that began the set, 0 for a set from before sets kept it. */
+  first_log_id: number;
 }
 
 /** Allocation and room bookkeeping for one committed operation. */

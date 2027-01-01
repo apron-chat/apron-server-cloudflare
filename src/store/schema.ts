@@ -119,6 +119,8 @@ export const LOCAL_MEMBER_CONDITION = "instr(user_id, '@') = 0";
 export const MEMBERSHIPS_LOCAL_DDL = `CREATE INDEX IF NOT EXISTS ${MEMBERSHIPS_LOCAL_INDEX} ON memberships (room_id, user_id) WHERE ${LOCAL_MEMBER_CONDITION}`;
 /** The tables a member listing reads (Store.roomMembers); a write to one invalidates reused listings. */
 export const MEMBER_TABLES = /\b(identities|memberships|user_status)\b/;
+/** Store.ensureReactionFirst's probe: reads no row, and fails to compile where `first_log_id` is missing. */
+export const REACTION_FIRST_PROBE = "SELECT first_log_id FROM reaction_state LIMIT 0";
 /** Store.ensureSeenColumn's probe: reads no row, and fails to compile where `seen_ms` is missing. */
 export const SEEN_COLUMN_PROBE = "SELECT seen_ms FROM identities LIMIT 0";
 /** Registrations that keep `joined`, the partial index's condition (push_subscriptions_joined_idx), spelled once so every query matches it. */
@@ -262,6 +264,15 @@ export const SCHEMA_10_COPIED_COLUMNS: Record<string, readonly string[]> = {
  * user's push registrations are their primary-key range, so only expiry
  * and the moderators' `joined` registrations are indexed; and uploads no
  * longer keep their content type, which nothing read.
+ *
+ * Each reaction set keeps `first_log_id`, the log ID of the record that
+ * began it (made it non-empty), which later changes to the set and a move
+ * keep, so a move's record lists the sets in the order their users began
+ * them (protocol §4.7). Additive, without a new schema version: in
+ * SCHEMA_DDL for a new object, and added by the first use of an older one
+ * (Store.ensureReactionFirst), its sets 0, as older than any other. Code
+ * before it names every column it writes, so a rollback keeps the column
+ * and ignores it.
  */
 export const SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS _meta (
@@ -307,6 +318,7 @@ export const SCHEMA_DDL = `
     log_id INTEGER NOT NULL,
     from_json TEXT NOT NULL,
     emojis_json TEXT NOT NULL,
+    first_log_id INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (message_id, user_id)
   ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS identities (
