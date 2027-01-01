@@ -158,7 +158,7 @@ import {
 } from "./ethereum";
 import {
 	BLUESKY_CALLBACK_PATH, BLUESKY_CLIENT_METADATA_PATH, BLUESKY_FLOW_TTL_MS, BlueskyError, blueskyClient, blueskyClientMetadata, LOOPBACK_CALLBACK_HOST, newDpopKey, parseAccountInput,
-	pushAuthorization, redeemAuthorization, resolveAccount, type Fetcher,
+	profileAvatar, pushAuthorization, redeemAuthorization, resolveAccount, type Fetcher,
 } from "./atproto";
 import { arity, botIdArg, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, requiredUserId, roomIdArgs, stripMention, userIdArg, usageError, type BotIdArg, type InviteUses, type IssuableUserId, type PasskeyNumber, type RoomIdArg, type UserIdArg } from "./commands/args";
 import { noAuditSink, type AuditSink } from "./commands/audit";
@@ -5641,7 +5641,51 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const identity = await repository.registerCredential({
 			userId, name: created.name, userHandle: created.userHandle, credential: { ...credential, userId }, ipKey, now: nowMs(),
 		});
+		if (external.kind === "bluesky") this.importBlueskyAvatar(identity.user_id, external.subject);
 		return { identity, external: credentialId };
+	}
+
+	/**
+	 * A new account made by a Bluesky sign-in takes the account's profile
+	 * picture as its avatar, after the response: fetched from its PDS or
+	 * Bluesky's CDN (profileAvatar), within the avatar size, and stored as an
+	 * `/avatar` upload is, charged to the account's daily uploads and the
+	 * server's. Nothing happens where there is none, none fits, uploads are
+	 * off or full, or the account set an avatar meanwhile. The sign-in that
+	 * made the account finishes long before the image comes (it is fetched
+	 * from other hosts), so its connection is signed in to hear the change.
+	 */
+	private importBlueskyAvatar(userId: string, did: string): void {
+		const uploads = this.store.uploads;
+		const media = this.runtimeEnv.MEDIA;
+		const policy = UPLOAD_POLICY;
+		if (!uploads || !media || !policy) return;
+		this.ctx.waitUntil((async () => {
+			const image = await profileAvatar(this.outboundFetch, did, policy.maxAvatarBytes, (bytes) => sniffImage(bytes) !== null).catch(() => undefined);
+			const sniffed = image && sniffImage(image);
+			if (!image || !sniffed || this.store.accounts.get(userId)?.avatar) return;
+			const upload = ACTOR.run(() => [userPrincipal(userId)], () => {
+				try {
+					const started = uploads.startAvatar({ userId, now: nowMs() });
+					return uploads.claim(started.key, nowMs()) === true ? started : undefined;
+				} catch {
+					// Uploads off, or a daily limit or the storage cap reached: a pending one is swept when its window closes.
+					return undefined;
+				}
+			});
+			if (!upload || image.byteLength > upload.maxBytes) {
+				if (upload) await this.uploadFinished({ key: upload.key, ok: false });
+				return;
+			}
+			try {
+				await this.stalls.track("r2", "put", media.put(upload.key, image, { httpMetadata: { contentType: sniffed.type, cacheControl: AVATAR_CACHE_CONTROL } }));
+			} catch {
+				await this.uploadFinished({ key: upload.key, ok: false });
+				return;
+			}
+			const size = "width" in sniffed && sniffed.width && sniffed.height ? { width: sniffed.width, height: sniffed.height } : {};
+			if (!await this.uploadFinished({ key: upload.key, ok: true, bytes: image.byteLength, contentType: sniffed.type, ...size })) this.deleteMedia([upload.key]);
+		})().catch(() => undefined));
 	}
 
 	/**

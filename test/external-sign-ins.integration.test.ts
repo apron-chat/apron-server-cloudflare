@@ -2,10 +2,11 @@ import { env, runInDurableObject } from 'cloudflare:test';
 import { encodeFunctionResult, getChainContractAddress, type Hex } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { mainnet } from 'viem/chains';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import { UPLOAD_POLICY } from '../src/budget';
 import { fetchEntry } from '../src/index';
 import { objectMetrics } from './helpers/metrics';
-import { connect as open, exchange, greeting, request, type Peer } from './helpers/socket';
+import { connect as open, exchange, greeting, request, until, type Peer } from './helpers/socket';
 
 // `/oauth/authorize`'s other sign-ins (AUTH_SIWE, AUTH_BLUESKY), on the
 // host the sign-in pages serve (https://localhost, as in
@@ -507,6 +508,132 @@ it('signs in with Bluesky through the account\'s own sign-in server, suggesting 
 	signedIn.peer.close();
 	expect(signedIn.result.you.user_id).toBe(signedUp.result.you.user_id);
 	expect(metrics.of('sign_in').map((point) => point.blobs.slice(1))).toEqual([['bluesky', 'new'], ['bluesky', 'login']]);
+});
+
+/** A PNG header of the given size: all the sniffer reads. */
+function png(bytes = 64): Uint8Array<ArrayBuffer> {
+	const data = new Uint8Array(bytes);
+	data.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1]);
+	return data;
+}
+
+/** A JPEG's start, 1×1 (SOI, then a start-of-frame). */
+function jpeg(bytes = 64): Uint8Array<ArrayBuffer> {
+	const data = new Uint8Array(bytes);
+	data.set([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 0, 1, 0, 1, 3]);
+	return data;
+}
+
+const AVATAR_CID = 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy';
+
+/**
+ * A Bluesky account's servers for a sign-up as `handle`, past the nonce dance
+ * the test above covers; its profile and images from `other`, whose
+ * requests are listed in `asked`.
+ */
+async function blueskySignUp(handle: string, did: string, other: (url: string) => Response | undefined) {
+	const asked: string[] = [];
+	let state = '';
+	await configure({ blueskySignIn: true }, async (url, init) => {
+		const target = new URL(url);
+		if (target.host === 'cloudflare-dns.com') return Response.json({ Answer: [{ data: `"did=${did}"` }] });
+		if (url === `https://plc.directory/${did}`) {
+			return Response.json({ id: did, alsoKnownAs: [`at://${handle}`], service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: 'https://pds.example.com' }] });
+		}
+		if (url === 'https://pds.example.com/.well-known/oauth-protected-resource') return Response.json({ authorization_servers: ['https://auth.example.com'] });
+		if (url === 'https://auth.example.com/.well-known/oauth-authorization-server') {
+			return Response.json({
+				issuer: 'https://auth.example.com', authorization_endpoint: 'https://auth.example.com/oauth/authorize', token_endpoint: 'https://auth.example.com/oauth/token',
+				pushed_authorization_request_endpoint: 'https://auth.example.com/oauth/par', dpop_signing_alg_values_supported: ['ES256'],
+			});
+		}
+		if (url === 'https://auth.example.com/oauth/par') {
+			state = new URLSearchParams(String(init!.body)).get('state')!;
+			return Response.json({ request_uri: 'urn:ietf:params:oauth:request_uri:req-1' }, { status: 201 });
+		}
+		if (url === 'https://auth.example.com/oauth/token') return Response.json({ access_token: 'at', token_type: 'DPoP', sub: did, scope: 'atproto' });
+		expect(init?.redirect).toBe('manual');
+		asked.push(url);
+		const answer = other(url);
+		if (answer) return answer;
+		throw new Error(`unexpected request to ${url}`);
+	});
+	const app = await client();
+	await pagePost('/oauth/bluesky/begin', { query: app.query(), handle });
+	const create = pageConfig(await (await page(`/oauth/bluesky/callback?code=c1&state=${state}&iss=https://auth.example.com`)).text()).create;
+	const created = await pagePost('/oauth/create', { ticket: create.ticket, name: create.name });
+	return { asked, ...await redeemOnNewConnection(app, app.code(created.body.redirect)) };
+}
+
+const profileUrl = (did: string) => `https://pds.example.com/xrpc/com.atproto.repo.getRecord?repo=${encodeURIComponent(did)}&collection=app.bsky.actor.profile&rkey=self`;
+const profile = (did: string, avatar: Record<string, unknown>) => Response.json({ uri: `at://${did}/app.bsky.actor.profile/self`, value: { $type: 'app.bsky.actor.profile', displayName: 'Bob', avatar } });
+const avatarOf = (userId: string) => runInDurableObject(stub(), (instance) => (instance as unknown as { store: { accounts: { get(id: string): { avatar?: string } | null } } }).store.accounts.get(userId)?.avatar);
+
+it('gives a new Bluesky account its profile picture as its avatar, from its PDS where it fits', async () => {
+	const did = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
+	const image = png(2_048);
+	const { peer, result, asked } = await blueskySignUp('bob.bsky.social', did, (url) => {
+		if (url === profileUrl(did)) return profile(did, { $type: 'blob', ref: { $link: AVATAR_CID }, mimeType: 'image/png', size: image.byteLength });
+		if (url === `https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${AVATAR_CID}`) return new Response(image, { headers: { 'Content-Type': 'image/png' } });
+		return undefined;
+	});
+	try {
+		expect(result.you.user_id).toBe('bob.bsky.social');
+		// The connection that made the account hears of it.
+		const { frame } = await until(peer, (frame) => frame.method === 'user' && !!frame.params?.you?.avatar);
+		const avatar: string = frame.params.you.avatar;
+		expect(avatar).toMatch(/^https:\/\/media\.test\/a\/[A-Za-z0-9_-]+$/);
+		expect(await avatarOf('bob.bsky.social')).toBe(avatar);
+		const object = await env.MEDIA!.get(new URL(avatar).pathname.slice(1));
+		expect(object!.httpMetadata!.contentType).toBe('image/png');
+		expect(new Uint8Array(await object!.arrayBuffer())).toEqual(image);
+		expect(asked).toEqual([profileUrl(did), `https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${AVATAR_CID}`]);
+	} finally { peer.close(); }
+});
+
+it('takes a smaller copy from Bluesky\'s CDN when the original is past the avatar size, and none when no copy fits', async () => {
+	const max = UPLOAD_POLICY!.maxAvatarBytes;
+	const did = 'did:plc:cccccccccccccccccccccccc';
+	const thumbnail = jpeg(1_024);
+	const { peer, asked } = await blueskySignUp('carol.bsky.social', did, (url) => {
+		if (url === profileUrl(did)) return profile(did, { $type: 'blob', ref: { $link: AVATAR_CID }, mimeType: 'image/png', size: max + 1 });
+		if (url === `https://cdn.bsky.app/img/avatar/plain/${did}/${AVATAR_CID}@jpeg`) return new Response(jpeg(max + 1), { headers: { 'Content-Type': 'image/jpeg' } });
+		if (url === `https://cdn.bsky.app/img/avatar_thumbnail/plain/${did}/${AVATAR_CID}@jpeg`) return new Response(thumbnail, { headers: { 'Content-Type': 'image/jpeg' } });
+		return undefined;
+	});
+	try {
+		const { frame } = await until(peer, (frame) => frame.method === 'user' && !!frame.params?.you?.avatar);
+		const object = await env.MEDIA!.get(new URL(frame.params.you.avatar).pathname.slice(1));
+		expect(object!.httpMetadata!.contentType).toBe('image/jpeg');
+		expect(new Uint8Array(await object!.arrayBuffer())).toEqual(thumbnail);
+		// The original is never read: the record says it is too large.
+		expect(asked).toEqual([profileUrl(did), `https://cdn.bsky.app/img/avatar/plain/${did}/${AVATAR_CID}@jpeg`, `https://cdn.bsky.app/img/avatar_thumbnail/plain/${did}/${AVATAR_CID}@jpeg`]);
+	} finally { peer.close(); }
+
+	// Neither copy fits, or is an image: no avatar.
+	const other = 'did:plc:dddddddddddddddddddddddd';
+	const none = await blueskySignUp('dave.bsky.social', other, (url) => {
+		if (url === profileUrl(other)) return profile(other, { $type: 'blob', ref: { $link: AVATAR_CID }, mimeType: 'image/png', size: max + 1 });
+		if (url.includes('/avatar/plain/')) return new Response(jpeg(max + 1));
+		if (url.includes('/avatar_thumbnail/plain/')) return new Response('<html>not an image</html>');
+		return undefined;
+	});
+	none.peer.close();
+	await vi.waitFor(() => expect(none.asked).toHaveLength(3));
+	expect(await avatarOf('dave.bsky.social')).toBeUndefined();
+});
+
+it('leaves a new Bluesky account without an avatar when its profile has none', async () => {
+	const did = 'did:plc:eeeeeeeeeeeeeeeeeeeeeeee';
+	const noProfile = await blueskySignUp('erin.bsky.social', did, (url) => url === profileUrl(did) ? Response.json({ error: 'RecordNotFound' }, { status: 400 }) : undefined);
+	noProfile.peer.close();
+	await vi.waitFor(() => expect(noProfile.asked).toEqual([profileUrl(did)]));
+	expect(await avatarOf('erin.bsky.social')).toBeUndefined();
+	const other = 'did:plc:ffffffffffffffffffffffff';
+	const noAvatar = await blueskySignUp('fay.bsky.social', other, (url) => url === profileUrl(other) ? Response.json({ value: { displayName: 'Fay' } }) : undefined);
+	noAvatar.peer.close();
+	await vi.waitFor(() => expect(noAvatar.asked).toEqual([profileUrl(other)]));
+	expect(await avatarOf('fay.bsky.social')).toBeUndefined();
 });
 
 it('counts an Ethereum sign-in at the token endpoint as one', async () => {

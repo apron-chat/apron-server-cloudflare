@@ -7,11 +7,12 @@
  * the server pushes its request there (PAR) with PKCE and a DPoP key of its
  * own, and redeems the code at the callback for the account's DID (`sub`),
  * which must be the one the handle resolved to. The access token is never
- * used, and nothing is kept past the sign-in. Pure helpers and bounded
- * requests only: what is kept, and when, is the Durable Object's (index.ts,
- * "Sign-in pages").
+ * used, and nothing is kept past the sign-in. A new account may take the
+ * account's public profile picture as its avatar (profileAvatar), read
+ * without the token. Pure helpers and bounded requests only: what is kept,
+ * and when, is the Durable Object's (index.ts, "Sign-in pages").
  */
-import { boundedText, DISALLOWED_TLDS, publicHttpsUrl as httpsUrl, type Fetcher } from "./outbound";
+import { boundedBytes, boundedText, DISALLOWED_TLDS, publicHttpsUrl as httpsUrl, type Fetcher } from "./outbound";
 
 export type { Fetcher };
 
@@ -33,6 +34,13 @@ const MAX_RESPONSE_BYTES = 64 * 1024;
 const DNS_OVER_HTTPS = "https://cloudflare-dns.com/dns-query";
 /** Where `did:plc` documents are read. */
 const PLC_DIRECTORY = "https://plc.directory";
+/**
+ * Where Bluesky's CDN serves the images its AppView has seen, re-encoded:
+ * `avatar` at most 1000 pixels a side, `avatar_thumbnail` 128.
+ */
+const BLUESKY_CDN = "https://cdn.bsky.app/img";
+/** A blob's CID as a URL path segment takes it: CIDv1 in base32, or a legacy CIDv0. */
+const CID_PATTERN = /^(b[a-z2-7]{20,120}|Qm[1-9A-HJ-NP-Za-km-z]{44})$/;
 
 /** A handle as the AT Protocol allows one (a domain name), lowercase, without `@`. */
 const HANDLE_PATTERN = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -177,6 +185,38 @@ async function resolveDid(did: string, fetcher: Fetcher): Promise<{ pds: string;
 	return { pds, ...(handle && "handle" in handle ? { handle: handle.handle } : {}) };
 }
 
+/**
+ * An account's public profile picture (the `avatar` of its
+ * `app.bsky.actor.profile` record) as at most `maxBytes` that `usable`
+ * takes, or undefined where it has none or none fits. The record says the
+ * original's size: the original, from the account's PDS, where it fits;
+ * else Bluesky's CDN's smaller copies, largest first. Each read is bounded
+ * as the sign-in's are; a failure of one tries the next.
+ */
+export async function profileAvatar(fetcher: Fetcher, did: string, maxBytes: number, usable: (bytes: Uint8Array) => boolean): Promise<Uint8Array | undefined> {
+	if (!isAccountDid(did)) return undefined;
+	const { pds } = await resolveDid(did, fetcher);
+	const record = await json(fetcher, `${pds}/xrpc/com.atproto.repo.getRecord?${new URLSearchParams({ repo: did, collection: "app.bsky.actor.profile", rkey: "self" })}`);
+	const avatar = record.value?.avatar;
+	// A blob ref (`ref.$link`), or the legacy shape (`cid`).
+	const cid = avatar?.ref?.$link ?? avatar?.cid;
+	if (typeof cid !== "string" || !CID_PATTERN.test(cid)) return undefined;
+	const candidates = [
+		...(typeof avatar.size === "number" && avatar.size > 0 && avatar.size <= maxBytes ? [`${pds}/xrpc/com.atproto.sync.getBlob?${new URLSearchParams({ did, cid })}`] : []),
+		`${BLUESKY_CDN}/avatar/plain/${did}/${cid}@jpeg`,
+		`${BLUESKY_CDN}/avatar_thumbnail/plain/${did}/${cid}@jpeg`,
+	];
+	for (const url of candidates) {
+		const bytes = await request(fetcher, url, {}, async (response) => {
+			if (response.ok) return await boundedBytes(response, maxBytes);
+			await response.body?.cancel().catch(() => {});
+			return undefined;
+		}).catch(() => undefined);
+		if (bytes?.byteLength && usable(bytes)) return bytes;
+	}
+	return undefined;
+}
+
 /** A DPoP key pair (ES256), the private key as a JWK to keep until the callback. */
 export async function newDpopKey(): Promise<JsonWebKey> {
 	const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]) as CryptoKeyPair;
@@ -276,13 +316,17 @@ function httpsOrigin(value: unknown): string | undefined {
  * slowly can't hold the sign-in open.
  */
 async function bounded(fetcher: Fetcher, url: string, init: RequestInit = {}): Promise<{ status: number; ok: boolean; headers: Headers; text: string | undefined }> {
+	// An error's body too: a token endpoint's says what it wants (`use_dpop_nonce`).
+	return await request(fetcher, url, init, async (response) => ({ status: response.status, ok: response.ok, headers: response.headers, text: await boundedText(response, MAX_RESPONSE_BYTES) }));
+}
+
+/** A request as `bounded` makes one, its answer as `read` takes it, within the same time. */
+async function request<T>(fetcher: Fetcher, url: string, init: RequestInit, read: (response: Response) => Promise<T>): Promise<T> {
 	if (!httpsUrl(url)) throw new BlueskyError("That account's server isn't on a public https address");
 	const deadline = new AbortController();
 	const timer = setTimeout(() => deadline.abort(), FETCH_TIMEOUT_MS);
 	try {
-		const response = await fetcher(url, { ...init, redirect: "manual", signal: deadline.signal });
-		// An error's body too: a token endpoint's says what it wants (`use_dpop_nonce`).
-		return { status: response.status, ok: response.ok, headers: response.headers, text: await boundedText(response, MAX_RESPONSE_BYTES) };
+		return await read(await fetcher(url, { ...init, redirect: "manual", signal: deadline.signal }));
 	} catch {
 		throw new BlueskyError("Couldn't reach that account's server");
 	} finally {
