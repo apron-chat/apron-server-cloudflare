@@ -158,7 +158,7 @@ import {
 } from "./ethereum";
 import {
 	BLUESKY_CALLBACK_PATH, BLUESKY_CLIENT_METADATA_PATH, BLUESKY_FLOW_TTL_MS, BlueskyError, blueskyClient, blueskyClientMetadata, LOOPBACK_CALLBACK_HOST, newDpopKey, parseAccountInput,
-	profileAvatar, pushAuthorization, redeemAuthorization, resolveAccount, type Fetcher,
+	profileAvatar, profileDisplayName, pushAuthorization, redeemAuthorization, resolveAccount, type Fetcher,
 } from "./atproto";
 import { arity, botIdArg, inviteUses, issuableUserId, oneOf, passkeyNumber, requiredArg, requiredUserId, roomIdArgs, stripMention, userIdArg, usageError, type BotIdArg, type InviteUses, type IssuableUserId, type PasskeyNumber, type RoomIdArg, type UserIdArg } from "./commands/args";
 import { noAuditSink, type AuditSink } from "./commands/audit";
@@ -1336,6 +1336,8 @@ interface StoredBlueskySignIn extends StoredAuthorizeContext {
 	v: 1;
 	did: string;
 	handle?: string;
+	/** The account's PDS, for a new account's name (absent in a flow begun before it was kept). */
+	pds?: string;
 	issuer: string;
 	tokenEndpoint: string;
 	clientId: string;
@@ -5633,6 +5635,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 			const handle = this.store.accounts.get(code.userId)?.userHandle || this.store.credentials.ensureHandle(code.userId, bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16))), nowMs());
 			if (!handle) throw { name: "denied", message: "Your account changed; reconnect and try again" } satisfies ProtocolError;
 			const identity = await repository.registerCredential({ userId: code.userId, name: NO_NAME, userHandle: handle, credential, ipKey, now: nowMs(), adds: true });
+			if (external.kind === "bluesky") this.importBlueskyAvatar(code.userId, external.subject);
 			return { identity, external: credentialId };
 		}
 		const created = code.register;
@@ -5646,8 +5649,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * A new account made by a Bluesky sign-in takes the account's profile
-	 * picture as its avatar, after the response: fetched from its PDS or
+	 * A new account made by a Bluesky sign-in, or one without an avatar that
+	 * adds one, takes the Bluesky account's profile picture as its avatar,
+	 * after the response: fetched from its PDS or
 	 * Bluesky's CDN (profileAvatar), within the avatar size, and stored as an
 	 * `/avatar` upload is, charged to the account's daily uploads and the
 	 * server's. Nothing happens where there is none, none fits, uploads are
@@ -5659,7 +5663,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const uploads = this.store.uploads;
 		const media = this.runtimeEnv.MEDIA;
 		const policy = UPLOAD_POLICY;
-		if (!uploads || !media || !policy) return;
+		if (!uploads || !media || !policy || this.store.accounts.get(userId)?.avatar) return;
 		this.ctx.waitUntil((async () => {
 			const image = await profileAvatar(this.outboundFetch, did, policy.maxAvatarBytes, (bytes) => sniffImage(bytes) !== null).catch(() => undefined);
 			const sniffed = image && sniffImage(image);
@@ -6441,11 +6445,11 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * to the account it belongs to; on an addition, one that adds it to that
 	 * account (or signs in, if it is that account's already); else a new
 	 * account's name to ask for, under a ticket (`POST /oauth/create`), with
-	 * the name `suggest` finds (an ENS name, a handle) where it fits the
-	 * server's name limits. A sign-in that belongs to another account is never
+	 * the name `suggest` finds (an ENS name, a handle), or `name` before it
+	 * (a Bluesky display name), the first that fits the server's name limits. A sign-in that belongs to another account is never
 	 * added to this one.
 	 */
-	private async externalSignedIn(context: StoredAuthorizeContext, who: ExternalSignIn & { suggest: () => Promise<string | undefined> }, origin: string): Promise<Record<string, unknown>> {
+	private async externalSignedIn(context: StoredAuthorizeContext, who: ExternalSignIn & { suggest: () => Promise<string | undefined>; name?: () => Promise<string | undefined> }, origin: string): Promise<Record<string, unknown>> {
 		const external: ExternalSignIn = { kind: who.kind, subject: who.subject, ...(who.signer ? { signer: who.signer } : {}) };
 		const owner = this.store.credentials.externalOwner(externalCredentialId(who.kind, who.subject));
 		const fields = { v: 1 as const, page: "authorize" as const, ...context.request, external };
@@ -6477,8 +6481,12 @@ export class ApronDemoServer extends DurableObject<Env> {
 		} satisfies StoredNewAccount);
 		await this.rescheduleAlarm();
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
-		const suggested = cleanName(found);
-		const name = [...suggested].length <= maxNameCodePoints && utf8Bytes(suggested) <= maxNameBytes ? suggested : "";
+		let named: string | undefined;
+		try {
+			named = await who.name?.();
+		} catch { /* the suggestion alone */ }
+		const name = [named ?? "", found].map((candidate) => cleanName(candidate))
+			.find((candidate) => candidate && [...candidate].length <= maxNameCodePoints && utf8Bytes(candidate) <= maxNameBytes) ?? "";
 		return { create: { ticket, kind: who.kind, name, ...(userId ? { userId } : {}) } satisfies NewAccountView };
 	}
 
@@ -6594,7 +6602,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		}
 		const now = nowMs();
 		await this.putSignInRecord(BLUESKY_KEY_PREFIX + await sha256Hex(state), {
-			v: 1, ...found.context, did: account.did, ...(account.handle ? { handle: account.handle } : {}), issuer: account.issuer, tokenEndpoint: account.tokenEndpoint,
+			v: 1, ...found.context, did: account.did, ...(account.handle ? { handle: account.handle } : {}), pds: account.pds, issuer: account.issuer, tokenEndpoint: account.tokenEndpoint,
 			clientId, redirectUri, codeVerifier, key, ...(pushed.nonce ? { nonce: pushed.nonce } : {}), expiresMs: now + BLUESKY_FLOW_TTL_MS,
 		} satisfies StoredBlueskySignIn);
 		await this.rescheduleAlarm();
@@ -6605,8 +6613,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * `GET /oauth/bluesky/callback`: the account's sign-in server sends the
 	 * person back with a code, which this server redeems there for the DID it
 	 * signed in, which must be the one the handle named. Then on to the client
-	 * with a code, or the page asks a new account's name (the handle, to
-	 * start with). Anything else opens the page again, saying what happened.
+	 * with a code, or the page asks a new account's name (the profile's
+	 * display name where it has one that fits, else the handle, to start
+	 * with). Anything else opens the page again, saying what happened.
 	 */
 	private async blueskyCallback(query: URLSearchParams, origin: string, ipKey: string, nonce: string): Promise<Response> {
 		const refuse = (message: string) => new Response(renderErrorPage("This sign-in didn't finish", message, nonce, this.pageBrand(origin)), { status: 400, headers: pageHeaders(nonce) });
@@ -6639,6 +6648,7 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const result = await this.externalSignedIn(record, {
 			kind: "bluesky", subject: did,
 			suggest: async () => record.handle,
+			name: async () => await profileDisplayName(this.outboundFetch, did, record.pds),
 		}, origin);
 		if (typeof result.redirect === "string") return new Response(null, { status: 303, headers: { Location: result.redirect, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
 		if (result.create) return this.renderPage("authorize", { action: "login", ...record.request }, record.query, origin, nonce, { create: result.create as NewAccountView });

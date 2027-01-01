@@ -582,8 +582,9 @@ code, or a link). Without a wallet or WalletConnect, the page says so under
 the button. The account is its address. Bluesky sends the person to their own account's sign-in server
 (AT Protocol OAuth); the account is its DID. Someone new is asked the name
 others will see, filled in with the address's ENS name (where `AUTH_SIWE_ETH_RPC_URL`
-can find one) or the Bluesky handle, before the account is made. A new
-Bluesky account also takes its public profile picture as its avatar, where
+can find one) or the Bluesky profile's display name (else its handle), before
+the account is made. A new Bluesky account, or one without an avatar that
+adds Bluesky, also takes the public profile picture as its avatar, where
 uploads are on and the picture fits the avatar size. Someone
 signed in can add either to their account from the same page ("Add a
 sign-in"), and an account's sign-ins count toward the 8 it may hold. The

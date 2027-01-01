@@ -7,9 +7,10 @@
  * the server pushes its request there (PAR) with PKCE and a DPoP key of its
  * own, and redeems the code at the callback for the account's DID (`sub`),
  * which must be the one the handle resolved to. The access token is never
- * used, and nothing is kept past the sign-in. A new account may take the
- * account's public profile picture as its avatar (profileAvatar), read
- * without the token. Pure helpers and bounded requests only: what is kept,
+ * used, and nothing is kept past the sign-in. A new account's name may
+ * start as the account's public display name (profileDisplayName), and an
+ * account without an avatar may take its public profile picture
+ * (profileAvatar), both read without the token. Pure helpers and bounded requests only: what is kept,
  * and when, is the Durable Object's (index.ts, "Sign-in pages").
  */
 import { boundedBytes, boundedText, DISALLOWED_TLDS, publicHttpsUrl as httpsUrl, type Fetcher } from "./outbound";
@@ -54,6 +55,8 @@ export interface BlueskyAccount {
 	did: string;
 	/** The handle, verified both ways (it names the DID, and the DID names it), when it was. */
 	handle?: string;
+	/** The account's PDS, where its public records are read. */
+	pds: string;
 	issuer: string;
 	authorizationEndpoint: string;
 	tokenEndpoint: string;
@@ -143,7 +146,7 @@ export async function resolveAccount(input: { handle: string } | { did: string }
 	if (!authorizationEndpoint || !tokenEndpoint || !parEndpoint || !Array.isArray(algs) || !algs.includes("ES256")) {
 		throw new BlueskyError("That account's sign-in server doesn't support this kind of sign-in");
 	}
-	return { did, ...(handle ? { handle } : {}), issuer, authorizationEndpoint, tokenEndpoint, parEndpoint };
+	return { did, ...(handle ? { handle } : {}), pds: document.pds, issuer, authorizationEndpoint, tokenEndpoint, parEndpoint };
 }
 
 /** The DID a handle names: its `_atproto` DNS record, else `https://<handle>/.well-known/atproto-did`. */
@@ -194,10 +197,8 @@ async function resolveDid(did: string, fetcher: Fetcher): Promise<{ pds: string;
  * as the sign-in's are; a failure of one tries the next.
  */
 export async function profileAvatar(fetcher: Fetcher, did: string, maxBytes: number, usable: (bytes: Uint8Array) => boolean): Promise<Uint8Array | undefined> {
-	if (!isAccountDid(did)) return undefined;
-	const { pds } = await resolveDid(did, fetcher);
-	const record = await json(fetcher, `${pds}/xrpc/com.atproto.repo.getRecord?${new URLSearchParams({ repo: did, collection: "app.bsky.actor.profile", rkey: "self" })}`);
-	const avatar = record.value?.avatar;
+	const { pds, value } = await profileRecord(fetcher, did);
+	const avatar = value.avatar;
 	// A blob ref (`ref.$link`), or the legacy shape (`cid`).
 	const cid = avatar?.ref?.$link ?? avatar?.cid;
 	if (typeof cid !== "string" || !CID_PATTERN.test(cid)) return undefined;
@@ -215,6 +216,22 @@ export async function profileAvatar(fetcher: Fetcher, did: string, maxBytes: num
 		if (bytes?.byteLength && usable(bytes)) return bytes;
 	}
 	return undefined;
+}
+
+/** An account's public display name (its `app.bsky.actor.profile` record's `displayName`), untrimmed, or undefined. */
+export async function profileDisplayName(fetcher: Fetcher, did: string, pds?: string): Promise<string | undefined> {
+	const { value } = await profileRecord(fetcher, did, pds);
+	return typeof value.displayName === "string" ? value.displayName : undefined;
+}
+
+/** An account's `app.bsky.actor.profile` record, from its PDS (found from the DID where not given), and that PDS. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function profileRecord(fetcher: Fetcher, did: string, known?: string): Promise<{ pds: string; value: Record<string, any> }> {
+	if (!isAccountDid(did)) throw new BlueskyError("That isn't an account");
+	const pds = (known && httpsOrigin(known)) || (await resolveDid(did, fetcher)).pds;
+	const record = await json(fetcher, `${pds}/xrpc/com.atproto.repo.getRecord?${new URLSearchParams({ repo: did, collection: "app.bsky.actor.profile", rkey: "self" })}`);
+	const value: unknown = record.value;
+	return { pds, value: value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} };
 }
 
 /** A DPoP key pair (ES256), the private key as a JWK to keep until the callback. */
