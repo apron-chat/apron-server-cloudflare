@@ -29,9 +29,15 @@ export function publicHttpsUrl(value: unknown): string | undefined {
 
 /** A response's body as text, or undefined past `limit` bytes. */
 export async function boundedText(response: Response, limit: number): Promise<string | undefined> {
+	const bytes = await boundedBytes(response, limit);
+	return bytes && new TextDecoder().decode(bytes);
+}
+
+/** A response's body, or undefined past `limit` bytes. */
+export async function boundedBytes(response: Response, limit: number): Promise<Uint8Array | undefined> {
 	if (Number(response.headers.get("Content-Length") ?? 0) > limit) return undefined;
 	const reader = response.body?.getReader();
-	if (!reader) return "";
+	if (!reader) return new Uint8Array(0);
 	const chunks: Uint8Array[] = [];
 	let size = 0;
 	for (;;) {
@@ -50,5 +56,5 @@ export async function boundedText(response: Response, limit: number): Promise<st
 		joined.set(chunk, at);
 		at += chunk.byteLength;
 	}
-	return new TextDecoder().decode(joined);
+	return joined;
 }
