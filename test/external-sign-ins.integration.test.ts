@@ -657,6 +657,44 @@ it('leaves a new Bluesky account without an avatar when its profile has none', a
 	expect(long.create.name).toBe('gus.bsky.social');
 });
 
+it('reads no profile picture with uploads turned off, and leaves none pending when a limit is reached', async () => {
+	const toggle = (on: boolean | undefined) => runInDurableObject(stub(), (instance) => (instance as unknown as { store: { server: { setToggle(feature: string, on: boolean | undefined): void } } }).store.server.setToggle('uploads', on));
+	const did = 'did:plc:jjjjjjjjjjjjjjjjjjjjjjjj';
+	await toggle(false);
+	try {
+		const off = await blueskySignUp('jo.bsky.social', did, (url) => url === profileUrl(did) ? Response.json({ value: {} }) : undefined);
+		off.peer.close();
+		// The display name only: no avatar is looked for.
+		expect(off.asked).toEqual([profileUrl(did)]);
+		expect(await avatarOf('jo.bsky.social')).toBeUndefined();
+	} finally { await toggle(undefined); }
+
+	// At the storage cap, the image is fetched but no upload is left behind.
+	const other = 'did:plc:kkkkkkkkkkkkkkkkkkkkkkkk';
+	const image = png(256);
+	const uploadRows = () => runInDurableObject(stub(), (instance) => (instance as unknown as { ctx: DurableObjectState }).ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM uploads WHERE owner_id = 'kim.bsky.social'").one().n as number);
+	const setStored = (bytes: string | null) => runInDurableObject(stub(), (instance) => {
+		const sql = (instance as unknown as { ctx: DurableObjectState }).ctx.storage.sql;
+		const before = sql.exec("SELECT value FROM _meta WHERE key = 'upload_bytes'").toArray()[0]?.value as string | undefined;
+		if (bytes === null) sql.exec("DELETE FROM _meta WHERE key = 'upload_bytes'");
+		else sql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('upload_bytes', ?)", bytes);
+		return before ?? null;
+	});
+	const before = await setStored(String(UPLOAD_POLICY!.storedBytesCap));
+	try {
+		const full = await blueskySignUp('kim.bsky.social', other, (url) => {
+			if (url === profileUrl(other)) return profile(other, { $type: 'blob', ref: { $link: AVATAR_CID }, mimeType: 'image/png', size: image.byteLength });
+			if (url.startsWith('https://pds.example.com/xrpc/com.atproto.sync.getBlob?')) return new Response(image);
+			return undefined;
+		});
+		full.peer.close();
+		await vi.waitFor(() => expect(full.asked).toHaveLength(3));
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(await avatarOf('kim.bsky.social')).toBeUndefined();
+		expect(await uploadRows()).toBe(0);
+	} finally { await setStored(before); }
+});
+
 it('gives an account without an avatar the profile picture of a Bluesky account it adds, and leaves one it has', async () => {
 	const did = 'did:plc:hhhhhhhhhhhhhhhhhhhhhhhh';
 	const image = png(512);

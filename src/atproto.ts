@@ -10,8 +10,9 @@
  * used, and nothing is kept past the sign-in. A new account's name may
  * start as the account's public display name (profileDisplayName), and an
  * account without an avatar may take its public profile picture
- * (profileAvatar), both read without the token. Pure helpers and bounded requests only: what is kept,
- * and when, is the Durable Object's (index.ts, "Sign-in pages").
+ * (profileAvatar), both read without the token. Pure helpers and bounded
+ * requests only: what is kept, and when, is the Durable Object's (index.ts,
+ * "Sign-in pages").
  */
 import { boundedBytes, boundedText, DISALLOWED_TLDS, publicHttpsUrl as httpsUrl, type Fetcher } from "./outbound";
 

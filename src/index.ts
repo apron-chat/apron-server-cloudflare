@@ -5663,32 +5663,45 @@ export class ApronDemoServer extends DurableObject<Env> {
 		const uploads = this.store.uploads;
 		const media = this.runtimeEnv.MEDIA;
 		const policy = UPLOAD_POLICY;
-		if (!uploads || !media || !policy || this.store.accounts.get(userId)?.avatar) return;
+		// Uploads toggled off read nothing; a limit reached is found only once the image is in hand (startAvatar).
+		const hasAvatar = () => !!this.store.accounts.get(userId)?.avatar;
+		if (!uploads || !media || !policy || !this.uploadsOn() || hasAvatar()) return;
 		this.ctx.waitUntil((async () => {
 			const image = await profileAvatar(this.outboundFetch, did, policy.maxAvatarBytes, (bytes) => sniffImage(bytes) !== null).catch(() => undefined);
 			const sniffed = image && sniffImage(image);
-			if (!image || !sniffed || this.store.accounts.get(userId)?.avatar) return;
-			const upload = ACTOR.run(() => [userPrincipal(userId)], () => {
+			if (!image || !sniffed || hasAvatar()) return;
+			const started = ACTOR.run(() => [userPrincipal(userId)], () => {
+				let upload;
 				try {
-					const started = uploads.startAvatar({ userId, now: nowMs() });
-					return uploads.claim(started.key, nowMs()) === true ? started : undefined;
+					upload = uploads.startAvatar({ userId, now: nowMs() });
 				} catch {
-					// Uploads off, or a daily limit or the storage cap reached: a pending one is swept when its window closes.
+					// Uploads off, or a daily limit or the storage cap reached.
 					return undefined;
 				}
+				try {
+					return { upload, claimed: uploads.claim(upload.key, nowMs()) };
+				} catch {
+					return { upload, claimed: false };
+				}
 			});
-			if (!upload || image.byteLength > upload.maxBytes) {
-				if (upload) await this.uploadFinished({ key: upload.key, ok: false });
+			if (!started) return;
+			const { upload, claimed } = started;
+			const { key } = upload;
+			// Swept when its window closes, whatever happens to it here.
+			if (this.afterUploads({ uploads: [upload] })) await this.rescheduleAlarm();
+			if (claimed !== true || image.byteLength > upload.maxBytes) {
+				await this.uploadFinished({ key, ok: false });
 				return;
 			}
 			try {
-				await this.stalls.track("r2", "put", media.put(upload.key, image, { httpMetadata: { contentType: sniffed.type, cacheControl: AVATAR_CACHE_CONTROL } }));
+				await this.stalls.track("r2", "put", media.put(key, image, { httpMetadata: { contentType: sniffed.type, cacheControl: AVATAR_CACHE_CONTROL } }));
 			} catch {
-				await this.uploadFinished({ key: upload.key, ok: false });
+				await this.uploadFinished({ key, ok: false });
 				return;
 			}
 			const size = "width" in sniffed && sniffed.width && sniffed.height ? { width: sniffed.width, height: sniffed.height } : {};
-			if (!await this.uploadFinished({ key: upload.key, ok: true, bytes: image.byteLength, contentType: sniffed.type, ...size })) this.deleteMedia([upload.key]);
+			// An avatar the account set while this one was stored wins: this one fails, in the same change that would have set it.
+			if (!await this.uploadFinished({ key, ok: true, bytes: image.byteLength, contentType: sniffed.type, ...size }, hasAvatar)) this.deleteMedia([key]);
 		})().catch(() => undefined));
 	}
 
@@ -6446,8 +6459,8 @@ export class ApronDemoServer extends DurableObject<Env> {
 	 * account (or signs in, if it is that account's already); else a new
 	 * account's name to ask for, under a ticket (`POST /oauth/create`), with
 	 * the name `suggest` finds (an ENS name, a handle), or `name` before it
-	 * (a Bluesky display name), the first that fits the server's name limits. A sign-in that belongs to another account is never
-	 * added to this one.
+	 * (a Bluesky display name), the first that fits the server's name limits.
+	 * A sign-in that belongs to another account is never added to this one.
 	 */
 	private async externalSignedIn(context: StoredAuthorizeContext, who: ExternalSignIn & { suggest: () => Promise<string | undefined>; name?: () => Promise<string | undefined> }, origin: string): Promise<Record<string, unknown>> {
 		const external: ExternalSignIn = { kind: who.kind, subject: who.subject, ...(who.signer ? { signer: who.signer } : {}) };
@@ -6476,8 +6489,9 @@ export class ApronDemoServer extends DurableObject<Env> {
 		// The handle or ENS name is the new account's `user_id` too, as it is, where it makes one and is free.
 		const preferred = externalUserId(found);
 		const userId = preferred && !this.store.accounts.idTaken(preferred) ? preferred : undefined;
+		// The context alone: a sign-in's own record (a Bluesky flow's key and verifier) stays out of the ticket.
 		await this.putSignInRecord(NEW_ACCOUNT_KEY_PREFIX + await sha256Hex(ticket), {
-			v: 1, ...context, kind: who.kind, subject: who.subject, ...(who.signer ? { signer: who.signer } : {}), ...(userId ? { userId } : {}), expiresMs: nowMs() + NEW_ACCOUNT_TTL_MS,
+			v: 1, request: context.request, query: context.query, ...(context.addsUserId ? { addsUserId: context.addsUserId } : {}), kind: who.kind, subject: who.subject, ...(who.signer ? { signer: who.signer } : {}), ...(userId ? { userId } : {}), expiresMs: nowMs() + NEW_ACCOUNT_TTL_MS,
 		} satisfies StoredNewAccount);
 		await this.rescheduleAlarm();
 		const { maxNameCodePoints, maxNameBytes } = this.config.limits;
@@ -15925,13 +15939,14 @@ export class ApronDemoServer extends DurableObject<Env> {
 		return this.stalls.track("handler", "rpc_upload", this.uploadFinished(write));
 	}
 
-	private async uploadFinished(write: UploadWrite): Promise<boolean> {
+	private async uploadFinished(write: UploadWrite, unwanted?: () => boolean): Promise<boolean> {
 		const uploads = this.store.uploads;
 		if (!uploads) return false;
 		if (write.key.startsWith("e/")) return this.finishEmoji(uploads, write);
 		let finished: UploadFinish = { accepted: false, broadcasts: [], deletedUploads: [] };
 		await this.asUploadOwner(uploads, write.key, () => this.runMutation(async () => {
-			finished = uploads.finish(write, nowMs());
+			// `unwanted`, checked in the change itself: the write fails instead.
+			finished = uploads.finish(unwanted?.() ? { key: write.key, ok: false } : write, nowMs());
 			await this.broadcastRecords(finished.broadcasts);
 		}));
 		this.deleteMedia(finished.deletedUploads);
